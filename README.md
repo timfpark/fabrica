@@ -1,0 +1,65 @@
+---
+title: Fabrica
+description: GitHub-native software factory infrastructure enabling multiple GitHub Copilot CLI agents to take prioritized issues from backlog to merged on main
+author: Tim Park
+ms.date: 2026-12-09
+ms.topic: overview
+keywords:
+  - software factory
+  - github copilot cli
+  - github issues
+  - automation
+  - devcontainer
+estimated_reading_time: 3
+---
+
+## Overview
+
+Fabrica provides reusable infrastructure for operating a GitHub-native "software factory" that other projects can adopt. Multiple GitHub Copilot CLI agents work against a repository from client environments, coordinating through standard GitHub primitives to take prioritized issues from the backlog through implementation, review, CI verification, and merge onto `main`.
+
+## Goals
+
+* Maximize native GitHub and GitHub Copilot capabilities (Issues, Pull Requests, Reviews, Actions, and Copilot CLI) instead of introducing bespoke coordination servers.
+* Track work in GitHub Issues with a central Backlog Issue for human-maintained priority order, updated directly by Issue Agents under an atomic Git-ref lock so concurrent agents never overwrite each other's changes.
+* Interact with repositories through the `gh` CLI using per-role or per-agent `GH_TOKEN` identities decoupled from GitHub Copilot CLI authentication, enabling realistic human-like pull request authoring and independent reviews.
+* Ship a reproducible development container capturing the baseline dependencies required by both human contributors and containerized agent clients.
+
+## Repository layout
+
+| Path                                                | Purpose                                                        |
+|-----------------------------------------------------|----------------------------------------------------------------|
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index               |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                  |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents       |
+| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                  |
+
+## Getting started
+
+Open this repository in a Dev Container (VS Code Dev Containers, GitHub Codespaces, or the Dev Container CLI) to launch an environment pre-installed with `git`, `gh`, `copilot`, Node.js LTS, `jq`, `ripgrep`, and `shellcheck`.
+
+The container configures npm globally via `/etc/npmrc` (`NPM_CONFIG_GLOBALCONFIG=/etc/npmrc`) to use the `https://packagefeedproxy.microsoft.io/npm/` registry proxy during feature installation and across every shell and Node.js version in the container.
+
+Verify the core tools and npm registry configuration after the container finishes building:
+
+```bash
+git --version
+gh --version
+copilot --version
+npm config get registry
+```
+
+### Configuring decoupled identities
+
+Fabrica separates GitHub Copilot authentication from the GitHub repository actor identity:
+
+1. Authenticate GitHub Copilot CLI with the user account that holds Copilot access.
+2. Provide the repository actor identity to `gh` through `GH_TOKEN` (for a dedicated agent/role token or GitHub App installation token) or `gh auth login`.
+
+```bash
+export GH_TOKEN="<role-scoped-token>"
+gh auth status
+```
+
+## Architecture decisions
+
+Architectural choices and accepted trade-offs are recorded in [docs/adrs/README.md](./docs/adrs/README.md). Start with [ADR 0001: Monorepo Structure and Software Factory Foundations](./docs/adrs/0001-monorepo-structure.md) for repository foundations, and [ADR 0002: Issue Agent Core Lifecycle](./docs/adrs/0002-issue-agent-lifecycle.md) for the seven-stage Issue Agent state machine, configuration model, and backlog locking protocol.
