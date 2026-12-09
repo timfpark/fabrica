@@ -14,19 +14,26 @@ estimated_reading_time: 2
 
 ## Repository map
 
-| Path                                                | Contents                                                                                  |
-|-----------------------------------------------------|-------------------------------------------------------------------------------------------|
-| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing  |
-| [tools/](./tools/AGENTS.md)                         | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`) |
-| [.devcontainer/](./.devcontainer/devcontainer.json) | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)       |
-| [README.md](./README.md)                            | Project goals, quickstart, and identity setup                                             |
-| [AGENTS.md](./AGENTS.md)                            | Repository map and working rules for agents                                               |
+| Path                                                | Contents                                                                                              |
+|-----------------------------------------------------|-------------------------------------------------------------------------------------------------------|
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing              |
+| [tools/](./tools/AGENTS.md)                         | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`, `tools/pr`) |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)                   |
+| [README.md](./README.md)                            | Project goals, quickstart, and identity setup                                                         |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working rules for agents                                                           |
 
 ## Operating conventions
 
-### Validation
+### Development workflow
 
-Run `./tools/check` before committing changes to validate the repository. See [tools/AGENTS.md](./tools/AGENTS.md) for the inventory of available scripts.
+Follow this branch, validation, commit, and pull request workflow for every change:
+
+1. Always implement changes on a dedicated feature branch (never directly on `main`), using a descriptive name such as `feat/<short-description>`, `fix/<short-description>`, or `issue/<n>-<slug>`.
+2. Run `./tools/check` to confirm branch, Conventional Commit, and repository validation checks pass before committing or opening a pull request.
+3. Once checks are clean, create a Conventional Commit (for example, `feat(tools): add pull request helper`) and open a pull request targeting `main`.
+4. Use `./tools/pr` to automate steps 2 and 3 (run `./tools/check`, create a Conventional Commit, push the branch, and open a pull request via `gh`), or preview the steps with `./tools/pr --dry-run`.
+
+See [tools/AGENTS.md](./tools/AGENTS.md) for the full script inventory and usage conventions.
 
 ### Architecture decisions
 

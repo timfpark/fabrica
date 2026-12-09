@@ -3,12 +3,15 @@ set -euo pipefail
 
 readonly MARKDOWNLINT_CLI2_VERSION="0.24.2"
 readonly MARKDOWNLINT_CONFIG=".markdownlint.json"
+readonly CONVENTIONAL_COMMIT_REGEX='^(feat|fix|refactor|perf|style|test|docs|build|ops|ci|chore|revert)(\([A-Za-z0-9._/-]+\))?(!)?: [^[:space:]].*$'
+readonly MAX_COMMIT_SUBJECT_LENGTH=100
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 readonly REPO_ROOT
 
+ALLOW_DEFAULT_BRANCH="false"
 TARGET_PATHS=()
 
 usage() {
@@ -18,14 +21,17 @@ Usage: tools/check [options] [path...]
 Run deterministic validation checks across the repository.
 
 Checks:
-  1. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  2. Markdown YAML frontmatter structure and required fields
+  1. Git branch check (ensures work is implemented on a non-default branch)
+  2. Conventional Commits format for commits ahead of the base branch
+  3. Markdown YAML frontmatter structure and required fields
+  4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
 
 Options:
-  -h, --help    Show this help message and exit
+  --allow-default-branch  Allow running on the default branch or detached HEAD
+  -h, --help              Show this help message and exit
 
 Arguments:
-  path...       Optional Markdown files or directories to validate (default: entire repository)
+  path...                 Optional Markdown files or directories to validate (default: entire repository)
 EOF
 }
 
@@ -35,6 +41,136 @@ log() {
 
 err() {
   printf 'error: %s\n' "$*" >&2
+}
+
+is_git_repo() {
+  command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+resolve_default_branch() {
+  local remote_head=""
+  if remote_head="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
+    printf '%s\n' "${remote_head#origin/}"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+is_protected_branch() {
+  local branch="$1"
+  local default_branch="$2"
+  [[ "$branch" == "$default_branch" || "$branch" == "main" || "$branch" == "master" ]]
+}
+
+resolve_base_ref() {
+  local default_branch="$1"
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/remotes/origin/${default_branch}" >/dev/null 2>&1; then
+    printf 'refs/remotes/origin/%s\n' "$default_branch"
+    return 0
+  fi
+  if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/${default_branch}" >/dev/null 2>&1; then
+    printf 'refs/heads/%s\n' "$default_branch"
+    return 0
+  fi
+  return 1
+}
+
+format_ref_name() {
+  local ref="$1"
+  ref="${ref#refs/remotes/}"
+  ref="${ref#refs/heads/}"
+  printf '%s\n' "$ref"
+}
+
+check_git_branch() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  if [[ "$ALLOW_DEFAULT_BRANCH" == "true" ]]; then
+    log "Skipping Git branch check (--allow-default-branch)."
+    return 0
+  fi
+
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    log "Skipping Git branch check (GITHUB_ACTIONS=true)."
+    return 0
+  fi
+
+  local branch=""
+  if ! branch="$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null)"; then
+    err "Repository is in a detached HEAD state. Check out a feature branch before making changes (e.g., git checkout -b feat/short-description)."
+    return 1
+  fi
+
+  local default_branch
+  default_branch="$(resolve_default_branch)"
+  if is_protected_branch "$branch" "$default_branch"; then
+    err "Cannot implement or validate changes on protected branch '${branch}'. Create a feature branch first (e.g., git checkout -b feat/short-description)."
+    return 1
+  fi
+
+  log "Checking Git branch (${branch})..."
+  return 0
+}
+
+validate_commit_subject() {
+  local subject="$1"
+  if [[ ! "$subject" =~ $CONVENTIONAL_COMMIT_REGEX ]]; then
+    return 1
+  fi
+  if [[ ${#subject} -gt "$MAX_COMMIT_SUBJECT_LENGTH" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+check_commit_messages() {
+  if ! is_git_repo; then
+    return 0
+  fi
+
+  if ! git -C "$REPO_ROOT" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local default_branch base_ref
+  default_branch="$(resolve_default_branch)"
+  if ! base_ref="$(resolve_base_ref "$default_branch")"; then
+    return 0
+  fi
+
+  local commits=()
+  local line
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      commits+=("$line")
+    fi
+  done < <(git -C "$REPO_ROOT" log --no-merges --format='%h %s' "${base_ref}..HEAD")
+
+  local base_display
+  base_display="$(format_ref_name "$base_ref")"
+
+  if [[ ${#commits[@]} -eq 0 ]]; then
+    log "Checking Conventional Commits (0 commits ahead of ${base_display})..."
+    return 0
+  fi
+
+  log "Checking Conventional Commits (${#commits[@]} commits ahead of ${base_display})..."
+
+  local status=0
+  local entry sha subject
+  for entry in "${commits[@]}"; do
+    sha="${entry%% *}"
+    subject="${entry#* }"
+    if ! validate_commit_subject "$subject"; then
+      err "Commit ${sha} does not follow Conventional Commits: ${subject}"
+      err "  Expected '<type>[(<scope>)][!]: <description>' (<= ${MAX_COMMIT_SUBJECT_LENGTH} chars)."
+      status=1
+    fi
+  done
+
+  return "$status"
 }
 
 ensure_node_in_path() {
@@ -331,6 +467,10 @@ check_markdown() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --allow-default-branch)
+        ALLOW_DEFAULT_BRANCH="true"
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -359,6 +499,14 @@ main() {
   parse_args "$@"
 
   local status=0
+
+  if ! check_git_branch; then
+    status=1
+  fi
+
+  if ! check_commit_messages; then
+    status=1
+  fi
 
   if ! check_markdown; then
     status=1
