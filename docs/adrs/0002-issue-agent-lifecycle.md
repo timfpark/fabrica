@@ -330,4 +330,4 @@ Subsequent ADRs will specify:
 
 * Outer runner implementation language, packaging, and downstream repository adoption model
 * Exact Backlog Issue markdown schema, parser tolerance rules, and lock-lease edge-case handling
-* Prompt templates, structured output contracts between the outer runner and each Copilot CLI stage, and observability/logging formats
+* Prompt templates, structured output contracts between the outer runner and each Copilot CLI stage, and observability/logging formats (established in [ADR 0003](./0003-stage-prompts-contracts-observability.md))
