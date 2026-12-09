@@ -61,12 +61,14 @@ export GH_TOKEN="<role-scoped-token>"
 gh auth status
 ```
 
-### Validating changes
+### Validating and submitting changes
 
-Before committing, run `./tools/check` to validate the repository:
+Always implement changes on a feature branch, run `./tools/check` to validate your branch, commits, and Markdown formatting, and then create a Conventional Commit and pull request (or use `./tools/pr` to automate those steps):
 
 ```bash
+git checkout -b feat/short-description
 ./tools/check
+./tools/pr --all -m "feat: describe your change"
 ```
 
 ## Architecture decisions

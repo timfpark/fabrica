@@ -8,10 +8,11 @@ keywords:
   - tools
   - setup
   - check
+  - pr
   - cli
   - backlog
   - validation
-estimated_reading_time: 3
+estimated_reading_time: 4
 ---
 
 ## Overview
@@ -20,10 +21,11 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 
 ## Available tools
 
-| Tool             | Purpose                                                                         |
-|------------------|---------------------------------------------------------------------------------|
-| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage |
-| [check](./check) | Runs deterministic validation checks across the repository                      |
+| Tool             | Purpose                                                                          |
+|------------------|----------------------------------------------------------------------------------|
+| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage  |
+| [check](./check) | Runs deterministic validation checks across the repository                       |
+| [pr](./pr)       | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR    |
 
 ## `tools/setup`
 
@@ -56,10 +58,12 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 ## `tools/check`
 
-`tools/check` runs deterministic validation checks across the repository before committing. Currently, it verifies Markdown compliance:
+`tools/check` runs deterministic validation checks across the repository before committing or opening a pull request:
 
-1. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
-2. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
+1. Verifies the repository is on a non-default feature branch rather than `main`, `master`, or a detached `HEAD` (skipped when `--allow-default-branch` is passed or `GITHUB_ACTIONS=true`).
+2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
+3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
+4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
 
 ### Check prerequisites
 
@@ -69,9 +73,48 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 ### Check usage
 
 ```bash
-# Validate the entire repository
+# Validate the entire repository on your feature branch
 ./tools/check
 
 # Validate specific Markdown files or directories
 ./tools/check README.md docs/
+
+# Allow running checks on the default branch (for example, after pulling main)
+./tools/check --allow-default-branch
+```
+
+## `tools/pr`
+
+`tools/pr` encodes the standard branch-to-PR workflow in a single deterministic command:
+
+1. Confirms the repository is on a non-default feature branch.
+2. Runs `./tools/check` and aborts if any validation fails.
+3. When uncommitted changes exist, validates the provided Conventional Commit message, stages changes (when `--all` is passed; otherwise commits staged changes and rejects unstaged or untracked files), and creates the commit.
+4. Pushes the feature branch to the remote with upstream tracking (`git push -u`).
+5. Opens a pull request targeting the base branch via `gh pr create` (or reports the existing open pull request URL if one is already open for the branch).
+
+### PR prerequisites
+
+* `bash` and `git`
+* `gh` authenticated against the target GitHub host with pull request write permissions
+* All `./tools/check` prerequisites
+
+### PR usage
+
+```bash
+# Preview checks, commit, push, and PR creation without modifying Git or GitHub
+./tools/pr --dry-run --all -m "feat(tools): add pull request helper"
+
+# Stage all changes, run checks, commit, push, and open a pull request
+./tools/pr --all -m "feat(tools): add pull request helper"
+
+# Commit already-staged changes with a custom PR title, body, draft flag, and label
+./tools/pr -m "fix(tools): handle empty branch list" \
+  --title "Handle empty branch list in tools/check" \
+  --body "Closes #42" \
+  --label needs-review \
+  --draft
+
+# Push existing branch commits and open a pull request (when working tree is clean)
+./tools/pr
 ```

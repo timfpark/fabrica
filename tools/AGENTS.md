@@ -10,21 +10,25 @@ keywords:
   - inventory
   - validation
   - setup
+  - pull request
 estimated_reading_time: 2
 ---
 
 ## Tool inventory
 
-| Tool               | Purpose                                                                           | When to run                                                            |
-|--------------------|-----------------------------------------------------------------------------------|------------------------------------------------------------------------|
-| [setup](./setup)   | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing a repository's `fabrica:backlog` label and issue     |
-| [check](./check)   | Runs deterministic validation checks across the repository                        | Before committing changes                                              |
+| Tool             | Purpose                                                                           | When to run                                                            |
+|------------------|-----------------------------------------------------------------------------------|------------------------------------------------------------------------|
+| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing a repository's `fabrica:backlog` label and issue     |
+| [check](./check) | Validates feature branch usage, Conventional Commits, and Markdown compliance     | Before committing changes or opening a pull request                    |
+| [pr](./pr)       | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review          |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
 
 ## Operating conventions
 
+* Always implement changes on a dedicated feature branch; `./tools/check` rejects `main`, `master`, and detached `HEAD` unless `--allow-default-branch` is passed or `GITHUB_ACTIONS=true`.
 * Run `./tools/check` before committing changes and resolve all reported failures before pushing or opening a pull request.
+* Use `./tools/pr` once checks are clean to create a Conventional Commit, push the feature branch, and open a pull request via `gh` (preview with `./tools/pr --dry-run` when needed).
 * Preview repository mutations with `./tools/setup --dry-run` before running `./tools/setup` against a live GitHub repository.
 * Keep scripts in `tools/` self-contained, executable, and deterministic so both humans and agents can invoke them consistently.
 * When adding or changing a script in `tools/`, update both [tools/README.md](./README.md) and this inventory.
