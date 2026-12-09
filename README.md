@@ -26,13 +26,14 @@ Fabrica provides reusable infrastructure for operating a GitHub-native "software
 
 ## Repository layout
 
-| Path                                                | Purpose                                                           |
-|-----------------------------------------------------|-------------------------------------------------------------------|
-| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index                  |
-| [tools/](./tools/README.md)                         | Repository provisioning, validation, and administration scripts   |
-| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                     |
-| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents          |
-| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                     |
+| Path                                                | Purpose                                                                  |
+|-----------------------------------------------------|--------------------------------------------------------------------------|
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index                         |
+| [tools/](./tools/README.md)                         | Repository provisioning, validation, and administration scripts          |
+| [.github/workflows/](./.github/workflows/ci.yml)    | GitHub Actions CI workflow validating pull requests and pushes to `main` |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                            |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents                 |
+| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                            |
 
 ## Getting started
 
@@ -70,6 +71,8 @@ git checkout -b feat/short-description
 ./tools/check
 ./tools/pr --all -m "feat: describe your change"
 ```
+
+Pull requests targeting `main` and pushes to `main` automatically run `./tools/check` in GitHub Actions via [.github/workflows/ci.yml](./.github/workflows/ci.yml).
 
 ## Architecture decisions
 

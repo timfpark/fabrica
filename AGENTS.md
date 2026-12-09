@@ -18,6 +18,7 @@ estimated_reading_time: 2
 |-----------------------------------------------------|-------------------------------------------------------------------------------------------------------|
 | [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing              |
 | [tools/](./tools/AGENTS.md)                         | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`, `tools/pr`) |
+| [.github/workflows/](./.github/workflows/ci.yml)    | GitHub Actions CI workflow running `./tools/check` on pull requests and pushes to `main`              |
 | [.devcontainer/](./.devcontainer/devcontainer.json) | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)                   |
 | [README.md](./README.md)                            | Project goals, quickstart, and identity setup                                                         |
 | [AGENTS.md](./AGENTS.md)                            | Repository map and working rules for agents                                                           |
@@ -32,6 +33,8 @@ Follow this branch, validation, commit, and pull request workflow for every chan
 2. Run `./tools/check` to confirm branch, Conventional Commit, and repository validation checks pass before committing or opening a pull request.
 3. Once checks are clean, create a Conventional Commit (for example, `feat(tools): add pull request helper`) and open a pull request targeting `main`.
 4. Use `./tools/pr` to automate steps 2 and 3 (run `./tools/check`, create a Conventional Commit, push the branch, and open a pull request via `gh`), or preview the steps with `./tools/pr --dry-run`.
+
+Pull requests targeting `main` and pushes to `main` automatically run `./tools/check` through [.github/workflows/ci.yml](./.github/workflows/ci.yml). Inspect failed CI job logs with `gh run view --log-failed`.
 
 See [tools/AGENTS.md](./tools/AGENTS.md) for the full script inventory and usage conventions.
 
