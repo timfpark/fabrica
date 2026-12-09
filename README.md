@@ -26,12 +26,13 @@ Fabrica provides reusable infrastructure for operating a GitHub-native "software
 
 ## Repository layout
 
-| Path                                                | Purpose                                                        |
-|-----------------------------------------------------|----------------------------------------------------------------|
-| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index               |
-| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                  |
-| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents       |
-| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                  |
+| Path                                                | Purpose                                                           |
+|-----------------------------------------------------|-------------------------------------------------------------------|
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index                  |
+| [tools/](./tools/README.md)                         | Repository provisioning, validation, and administration scripts   |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                     |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents          |
+| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                     |
 
 ## Getting started
 
@@ -58,6 +59,14 @@ Fabrica separates GitHub Copilot authentication from the GitHub repository actor
 ```bash
 export GH_TOKEN="<role-scoped-token>"
 gh auth status
+```
+
+### Validating changes
+
+Before committing, run `./tools/check` to validate the repository:
+
+```bash
+./tools/check
 ```
 
 ## Architecture decisions

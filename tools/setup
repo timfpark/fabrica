@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly BACKLOG_LABEL="fabrica:backlog"
+readonly BACKLOG_LABEL_COLOR="1d76db"
+readonly BACKLOG_LABEL_DESCRIPTION="Identifies the open central Backlog Issue"
+readonly BACKLOG_TITLE="Backlog"
+
+REMOTE="origin"
+REPO=""
+DRY_RUN="false"
+
+usage() {
+  cat <<'EOF'
+Usage: tools/setup [options]
+
+Provision a GitHub repository for Fabrica:
+  1. Ensure the central Backlog Issue exists with an empty work-item table,
+     the 'fabrica:backlog' label, and pinned status.
+
+Options:
+  -r, --remote <name>              Git remote to resolve the target repository from (default: origin)
+  -R, --repo <[HOST/]OWNER/REPO>   Explicit GitHub repository (overrides --remote)
+  -n, --dry-run                    Show planned actions without modifying GitHub
+  -h, --help                       Show this help message and exit
+EOF
+}
+
+log() {
+  printf '%s\n' "$*"
+}
+
+err() {
+  printf 'error: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    err "Required command '${cmd}' not found in PATH."
+    exit 1
+  fi
+}
+
+parse_github_repo_from_url() {
+  local url="$1"
+  local host=""
+  local path=""
+
+  while [[ "$url" == */ ]]; do
+    url="${url%/}"
+  done
+  url="${url%.git}"
+
+  case "$url" in
+    http://* | https://* | ssh://* | git://*)
+      local without_scheme="${url#*://}"
+      local host_and_path="${without_scheme#*@}"
+      if [[ "$without_scheme" != *"@"* ]] || [[ "${without_scheme%%@*}" == */* ]]; then
+        host_and_path="$without_scheme"
+      fi
+      host="${host_and_path%%/*}"
+      host="${host%%:*}"
+      path="${host_and_path#*/}"
+      ;;
+    *:*)
+      local left="${url%%:*}"
+      host="${left#*@}"
+      path="${url#*:}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  path="${path#/}"
+  host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ -z "$host" || "$path" != */* || "$path" == */*/* ]]; then
+    return 1
+  fi
+
+  local owner="${path%%/*}"
+  local name="${path#*/}"
+  if [[ -z "$owner" || -z "$name" ]]; then
+    return 1
+  fi
+
+  if [[ "$host" == "github.com" ]]; then
+    printf '%s/%s\n' "$owner" "$name"
+  else
+    printf '%s/%s/%s\n' "$host" "$owner" "$name"
+  fi
+}
+
+resolve_repo() {
+  if [[ -n "$REPO" ]]; then
+    printf '%s\n' "$REPO"
+    return 0
+  fi
+
+  require_cmd git
+
+  local remote_url
+  if ! remote_url="$(git remote get-url "$REMOTE" 2>/dev/null)"; then
+    err "Could not read git remote '${REMOTE}'. Run inside a Git repository or pass --repo."
+    exit 1
+  fi
+
+  local parsed
+  if ! parsed="$(parse_github_repo_from_url "$remote_url")"; then
+    err "Could not parse GitHub repository from remote '${REMOTE}' URL: ${remote_url}"
+    exit 1
+  fi
+
+  printf '%s\n' "$parsed"
+}
+
+verify_repo() {
+  local repo="$1"
+  local repo_json
+
+  if ! repo_json="$(gh repo view "$repo" --json nameWithOwner,hasIssuesEnabled)"; then
+    err "Unable to access GitHub repository '${repo}'. Check authentication with 'gh auth status'."
+    exit 1
+  fi
+
+  local has_issues
+  has_issues="$(jq -r '.hasIssuesEnabled' <<<"$repo_json")"
+  if [[ "$has_issues" != "true" ]]; then
+    err "GitHub Issues is disabled on ${repo}. Enable Issues in repository settings and re-run."
+    exit 1
+  fi
+}
+
+ensure_label() {
+  local repo="$1"
+  local name="$2"
+  local color="$3"
+  local description="$4"
+
+  local labels_json
+  labels_json="$(gh label list --repo "$repo" --search "$name" --limit 100 --json name)"
+  labels_json="${labels_json:-[]}"
+
+  if jq -e --arg name "$name" 'any(.[]; (.name | ascii_downcase) == ($name | ascii_downcase))' <<<"$labels_json" >/dev/null; then
+    log "Label '${name}' already exists in ${repo}."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[dry-run] Would create label '${name}' in ${repo}."
+    return 0
+  fi
+
+  gh label create "$name" \
+    --repo "$repo" \
+    --color "$color" \
+    --description "$description" >/dev/null
+  log "Created label '${name}' in ${repo}."
+}
+
+backlog_issue_body() {
+  cat <<'EOF'
+Prioritized work queue for Fabrica Issue Agents. Humans maintain row order and prerequisites; Issue Agents update the `Owner` and `Outcome` columns under the `refs/fabrica/locks/backlog` lock.
+
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+EOF
+}
+
+ensure_backlog_issue() {
+  local repo="$1"
+
+  ensure_label "$repo" "$BACKLOG_LABEL" "$BACKLOG_LABEL_COLOR" "$BACKLOG_LABEL_DESCRIPTION"
+
+  local issues_json
+  issues_json="$(gh issue list \
+    --repo "$repo" \
+    --label "$BACKLOG_LABEL" \
+    --state open \
+    --limit 10 \
+    --json number,url,title,isPinned)"
+  issues_json="${issues_json:-[]}"
+
+  local count
+  count="$(jq 'length' <<<"$issues_json")"
+
+  if [[ "$count" -gt 1 ]]; then
+    err "Found ${count} open issues labeled '${BACKLOG_LABEL}' in ${repo}; expected at most 1:"
+    jq -r '.[] | "  #\(.number) \(.title) (\(.url))"' <<<"$issues_json" >&2
+    err "Close or remove the '${BACKLOG_LABEL}' label from duplicates before re-running."
+    return 1
+  fi
+
+  if [[ "$count" -eq 1 ]]; then
+    local number url is_pinned
+    number="$(jq -r '.[0].number' <<<"$issues_json")"
+    url="$(jq -r '.[0].url' <<<"$issues_json")"
+    is_pinned="$(jq -r '.[0].isPinned' <<<"$issues_json")"
+    log "Backlog issue already exists: #${number} (${url})."
+
+    if [[ "$is_pinned" != "true" ]]; then
+      if [[ "$DRY_RUN" == "true" ]]; then
+        log "[dry-run] Would pin Backlog issue #${number} (${url})."
+      else
+        gh issue pin "$number" --repo "$repo" >/dev/null
+        log "Pinned Backlog issue #${number} (${url})."
+      fi
+    fi
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[dry-run] Would create and pin Backlog issue '${BACKLOG_TITLE}' with label '${BACKLOG_LABEL}' in ${repo}."
+    return 0
+  fi
+
+  local body issue_url
+  body="$(backlog_issue_body)"
+  issue_url="$(gh issue create \
+    --repo "$repo" \
+    --title "$BACKLOG_TITLE" \
+    --label "$BACKLOG_LABEL" \
+    --body "$body")"
+  log "Created Backlog issue: ${issue_url}"
+
+  gh issue pin "$issue_url" --repo "$repo" >/dev/null
+  log "Pinned Backlog issue: ${issue_url}"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -r|--remote)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        REMOTE="$2"
+        shift 2
+        ;;
+      --remote=*)
+        REMOTE="${1#*=}"
+        shift
+        ;;
+      -R|--repo)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a value."; exit 2; }
+        REPO="$2"
+        shift 2
+        ;;
+      --repo=*)
+        REPO="${1#*=}"
+        shift
+        ;;
+      -n|--dry-run)
+        DRY_RUN="true"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        err "Unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  require_cmd gh
+  require_cmd jq
+
+  local target_repo
+  target_repo="$(resolve_repo)"
+  log "Target repository: ${target_repo}"
+
+  verify_repo "$target_repo"
+  ensure_backlog_issue "$target_repo"
+}
+
+main "$@"

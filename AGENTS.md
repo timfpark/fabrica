@@ -2,7 +2,7 @@
 title: Agent Guide
 description: Repository map and operating conventions for GitHub Copilot CLI and coding agents working in Fabrica
 author: Tim Park
-ms.date: 2026-12-08
+ms.date: 2026-12-09
 ms.topic: reference
 keywords:
   - agents
@@ -14,14 +14,19 @@ estimated_reading_time: 2
 
 ## Repository map
 
-| Path                                                | Contents                                                                                 |
-|-----------------------------------------------------|------------------------------------------------------------------------------------------|
-| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing |
-| [.devcontainer/](./.devcontainer/devcontainer.json) | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)      |
-| [README.md](./README.md)                            | Project goals, quickstart, and identity setup                                            |
-| [AGENTS.md](./AGENTS.md)                            | Repository map and working rules for agents                                              |
+| Path                                                | Contents                                                                                  |
+|-----------------------------------------------------|-------------------------------------------------------------------------------------------|
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing  |
+| [tools/](./tools/AGENTS.md)                         | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`) |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)       |
+| [README.md](./README.md)                            | Project goals, quickstart, and identity setup                                             |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working rules for agents                                               |
 
 ## Operating conventions
+
+### Validation
+
+Run `./tools/check` before committing changes to validate the repository. See [tools/AGENTS.md](./tools/AGENTS.md) for the inventory of available scripts.
 
 ### Architecture decisions
 
