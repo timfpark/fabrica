@@ -57,5 +57,5 @@ Fabrica tracks work in GitHub Issues using a central Backlog Issue paired with i
 
 * Read the central Backlog Issue (discovered via `.fabrica/config.yml` or the `fabrica:backlog` label) via `gh issue view` to inspect priority order, owners, and prerequisites.
 * Claim individual work-item issues via assignee and verify sole ownership before editing the central Backlog Issue.
-* Guard every edit to the central Backlog Issue with the atomic `refs/fabrica/locks/backlog` lease, surgical row patching, and post-write verification per [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md).
+* Guard every edit to the central Backlog Issue with the atomic `refs/fabrica/locks/backlog` lease, surgical row patching, and post-write verification per [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md) and [ADR 0004](./docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
 * File newly discovered follow-up stories as individual issues labeled `needs-triage` and assigned to a human rather than inserting un-triaged items directly into the prioritized Backlog Issue table.
