@@ -1,0 +1,490 @@
+use crate::gh::{GhClient, GhError, GhExecutor};
+use chrono::Utc;
+use fabrica_core::backlog::{
+    BacklogDocument, CycleAnomaly, IssueStateReason, LiveIssueState, PrerequisiteAnomalyReason,
+    PrerequisiteStateEvaluation, detect_prerequisite_cycles, evaluate_live_prerequisite_state,
+};
+use fabrica_core::config::LogLevel;
+use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
+use serde_json::{Map, json};
+use std::collections::{BTreeMap, HashMap};
+
+/// Recorded live prerequisite anomaly for an unclaimed backlog row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePrerequisiteAnomaly {
+    pub issue_number: u64,
+    pub prerequisite_number: u64,
+    pub reason: PrerequisiteAnomalyReason,
+}
+
+/// Evaluation status for a single unclaimed backlog row during Stage 1 Tier 3 scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowEligibilityStatus {
+    Eligible,
+    BlockedOpen { prerequisite_number: u64 },
+    BlockedCycle { anomaly: CycleAnomaly },
+    BlockedAnomaly { anomaly: LivePrerequisiteAnomaly },
+}
+
+/// Complete read-only Stage 1 Tier 3 backlog evaluation report (ADR 0004 Sections 2–3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogEligibilityReport {
+    /// Active rows with a parseable non-empty `Owner` (valid or malformed) for CONWIP accounting.
+    pub active_owner_count: usize,
+    /// Eligible unclaimed issue numbers in top-to-bottom backlog priority order.
+    pub eligible_issues: Vec<u64>,
+    /// Unclaimed valid rows that were blocked, keyed by issue number.
+    pub blocked_issues: BTreeMap<u64, RowEligibilityStatus>,
+    /// Cycle anomalies detected via three-color DFS across all valid rows.
+    pub cycle_anomalies: BTreeMap<u64, CycleAnomaly>,
+    /// Live GitHub state anomalies discovered while evaluating unclaimed rows.
+    pub live_anomalies: Vec<LivePrerequisiteAnomaly>,
+    /// Number of malformed rows skipped during scan.
+    pub malformed_row_count: usize,
+}
+
+/// Read-only live GitHub prerequisite evaluator memoized per poll cycle (ADR 0004 Section 3).
+pub struct PrerequisiteResolver<'a, E: GhExecutor> {
+    gh: &'a GhClient<E>,
+    repo: String,
+    backlog_issue_number: u64,
+    telemetry: &'a dyn TelemetrySink,
+    corr: CorrelationContext,
+    cache: HashMap<u64, LiveIssueState>,
+}
+
+impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
+    pub fn new(
+        gh: &'a GhClient<E>,
+        repo: impl Into<String>,
+        backlog_issue_number: u64,
+        telemetry: &'a dyn TelemetrySink,
+        corr: CorrelationContext,
+    ) -> Self {
+        Self {
+            gh,
+            repo: repo.into(),
+            backlog_issue_number,
+            telemetry,
+            corr,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Number of distinct prerequisite issues cached during this poll cycle.
+    pub fn cached_issue_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Resolves live GitHub state for `#issue_number`, memoizing per poll cycle so shared
+    /// prerequisites are queried at most once per poll.
+    pub async fn resolve_issue_state(
+        &mut self,
+        issue_number: u64,
+    ) -> Result<LiveIssueState, GhError> {
+        if let Some(cached) = self.cache.get(&issue_number) {
+            return Ok(cached.clone());
+        }
+
+        let live_state = match self.gh.get_issue_optional(&self.repo, issue_number).await? {
+            None => LiveIssueState::Missing,
+            Some(issue) if issue.pull_request.is_some() => LiveIssueState::PullRequest,
+            Some(issue) if issue.state.eq_ignore_ascii_case("closed") => LiveIssueState::Closed {
+                state_reason: IssueStateReason::from_github_str(issue.state_reason.as_deref()),
+            },
+            Some(_) => LiveIssueState::Open,
+        };
+
+        self.cache.insert(issue_number, live_state.clone());
+        Ok(live_state)
+    }
+
+    /// Evaluates every prerequisite in `prerequisites` for `issue_number` (strictly read-only),
+    /// emitting `backlog.prerequisite_anomaly` for cancelled, duplicate, missing, or PR refs.
+    pub async fn evaluate_prerequisites_for_issue(
+        &mut self,
+        issue_number: u64,
+        prerequisites: &[u64],
+    ) -> Result<RowEligibilityStatus, GhError> {
+        let mut first_blocking: Option<RowEligibilityStatus> = None;
+
+        for &prereq in prerequisites {
+            let live_state = self.resolve_issue_state(prereq).await?;
+            match evaluate_live_prerequisite_state(&live_state) {
+                PrerequisiteStateEvaluation::Satisfied => {}
+                PrerequisiteStateEvaluation::BlockedOpen => {
+                    first_blocking.get_or_insert(RowEligibilityStatus::BlockedOpen {
+                        prerequisite_number: prereq,
+                    });
+                }
+                PrerequisiteStateEvaluation::BlockedAnomaly(reason) => {
+                    self.emit_prerequisite_anomaly(
+                        issue_number,
+                        &format!("#{prereq}"),
+                        reason,
+                        None,
+                    );
+                    let anomaly = LivePrerequisiteAnomaly {
+                        issue_number,
+                        prerequisite_number: prereq,
+                        reason,
+                    };
+                    first_blocking.get_or_insert(RowEligibilityStatus::BlockedAnomaly { anomaly });
+                }
+            }
+        }
+
+        Ok(first_blocking.unwrap_or(RowEligibilityStatus::Eligible))
+    }
+
+    /// Runs a strictly read-only Stage 1 Tier 3 eligibility scan over a parsed `BacklogDocument`:
+    /// - Emits `backlog.row_malformed` for malformed rows (skipping them)
+    /// - Counts active owners across ALL data rows for CONWIP
+    /// - Runs three-color DFS cycle detection and emits `backlog.prerequisite_anomaly` (`cyclic_prerequisite`)
+    /// - Resolves live GitHub state for remaining unclaimed rows' prerequisites (memoized per poll cycle).
+    pub async fn evaluate_backlog(
+        &mut self,
+        doc: &BacklogDocument,
+    ) -> Result<BacklogEligibilityReport, GhError> {
+        let active_owner_count = doc.count_active_backlog_items();
+        let mut malformed_row_count = 0usize;
+
+        for (row, malformed) in doc.malformed_rows() {
+            malformed_row_count += 1;
+            let mut fields = Map::new();
+            fields.insert(
+                "backlog_issue".to_string(),
+                json!(self.backlog_issue_number),
+            );
+            fields.insert("row_index".to_string(), json!(row.raw.row_index));
+            fields.insert("raw_issue".to_string(), json!(malformed.raw_issue));
+            fields.insert(
+                "reason_code".to_string(),
+                json!(malformed.reason.reason_code()),
+            );
+            self.telemetry.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::BACKLOG_ROW_MALFORMED,
+                &self.corr,
+                Utc::now(),
+                fields,
+            ));
+        }
+
+        let cycle_anomalies = detect_prerequisite_cycles(doc);
+        for anomaly in cycle_anomalies.values() {
+            self.emit_prerequisite_anomaly(
+                anomaly.issue_number,
+                &anomaly.prerequisite_ref,
+                PrerequisiteAnomalyReason::CyclicPrerequisite,
+                Some(&anomaly.cycle_path),
+            );
+        }
+
+        let mut eligible_issues = Vec::new();
+        let mut blocked_issues = BTreeMap::new();
+        let mut live_anomalies = Vec::new();
+
+        for (_, valid) in doc.valid_rows() {
+            // Claimed rows are already owned; skip live prerequisite queries.
+            if valid.owner.is_some() {
+                continue;
+            }
+
+            if let Some(cycle) = cycle_anomalies.get(&valid.issue_number) {
+                blocked_issues.insert(
+                    valid.issue_number,
+                    RowEligibilityStatus::BlockedCycle {
+                        anomaly: cycle.clone(),
+                    },
+                );
+                continue;
+            }
+
+            if valid.prerequisites.is_empty() {
+                eligible_issues.push(valid.issue_number);
+                continue;
+            }
+
+            match self
+                .evaluate_prerequisites_for_issue(valid.issue_number, &valid.prerequisites)
+                .await?
+            {
+                RowEligibilityStatus::Eligible => {
+                    eligible_issues.push(valid.issue_number);
+                }
+                RowEligibilityStatus::BlockedAnomaly { anomaly } => {
+                    live_anomalies.push(anomaly.clone());
+                    blocked_issues.insert(
+                        valid.issue_number,
+                        RowEligibilityStatus::BlockedAnomaly { anomaly },
+                    );
+                }
+                other => {
+                    blocked_issues.insert(valid.issue_number, other);
+                }
+            }
+        }
+
+        Ok(BacklogEligibilityReport {
+            active_owner_count,
+            eligible_issues,
+            blocked_issues,
+            cycle_anomalies,
+            live_anomalies,
+            malformed_row_count,
+        })
+    }
+
+    fn emit_prerequisite_anomaly(
+        &self,
+        issue_number: u64,
+        prerequisite_ref: &str,
+        reason: PrerequisiteAnomalyReason,
+        cycle_path: Option<&[u64]>,
+    ) {
+        let mut corr = self.corr.clone();
+        corr.issue_number = Some(issue_number);
+
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("issue_number".to_string(), json!(issue_number));
+        fields.insert("prerequisite_ref".to_string(), json!(prerequisite_ref));
+        fields.insert("reason_code".to_string(), json!(reason.as_str()));
+        if let Some(path) = cycle_path {
+            fields.insert("cycle_path".to_string(), json!(path));
+        }
+
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_PREREQUISITE_ANOMALY,
+            &corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh::GhCommandOutput;
+    use fabrica_core::backlog::parse_backlog_document;
+    use fabrica_core::secret::SecretRedactor;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct RecordingSink {
+        records: Mutex<Vec<LogRecord>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn records(&self) -> Vec<LogRecord> {
+            self.records.lock().unwrap().clone()
+        }
+    }
+
+    impl TelemetrySink for RecordingSink {
+        fn emit(&self, record: LogRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    struct MapExecutor {
+        responses: HashMap<String, GhCommandOutput>,
+        called_endpoints: Mutex<Vec<String>>,
+    }
+
+    impl GhExecutor for MapExecutor {
+        fn exec(
+            &self,
+            args: &[String],
+            _cwd: Option<&Path>,
+            _env_overrides: &[(String, String)],
+            _env_removals: &[String],
+        ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            // Find endpoint arg (starts with /repos/)
+            let endpoint = args
+                .iter()
+                .find(|a| a.starts_with("/repos/"))
+                .cloned()
+                .unwrap_or_default();
+            // Ensure strictly read-only GET calls during Stage 1 evaluation!
+            assert!(
+                args.contains(&"GET".to_string()),
+                "Stage 1 prerequisite evaluation must be strictly read-only: {args:?}"
+            );
+            self.called_endpoints.lock().unwrap().push(endpoint.clone());
+            let resp = self
+                .responses
+                .get(&endpoint)
+                .cloned()
+                .unwrap_or_else(|| GhCommandOutput {
+                    status_code: 1,
+                    stdout: "HTTP/2.0 404 Not Found\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n{\"message\":\"Not Found\"}"
+                        .to_string(),
+                    stderr: String::new(),
+                });
+            std::future::ready(Ok(resp))
+        }
+    }
+
+    fn ok_http(body: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 0,
+            stdout: format!("HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n{body}"),
+            stderr: String::new(),
+        }
+    }
+
+    fn status_http(code: u16, reason: &str, body: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 1,
+            stdout: format!(
+                "HTTP/2.0 {code} {reason}\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n{body}"
+            ),
+            stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluates_live_states_memoizes_shared_prereqs_and_emits_anomalies() {
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Unblocked via completed | `core` | | | #100, #101 |
+| 11 | #11 Shares prereq 100 and open 102 | `core` | | | #100, #102 |
+| 12 | #12 Blocked by not_planned | `core` | | | #103 |
+| 13 | #13 Blocked by duplicate | `core` | | | #104 |
+| 14 | #14 Blocked by missing 404 | `core` | | | #105 |
+| 15 | #15 Blocked by deleted 410 | `core` | | | #106 |
+| 16 | #16 Blocked by PR | `core` | | | #107 |
+| 17 | #17 Cycle A | `core` | | | #18 |
+| 18 | #18 Cycle B | `core` | | | #17 |
+| 19 | #19 Transitive cycle | `core` | | | #17 |
+| 20 | #20 Already claimed | `core` | `@agent-alpha` | In progress | #102 |
+| 21 | #21 Malformed prereq | `core` | `@agent-beta` | In progress | TBD |
+";
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
+
+        let mut responses = HashMap::new();
+        // #100: CLOSED COMPLETED
+        responses.insert(
+            format!("/repos/{repo}/issues/100"),
+            ok_http(r#"{"number":100,"title":"P100","state":"closed","state_reason":"completed","labels":[],"assignees":[]}"#),
+        );
+        // #101: CLOSED null (legacy)
+        responses.insert(
+            format!("/repos/{repo}/issues/101"),
+            ok_http(r#"{"number":101,"title":"P101","state":"closed","state_reason":null,"labels":[],"assignees":[]}"#),
+        );
+        // #102: OPEN
+        responses.insert(
+            format!("/repos/{repo}/issues/102"),
+            ok_http(r#"{"number":102,"title":"P102","state":"open","state_reason":null,"labels":[],"assignees":[]}"#),
+        );
+        // #103: CLOSED NOT_PLANNED
+        responses.insert(
+            format!("/repos/{repo}/issues/103"),
+            ok_http(r#"{"number":103,"title":"P103","state":"closed","state_reason":"not_planned","labels":[],"assignees":[]}"#),
+        );
+        // #104: CLOSED DUPLICATE
+        responses.insert(
+            format!("/repos/{repo}/issues/104"),
+            ok_http(r#"{"number":104,"title":"P104","state":"closed","state_reason":"duplicate","labels":[],"assignees":[]}"#),
+        );
+        // #105: 404 Not Found (default in MapExecutor)
+        // #106: 410 Gone
+        responses.insert(
+            format!("/repos/{repo}/issues/106"),
+            status_http(410, "Gone", r#"{"message":"Deleted"}"#),
+        );
+        // #107: Pull Request
+        responses.insert(
+            format!("/repos/{repo}/issues/107"),
+            ok_http(r#"{"number":107,"title":"PR 107","state":"closed","state_reason":null,"pull_request":{"url":"https://api.github.com/repos/example-org/example-repo/pulls/107"},"labels":[],"assignees":[]}"#),
+        );
+
+        let executor = MapExecutor {
+            responses,
+            called_endpoints: Mutex::new(Vec::new()),
+        };
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: repo.to_string(),
+            run_id: "run-1".to_string(),
+            ..Default::default()
+        };
+
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr);
+        let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+        // Only row #10 is eligible!
+        assert_eq!(report.eligible_issues, vec![10]);
+        // Rows #20 (valid) and #21 (malformed) both have parseable non-empty Owners -> CONWIP = 2
+        assert_eq!(report.active_owner_count, 2);
+        assert_eq!(report.malformed_row_count, 1);
+
+        // Verify memoization: #100 was referenced by BOTH #10 and #11, queried ONLY ONCE!
+        assert_eq!(resolver.cached_issue_count(), 8);
+
+        // Verify anomaly telemetry events emitted
+        let records = sink.records();
+        let malformed_events: Vec<_> = records
+            .iter()
+            .filter(|r| r.event == events::BACKLOG_ROW_MALFORMED)
+            .collect();
+        assert_eq!(malformed_events.len(), 1);
+        assert_eq!(malformed_events[0].fields["raw_issue"], json!("21"));
+
+        let anomaly_events: Vec<_> = records
+            .iter()
+            .filter(|r| r.event == events::BACKLOG_PREREQUISITE_ANOMALY)
+            .collect();
+        // 3 cyclic (#17, #18, #19) + 5 live anomalies (#12, #13, #14, #15, #16) = 8
+        assert_eq!(anomaly_events.len(), 8);
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(19)
+                && r.fields["reason_code"] == json!("cyclic_prerequisite")
+                && r.fields["cycle_path"] == json!([17, 18, 17])
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(12)
+                && r.fields["reason_code"] == json!("closed_not_planned")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(13)
+                && r.fields["reason_code"] == json!("closed_duplicate")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(14)
+                && r.fields["reason_code"] == json!("missing_issue")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(15)
+                && r.fields["reason_code"] == json!("missing_issue")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.fields["issue_number"] == json!(16)
+                && r.fields["reason_code"] == json!("not_an_issue")
+        }));
+        // Normal OPEN prerequisite (#11 -> #102) must NOT emit an anomaly event!
+        assert!(
+            !anomaly_events
+                .iter()
+                .any(|r| r.fields["issue_number"] == json!(11))
+        );
+    }
+}

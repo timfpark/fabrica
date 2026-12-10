@@ -537,6 +537,15 @@ pub mod events {
     pub const PR_MERGED: &str = "pr.merged";
     pub const ISSUE_COMPLETED: &str = "issue.completed";
     pub const BACKLOG_UPDATED: &str = "backlog.updated";
+    pub const BACKLOG_SCHEMA_ERROR: &str = "backlog.schema_error";
+    pub const BACKLOG_ROW_MALFORMED: &str = "backlog.row_malformed";
+    pub const BACKLOG_PREREQUISITE_ANOMALY: &str = "backlog.prerequisite_anomaly";
+    pub const BACKLOG_CONFLICT_RETRYING: &str = "backlog.conflict_retrying";
+    pub const BACKLOG_CONFLICT_ABORTED: &str = "backlog.conflict_aborted";
+    pub const BACKLOG_VERIFICATION_FAILED: &str = "backlog.verification_failed";
+    pub const LOCK_STALE_DELETED: &str = "lock.stale_deleted";
+    pub const LOCK_OWNERSHIP_LOST: &str = "lock.ownership_lost";
+    pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
 }
 
 // ---------- Metrics records & port traits ----------

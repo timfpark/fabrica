@@ -1,0 +1,2860 @@
+use crate::backlog_lock::LockPurpose;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use url::Url;
+
+pub const BACKLOG_START_MARKER: &str = "<!-- fabrica:backlog:start -->";
+pub const BACKLOG_END_MARKER: &str = "<!-- fabrica:backlog:end -->";
+pub const MAX_AGENT_OUTCOME_CHARS: usize = 200;
+
+pub const OUTCOME_IN_PROGRESS: &str = "In progress";
+pub const OUTCOME_NEEDS_CLARIFICATION: &str = "Needs clarification";
+pub const OUTCOME_ALREADY_RESOLVED: &str = "Appears already resolved";
+pub const OUTCOME_TOO_COMPLEX: &str = "Too complex; needs decomposition";
+pub const OUTCOME_NEEDS_HUMAN: &str = "Needs human";
+
+pub fn outcome_pr_awaiting_checks_review(pr_number: u64) -> String {
+    format!("PR #{pr_number} awaiting checks/review")
+}
+
+pub fn outcome_ready_for_human_merge(pr_number: u64) -> String {
+    format!("Ready for human merge: PR #{pr_number}")
+}
+
+/// Document line ending preserved verbatim across surgical patches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+}
+
+/// Fatal table-level schema error (`backlog.schema_error`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BacklogSchemaError {
+    #[error("mismatched backlog boundary markers: {details}")]
+    MismatchedBoundaryMarkers { details: String },
+
+    #[error("no backlog table containing all six required columns was found")]
+    MissingBacklogTable { details: String },
+
+    #[error("multiple ambiguous backlog tables ({count}) found without boundary markers")]
+    MultipleBacklogTables { count: usize, details: String },
+
+    #[error("duplicate required column '{column}' in backlog table header")]
+    DuplicateRequiredColumn { column: String, details: String },
+
+    #[error("missing required column(s) in backlog table header: {details}")]
+    MissingRequiredColumn { details: String },
+
+    #[error("invalid GFM delimiter row beneath backlog table header: {details}")]
+    InvalidSeparatorRow { details: String },
+}
+
+impl BacklogSchemaError {
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::MismatchedBoundaryMarkers { .. } => "mismatched_boundary_markers",
+            Self::MissingBacklogTable { .. } => "missing_backlog_table",
+            Self::MultipleBacklogTables { .. } => "multiple_backlog_tables",
+            Self::DuplicateRequiredColumn { .. } => "duplicate_required_column",
+            Self::MissingRequiredColumn { .. } => "missing_required_column",
+            Self::InvalidSeparatorRow { .. } => "invalid_separator_row",
+        }
+    }
+
+    pub fn details(&self) -> &str {
+        match self {
+            Self::MismatchedBoundaryMarkers { details }
+            | Self::MissingBacklogTable { details }
+            | Self::MultipleBacklogTables { details, .. }
+            | Self::DuplicateRequiredColumn { details, .. }
+            | Self::MissingRequiredColumn { details }
+            | Self::InvalidSeparatorRow { details } => details,
+        }
+    }
+}
+
+/// Recoverable row-level defect (`backlog.row_malformed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowMalformedReason {
+    WrongCellCount {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidIssueNumber,
+    WorkItemIssueMismatch {
+        row_issue: u64,
+        work_item_issue: u64,
+    },
+    InvalidOwner,
+    InvalidPrerequisite {
+        raw: String,
+    },
+    DuplicateIssueNumber {
+        issue_number: u64,
+    },
+}
+
+impl RowMalformedReason {
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::WrongCellCount { .. } => "wrong_cell_count",
+            Self::InvalidIssueNumber => "invalid_issue_number",
+            Self::WorkItemIssueMismatch { .. } => "work_item_issue_mismatch",
+            Self::InvalidOwner => "invalid_owner",
+            Self::InvalidPrerequisite { .. } => "invalid_prerequisite",
+            Self::DuplicateIssueNumber { .. } => "duplicate_issue_number",
+        }
+    }
+}
+
+/// Column index mapping resolved dynamically by header name (ADR 0004 Section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogColumnMap {
+    pub column_count: usize,
+    pub issue_number: usize,
+    pub work_item: usize,
+    pub subsystems: usize,
+    pub owner: usize,
+    pub outcome: usize,
+    pub prerequisite: usize,
+}
+
+/// Exact byte span of a raw cell inside the original Markdown string (between pipes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawCellSpan {
+    pub raw_start: usize,
+    pub raw_end: usize,
+}
+
+/// Exact line framing metadata enabling byte-for-byte surgical row patches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawRowSpan {
+    /// 0-based index among data rows in the backlog table.
+    pub row_index: usize,
+    /// 1-based line number in the Backlog Issue document.
+    pub line_number: usize,
+    /// Byte offset of start of this line.
+    pub line_start: usize,
+    /// Byte offset of end of line content (excluding `\r\n` or `\n`).
+    pub content_end: usize,
+    /// Byte offset immediately after this line's terminator (or EOF).
+    pub line_end: usize,
+    pub leading_ws_end: usize,
+    pub trailing_ws_start: usize,
+    pub has_leading_pipe: bool,
+    pub has_trailing_pipe: bool,
+    pub cells: Vec<RawCellSpan>,
+}
+
+/// Parsed fields for a valid backlog data row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidBacklogRow {
+    pub issue_number: u64,
+    pub work_item: String,
+    pub subsystems: Vec<String>,
+    /// Normalized GitHub login (without backticks or `@`) when assigned, or `None` when unclaimed.
+    pub owner: Option<String>,
+    pub outcome: String,
+    pub prerequisites: Vec<u64>,
+}
+
+/// Malformed row metadata retained alongside raw line spans so untouched rows stay verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedBacklogRow {
+    pub raw_issue: String,
+    pub parsed_issue_number: Option<u64>,
+    pub reason: RowMalformedReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacklogRowKind {
+    Valid(ValidBacklogRow),
+    Malformed(MalformedBacklogRow),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogRow {
+    pub raw: RawRowSpan,
+    /// Independently parsed `Owner` cell used for ADR 0004 CONWIP accounting even on malformed rows.
+    pub conwip_owner: Option<String>,
+    pub kind: BacklogRowKind,
+}
+
+impl BacklogRow {
+    pub fn as_valid(&self) -> Option<&ValidBacklogRow> {
+        match &self.kind {
+            BacklogRowKind::Valid(v) => Some(v),
+            BacklogRowKind::Malformed(_) => None,
+        }
+    }
+
+    pub fn as_malformed(&self) -> Option<&MalformedBacklogRow> {
+        match &self.kind {
+            BacklogRowKind::Malformed(m) => Some(m),
+            BacklogRowKind::Valid(_) => None,
+        }
+    }
+
+    pub fn parsed_issue_number(&self) -> Option<u64> {
+        match &self.kind {
+            BacklogRowKind::Valid(v) => Some(v.issue_number),
+            BacklogRowKind::Malformed(m) => m.parsed_issue_number,
+        }
+    }
+}
+
+/// Parsed central Backlog Issue document retaining exact byte offsets for surgical patching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogDocument {
+    pub line_ending: LineEnding,
+    pub columns: BacklogColumnMap,
+    pub header_line_start: usize,
+    pub header_line_end: usize,
+    pub separator_line_start: usize,
+    pub separator_line_end: usize,
+    pub table_start: usize,
+    pub table_end: usize,
+    pub rows: Vec<BacklogRow>,
+}
+
+impl BacklogDocument {
+    /// Counts every data row (valid or malformed) with a parseable non-empty `Owner`
+    /// toward `limits.max_active_backlog_items` per ADR 0004 Section 2.
+    pub fn count_active_backlog_items(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.conwip_owner.is_some())
+            .count()
+    }
+
+    /// Iterates over valid rows in table priority order.
+    pub fn valid_rows(&self) -> impl Iterator<Item = (&BacklogRow, &ValidBacklogRow)> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.as_valid().map(|v| (row, v)))
+    }
+
+    /// Iterates over malformed rows in table order.
+    pub fn malformed_rows(&self) -> impl Iterator<Item = (&BacklogRow, &MalformedBacklogRow)> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.as_malformed().map(|m| (row, m)))
+    }
+
+    /// Finds a row carrying `issue_number` (valid or malformed).
+    pub fn find_row_by_issue(&self, issue_number: u64) -> Option<(usize, &BacklogRow)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.parsed_issue_number() == Some(issue_number))
+    }
+
+    /// Finds a valid row carrying `issue_number`.
+    pub fn find_valid_row(
+        &self,
+        issue_number: u64,
+    ) -> Option<(usize, &BacklogRow, &ValidBacklogRow)> {
+        self.rows.iter().enumerate().find_map(|(idx, row)| {
+            row.as_valid()
+                .filter(|v| v.issue_number == issue_number)
+                .map(|v| (idx, row, v))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineSpan {
+    line_number: usize,
+    line_start: usize,
+    content_end: usize,
+    line_end: usize,
+    has_crlf: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawPipeRow {
+    leading_ws_end: usize,
+    trailing_ws_start: usize,
+    has_leading_pipe: bool,
+    has_trailing_pipe: bool,
+    cells: Vec<RawCellSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RequiredColumn {
+    IssueNumber,
+    WorkItem,
+    Subsystems,
+    Owner,
+    Outcome,
+    Prerequisite,
+}
+
+impl RequiredColumn {
+    const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::IssueNumber => "#",
+            Self::WorkItem => "Work item",
+            Self::Subsystems => "Subsystems",
+            Self::Owner => "Owner",
+            Self::Outcome => "Outcome",
+            Self::Prerequisite => "Prerequisite",
+        }
+    }
+
+    const ALL: [Self; 6] = [
+        Self::IssueNumber,
+        Self::WorkItem,
+        Self::Subsystems,
+        Self::Owner,
+        Self::Outcome,
+        Self::Prerequisite,
+    ];
+}
+
+/// Parses a central Backlog Issue Markdown body per ADR 0004 Sections 1–3.
+///
+/// `repo` (for example `Some("timfpark/fabrica")`) enables same-repository validation
+/// on Markdown issue links inside `Prerequisite` cells.
+pub fn parse_backlog_document(
+    raw: &str,
+    repo: Option<&str>,
+) -> Result<BacklogDocument, BacklogSchemaError> {
+    let lines = split_lines_with_offsets(raw);
+    let (ignored, start_markers, end_markers) = scan_fences_comments_and_markers(raw, &lines);
+
+    let (active_start, active_end, has_markers) =
+        resolve_active_slice(lines.len(), &start_markers, &end_markers)?;
+
+    let mut matched_tables: Vec<(usize, usize, BacklogColumnMap)> = Vec::new();
+    let mut partial_error: Option<BacklogSchemaError> = None;
+
+    let mut idx = active_start;
+    while idx < active_end {
+        if ignored[idx] {
+            idx += 1;
+            continue;
+        }
+
+        let Some(header_row) = parse_pipe_row(raw, &lines[idx]) else {
+            idx += 1;
+            continue;
+        };
+
+        let header_eval = classify_header(raw, &header_row);
+        if header_eval.distinct_count == 6 {
+            if let Some(dup_col) = header_eval.duplicate_required {
+                return Err(BacklogSchemaError::DuplicateRequiredColumn {
+                    column: dup_col.canonical_name().to_string(),
+                    details: format!(
+                        "line {} contains duplicate required column '{}'",
+                        lines[idx].line_number,
+                        dup_col.canonical_name()
+                    ),
+                });
+            }
+
+            let sep_idx = idx + 1;
+            if sep_idx >= active_end || ignored[sep_idx] {
+                return Err(BacklogSchemaError::InvalidSeparatorRow {
+                    details: format!(
+                        "backlog table header on line {} is not followed by a delimiter row",
+                        lines[idx].line_number
+                    ),
+                });
+            }
+
+            let Some(sep_row) = parse_pipe_row(raw, &lines[sep_idx]) else {
+                return Err(BacklogSchemaError::InvalidSeparatorRow {
+                    details: format!(
+                        "line {} beneath backlog header is not a valid GFM delimiter row",
+                        lines[sep_idx].line_number
+                    ),
+                });
+            };
+
+            if !is_valid_separator_row(raw, &sep_row, header_row.cells.len()) {
+                return Err(BacklogSchemaError::InvalidSeparatorRow {
+                    details: format!(
+                        "line {} has {} delimiter cells (expected {}) or invalid delimiter syntax",
+                        lines[sep_idx].line_number,
+                        sep_row.cells.len(),
+                        header_row.cells.len()
+                    ),
+                });
+            }
+
+            let col_map = header_eval.column_map.expect("all 6 columns mapped");
+            matched_tables.push((idx, sep_idx, col_map));
+
+            // Advance past all contiguous table data rows.
+            idx = skip_table_data_rows(raw, &lines, &ignored, sep_idx + 1, active_end);
+            continue;
+        }
+
+        // Check if this is an auxiliary table or a broken partial backlog table.
+        let sep_idx = idx + 1;
+        if sep_idx < active_end
+            && !ignored[sep_idx]
+            && let Some(sep_row) = parse_pipe_row(raw, &lines[sep_idx])
+            && is_valid_separator_row(raw, &sep_row, header_row.cells.len())
+        {
+            if (has_markers && header_eval.distinct_count > 0) || header_eval.distinct_count >= 3 {
+                if let Some(dup_col) = header_eval.duplicate_required {
+                    partial_error.get_or_insert(BacklogSchemaError::DuplicateRequiredColumn {
+                        column: dup_col.canonical_name().to_string(),
+                        details: format!(
+                            "line {} contains duplicate required column '{}'",
+                            lines[idx].line_number,
+                            dup_col.canonical_name()
+                        ),
+                    });
+                } else {
+                    let missing: Vec<&str> = RequiredColumn::ALL
+                        .iter()
+                        .filter(|c| !header_eval.present.contains(c))
+                        .map(|c| c.canonical_name())
+                        .collect();
+                    partial_error.get_or_insert(BacklogSchemaError::MissingRequiredColumn {
+                        details: format!(
+                            "table on line {} is missing required column(s): {}",
+                            lines[idx].line_number,
+                            missing.join(", ")
+                        ),
+                    });
+                }
+            }
+            idx = skip_table_data_rows(raw, &lines, &ignored, sep_idx + 1, active_end);
+            continue;
+        }
+
+        idx += 1;
+    }
+
+    if matched_tables.is_empty() {
+        if let Some(err) = partial_error {
+            return Err(err);
+        }
+        return Err(BacklogSchemaError::MissingBacklogTable {
+            details: if has_markers {
+                "no valid backlog table found between fabrica:backlog boundary markers".to_string()
+            } else {
+                "no valid backlog table with all six required columns found in issue body"
+                    .to_string()
+            },
+        });
+    }
+
+    if matched_tables.len() > 1 {
+        return Err(BacklogSchemaError::MultipleBacklogTables {
+            count: matched_tables.len(),
+            details: format!(
+                "found {} matching backlog tables; wrap the active table in {BACKLOG_START_MARKER} / {BACKLOG_END_MARKER}",
+                matched_tables.len()
+            ),
+        });
+    }
+
+    let (header_idx, sep_idx, columns) = matched_tables[0];
+    let header_line = lines[header_idx];
+    let sep_line = lines[sep_idx];
+    let line_ending = if header_line.has_crlf {
+        LineEnding::Crlf
+    } else {
+        LineEnding::Lf
+    };
+
+    let data_end_idx = skip_table_data_rows(raw, &lines, &ignored, sep_idx + 1, active_end);
+    let table_start = header_line.line_start;
+    let table_end = if data_end_idx > sep_idx + 1 {
+        lines[data_end_idx - 1].line_end
+    } else {
+        sep_line.line_end
+    };
+
+    let mut rows = Vec::with_capacity(data_end_idx.saturating_sub(sep_idx + 1));
+    let mut issue_counts: HashMap<u64, usize> = HashMap::new();
+
+    for (row_index, line_idx) in ((sep_idx + 1)..data_end_idx).enumerate() {
+        let line = lines[line_idx];
+        let parsed_pipe = parse_pipe_row(raw, &line)
+            .expect("table data row already verified to contain an unescaped pipe");
+
+        let raw_span = RawRowSpan {
+            row_index,
+            line_number: line.line_number,
+            line_start: line.line_start,
+            content_end: line.content_end,
+            line_end: line.line_end,
+            leading_ws_end: parsed_pipe.leading_ws_end,
+            trailing_ws_start: parsed_pipe.trailing_ws_start,
+            has_leading_pipe: parsed_pipe.has_leading_pipe,
+            has_trailing_pipe: parsed_pipe.has_trailing_pipe,
+            cells: parsed_pipe.cells,
+        };
+
+        let conwip_owner = raw_span
+            .cells
+            .get(columns.owner)
+            .and_then(|span| parse_owner_cell(&read_cell(raw, *span)).ok().flatten());
+
+        let raw_issue = raw_span
+            .cells
+            .get(columns.issue_number)
+            .map_or_default(|span| read_cell(raw, *span));
+        let parsed_issue_number = parse_issue_number_cell(&raw_issue);
+
+        if let Some(num) = parsed_issue_number {
+            *issue_counts.entry(num).or_insert(0) += 1;
+        }
+
+        let kind = parse_row_fields(
+            raw,
+            &raw_span,
+            columns,
+            &raw_issue,
+            parsed_issue_number,
+            repo,
+        );
+
+        rows.push(BacklogRow {
+            raw: raw_span,
+            conwip_owner,
+            kind,
+        });
+    }
+
+    // ADR 0004 Section 2: if issue #<n> appears in two or more rows, mark ALL rows carrying #<n>
+    // as malformed with reason_code "duplicate_issue_number".
+    for row in &mut rows {
+        if let Some(num) = row.parsed_issue_number()
+            && issue_counts.get(&num).copied().unwrap_or(0) >= 2
+        {
+            let raw_issue = row
+                .raw
+                .cells
+                .get(columns.issue_number)
+                .map_or_else(|| num.to_string(), |span| read_cell(raw, *span));
+            row.kind = BacklogRowKind::Malformed(MalformedBacklogRow {
+                raw_issue,
+                parsed_issue_number: Some(num),
+                reason: RowMalformedReason::DuplicateIssueNumber { issue_number: num },
+            });
+        }
+    }
+
+    Ok(BacklogDocument {
+        line_ending,
+        columns,
+        header_line_start: header_line.line_start,
+        header_line_end: header_line.line_end,
+        separator_line_start: sep_line.line_start,
+        separator_line_end: sep_line.line_end,
+        table_start,
+        table_end,
+        rows,
+    })
+}
+
+fn parse_row_fields(
+    raw: &str,
+    span: &RawRowSpan,
+    columns: BacklogColumnMap,
+    raw_issue: &str,
+    parsed_issue_number: Option<u64>,
+    repo: Option<&str>,
+) -> BacklogRowKind {
+    if span.cells.len() != columns.column_count {
+        return BacklogRowKind::Malformed(MalformedBacklogRow {
+            raw_issue: raw_issue.to_string(),
+            parsed_issue_number,
+            reason: RowMalformedReason::WrongCellCount {
+                expected: columns.column_count,
+                actual: span.cells.len(),
+            },
+        });
+    }
+
+    let Some(issue_number) = parsed_issue_number else {
+        return BacklogRowKind::Malformed(MalformedBacklogRow {
+            raw_issue: raw_issue.to_string(),
+            parsed_issue_number: None,
+            reason: RowMalformedReason::InvalidIssueNumber,
+        });
+    };
+
+    let work_item = read_cell(raw, span.cells[columns.work_item]);
+    if let Some(work_item_issue) = extract_leading_work_item_issue_number(&work_item)
+        && work_item_issue != issue_number
+    {
+        return BacklogRowKind::Malformed(MalformedBacklogRow {
+            raw_issue: raw_issue.to_string(),
+            parsed_issue_number: Some(issue_number),
+            reason: RowMalformedReason::WorkItemIssueMismatch {
+                row_issue: issue_number,
+                work_item_issue,
+            },
+        });
+    }
+
+    let owner_raw = read_cell(raw, span.cells[columns.owner]);
+    let Ok(owner) = parse_owner_cell(&owner_raw) else {
+        return BacklogRowKind::Malformed(MalformedBacklogRow {
+            raw_issue: raw_issue.to_string(),
+            parsed_issue_number: Some(issue_number),
+            reason: RowMalformedReason::InvalidOwner,
+        });
+    };
+
+    let prereq_raw = read_cell(raw, span.cells[columns.prerequisite]);
+    let Ok(prerequisites) = parse_prerequisites(&prereq_raw, repo) else {
+        return BacklogRowKind::Malformed(MalformedBacklogRow {
+            raw_issue: raw_issue.to_string(),
+            parsed_issue_number: Some(issue_number),
+            reason: RowMalformedReason::InvalidPrerequisite { raw: prereq_raw },
+        });
+    };
+
+    let subsystems = parse_subsystems_cell(&read_cell(raw, span.cells[columns.subsystems]));
+    let outcome = read_cell(raw, span.cells[columns.outcome]);
+
+    BacklogRowKind::Valid(ValidBacklogRow {
+        issue_number,
+        work_item,
+        subsystems,
+        owner,
+        outcome,
+        prerequisites,
+    })
+}
+
+fn split_lines_with_offsets(raw: &str) -> Vec<LineSpan> {
+    let mut lines = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    let mut line_number = 1;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let has_lf = pos < bytes.len() && bytes[pos] == b'\n';
+        let has_crlf = has_lf && pos > line_start && bytes[pos - 1] == b'\r';
+        let content_end = if has_crlf { pos - 1 } else { pos };
+        let line_end = if has_lf { pos + 1 } else { pos };
+
+        lines.push(LineSpan {
+            line_number,
+            line_start,
+            content_end,
+            line_end,
+            has_crlf,
+        });
+
+        pos = line_end;
+        line_number += 1;
+    }
+
+    lines
+}
+
+fn scan_fences_comments_and_markers(
+    raw: &str,
+    lines: &[LineSpan],
+) -> (Vec<bool>, Vec<usize>, Vec<usize>) {
+    let mut ignored = vec![false; lines.len()];
+    let mut start_markers = Vec::new();
+    let mut end_markers = Vec::new();
+
+    let mut active_fence: Option<(u8, usize)> = None;
+    let mut in_html_comment = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let text = &raw[line.line_start..line.content_end];
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            ignored[idx] = true;
+            if is_closing_fence(text, fence_char, fence_len) {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if in_html_comment {
+            ignored[idx] = true;
+            if let Some(close_pos) = text.find("-->") {
+                // Check if another unclosed comment starts later on the same line.
+                let after = &text[close_pos + 3..];
+                in_html_comment = has_unclosed_html_comment(after);
+            }
+            continue;
+        }
+
+        if let Some((fence_char, fence_len)) = detect_opening_fence(text) {
+            ignored[idx] = true;
+            active_fence = Some((fence_char, fence_len));
+            continue;
+        }
+
+        let trimmed = text.trim();
+        if trimmed == BACKLOG_START_MARKER {
+            ignored[idx] = true;
+            start_markers.push(idx);
+            continue;
+        }
+        if trimmed == BACKLOG_END_MARKER {
+            ignored[idx] = true;
+            end_markers.push(idx);
+            continue;
+        }
+
+        if has_unclosed_html_comment(text) {
+            in_html_comment = true;
+            if trimmed.starts_with("<!--") {
+                ignored[idx] = true;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+            ignored[idx] = true;
+        }
+    }
+
+    (ignored, start_markers, end_markers)
+}
+
+fn detect_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[i];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == ch {
+        i += 1;
+    }
+    let len = i - start;
+    if len < 3 {
+        return None;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if ch == b'`' && bytes[i..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == fence_char {
+        i += 1;
+    }
+    let len = i - start;
+    if len < min_len {
+        return false;
+    }
+    bytes[i..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+fn has_unclosed_html_comment(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find("<!--") {
+        let after_open = &rest[open + 4..];
+        if let Some(close) = after_open.find("-->") {
+            rest = &after_open[close + 3..];
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_active_slice(
+    total_lines: usize,
+    start_markers: &[usize],
+    end_markers: &[usize],
+) -> Result<(usize, usize, bool), BacklogSchemaError> {
+    match (start_markers.len(), end_markers.len()) {
+        (0, 0) => Ok((0, total_lines, false)),
+        (1, 1) => {
+            let start = start_markers[0];
+            let end = end_markers[0];
+            if start < end {
+                Ok((start + 1, end, true))
+            } else {
+                Err(BacklogSchemaError::MismatchedBoundaryMarkers {
+                    details: format!("{BACKLOG_END_MARKER} appears before {BACKLOG_START_MARKER}"),
+                })
+            }
+        }
+        (s, e) => Err(BacklogSchemaError::MismatchedBoundaryMarkers {
+            details: format!(
+                "expected 0 or 1 matched pair of boundary markers, found {s} start and {e} end marker(s)"
+            ),
+        }),
+    }
+}
+
+fn parse_pipe_row(raw: &str, line: &LineSpan) -> Option<RawPipeRow> {
+    let text = &raw[line.line_start..line.content_end];
+    if text.trim().is_empty() {
+        return None;
+    }
+
+    let bytes = text.as_bytes();
+    let mut lead = 0;
+    while lead < bytes.len() && matches!(bytes[lead], b' ' | b'\t') {
+        lead += 1;
+    }
+    let mut trail = bytes.len();
+    while trail > lead && matches!(bytes[trail - 1], b' ' | b'\t') {
+        trail -= 1;
+    }
+    if lead >= trail {
+        return None;
+    }
+
+    let trimmed = &bytes[lead..trail];
+    let mut unescaped_pipe_positions = Vec::new();
+    for (idx, &b) in trimmed.iter().enumerate() {
+        if b == b'|' && !is_escaped_at(trimmed, idx) {
+            unescaped_pipe_positions.push(idx);
+        }
+    }
+
+    if unescaped_pipe_positions.is_empty() {
+        return None;
+    }
+
+    let has_leading_pipe = unescaped_pipe_positions.first() == Some(&0);
+    let has_trailing_pipe = unescaped_pipe_positions.len() > usize::from(has_leading_pipe)
+        && unescaped_pipe_positions.last() == Some(&(trimmed.len() - 1));
+
+    let inner_start = usize::from(has_leading_pipe);
+    let inner_end = if has_trailing_pipe {
+        trimmed.len() - 1
+    } else {
+        trimmed.len()
+    };
+
+    let mut cells = Vec::new();
+    let mut cell_start = inner_start;
+    for &pipe_pos in &unescaped_pipe_positions {
+        if pipe_pos < inner_start || pipe_pos >= inner_end {
+            continue;
+        }
+        cells.push(RawCellSpan {
+            raw_start: line.line_start + lead + cell_start,
+            raw_end: line.line_start + lead + pipe_pos,
+        });
+        cell_start = pipe_pos + 1;
+    }
+    cells.push(RawCellSpan {
+        raw_start: line.line_start + lead + cell_start,
+        raw_end: line.line_start + lead + inner_end,
+    });
+
+    Some(RawPipeRow {
+        leading_ws_end: line.line_start + lead,
+        trailing_ws_start: line.line_start + trail,
+        has_leading_pipe,
+        has_trailing_pipe,
+        cells,
+    })
+}
+
+fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn read_cell(raw: &str, span: RawCellSpan) -> String {
+    let slice = raw[span.raw_start..span.raw_end].trim();
+    unescape_gfm_pipes(slice)
+}
+
+/// Unescapes GFM backslash-escaped pipes (`\|` -> `|`) while preserving other content.
+pub fn unescape_gfm_pipes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            out.push('|');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Escapes literal pipe characters as `\|` for GFM table cells.
+pub fn escape_gfm_pipes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '|' {
+            out.push('\\');
+            out.push('|');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+struct HeaderClassification {
+    distinct_count: usize,
+    present: HashSet<RequiredColumn>,
+    duplicate_required: Option<RequiredColumn>,
+    column_map: Option<BacklogColumnMap>,
+}
+
+fn classify_header(raw: &str, row: &RawPipeRow) -> HeaderClassification {
+    let mut present = HashSet::new();
+    let mut duplicate_required = None;
+    let mut issue_number = None;
+    let mut work_item = None;
+    let mut subsystems = None;
+    let mut owner = None;
+    let mut outcome = None;
+    let mut prerequisite = None;
+
+    for (idx, span) in row.cells.iter().enumerate() {
+        let name = read_cell(raw, *span).to_ascii_lowercase();
+        let req = match name.as_str() {
+            "#" => Some(RequiredColumn::IssueNumber),
+            "work item" => Some(RequiredColumn::WorkItem),
+            "subsystems" => Some(RequiredColumn::Subsystems),
+            "owner" => Some(RequiredColumn::Owner),
+            "outcome" => Some(RequiredColumn::Outcome),
+            "prerequisite" | "prerequisites" => Some(RequiredColumn::Prerequisite),
+            _ => None,
+        };
+
+        if let Some(col) = req {
+            if !present.insert(col) {
+                duplicate_required.get_or_insert(col);
+            }
+            match col {
+                RequiredColumn::IssueNumber => issue_number.get_or_insert(idx),
+                RequiredColumn::WorkItem => work_item.get_or_insert(idx),
+                RequiredColumn::Subsystems => subsystems.get_or_insert(idx),
+                RequiredColumn::Owner => owner.get_or_insert(idx),
+                RequiredColumn::Outcome => outcome.get_or_insert(idx),
+                RequiredColumn::Prerequisite => prerequisite.get_or_insert(idx),
+            };
+        }
+    }
+
+    let distinct_count = present.len();
+    let column_map = if distinct_count == 6 && duplicate_required.is_none() {
+        Some(BacklogColumnMap {
+            column_count: row.cells.len(),
+            issue_number: issue_number.expect("issue_number"),
+            work_item: work_item.expect("work_item"),
+            subsystems: subsystems.expect("subsystems"),
+            owner: owner.expect("owner"),
+            outcome: outcome.expect("outcome"),
+            prerequisite: prerequisite.expect("prerequisite"),
+        })
+    } else {
+        None
+    };
+
+    HeaderClassification {
+        distinct_count,
+        present,
+        duplicate_required,
+        column_map,
+    }
+}
+
+fn is_valid_separator_row(raw: &str, row: &RawPipeRow, expected_cols: usize) -> bool {
+    if row.cells.len() != expected_cols {
+        return false;
+    }
+    row.cells.iter().all(|span| {
+        let trimmed = raw[span.raw_start..span.raw_end].trim();
+        is_valid_delimiter_cell(trimmed)
+    })
+}
+
+fn is_valid_delimiter_cell(cell: &str) -> bool {
+    let s = cell.strip_prefix(':').unwrap_or(cell);
+    let s = s.strip_suffix(':').unwrap_or(s);
+    !s.is_empty() && s.bytes().all(|b| b == b'-')
+}
+
+fn skip_table_data_rows(
+    raw: &str,
+    lines: &[LineSpan],
+    ignored: &[bool],
+    start: usize,
+    active_end: usize,
+) -> usize {
+    let mut idx = start;
+    while idx < active_end {
+        if ignored[idx] {
+            break;
+        }
+        if parse_pipe_row(raw, &lines[idx]).is_none() {
+            break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn parse_positive_issue_number(raw: &str) -> Option<u64> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_issue_number_cell(cell: &str) -> Option<u64> {
+    let trimmed = cell.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    parse_positive_issue_number(digits)
+}
+
+fn extract_leading_work_item_issue_number(work_item: &str) -> Option<u64> {
+    let trimmed = work_item.trim_start();
+    let rest = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("[#"))?;
+    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return None;
+    }
+    // Avoid misinterpreting `#123abc` as an issue number prefix.
+    if let Some(&next) = rest.as_bytes().get(digit_len)
+        && next.is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    parse_positive_issue_number(&rest[..digit_len])
+}
+
+/// Validates and normalizes an `Owner` cell (`""`, `` `@<login>` ``, `@<login>`, or `<login>`).
+pub fn parse_owner_cell(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let unquoted = if trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+
+    let login = unquoted.strip_prefix('@').unwrap_or(unquoted);
+    if !is_valid_github_login(login) {
+        return Err("invalid_owner");
+    }
+    Ok(Some(login.to_string()))
+}
+
+/// Checks ADR 0004 GitHub login rules: `[A-Za-z0-9-]`, max 39 chars, optional `[bot]`.
+pub fn is_valid_github_login(login: &str) -> bool {
+    let base = login.strip_suffix("[bot]").unwrap_or(login);
+    let bytes = base.as_bytes();
+    if bytes.is_empty() || bytes.len() > 39 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_subsystems_cell(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .filter_map(|part| {
+            let p = part.trim();
+            let stripped = if p.starts_with('`') && p.ends_with('`') && p.len() >= 2 {
+                p[1..p.len() - 1].trim()
+            } else {
+                p
+            };
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        })
+        .collect()
+}
+
+// ---------- Prerequisite parsing & cycle detection (ADR 0004 Section 3) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid prerequisite token '{token}': {reason}")]
+pub struct PrerequisiteParseError {
+    pub token: String,
+    pub reason: String,
+}
+
+/// Parses a `Prerequisite` cell per ADR 0004 Section 3:
+/// - Empty sentinels (`""`, `None`, `-`, `—`, `N/A`, case-insensitive) -> `Ok(vec![])`
+/// - Multi-item separators (`,`, `;`, whitespace)
+/// - Accepted tokens: `#<n>`, `<n>`, and same-repo Markdown issue links `[#<n>](url)` / `[<n>](url)`
+/// - Cross-repo refs, PR links, zero/negative numbers, or arbitrary prose -> `Err`
+/// - Deduplicates while preserving first-seen order.
+pub fn parse_prerequisites(
+    raw: &str,
+    repo: Option<&str>,
+) -> Result<Vec<u64>, PrerequisiteParseError> {
+    let trimmed = raw.trim();
+    if is_empty_prerequisite_sentinel(trimmed) {
+        return Ok(Vec::new());
+    }
+
+    let tokens = tokenize_prerequisites(trimmed);
+    if tokens.is_empty() {
+        return Err(PrerequisiteParseError {
+            token: trimmed.to_string(),
+            reason: "separator-only prerequisite cell".to_string(),
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(tokens.len());
+
+    for token in tokens {
+        let num = parse_single_prerequisite_token(&token, repo)?;
+        if seen.insert(num) {
+            result.push(num);
+        }
+    }
+
+    Ok(result)
+}
+
+fn is_empty_prerequisite_sentinel(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "-"
+        || trimmed == "\u{2014}"
+        || trimmed.eq_ignore_ascii_case("n/a")
+}
+
+fn tokenize_prerequisites(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        if ch == ',' || ch == ';' || ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        let start_byte = chars[i].0;
+        if ch == '[' {
+            // Keep Markdown link `[label](url)` intact even if label contains spaces.
+            let mut j = i + 1;
+            let mut found_link_end = None;
+            while j < chars.len() {
+                if chars[j].1 == ']' && j + 1 < chars.len() && chars[j + 1].1 == '(' {
+                    let mut k = j + 2;
+                    while k < chars.len() {
+                        if chars[k].1 == ')' {
+                            found_link_end = Some(k + 1);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = found_link_end {
+                let end_byte = if end_idx < chars.len() {
+                    chars[end_idx].0
+                } else {
+                    input.len()
+                };
+                tokens.push(input[start_byte..end_byte].to_string());
+                i = end_idx;
+                continue;
+            }
+        }
+
+        let mut j = i;
+        while j < chars.len() {
+            let c = chars[j].1;
+            if c == ',' || c == ';' || c.is_whitespace() {
+                break;
+            }
+            j += 1;
+        }
+        let end_byte = if j < chars.len() {
+            chars[j].0
+        } else {
+            input.len()
+        };
+        tokens.push(input[start_byte..end_byte].to_string());
+        i = j;
+    }
+
+    tokens
+}
+
+fn parse_single_prerequisite_token(
+    token: &str,
+    repo: Option<&str>,
+) -> Result<u64, PrerequisiteParseError> {
+    if let Some(stripped) = token.strip_prefix('[')
+        && let Some((label, rest)) = stripped.split_once("](")
+        && let Some(url_str) = rest.strip_suffix(')')
+    {
+        let label_trimmed = label.trim();
+        let label_digits = label_trimmed.strip_prefix('#').unwrap_or(label_trimmed);
+        let label_num =
+            parse_positive_issue_number(label_digits).ok_or_else(|| PrerequisiteParseError {
+                token: token.to_string(),
+                reason: "markdown link label must be #<n> or <n>".to_string(),
+            })?;
+
+        let url_num = parse_same_repo_issue_url(url_str.trim(), repo).ok_or_else(|| {
+            PrerequisiteParseError {
+                token: token.to_string(),
+                reason: "markdown link target is not a valid same-repository issue URL".to_string(),
+            }
+        })?;
+
+        if label_num != url_num {
+            return Err(PrerequisiteParseError {
+                token: token.to_string(),
+                reason: format!(
+                    "markdown link label #{label_num} does not match target issue #{url_num}"
+                ),
+            });
+        }
+        return Ok(label_num);
+    }
+
+    if let Some(digits) = token.strip_prefix('#') {
+        return parse_positive_issue_number(digits).ok_or_else(|| PrerequisiteParseError {
+            token: token.to_string(),
+            reason: "expected positive issue number after '#'".to_string(),
+        });
+    }
+
+    parse_positive_issue_number(token).ok_or_else(|| PrerequisiteParseError {
+        token: token.to_string(),
+        reason: "expected #<n>, <n>, or same-repo issue link".to_string(),
+    })
+}
+
+fn parse_same_repo_issue_url(raw_url: &str, expected_repo: Option<&str>) -> Option<u64> {
+    let without_fragment = raw_url.split('#').next().unwrap_or(raw_url);
+    let clean = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .trim_end_matches('/');
+
+    if clean.starts_with("https://") || clean.starts_with("http://") {
+        let parsed = Url::parse(clean).ok()?;
+        let segments: Vec<&str> = parsed.path_segments()?.collect();
+        if segments.len() != 4 || segments[2] != "issues" {
+            return None;
+        }
+        let link_repo = format!("{}/{}", segments[0], segments[1]);
+        if let Some(expected) = expected_repo
+            && !link_repo.eq_ignore_ascii_case(expected.trim())
+        {
+            return None;
+        }
+        return parse_positive_issue_number(segments[3]);
+    }
+
+    if let Some(root_rel) = clean.strip_prefix('/') {
+        let segments: Vec<&str> = root_rel.split('/').collect();
+        match segments.as_slice() {
+            ["issues", num] => return parse_positive_issue_number(num),
+            [owner, name, "issues", num] => {
+                let link_repo = format!("{owner}/{name}");
+                if let Some(expected) = expected_repo
+                    && !link_repo.eq_ignore_ascii_case(expected.trim())
+                {
+                    return None;
+                }
+                return parse_positive_issue_number(num);
+            }
+            _ => return None,
+        }
+    }
+
+    let mut rel = clean;
+    while let Some(stripped) = rel.strip_prefix("./").or_else(|| rel.strip_prefix("../")) {
+        rel = stripped;
+    }
+    let rest = rel.strip_prefix("issues/")?;
+    parse_positive_issue_number(rest)
+}
+
+/// Prerequisite anomaly reason codes matching ADR 0004 Section 3 & Section 6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrerequisiteAnomalyReason {
+    CyclicPrerequisite,
+    ClosedNotPlanned,
+    ClosedDuplicate,
+    MissingIssue,
+    NotAnIssue,
+}
+
+impl PrerequisiteAnomalyReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CyclicPrerequisite => "cyclic_prerequisite",
+            Self::ClosedNotPlanned => "closed_not_planned",
+            Self::ClosedDuplicate => "closed_duplicate",
+            Self::MissingIssue => "missing_issue",
+            Self::NotAnIssue => "not_an_issue",
+        }
+    }
+}
+
+/// Cycle anomaly discovered by three-color DFS across backlog rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleAnomaly {
+    pub issue_number: u64,
+    pub prerequisite_ref: String,
+    pub cycle_path: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DfsColor {
+    White,
+    Gray(usize),
+    Clean,
+    Cyclic {
+        trigger_prereq: u64,
+        cycle_path: Vec<u64>,
+    },
+}
+
+/// Runs three-color DFS cycle detection across all parsed valid backlog rows (ADR 0004 Section 3).
+/// Returns an anomaly entry for every row participating in a cycle OR transitively depending on one.
+pub fn detect_prerequisite_cycles(doc: &BacklogDocument) -> BTreeMap<u64, CycleAnomaly> {
+    let mut adj: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut order: Vec<u64> = Vec::new();
+    for (_, row) in doc.valid_rows() {
+        order.push(row.issue_number);
+        adj.insert(row.issue_number, row.prerequisites.clone());
+    }
+
+    let mut state: HashMap<u64, DfsColor> = order.iter().map(|&n| (n, DfsColor::White)).collect();
+    let mut stack: Vec<u64> = Vec::new();
+
+    for &node in &order {
+        if matches!(state.get(&node), Some(DfsColor::White)) {
+            dfs_visit(node, &adj, &mut state, &mut stack);
+        }
+    }
+
+    let mut anomalies = BTreeMap::new();
+    for &node in &order {
+        if let Some(DfsColor::Cyclic {
+            trigger_prereq,
+            cycle_path,
+        }) = state.get(&node)
+        {
+            anomalies.insert(
+                node,
+                CycleAnomaly {
+                    issue_number: node,
+                    prerequisite_ref: format!("#{trigger_prereq}"),
+                    cycle_path: cycle_path.clone(),
+                },
+            );
+        }
+    }
+
+    anomalies
+}
+
+fn dfs_visit(
+    u: u64,
+    adj: &HashMap<u64, Vec<u64>>,
+    state: &mut HashMap<u64, DfsColor>,
+    stack: &mut Vec<u64>,
+) -> Option<(u64, Vec<u64>)> {
+    let stack_idx = stack.len();
+    stack.push(u);
+    state.insert(u, DfsColor::Gray(stack_idx));
+
+    let neighbors = adj.get(&u).cloned().unwrap_or_default();
+    let mut cyclic_result: Option<(u64, Vec<u64>)> = None;
+
+    for v in neighbors {
+        if !adj.contains_key(&v) {
+            continue;
+        }
+        match state.get(&v).cloned() {
+            Some(DfsColor::Gray(v_idx)) => {
+                let mut cycle_path = stack[v_idx..].to_vec();
+                cycle_path.push(v);
+                cyclic_result.get_or_insert((v, cycle_path));
+            }
+            Some(DfsColor::White) => {
+                if let Some((_, child_cycle)) = dfs_visit(v, adj, state, stack) {
+                    cyclic_result.get_or_insert((v, child_cycle));
+                }
+            }
+            Some(DfsColor::Cyclic { cycle_path, .. }) => {
+                cyclic_result.get_or_insert((v, cycle_path));
+            }
+            Some(DfsColor::Clean) | None => {}
+        }
+    }
+
+    stack.pop();
+
+    if let Some((trigger_prereq, cycle_path)) = cyclic_result {
+        state.insert(
+            u,
+            DfsColor::Cyclic {
+                trigger_prereq,
+                cycle_path: cycle_path.clone(),
+            },
+        );
+        Some((trigger_prereq, cycle_path))
+    } else {
+        state.insert(u, DfsColor::Clean);
+        None
+    }
+}
+
+/// Normalized live GitHub state of a referenced prerequisite issue (ADR 0004 Section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveIssueState {
+    Open,
+    Closed {
+        state_reason: Option<IssueStateReason>,
+    },
+    Missing,
+    PullRequest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueStateReason {
+    Completed,
+    NotPlanned,
+    Duplicate,
+    Other,
+}
+
+impl IssueStateReason {
+    pub fn from_github_str(raw: Option<&str>) -> Option<Self> {
+        let s = raw?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("completed") {
+            Some(Self::Completed)
+        } else if s.eq_ignore_ascii_case("not_planned") {
+            Some(Self::NotPlanned)
+        } else if s.eq_ignore_ascii_case("duplicate") {
+            Some(Self::Duplicate)
+        } else {
+            Some(Self::Other)
+        }
+    }
+}
+
+/// Evaluation outcome of a single prerequisite against live GitHub state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrerequisiteStateEvaluation {
+    Satisfied,
+    BlockedOpen,
+    BlockedAnomaly(PrerequisiteAnomalyReason),
+}
+
+/// Maps live GitHub issue state to ADR 0004 Section 3 prerequisite satisfaction rules.
+pub fn evaluate_live_prerequisite_state(state: &LiveIssueState) -> PrerequisiteStateEvaluation {
+    match state {
+        LiveIssueState::Closed {
+            state_reason: None | Some(IssueStateReason::Completed),
+        } => PrerequisiteStateEvaluation::Satisfied,
+        LiveIssueState::Open => PrerequisiteStateEvaluation::BlockedOpen,
+        LiveIssueState::Closed {
+            state_reason: Some(IssueStateReason::NotPlanned | IssueStateReason::Other),
+        } => {
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::ClosedNotPlanned)
+        }
+        LiveIssueState::Closed {
+            state_reason: Some(IssueStateReason::Duplicate),
+        } => {
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::ClosedDuplicate)
+        }
+        LiveIssueState::Missing => {
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::MissingIssue)
+        }
+        LiveIssueState::PullRequest => {
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::NotAnIssue)
+        }
+    }
+}
+
+// ---------- Surgical row patcher & pre-write invariant self-check (ADR 0004 Section 2) ----------
+
+/// Lifecycle mutation to apply surgically to the central Backlog Issue body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacklogMutation {
+    /// Stage 1 Tier 3 claim: set `Owner` to `` `@<agent>` `` and `Outcome` to `In progress`.
+    Claim { issue_number: u64, agent: String },
+    /// Stage 3 PR opened (or other in-progress outcome update): keep `Owner` unchanged, update `Outcome`.
+    UpdateOutcome {
+        issue_number: u64,
+        agent: String,
+        outcome: String,
+    },
+    /// Stages 2 / 3–5 / 6 handoff release: clear `Owner` and set `Outcome`.
+    Release {
+        issue_number: u64,
+        agent: String,
+        outcome: String,
+    },
+    /// Stage 6 completion: idempotently remove row `#<n>` and strip `#<n>` from remaining valid rows' `Prerequisite` cells.
+    Complete { issue_number: u64 },
+}
+
+impl BacklogMutation {
+    pub fn claim(issue_number: u64, agent: impl Into<String>) -> Self {
+        Self::Claim {
+            issue_number,
+            agent: agent.into(),
+        }
+    }
+
+    pub fn release_needs_clarification(issue_number: u64, agent: impl Into<String>) -> Self {
+        Self::Release {
+            issue_number,
+            agent: agent.into(),
+            outcome: OUTCOME_NEEDS_CLARIFICATION.to_string(),
+        }
+    }
+
+    pub fn release_already_resolved(issue_number: u64, agent: impl Into<String>) -> Self {
+        Self::Release {
+            issue_number,
+            agent: agent.into(),
+            outcome: OUTCOME_ALREADY_RESOLVED.to_string(),
+        }
+    }
+
+    pub fn release_too_complex(issue_number: u64, agent: impl Into<String>) -> Self {
+        Self::Release {
+            issue_number,
+            agent: agent.into(),
+            outcome: OUTCOME_TOO_COMPLEX.to_string(),
+        }
+    }
+
+    pub fn pr_opened(issue_number: u64, agent: impl Into<String>, pr_number: u64) -> Self {
+        Self::UpdateOutcome {
+            issue_number,
+            agent: agent.into(),
+            outcome: outcome_pr_awaiting_checks_review(pr_number),
+        }
+    }
+
+    pub fn escalate_needs_human(issue_number: u64, agent: impl Into<String>) -> Self {
+        Self::Release {
+            issue_number,
+            agent: agent.into(),
+            outcome: OUTCOME_NEEDS_HUMAN.to_string(),
+        }
+    }
+
+    pub fn handoff_human_merge(
+        issue_number: u64,
+        agent: impl Into<String>,
+        pr_number: u64,
+    ) -> Self {
+        Self::Release {
+            issue_number,
+            agent: agent.into(),
+            outcome: outcome_ready_for_human_merge(pr_number),
+        }
+    }
+
+    pub const fn complete(issue_number: u64) -> Self {
+        Self::Complete { issue_number }
+    }
+
+    pub const fn issue_number(&self) -> u64 {
+        match self {
+            Self::Claim { issue_number, .. }
+            | Self::UpdateOutcome { issue_number, .. }
+            | Self::Release { issue_number, .. }
+            | Self::Complete { issue_number } => *issue_number,
+        }
+    }
+
+    pub const fn lock_purpose(&self) -> LockPurpose {
+        match self {
+            Self::Claim { .. } => LockPurpose::Claim,
+            Self::UpdateOutcome { .. } => LockPurpose::Outcome,
+            Self::Release { .. } => LockPurpose::Release,
+            Self::Complete { .. } => LockPurpose::Complete,
+        }
+    }
+
+    pub const fn action_name(&self) -> &'static str {
+        self.lock_purpose().as_str()
+    }
+
+    /// Expected logical (unescaped) `Outcome` value written by this mutation, if applicable.
+    pub fn expected_outcome_logical(&self) -> Option<String> {
+        match self {
+            Self::Claim { .. } => Some(OUTCOME_IN_PROGRESS.to_string()),
+            Self::UpdateOutcome { outcome, .. } | Self::Release { outcome, .. } => {
+                Some(unescape_gfm_pipes(&sanitize_agent_outcome(outcome)))
+            }
+            Self::Complete { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BacklogPatchError {
+    #[error("backlog schema error: {0}")]
+    SchemaError(#[from] BacklogSchemaError),
+
+    #[error("target issue #{issue_number} not found in backlog table")]
+    RowNotFound { issue_number: u64 },
+
+    #[error("target row for issue #{issue_number} is malformed ({})", reason.reason_code())]
+    MalformedTargetRow {
+        issue_number: u64,
+        row_index: usize,
+        raw_issue: String,
+        reason: RowMalformedReason,
+    },
+
+    #[error("invalid agent login '{agent}' for backlog owner cell")]
+    InvalidAgentLogin { agent: String },
+
+    #[error("pre-write invariant self-check failed: {0}")]
+    InvariantViolation(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchedBacklog {
+    pub body: String,
+    pub changed: bool,
+    pub removed_target_row: bool,
+    pub updated_dependent_issues: Vec<u64>,
+    /// Malformed non-target rows preserved verbatim (caller may log `backlog.row_malformed`).
+    pub preserved_malformed_rows: Vec<(usize, String, RowMalformedReason)>,
+}
+
+/// Normalizes an agent-written `Outcome` cell per ADR 0004 Sections 1–2:
+/// collapses CR/LF newlines to spaces, escapes `|` as `\|`, and caps at 200 characters
+/// without leaving a dangling trailing escape backslash.
+pub fn sanitize_agent_outcome(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            collapsed.push(' ');
+        } else if ch == '\n' {
+            collapsed.push(' ');
+        } else {
+            collapsed.push(ch);
+        }
+    }
+    let trimmed = collapsed.trim();
+    let escaped = escape_gfm_pipes(trimmed);
+    truncate_gfm_cell_chars(&escaped, MAX_AGENT_OUTCOME_CHARS)
+}
+
+fn truncate_gfm_cell_chars(s: &str, max_chars: usize) -> String {
+    let mut result = String::with_capacity(s.len().min(max_chars));
+    let mut count = 0usize;
+    let mut chars = s.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            if count + 2 > max_chars {
+                break;
+            }
+            result.push('\\');
+            result.push('|');
+            chars.next();
+            count += 2;
+        } else {
+            if count + 1 > max_chars {
+                break;
+            }
+            result.push(ch);
+            count += 1;
+        }
+    }
+
+    result.trim_end().to_string()
+}
+
+/// Formats a normalized agent login into canonical `` `@<login>` `` `Owner` cell text.
+pub fn format_agent_owner_cell(agent: &str) -> Result<String, BacklogPatchError> {
+    let normalized = agent
+        .trim()
+        .trim_matches('`')
+        .trim_start_matches('@')
+        .to_string();
+    if !is_valid_github_login(&normalized) {
+        return Err(BacklogPatchError::InvalidAgentLogin {
+            agent: agent.to_string(),
+        });
+    }
+    Ok(format!("`@{normalized}`"))
+}
+
+fn format_padded_cell(value: &str) -> String {
+    if value.is_empty() {
+        " ".to_string()
+    } else {
+        format!(" {value} ")
+    }
+}
+
+fn rewrite_row_with_cell_edits(raw: &str, row: &RawRowSpan, edits: &[(usize, String)]) -> String {
+    let mut out = String::with_capacity(row.content_end - row.line_start + 32);
+    out.push_str(&raw[row.line_start..row.leading_ws_end]);
+    out.push('|');
+    for (col_idx, cell_span) in row.cells.iter().enumerate() {
+        if col_idx > 0 {
+            out.push('|');
+        }
+        if let Some((_, replacement)) = edits.iter().find(|(idx, _)| *idx == col_idx) {
+            out.push_str(&format_padded_cell(replacement));
+        } else {
+            out.push_str(&raw[cell_span.raw_start..cell_span.raw_end]);
+        }
+    }
+    out.push('|');
+    out.push_str(&raw[row.trailing_ws_start..row.content_end]);
+    out
+}
+
+/// Applies a surgical row patch to `raw_body` and runs the ADR 0004 Section 2 pre-write
+/// invariant self-check before returning.
+pub fn patch_backlog_body(
+    raw_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+) -> Result<PatchedBacklog, BacklogPatchError> {
+    let doc = parse_backlog_document(raw_body, repo)?;
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut removed_target_row = false;
+    let mut updated_dependent_issues = Vec::new();
+    let mut expected_modified_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut removed_row_index: Option<usize> = None;
+
+    match mutation {
+        BacklogMutation::Claim {
+            issue_number,
+            agent,
+        } => {
+            let formatted_owner = format_agent_owner_cell(agent)?;
+            let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let rewritten = rewrite_row_with_cell_edits(
+                raw_body,
+                &row.raw,
+                &[
+                    (doc.columns.owner, formatted_owner),
+                    (doc.columns.outcome, OUTCOME_IN_PROGRESS.to_string()),
+                ],
+            );
+            replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+            expected_modified_indices.insert(idx);
+        }
+        BacklogMutation::UpdateOutcome {
+            issue_number,
+            outcome,
+            ..
+        } => {
+            let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let sanitized = sanitize_agent_outcome(outcome);
+            let rewritten = rewrite_row_with_cell_edits(
+                raw_body,
+                &row.raw,
+                &[(doc.columns.outcome, sanitized)],
+            );
+            replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+            expected_modified_indices.insert(idx);
+        }
+        BacklogMutation::Release {
+            issue_number,
+            outcome,
+            ..
+        } => {
+            let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let sanitized = sanitize_agent_outcome(outcome);
+            let rewritten = rewrite_row_with_cell_edits(
+                raw_body,
+                &row.raw,
+                &[
+                    (doc.columns.owner, String::new()),
+                    (doc.columns.outcome, sanitized),
+                ],
+            );
+            replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+            expected_modified_indices.insert(idx);
+        }
+        BacklogMutation::Complete { issue_number } => {
+            // Fail safe if any row carrying target issue_number is malformed or duplicated.
+            if let Some((_, row)) = doc.find_row_by_issue(*issue_number)
+                && let Some(malformed) = row.as_malformed()
+            {
+                return Err(BacklogPatchError::MalformedTargetRow {
+                    issue_number: *issue_number,
+                    row_index: row.raw.row_index,
+                    raw_issue: malformed.raw_issue.clone(),
+                    reason: malformed.reason.clone(),
+                });
+            }
+
+            if let Some((idx, row, _)) = doc.find_valid_row(*issue_number) {
+                replacements.push((row.raw.line_start, row.raw.line_end, String::new()));
+                removed_target_row = true;
+                removed_row_index = Some(idx);
+            }
+
+            for (idx, row) in doc.rows.iter().enumerate() {
+                if removed_row_index == Some(idx) {
+                    continue;
+                }
+                let Some(valid) = row.as_valid() else {
+                    continue;
+                };
+                if valid.prerequisites.contains(issue_number) {
+                    let remaining: Vec<String> = valid
+                        .prerequisites
+                        .iter()
+                        .copied()
+                        .filter(|&p| p != *issue_number)
+                        .map(|p| format!("#{p}"))
+                        .collect();
+                    let new_prereq = if remaining.is_empty() {
+                        "None".to_string()
+                    } else {
+                        remaining.join(", ")
+                    };
+                    let rewritten = rewrite_row_with_cell_edits(
+                        raw_body,
+                        &row.raw,
+                        &[(doc.columns.prerequisite, new_prereq)],
+                    );
+                    replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+                    expected_modified_indices.insert(idx);
+                    updated_dependent_issues.push(valid.issue_number);
+                }
+            }
+        }
+    }
+
+    let candidate = apply_byte_replacements(raw_body, &replacements);
+    let changed = candidate != raw_body;
+
+    verify_patch_invariants(
+        raw_body,
+        &doc,
+        &candidate,
+        repo,
+        mutation,
+        removed_row_index,
+        &expected_modified_indices,
+    )?;
+
+    let preserved_malformed_rows = doc
+        .malformed_rows()
+        .map(|(row, m)| (row.raw.row_index, m.raw_issue.clone(), m.reason.clone()))
+        .collect();
+
+    Ok(PatchedBacklog {
+        body: candidate,
+        changed,
+        removed_target_row,
+        updated_dependent_issues,
+        preserved_malformed_rows,
+    })
+}
+
+fn require_valid_target_row(
+    doc: &BacklogDocument,
+    issue_number: u64,
+) -> Result<(usize, &BacklogRow), BacklogPatchError> {
+    let Some((idx, row)) = doc.find_row_by_issue(issue_number) else {
+        return Err(BacklogPatchError::RowNotFound { issue_number });
+    };
+    if let Some(malformed) = row.as_malformed() {
+        return Err(BacklogPatchError::MalformedTargetRow {
+            issue_number,
+            row_index: row.raw.row_index,
+            raw_issue: malformed.raw_issue.clone(),
+            reason: malformed.reason.clone(),
+        });
+    }
+    Ok((idx, row))
+}
+
+fn apply_byte_replacements(raw: &str, replacements: &[(usize, usize, String)]) -> String {
+    if replacements.is_empty() {
+        return raw.to_string();
+    }
+    let mut sorted: Vec<&(usize, usize, String)> = replacements.iter().collect();
+    sorted.sort_by_key(|(start, _, _)| *start);
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in sorted {
+        out.push_str(&raw[cursor..*start]);
+        out.push_str(replacement);
+        cursor = *end;
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
+/// Pre-write invariant self-check per ADR 0004 Section 2:
+/// re-parses the candidate output and verifies byte-for-byte preservation outside modified rows,
+/// no unintended row edits, and no newly introduced schema or row-malformed errors.
+pub fn verify_patch_invariants(
+    original_body: &str,
+    original_doc: &BacklogDocument,
+    candidate_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    removed_row_index: Option<usize>,
+    expected_modified_indices: &BTreeSet<usize>,
+) -> Result<(), BacklogPatchError> {
+    let new_doc = parse_backlog_document(candidate_body, repo).map_err(|e| {
+        BacklogPatchError::InvariantViolation(format!("re-parse produced schema error: {e}"))
+    })?;
+
+    if original_body[..original_doc.table_start] != candidate_body[..new_doc.table_start] {
+        return Err(BacklogPatchError::InvariantViolation(
+            "prefix prose before backlog table changed".to_string(),
+        ));
+    }
+    if original_body[original_doc.header_line_start..original_doc.separator_line_end]
+        != candidate_body[new_doc.header_line_start..new_doc.separator_line_end]
+    {
+        return Err(BacklogPatchError::InvariantViolation(
+            "header or separator row changed".to_string(),
+        ));
+    }
+    if original_body[original_doc.table_end..] != candidate_body[new_doc.table_end..] {
+        return Err(BacklogPatchError::InvariantViolation(
+            "suffix prose after backlog table changed".to_string(),
+        ));
+    }
+
+    let expected_row_count = original_doc
+        .rows
+        .len()
+        .saturating_sub(usize::from(removed_row_index.is_some()));
+    if new_doc.rows.len() != expected_row_count {
+        return Err(BacklogPatchError::InvariantViolation(format!(
+            "row count mismatch: expected {expected_row_count}, got {}",
+            new_doc.rows.len()
+        )));
+    }
+
+    let mut new_idx = 0usize;
+    for (orig_idx, orig_row) in original_doc.rows.iter().enumerate() {
+        if removed_row_index == Some(orig_idx) {
+            continue;
+        }
+        let new_row = &new_doc.rows[new_idx];
+        new_idx += 1;
+
+        let orig_slice = &original_body[orig_row.raw.line_start..orig_row.raw.line_end];
+        let new_slice = &candidate_body[new_row.raw.line_start..new_row.raw.line_end];
+
+        if !expected_modified_indices.contains(&orig_idx) {
+            if orig_slice != new_slice {
+                return Err(BacklogPatchError::InvariantViolation(format!(
+                    "untouched row index {orig_idx} changed unexpectedly"
+                )));
+            }
+        } else if let Some(malformed) = new_row.as_malformed() {
+            return Err(BacklogPatchError::InvariantViolation(format!(
+                "modified row index {orig_idx} became malformed ({})",
+                malformed.reason.reason_code()
+            )));
+        }
+    }
+
+    // Confirm semantic verification predicate already holds on the candidate body.
+    match verify_backlog_mutation(candidate_body, repo, mutation) {
+        VerificationOutcome::Verified => Ok(()),
+        VerificationOutcome::Failed { details } => Err(BacklogPatchError::InvariantViolation(
+            format!("candidate body failed semantic verification: {details}"),
+        )),
+        VerificationOutcome::SchemaError(e) => Err(BacklogPatchError::InvariantViolation(format!(
+            "candidate body schema error: {e}"
+        ))),
+    }
+}
+
+// ---------- Semantic post-write verification & conflict preconditions (ADR 0004 Section 5) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    Verified,
+    Failed { details: String },
+    SchemaError(BacklogSchemaError),
+}
+
+/// Evaluates ADR 0004 Section 5 semantic post-write verification predicates.
+pub fn verify_backlog_mutation(
+    body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+) -> VerificationOutcome {
+    let doc = match parse_backlog_document(body, repo) {
+        Ok(d) => d,
+        Err(e) => return VerificationOutcome::SchemaError(e),
+    };
+
+    match mutation {
+        BacklogMutation::Claim {
+            issue_number,
+            agent,
+        } => {
+            let expected_agent = normalize_login_for_compare(agent);
+            let Some((_, _, row)) = doc.find_valid_row(*issue_number) else {
+                return VerificationOutcome::Failed {
+                    details: format!("row #{issue_number} missing or malformed after claim"),
+                };
+            };
+            let owner_matches = row
+                .owner
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(&expected_agent));
+            if owner_matches && row.outcome == OUTCOME_IN_PROGRESS {
+                VerificationOutcome::Verified
+            } else {
+                VerificationOutcome::Failed {
+                    details: format!(
+                        "row #{issue_number} has owner={:?}, outcome={:?} (expected @{expected_agent}, {OUTCOME_IN_PROGRESS:?})",
+                        row.owner, row.outcome
+                    ),
+                }
+            }
+        }
+        BacklogMutation::UpdateOutcome {
+            issue_number,
+            agent,
+            ..
+        } => {
+            let expected_agent = normalize_login_for_compare(agent);
+            let expected_outcome = mutation.expected_outcome_logical().unwrap_or_default();
+            let Some((_, _, row)) = doc.find_valid_row(*issue_number) else {
+                return VerificationOutcome::Failed {
+                    details: format!(
+                        "row #{issue_number} missing or malformed after outcome update"
+                    ),
+                };
+            };
+            let owner_matches = row
+                .owner
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(&expected_agent));
+            if owner_matches && row.outcome == expected_outcome {
+                VerificationOutcome::Verified
+            } else {
+                VerificationOutcome::Failed {
+                    details: format!(
+                        "row #{issue_number} has owner={:?}, outcome={:?} (expected @{expected_agent}, {expected_outcome:?})",
+                        row.owner, row.outcome
+                    ),
+                }
+            }
+        }
+        BacklogMutation::Release { issue_number, .. } => {
+            let expected_outcome = mutation.expected_outcome_logical().unwrap_or_default();
+            match doc.find_row_by_issue(*issue_number) {
+                None => VerificationOutcome::Verified,
+                Some((_, row)) => match row.as_valid() {
+                    Some(valid) if valid.owner.is_none() && valid.outcome == expected_outcome => {
+                        VerificationOutcome::Verified
+                    }
+                    Some(valid) => VerificationOutcome::Failed {
+                        details: format!(
+                            "row #{issue_number} has owner={:?}, outcome={:?} (expected empty owner, {expected_outcome:?})",
+                            valid.owner, valid.outcome
+                        ),
+                    },
+                    None => VerificationOutcome::Failed {
+                        details: format!("row #{issue_number} is malformed after release"),
+                    },
+                },
+            }
+        }
+        BacklogMutation::Complete { issue_number } => {
+            if doc.find_row_by_issue(*issue_number).is_some() {
+                return VerificationOutcome::Failed {
+                    details: format!("row #{issue_number} is still present after complete"),
+                };
+            }
+            for (_, valid) in doc.valid_rows() {
+                if valid.prerequisites.contains(issue_number) {
+                    return VerificationOutcome::Failed {
+                        details: format!(
+                            "row #{} still references completed prerequisite #{issue_number}",
+                            valid.issue_number
+                        ),
+                    };
+                }
+            }
+            VerificationOutcome::Verified
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictPrecondition {
+    /// Action is still valid to re-apply onto the newly fetched body.
+    /// For `claim`, `prerequisites` lists the row's current prerequisites for live eligibility re-check.
+    CanRetry { prerequisites: Vec<u64> },
+    /// A human explicitly superseded the row; abort without retrying (`reason_code: "human_superseded"`).
+    HumanSuperseded { details: String },
+    /// The newly fetched body has a table-level schema error.
+    SchemaError(BacklogSchemaError),
+}
+
+/// Evaluates ADR 0004 Section 5 precondition re-checks after post-write verification fails.
+pub fn check_conflict_retry_precondition(
+    body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+) -> ConflictPrecondition {
+    let doc = match parse_backlog_document(body, repo) {
+        Ok(d) => d,
+        Err(e) => return ConflictPrecondition::SchemaError(e),
+    };
+
+    match mutation {
+        BacklogMutation::Claim { issue_number, .. } => match doc.find_row_by_issue(*issue_number) {
+            None => ConflictPrecondition::HumanSuperseded {
+                details: format!("row #{issue_number} was deleted"),
+            },
+            Some((_, row)) => match row.as_valid() {
+                None => ConflictPrecondition::HumanSuperseded {
+                    details: format!("row #{issue_number} became malformed"),
+                },
+                Some(valid) if valid.owner.is_some() => ConflictPrecondition::HumanSuperseded {
+                    details: format!(
+                        "row #{issue_number} is now owned by {:?}",
+                        valid.owner.as_deref().unwrap_or_default()
+                    ),
+                },
+                Some(valid) => {
+                    let cycles = detect_prerequisite_cycles(&doc);
+                    if cycles.contains_key(issue_number) {
+                        ConflictPrecondition::HumanSuperseded {
+                            details: format!("row #{issue_number} gained cyclic prerequisites"),
+                        }
+                    } else {
+                        ConflictPrecondition::CanRetry {
+                            prerequisites: valid.prerequisites.clone(),
+                        }
+                    }
+                }
+            },
+        },
+        BacklogMutation::UpdateOutcome {
+            issue_number,
+            agent,
+            ..
+        } => {
+            let expected_agent = normalize_login_for_compare(agent);
+            match doc.find_row_by_issue(*issue_number) {
+                None => ConflictPrecondition::HumanSuperseded {
+                    details: format!("row #{issue_number} was deleted"),
+                },
+                Some((_, row)) => match row.as_valid() {
+                    None => ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} became malformed"),
+                    },
+                    Some(valid)
+                        if valid
+                            .owner
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(&expected_agent)) =>
+                    {
+                        ConflictPrecondition::CanRetry {
+                            prerequisites: Vec::new(),
+                        }
+                    }
+                    Some(valid) => ConflictPrecondition::HumanSuperseded {
+                        details: format!(
+                            "row #{issue_number} ownership changed to {:?}",
+                            valid.owner
+                        ),
+                    },
+                },
+            }
+        }
+        BacklogMutation::Release {
+            issue_number,
+            agent,
+            ..
+        } => {
+            let expected_agent = normalize_login_for_compare(agent);
+            match doc.find_row_by_issue(*issue_number) {
+                None => ConflictPrecondition::CanRetry {
+                    prerequisites: Vec::new(),
+                },
+                Some((_, row)) => match row.as_valid() {
+                    None => ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} became malformed"),
+                    },
+                    Some(valid)
+                        if valid
+                            .owner
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(&expected_agent)) =>
+                    {
+                        ConflictPrecondition::CanRetry {
+                            prerequisites: Vec::new(),
+                        }
+                    }
+                    Some(valid) => ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} owner changed to {:?}", valid.owner),
+                    },
+                },
+            }
+        }
+        BacklogMutation::Complete { issue_number } => match doc.find_row_by_issue(*issue_number) {
+            Some((_, row)) if row.as_malformed().is_some() => {
+                ConflictPrecondition::HumanSuperseded {
+                    details: format!("row #{issue_number} became malformed"),
+                }
+            }
+            _ => ConflictPrecondition::CanRetry {
+                prerequisites: Vec::new(),
+            },
+        },
+    }
+}
+
+fn normalize_login_for_compare(login: &str) -> String {
+    login
+        .trim()
+        .trim_matches('`')
+        .trim_start_matches('@')
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_BACKLOG: &str = "\
+# Central Backlog
+
+Human intro prose with a status legend table:
+
+| Status | Meaning |
+|--------|---------|
+| Open   | Ready   |
+
+```markdown
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 99 | #99 Example inside fenced code block | `docs` | | Example | None |
+```
+
+<!--
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 98 | #98 Example inside multi-line HTML comment | `docs` | | Example | None |
+-->
+
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 4 | #4 ADR: Backlog schema | `backlog`, `agent` | `@agent-alpha` | PR #25 awaiting checks/review | None |
+| 9 | #9 Implement backlog parser | `backlog`, `agent` | | Blocked on prerequisites | #4, #8 |
+| 12 | #12 Follow-up item | `core` | | | None |
+
+Trailing notes stay byte-for-byte identical.
+";
+
+    #[test]
+    fn parses_standard_backlog_ignoring_fences_comments_and_auxiliary_tables() {
+        let doc = parse_backlog_document(SAMPLE_BACKLOG, Some("example-org/example-repo")).unwrap();
+        assert_eq!(doc.line_ending, LineEnding::Lf);
+        assert_eq!(doc.rows.len(), 3);
+        assert_eq!(doc.count_active_backlog_items(), 1);
+
+        let r0 = doc.rows[0].as_valid().unwrap();
+        assert_eq!(r0.issue_number, 4);
+        assert_eq!(r0.subsystems, vec!["backlog", "agent"]);
+        assert_eq!(r0.owner.as_deref(), Some("agent-alpha"));
+        assert_eq!(r0.outcome, "PR #25 awaiting checks/review");
+        assert_eq!(r0.prerequisites, Vec::<u64>::new());
+
+        let r1 = doc.rows[1].as_valid().unwrap();
+        assert_eq!(r1.issue_number, 9);
+        assert_eq!(r1.owner, None);
+        assert_eq!(r1.prerequisites, vec![4, 8]);
+
+        let r2 = doc.rows[2].as_valid().unwrap();
+        assert_eq!(r2.issue_number, 12);
+        assert_eq!(r2.outcome, "");
+    }
+
+    #[test]
+    fn supports_valid_empty_table_and_tilde_fences() {
+        let body = "\
+~~~md
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 1 | #1 Ignored | `a` | | | None |
+~~~
+
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+";
+        let doc = parse_backlog_document(body, None).unwrap();
+        assert_eq!(doc.rows.len(), 0);
+        assert_eq!(doc.count_active_backlog_items(), 0);
+    }
+
+    #[test]
+    fn supports_boundary_markers_and_rejects_mismatched_or_ambiguous_tables() {
+        let with_markers = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 1 | #1 Archive row | `core` | | Done | None |
+
+<!-- fabrica:backlog:start -->
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 2 | #2 Active row | `core` | | | None |
+<!-- fabrica:backlog:end -->
+";
+        let doc = parse_backlog_document(with_markers, None).unwrap();
+        assert_eq!(doc.rows.len(), 1);
+        assert_eq!(doc.rows[0].as_valid().unwrap().issue_number, 2);
+
+        // Two tables without markers -> MultipleBacklogTables
+        let ambiguous = with_markers
+            .replace(BACKLOG_START_MARKER, "")
+            .replace(BACKLOG_END_MARKER, "");
+        assert!(matches!(
+            parse_backlog_document(&ambiguous, None),
+            Err(BacklogSchemaError::MultipleBacklogTables { count: 2, .. })
+        ));
+
+        // Only start marker -> MismatchedBoundaryMarkers
+        let only_start = with_markers.replace(BACKLOG_END_MARKER, "");
+        assert!(matches!(
+            parse_backlog_document(&only_start, None),
+            Err(BacklogSchemaError::MismatchedBoundaryMarkers { .. })
+        ));
+
+        // Inverted markers -> MismatchedBoundaryMarkers
+        let inverted = format!("{BACKLOG_END_MARKER}\n{BACKLOG_START_MARKER}\n");
+        assert!(matches!(
+            parse_backlog_document(&inverted, None),
+            Err(BacklogSchemaError::MismatchedBoundaryMarkers { .. })
+        ));
+
+        // Zero matching tables -> MissingBacklogTable
+        assert!(matches!(
+            parse_backlog_document("# Just prose\n", None),
+            Err(BacklogSchemaError::MissingBacklogTable { .. })
+        ));
+
+        // Duplicate required column -> DuplicateRequiredColumn
+        let dup_col = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite | Prerequisites |
+|---|-----------|------------|-------|---------|--------------|---------------|
+| 1 | #1 One | `a` | | | None | None |
+";
+        assert!(matches!(
+            parse_backlog_document(dup_col, None),
+            Err(BacklogSchemaError::DuplicateRequiredColumn { .. })
+        ));
+
+        // Broken separator row -> InvalidSeparatorRow
+        let bad_sep = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|
+| 1 | #1 One | `a` | | | None |
+";
+        assert!(matches!(
+            parse_backlog_document(bad_sep, None),
+            Err(BacklogSchemaError::InvalidSeparatorRow { .. })
+        ));
+    }
+
+    #[test]
+    fn tolerates_reordered_columns_extra_columns_escaped_pipes_crlf_and_omitted_outer_pipes() {
+        let body = concat!(
+            "Intro\r\n\r\n",
+            "Notes | Prerequisites | Outcome | Owner | Subsystems | Work item | #\r\n",
+            "------|---------------|---------|-------|------------|-----------|---\r\n",
+            "keep me | #2, #3 | Handles a \\| b cleanly | `@agent-beta` | `a`, `b` | #7 Fix `x \\| y` | #7\r\n",
+            "human note | None | | | - | #8 Bare row | 8\r\n",
+        );
+
+        let doc = parse_backlog_document(body, None).unwrap();
+        assert_eq!(doc.line_ending, LineEnding::Crlf);
+        assert_eq!(doc.columns.column_count, 7);
+        assert_eq!(doc.rows.len(), 2);
+
+        let r0 = doc.rows[0].as_valid().unwrap();
+        assert_eq!(r0.issue_number, 7);
+        assert_eq!(r0.work_item, "#7 Fix `x | y`");
+        assert_eq!(r0.outcome, "Handles a | b cleanly");
+        assert_eq!(r0.owner.as_deref(), Some("agent-beta"));
+        assert_eq!(r0.prerequisites, vec![2, 3]);
+
+        let r1 = doc.rows[1].as_valid().unwrap();
+        assert_eq!(r1.issue_number, 8);
+        assert_eq!(r1.subsystems, Vec::<String>::new());
+        assert_eq!(r1.prerequisites, Vec::<u64>::new());
+
+        // Patching row #8 wraps it with outer pipes while leaving row #7 and CRLF verbatim.
+        let patched =
+            patch_backlog_body(body, None, &BacklogMutation::claim(8, "agent-gamma")).unwrap();
+        assert!(patched.body.contains("\r\n"));
+        assert!(patched.body.contains(
+            "keep me | #2, #3 | Handles a \\| b cleanly | `@agent-beta` | `a`, `b` | #7 Fix `x \\| y` | #7\r\n"
+        ));
+        assert!(patched.body.contains(
+            "|human note | None | In progress | `@agent-gamma` | - | #8 Bare row | 8|\r\n"
+        ));
+    }
+
+    #[test]
+    fn marks_duplicate_and_malformed_rows_and_counts_conwip_across_all_rows() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 5 | #5 First dup | `a` | `@agent-a` | In progress | None |
+| 5 | #5 Second dup | `a` | `@agent-b` | In progress | None |
+| 6 | #99 Mismatched title | `a` | `@agent-c` | In progress | None |
+| 7 | #7 Bad prereq | `a` | | | Waiting on design |
+| 8 | #8 Bad owner | `a` | not a valid login | | None |
+| 9 | #9 Wrong cells | `a` |
+| 10 | #10 Valid row | `a` | | | None |
+";
+        let doc = parse_backlog_document(body, None).unwrap();
+        assert_eq!(doc.rows.len(), 7);
+        // Rows 5, 5, 6 all have parseable non-empty Owners -> CONWIP = 3!
+        assert_eq!(doc.count_active_backlog_items(), 3);
+
+        assert_eq!(
+            doc.rows[0].as_malformed().unwrap().reason,
+            RowMalformedReason::DuplicateIssueNumber { issue_number: 5 }
+        );
+        assert_eq!(
+            doc.rows[1].as_malformed().unwrap().reason,
+            RowMalformedReason::DuplicateIssueNumber { issue_number: 5 }
+        );
+        assert_eq!(
+            doc.rows[2].as_malformed().unwrap().reason,
+            RowMalformedReason::WorkItemIssueMismatch {
+                row_issue: 6,
+                work_item_issue: 99
+            }
+        );
+        assert!(matches!(
+            doc.rows[3].as_malformed().unwrap().reason,
+            RowMalformedReason::InvalidPrerequisite { .. }
+        ));
+        assert_eq!(
+            doc.rows[4].as_malformed().unwrap().reason,
+            RowMalformedReason::InvalidOwner
+        );
+        assert_eq!(
+            doc.rows[5].as_malformed().unwrap().reason,
+            RowMalformedReason::WrongCellCount {
+                expected: 6,
+                actual: 3
+            }
+        );
+        assert_eq!(doc.rows[6].as_valid().unwrap().issue_number, 10);
+
+        // Targeted write to malformed or duplicate row fails safe.
+        assert!(matches!(
+            patch_backlog_body(body, None, &BacklogMutation::claim(5, "agent-z")),
+            Err(BacklogPatchError::MalformedTargetRow {
+                issue_number: 5,
+                reason: RowMalformedReason::DuplicateIssueNumber { issue_number: 5 },
+                ..
+            })
+        ));
+
+        // Patching valid row #10 preserves every malformed row verbatim!
+        let patched =
+            patch_backlog_body(body, None, &BacklogMutation::claim(10, "agent-z")).unwrap();
+        assert!(patched.body.contains("| 9 | #9 Wrong cells | `a` |\n"));
+        assert!(
+            patched
+                .body
+                .contains("| 7 | #7 Bad prereq | `a` | | | Waiting on design |\n")
+        );
+        assert!(
+            patched
+                .body
+                .contains("| 10 | #10 Valid row | `a` | `@agent-z` | In progress | None |\n")
+        );
+    }
+
+    #[test]
+    fn surgical_patcher_handles_all_lifecycle_transitions_and_byte_preservation() {
+        let initial = "\
+Intro line 1.
+
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite | Notes |
+|---|-----------|------------|-------|---------|--------------|-------|
+| 4 | #4 Base story | `backlog` | | Ready | None | keep   spacing |
+| 9 | #9 Dependent A | `agent` | | Blocked | #4 | note A |
+| 10 | #10 Dependent B | `agent` | | Blocked | #4, #8 | note B |
+| 11 | #11 Malformed | `agent` | | Blocked | TBD | keep untouched |
+
+Footer line.
+";
+        let repo = Some("example-org/example-repo");
+
+        // 1. Stage 1 Tier 3 claim
+        let after_claim =
+            patch_backlog_body(initial, repo, &BacklogMutation::claim(4, "agent-alpha")).unwrap();
+        assert!(after_claim.body.contains(
+            "| 4 | #4 Base story | `backlog` | `@agent-alpha` | In progress | None | keep   spacing |\n"
+        ));
+        assert!(after_claim.body.starts_with("Intro line 1.\n\n"));
+        assert!(after_claim.body.ends_with("\nFooter line.\n"));
+
+        // 2. Stage 2 releases
+        for (mutation, expected_outcome) in [
+            (
+                BacklogMutation::release_needs_clarification(4, "agent-alpha"),
+                "Needs clarification",
+            ),
+            (
+                BacklogMutation::release_already_resolved(4, "agent-alpha"),
+                "Appears already resolved",
+            ),
+            (
+                BacklogMutation::release_too_complex(4, "agent-alpha"),
+                "Too complex; needs decomposition",
+            ),
+            (
+                BacklogMutation::escalate_needs_human(4, "agent-alpha"),
+                "Needs human",
+            ),
+            (
+                BacklogMutation::handoff_human_merge(4, "agent-alpha", 77),
+                "Ready for human merge: PR #77",
+            ),
+        ] {
+            let released = patch_backlog_body(&after_claim.body, repo, &mutation).unwrap();
+            let expected_row = format!(
+                "| 4 | #4 Base story | `backlog` | | {expected_outcome} | None | keep   spacing |\n"
+            );
+            assert!(
+                released.body.contains(&expected_row),
+                "expected row {expected_row:?} in:\n{}",
+                released.body
+            );
+        }
+
+        // 3. Stage 3 PR opened (Owner preserved verbatim!)
+        let after_pr = patch_backlog_body(
+            &after_claim.body,
+            repo,
+            &BacklogMutation::pr_opened(4, "agent-alpha", 42),
+        )
+        .unwrap();
+        assert!(after_pr.body.contains(
+            "| 4 | #4 Base story | `backlog` | `@agent-alpha` | PR #42 awaiting checks/review | None | keep   spacing |\n"
+        ));
+
+        // 4. Stage 6 completion removes #4, updates #9 -> None and #10 -> #8, preserves #11 malformed verbatim!
+        let after_complete =
+            patch_backlog_body(&after_pr.body, repo, &BacklogMutation::complete(4)).unwrap();
+        assert!(after_complete.removed_target_row);
+        assert_eq!(after_complete.updated_dependent_issues, vec![9, 10]);
+        assert!(!after_complete.body.contains("| 4 |"));
+        assert!(
+            after_complete
+                .body
+                .contains("| 9 | #9 Dependent A | `agent` | | Blocked | None | note A |\n")
+        );
+        assert!(
+            after_complete
+                .body
+                .contains("| 10 | #10 Dependent B | `agent` | | Blocked | #8 | note B |\n")
+        );
+        assert!(
+            after_complete
+                .body
+                .contains("| 11 | #11 Malformed | `agent` | | Blocked | TBD | keep untouched |\n")
+        );
+
+        // 5. Idempotent Stage 6 completion when row #4 was already manually removed
+        let manual_removed = after_pr.body.replace(
+            "| 4 | #4 Base story | `backlog` | `@agent-alpha` | PR #42 awaiting checks/review | None | keep   spacing |\n",
+            "",
+        );
+        let idempotent =
+            patch_backlog_body(&manual_removed, repo, &BacklogMutation::complete(4)).unwrap();
+        assert!(!idempotent.removed_target_row);
+        assert_eq!(idempotent.updated_dependent_issues, vec![9, 10]);
+        assert!(
+            idempotent
+                .body
+                .contains("| 9 | #9 Dependent A | `agent` | | Blocked | None | note A |\n")
+        );
+    }
+
+    #[test]
+    fn sanitizes_outcome_newlines_pipes_and_200_char_cap() {
+        let raw = "line1\r\nline2\ncontains | pipe";
+        let sanitized = sanitize_agent_outcome(raw);
+        assert_eq!(sanitized, "line1 line2 contains \\| pipe");
+
+        let long_with_pipe_at_boundary = format!("{}|", "a".repeat(199));
+        let capped = sanitize_agent_outcome(&long_with_pipe_at_boundary);
+        assert!(capped.chars().count() <= MAX_AGENT_OUTCOME_CHARS);
+        assert!(!capped.ends_with('\\'));
+        assert_eq!(capped, "a".repeat(199));
+    }
+
+    #[test]
+    fn pre_write_self_check_detects_unintended_edits() {
+        let orig_doc = parse_backlog_document(SAMPLE_BACKLOG, None).unwrap();
+        let mutated_prefix = SAMPLE_BACKLOG.replace("Human intro", "Corrupted intro");
+        let err = verify_patch_invariants(
+            SAMPLE_BACKLOG,
+            &orig_doc,
+            &mutated_prefix,
+            None,
+            &BacklogMutation::claim(12, "agent-alpha"),
+            None,
+            &BTreeSet::from([2]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BacklogPatchError::InvariantViolation(_)));
+    }
+
+    #[test]
+    fn parses_prerequisites_and_rejects_cross_repo_or_prose() {
+        let repo = Some("example-org/example-repo");
+
+        // Empty sentinels
+        for sentinel in ["", "   ", "None", "none", "-", "—", "N/A", "n/a"] {
+            assert_eq!(
+                parse_prerequisites(sentinel, repo).unwrap(),
+                Vec::<u64>::new()
+            );
+        }
+
+        // Multi-item lists with deduplication preserving order
+        assert_eq!(
+            parse_prerequisites("#4, #8; 12 #4, ", repo).unwrap(),
+            vec![4, 8, 12]
+        );
+
+        // Same-repo links (full URL, root-relative, relative)
+        assert_eq!(
+            parse_prerequisites(
+                "[#4](https://github.com/example-org/example-repo/issues/4), [8](/example-org/example-repo/issues/8), [#9](issues/9)",
+                repo
+            )
+            .unwrap(),
+            vec![4, 8, 9]
+        );
+
+        // Reject cross-repo refs, cross-repo links, PR links, zero/negative, prose
+        for invalid in [
+            "other-org/other-repo#4",
+            "[#4](https://github.com/other-org/other-repo/issues/4)",
+            "[#4](https://github.com/example-org/example-repo/pull/4)",
+            "[#4](https://github.com/example-org/example-repo/issues/5)",
+            "#0",
+            "0",
+            "-1",
+            "Waiting on design review",
+            "TBD",
+            "#4, TBD",
+        ] {
+            assert!(
+                parse_prerequisites(invalid, repo).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_self_mutual_and_transitive_prerequisite_cycles() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 1 | #1 Self loop | `a` | | | #1 |
+| 10 | #10 Mutual A | `a` | | | #11 |
+| 11 | #11 Mutual B | `a` | | | #10 |
+| 20 | #20 Transitive | `a` | | | #10 |
+| 30 | #30 Clean | `a` | | | #99 |
+";
+        let doc = parse_backlog_document(body, None).unwrap();
+        let cycles = detect_prerequisite_cycles(&doc);
+
+        assert_eq!(cycles[&1].cycle_path, vec![1, 1]);
+        assert_eq!(cycles[&10].cycle_path, vec![10, 11, 10]);
+        assert_eq!(cycles[&11].cycle_path, vec![10, 11, 10]);
+        assert_eq!(cycles[&20].cycle_path, vec![10, 11, 10]);
+        assert_eq!(cycles[&20].prerequisite_ref, "#10");
+        assert!(!cycles.contains_key(&30));
+    }
+
+    #[test]
+    fn evaluates_live_prerequisite_states_per_adr_0004() {
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Completed)
+            }),
+            PrerequisiteStateEvaluation::Satisfied
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Closed { state_reason: None }),
+            PrerequisiteStateEvaluation::Satisfied
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Open),
+            PrerequisiteStateEvaluation::BlockedOpen
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::NotPlanned)
+            }),
+            PrerequisiteStateEvaluation::BlockedAnomaly(
+                PrerequisiteAnomalyReason::ClosedNotPlanned
+            )
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Duplicate)
+            }),
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::ClosedDuplicate)
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::Missing),
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::MissingIssue)
+        );
+        assert_eq!(
+            evaluate_live_prerequisite_state(&LiveIssueState::PullRequest),
+            PrerequisiteStateEvaluation::BlockedAnomaly(PrerequisiteAnomalyReason::NotAnIssue)
+        );
+    }
+
+    #[test]
+    fn semantic_verification_and_precondition_checks_distinguish_benign_vs_superseded_edits() {
+        let base = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 4 | #4 Story | `a` | `@agent-alpha` | In progress | None |
+| 5 | #5 Added by human | `b` | | New | None |
+";
+        // Benign human edit adding row #5 still passes semantic verification for claim on #4!
+        assert_eq!(
+            verify_backlog_mutation(base, None, &BacklogMutation::claim(4, "Agent-Alpha")),
+            VerificationOutcome::Verified
+        );
+
+        // Concurrent human edit overwrote #4 back to unclaimed -> fails verification, precondition CanRetry
+        let overwritten = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 4 | #4 Story | `a` | | | None |
+";
+        assert!(matches!(
+            verify_backlog_mutation(overwritten, None, &BacklogMutation::claim(4, "agent-alpha")),
+            VerificationOutcome::Failed { .. }
+        ));
+        assert_eq!(
+            check_conflict_retry_precondition(
+                overwritten,
+                None,
+                &BacklogMutation::claim(4, "agent-alpha")
+            ),
+            ConflictPrecondition::CanRetry {
+                prerequisites: vec![]
+            }
+        );
+
+        // Human reassigned #4 to another owner -> HumanSuperseded
+        let reassigned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 4 | #4 Story | `a` | `@maintainer-carol` | Doing manually | None |
+";
+        assert!(matches!(
+            check_conflict_retry_precondition(
+                reassigned,
+                None,
+                &BacklogMutation::claim(4, "agent-alpha")
+            ),
+            ConflictPrecondition::HumanSuperseded { .. }
+        ));
+    }
+}

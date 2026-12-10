@@ -154,6 +154,8 @@ pub struct GhIssue {
     #[serde(default)]
     pub body: Option<String>,
     pub state: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
     pub user: Option<GhUser>,
     #[serde(default)]
     pub labels: Vec<GhLabel>,
@@ -241,6 +243,76 @@ struct RawTimelineEvent {
     created_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RepoInfoResponse {
+    default_branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchCommitResponse {
+    commit: BranchCommitInner,
+}
+
+#[derive(Debug, Deserialize)]
+struct BranchCommitInner {
+    tree: TreeShaRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct TreeShaRef {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitCommitResponse {
+    sha: String,
+    message: String,
+    committer: RawGitCommitter,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitCommitter {
+    date: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitRefResponse {
+    object: RawGitRefObject,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGitRefObject {
+    sha: String,
+}
+
+/// Commit metadata returned by GitHub's Git Data API (`/git/commits`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitInfo {
+    pub sha: String,
+    pub message: String,
+    pub committer_date: DateTime<Utc>,
+    pub server_date: Option<DateTime<Utc>>,
+}
+
+/// Result of `GET /repos/{owner}/{repo}/git/ref/{ref_path}` exposing server `Date`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRefLookup {
+    pub sha: Option<String>,
+    pub server_date: Option<DateTime<Utc>>,
+}
+
+/// Result of atomic `POST /repos/{owner}/{repo}/git/refs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateGitRefResult {
+    Created {
+        server_date: Option<DateTime<Utc>>,
+    },
+    AlreadyExists {
+        server_date: Option<DateTime<Utc>>,
+        message: String,
+    },
+}
+
 /// Deterministic `gh` CLI client enforcing per-agent `GH_TOKEN` identity,
 /// conditional `ETag`/`If-None-Match` requests, adaptive jittered rate-limit backoff,
 /// and exposure of HTTP `Date` headers for ADR 0004 server-clock lock expiry.
@@ -276,11 +348,16 @@ impl<E: GhExecutor> GhClient<E> {
         }
     }
 
-    #[cfg(test)]
+    /// Disables backoff sleeps for deterministic testing.
     #[must_use]
     pub fn without_sleep(mut self) -> Self {
         self.sleep_enabled = false;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn executor_for_test(&self) -> &E {
+        &self.executor
     }
 
     fn redact(&self, text: &str) -> String {
@@ -301,13 +378,27 @@ impl<E: GhExecutor> GhClient<E> {
     }
 
     /// Executes a `gh api --include` request with optional `ETag` conditional caching (for GETs),
-    /// exposing HTTP `Date` headers and applying adaptive jittered backoff on rate limits.
+    /// exposing HTTP `Date` headers and applying adaptive jittered backoff on rate limits and 5xx errors.
     pub async fn api_request(
         &self,
         method: &str,
         endpoint: &str,
         body_json: Option<&serde_json::Value>,
         use_etag_cache: bool,
+    ) -> Result<GhApiResponse, GhError> {
+        self.api_request_allowing_statuses(method, endpoint, body_json, use_etag_cache, &[])
+            .await
+    }
+
+    /// Executes a `gh api --include` request, returning non-2xx responses whose status code is
+    /// listed in `allowed_statuses` instead of converting them into `GhError::ApiStatus`.
+    pub async fn api_request_allowing_statuses(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body_json: Option<&serde_json::Value>,
+        use_etag_cache: bool,
+        allowed_statuses: &[u16],
     ) -> Result<GhApiResponse, GhError> {
         let is_get = method.eq_ignore_ascii_case("GET");
         let cache_key = format!("{method}:{endpoint}");
@@ -370,17 +461,31 @@ impl<E: GhExecutor> GhClient<E> {
                 || (parsed.status_code == 403
                     && (parsed.rate_limit.remaining == Some(0)
                         || parsed.rate_limit.retry_after_seconds.is_some()));
+            let is_transient_5xx = (500..600).contains(&parsed.status_code);
 
-            if is_rate_limited && attempt < MAX_RATE_LIMIT_RETRIES {
+            if (is_rate_limited || is_transient_5xx) && attempt < MAX_RATE_LIMIT_RETRIES {
                 let jitter = rand::random::<f64>();
-                if let Some(delay) = compute_rate_limit_backoff(
-                    parsed.status_code,
-                    &parsed.rate_limit,
-                    now,
-                    attempt,
-                    jitter,
-                ) {
-                    self.sleep(delay).await;
+                let delay = if is_rate_limited {
+                    compute_rate_limit_backoff(
+                        parsed.status_code,
+                        &parsed.rate_limit,
+                        now,
+                        attempt,
+                        jitter,
+                    )
+                } else {
+                    let cap_ms = 500u64.saturating_mul(1u64 << attempt.min(6)).min(8_000);
+                    let half = cap_ms / 2;
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    let extra = ((jitter.clamp(0.0, 0.999_999)) * (half as f64)).floor() as u64;
+                    Some(Duration::from_millis(half + extra))
+                };
+                if let Some(d) = delay {
+                    self.sleep(d).await;
                 }
                 continue;
             }
@@ -398,7 +503,7 @@ impl<E: GhExecutor> GhClient<E> {
                 });
             }
 
-            if parsed.status_code >= 400 {
+            if parsed.status_code >= 400 && !allowed_statuses.contains(&parsed.status_code) {
                 return Err(GhError::ApiStatus {
                     status_code: parsed.status_code,
                     message: self.redact(parsed.body.trim()),
@@ -407,6 +512,7 @@ impl<E: GhExecutor> GhClient<E> {
 
             if is_get
                 && use_etag_cache
+                && parsed.status_code < 400
                 && let Some(etag) = &parsed.etag
             {
                 self.etag_cache
@@ -527,6 +633,169 @@ impl<E: GhExecutor> GhClient<E> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}");
         let resp = self.api_request("GET", &endpoint, None, true).await?;
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    /// Fetches an issue bypassing conditional `ETag`/`If-None-Match` caching (required for
+    /// lock-held Backlog Issue reads and ADR 0004 post-write verification).
+    pub async fn get_issue_uncached(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<(GhIssue, GhApiResponse), GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let issue: GhIssue = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok((issue, resp))
+    }
+
+    /// Fetches an issue, returning `Ok(None)` when GitHub responds with `404` or `410`.
+    pub async fn get_issue_optional(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<GhIssue>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let resp = self
+            .api_request_allowing_statuses("GET", &endpoint, None, true, &[404, 410])
+            .await?;
+        if resp.status_code == 404 || resp.status_code == 410 {
+            return Ok(None);
+        }
+        let issue: GhIssue = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(Some(issue))
+    }
+
+    /// Replaces an issue's Markdown body via `PATCH /repos/{owner}/{repo}/issues/{issue_number}`.
+    pub async fn update_issue_body(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        body_markdown: &str,
+    ) -> Result<GhApiResponse, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let body = serde_json::json!({ "body": body_markdown });
+        self.api_request("PATCH", &endpoint, Some(&body), false)
+            .await
+    }
+
+    /// Resolves the repository's default branch name via `GET /repos/{owner}/{repo}`.
+    pub async fn get_repo_default_branch(&self, repo: &str) -> Result<String, GhError> {
+        let endpoint = format!("/repos/{repo}");
+        let resp = self.api_request("GET", &endpoint, None, true).await?;
+        let parsed: RepoInfoResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(parsed.default_branch)
+    }
+
+    /// Resolves a branch or commit ref's tree SHA via `GET /repos/{owner}/{repo}/commits/{git_ref}`.
+    pub async fn get_commit_tree_sha(&self, repo: &str, git_ref: &str) -> Result<String, GhError> {
+        let encoded = url_encode_query_component(git_ref);
+        let endpoint = format!("/repos/{repo}/commits/{encoded}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let parsed: BranchCommitResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(parsed.commit.tree.sha)
+    }
+
+    /// Creates an orphan commit (`parents: []`, omitting `author`/`committer` so GitHub stamps
+    /// `committer.date` authoritatively) via `POST /repos/{owner}/{repo}/git/commits`.
+    pub async fn create_orphan_commit(
+        &self,
+        repo: &str,
+        tree_sha: &str,
+        message: &str,
+    ) -> Result<GitCommitInfo, GhError> {
+        let endpoint = format!("/repos/{repo}/git/commits");
+        let body = serde_json::json!({
+            "tree": tree_sha,
+            "parents": [],
+            "message": message,
+        });
+        let resp = self
+            .api_request("POST", &endpoint, Some(&body), false)
+            .await?;
+        let parsed: RawGitCommitResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(GitCommitInfo {
+            sha: parsed.sha,
+            message: parsed.message,
+            committer_date: parsed.committer.date,
+            server_date: resp.server_date,
+        })
+    }
+
+    /// Atomically attempts to create a Git ref via `POST /repos/{owner}/{repo}/git/refs`,
+    /// distinguishing HTTP `201 Created` from HTTP `422 Unprocessable Entity` contention.
+    pub async fn create_git_ref(
+        &self,
+        repo: &str,
+        ref_name: &str,
+        sha: &str,
+    ) -> Result<CreateGitRefResult, GhError> {
+        let endpoint = format!("/repos/{repo}/git/refs");
+        let body = serde_json::json!({
+            "ref": ref_name,
+            "sha": sha,
+        });
+        let resp = self
+            .api_request_allowing_statuses("POST", &endpoint, Some(&body), false, &[422])
+            .await?;
+        if resp.status_code == 422 {
+            return Ok(CreateGitRefResult::AlreadyExists {
+                server_date: resp.server_date,
+                message: self.redact(resp.body.trim()),
+            });
+        }
+        Ok(CreateGitRefResult::Created {
+            server_date: resp.server_date,
+        })
+    }
+
+    /// Fetches a Git ref uncached via `GET /repos/{owner}/{repo}/git/ref/{ref_path}`,
+    /// returning `sha: None` on HTTP `404` while always exposing the server `Date` header.
+    pub async fn get_git_ref(&self, repo: &str, ref_path: &str) -> Result<GitRefLookup, GhError> {
+        let endpoint = format!("/repos/{repo}/git/ref/{ref_path}");
+        let resp = self
+            .api_request_allowing_statuses("GET", &endpoint, None, false, &[404])
+            .await?;
+        if resp.status_code == 404 {
+            return Ok(GitRefLookup {
+                sha: None,
+                server_date: resp.server_date,
+            });
+        }
+        let parsed: RawGitRefResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(GitRefLookup {
+            sha: Some(parsed.object.sha),
+            server_date: resp.server_date,
+        })
+    }
+
+    /// Fetches a Git commit object uncached via `GET /repos/{owner}/{repo}/git/commits/{sha}`.
+    pub async fn get_git_commit(&self, repo: &str, sha: &str) -> Result<GitCommitInfo, GhError> {
+        let endpoint = format!("/repos/{repo}/git/commits/{sha}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let parsed: RawGitCommitResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(GitCommitInfo {
+            sha: parsed.sha,
+            message: parsed.message,
+            committer_date: parsed.committer.date,
+            server_date: resp.server_date,
+        })
+    }
+
+    /// Deletes a Git ref via `DELETE /repos/{owner}/{repo}/git/refs/{ref_path}`,
+    /// treating HTTP `404`/`422` as benign (`Ok(false)`).
+    pub async fn delete_git_ref(&self, repo: &str, ref_path: &str) -> Result<bool, GhError> {
+        let endpoint = format!("/repos/{repo}/git/refs/{ref_path}");
+        let resp = self
+            .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404, 422])
+            .await?;
+        Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
     pub async fn get_issue_unlabel_events(
