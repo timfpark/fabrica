@@ -1,0 +1,23 @@
+[package]
+name = "fabrica-observability"
+description = "Structured NDJSON/pretty logging, host profiling, and pluggable metrics sinks for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fabrica-core.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+chrono = { workspace = true, features = ["clock"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }

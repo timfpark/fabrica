@@ -20,5 +20,5 @@ estimated_reading_time: 1
 `fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, and 0004:
 
 * `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure.
-* `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification ensuring strictly read-only permissions.
+* `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`.
 * `routing`: GitHub-backed human-owner resolution combining issue author, `needs-triage` timeline unlabel events, and Backlog Issue creator queries.

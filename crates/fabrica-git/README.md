@@ -19,7 +19,8 @@ estimated_reading_time: 1
 
 `fabrica-git` encapsulates local Git repository and worktree side effects per ADRs 0002, 0003, and 0005:
 
-* Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config loading.
+* Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config, `.fabrica/prompts/` overrides, and Stage 4 `scoped_guides` loading (`origin_main`).
+* Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions.
 * Detached read-only worktrees at `origin/main` (Stages 2 and 7) and exact PR `headRefOid` (Stage 4).
 * Feature worktree creation (`issue/<n>-<slug>`) recording exact `base_sha`, plus remote PR branch reconstruction after runner restarts.
 * Placement validation outside the main repository root and trusted parent directories, with RAII `WorktreeGuard` forced cleanup.

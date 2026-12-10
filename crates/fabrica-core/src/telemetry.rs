@@ -1,0 +1,750 @@
+use crate::TELEMETRY_SCHEMA_VERSION;
+use crate::config::{CommandPatternsConfig, LogLevel};
+use crate::secret::SecretRedactor;
+use crate::stage::Stage;
+use chrono::{DateTime, SecondsFormat, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+// ---------- Canonical ADR 0003 metric names ----------
+
+pub const METRIC_ISSUE_LEAD_TIME_MS: &str = "fabrica.issue.lead_time_ms";
+pub const METRIC_ISSUE_CYCLE_TIME_MS: &str = "fabrica.issue.cycle_time_ms";
+pub const METRIC_REVIEW_QUEUE_WAIT_MS: &str = "fabrica.review.queue_wait_ms";
+pub const METRIC_STAGE_DURATION_MS: &str = "fabrica.stage.duration_ms";
+pub const METRIC_COMMAND_DURATION_MS: &str = "fabrica.command.duration_ms";
+pub const METRIC_CI_CHECK_DURATION_MS: &str = "fabrica.ci.check.duration_ms";
+pub const METRIC_CI_WAIT_MS: &str = "fabrica.ci.wait_ms";
+pub const METRIC_LOCK_WAIT_MS: &str = "fabrica.lock.wait_ms";
+pub const METRIC_LOCK_HOLD_MS: &str = "fabrica.lock.hold_ms";
+pub const METRIC_COPILOT_TOKENS: &str = "fabrica.copilot.tokens";
+pub const METRIC_COPILOT_CREDITS: &str = "fabrica.copilot.credits";
+pub const METRIC_REVIEW_FINDINGS_COUNT: &str = "fabrica.review.findings.count";
+pub const METRIC_FEEDBACK_DISPOSITIONS_COUNT: &str = "fabrica.feedback.dispositions.count";
+pub const METRIC_ESCALATION_COUNT: &str = "fabrica.escalation.count";
+pub const METRIC_PR_MERGED_COUNT: &str = "fabrica.pr.merged.count";
+
+const ZERO_TRACE_ID: &str = "00000000000000000000000000000000";
+const FALLBACK_TRACE_ID: &str = "00000000000000000000000000000001";
+
+/// Deterministic 128-bit W3C-compatible `issue_trace_id` per ADR 0003 Section 5:
+/// `hex(SHA-256("fabrica:issue-trace:v1:" + lower(owner/repo) + "#" + issue_number)[0..16])`.
+pub fn compute_issue_trace_id(repo: &str, issue_number: u64) -> String {
+    let canonical = format!(
+        "fabrica:issue-trace:v1:{}#{}",
+        repo.trim().to_ascii_lowercase(),
+        issue_number
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    let hex = encode_hex(&digest[..16]);
+    if hex == ZERO_TRACE_ID {
+        FALLBACK_TRACE_ID.to_string()
+    } else {
+        hex
+    }
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex(&digest)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Generates a 16-lowercase-hex W3C span ID derived from a UUID.
+pub fn new_span_id_hex() -> String {
+    let bytes = Uuid::new_v4().into_bytes();
+    let hex = encode_hex(&bytes[..8]);
+    if hex == "0000000000000000" {
+        "0000000000000001".to_string()
+    } else {
+        hex
+    }
+}
+
+/// Formats a W3C Trace Context `TRACEPARENT` header (`00-<trace_id>-<span_id>-01`).
+pub fn build_traceparent(issue_trace_id: &str, span_id_hex: &str) -> String {
+    format!("00-{issue_trace_id}-{span_id_hex}-01")
+}
+
+/// Correlation attributes propagated into `OTEL_RESOURCE_ATTRIBUTES` when `OTel` is enabled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtelCorrelationContext {
+    pub agent: String,
+    pub repo: String,
+    pub run_id: String,
+    pub stage: Option<Stage>,
+    pub issue_number: Option<u64>,
+    pub issue_trace_id: Option<String>,
+    pub pr_number: Option<u64>,
+}
+
+/// Appends `fabrica.*` resource attributes to an optional existing `OTEL_RESOURCE_ATTRIBUTES` value.
+pub fn build_otel_resource_attributes(
+    existing: Option<&str>,
+    ctx: &OtelCorrelationContext,
+) -> String {
+    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw) = existing {
+        for entry in raw.split(',') {
+            let trimmed = entry.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && !k.trim().is_empty()
+            {
+                pairs.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+
+    if !ctx.agent.is_empty() {
+        pairs.insert("fabrica.agent".to_string(), ctx.agent.clone());
+    }
+    if !ctx.repo.is_empty() {
+        pairs.insert("fabrica.repo".to_string(), ctx.repo.clone());
+    }
+    if !ctx.run_id.is_empty() {
+        pairs.insert("fabrica.run_id".to_string(), ctx.run_id.clone());
+    }
+    if let Some(stage) = ctx.stage {
+        pairs.insert("fabrica.stage".to_string(), stage.as_str().to_string());
+    }
+    if let Some(issue) = ctx.issue_number {
+        pairs.insert("fabrica.issue".to_string(), issue.to_string());
+    }
+    if let Some(trace_id) = &ctx.issue_trace_id {
+        pairs.insert("fabrica.issue_trace_id".to_string(), trace_id.clone());
+    }
+    if let Some(pr) = ctx.pr_number {
+        pairs.insert("fabrica.pr".to_string(), pr.to_string());
+    }
+
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ---------- Host profile & command classification ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostProfile {
+    pub os: String,
+    pub arch: String,
+    pub cpu_count: usize,
+    pub containerized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandCategory {
+    Build,
+    Test,
+    Check,
+}
+
+impl CommandCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Test => "test",
+            Self::Check => "check",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSource {
+    CopilotTool,
+    RunnerGate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheState {
+    Cold,
+    Warm,
+    Unknown,
+}
+
+static BUILTIN_CHECK_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"(?:^|[\s;&|])(?:\./)?tools/check(?:\s|$)",
+        r"\bcargo\s+(?:clippy|fmt)\b",
+        r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:lint|check|typecheck|fmt|format)\b",
+        r"\b(?:eslint|prettier|markdownlint(?:-cli2)?|ruff|flake8|mypy|golangci-lint|shellcheck|tsc\s+--noEmit)\b",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("valid builtin check regex"))
+    .collect()
+});
+
+static BUILTIN_TEST_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bcargo\s+(?:test|nextest)\b",
+        r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b",
+        r"\b(?:pytest|vitest|jest|mocha|rspec|phpunit|unittest)\b",
+        r"\bgo\s+test\b",
+        r"\bdotnet\s+test\b",
+        r"\b(?:mvn|gradle|\./gradlew)\s+test\b",
+        r"\bmake\s+test\b",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("valid builtin test regex"))
+    .collect()
+});
+
+static BUILTIN_BUILD_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bcargo\s+(?:build|check)\b",
+        r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?build\b",
+        r"\bgo\s+build\b",
+        r"\bdotnet\s+build\b",
+        r"\b(?:mvn|gradle|\./gradlew)\s+(?:compile|package|build|assemble)\b",
+        r"\b(?:make|cmake|ninja|bazel\s+build|tsc)\b",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("valid builtin build regex"))
+    .collect()
+});
+
+static GH_CMD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\s;&|])(?:[^\s;|&]*/)?gh(?:\s|$)").expect("valid regex"));
+
+static ENV_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[A-Z_][A-Z0-9_]*=\S+\s+)+").expect("valid regex"));
+
+static ABS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:/tmp|/var/folders|/private/var/folders)/\S+").expect("valid regex")
+});
+
+/// Classifies a shell command into `check`, `test`, or `build` using repository regex
+/// overrides first, followed by built-in toolchain patterns (ADR 0003 Section 5).
+pub struct CommandClassifier {
+    custom_check: Vec<Regex>,
+    custom_test: Vec<Regex>,
+    custom_build: Vec<Regex>,
+}
+
+impl CommandClassifier {
+    pub fn from_config(patterns: &CommandPatternsConfig) -> Self {
+        let compile = |list: &[String]| -> Vec<Regex> {
+            list.iter().filter_map(|p| Regex::new(p).ok()).collect()
+        };
+        Self {
+            custom_check: compile(&patterns.check),
+            custom_test: compile(&patterns.test),
+            custom_build: compile(&patterns.build),
+        }
+    }
+
+    pub fn classify(&self, command: &str) -> Option<CommandCategory> {
+        if self.custom_check.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Check);
+        }
+        if self.custom_test.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Test);
+        }
+        if self.custom_build.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Build);
+        }
+
+        if BUILTIN_CHECK_PATTERNS.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Check);
+        }
+        if BUILTIN_TEST_PATTERNS.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Test);
+        }
+        if BUILTIN_BUILD_PATTERNS.iter().any(|r| r.is_match(command)) {
+            return Some(CommandCategory::Build);
+        }
+        None
+    }
+}
+
+/// Detects whether a shell command invokes the `gh` CLI (used to emit `github.read` events).
+pub fn is_gh_command(command: &str) -> bool {
+    GH_CMD_RE.is_match(command)
+}
+
+/// Computes a normalized `command_fingerprint` grouping equivalent invocations across commits
+/// by stripping leading env assignments, volatile temporary paths, and excess whitespace.
+pub fn compute_command_fingerprint(command: &str) -> String {
+    let trimmed = command.trim();
+    let without_env = ENV_PREFIX_RE.replace(trimmed, "");
+    let without_tmp = ABS_PATH_RE.replace_all(&without_env, "<tmp>");
+    let normalized = without_tmp.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hash = sha256_hex(normalized.as_bytes());
+    format!("cmd:{}", &hash[..16])
+}
+
+/// Truncates a command string cleanly for bounded log emission (max 256 bytes).
+pub fn bound_command_for_log(command: &str, max_bytes: usize) -> String {
+    let single_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.len() <= max_bytes {
+        return single_line;
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !single_line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &single_line[..end])
+}
+
+// ---------- Copilot CLI `--usage-output-file` parser ----------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CopilotUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub ai_credits: Option<f64>,
+    pub premium_requests: Option<u64>,
+}
+
+impl CopilotUsage {
+    /// Parses JSON written by `copilot --usage-output-file`, supporting both flat and nested
+    /// (`usage`, `totals`, `tokens`) representations emitted across Copilot CLI versions.
+    pub fn parse_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        let value: Value = serde_json::from_str(raw)?;
+        let root = value
+            .get("usage")
+            .or_else(|| value.get("totals"))
+            .unwrap_or(&value);
+        let tokens = root.get("tokens").unwrap_or(root);
+
+        let u64_of = |keys: &[&str]| -> Option<u64> {
+            for container in [tokens, root, &value] {
+                for &k in keys {
+                    if let Some(v) = container.get(k).and_then(Value::as_u64) {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        };
+        let f64_of = |keys: &[&str]| -> Option<f64> {
+            for container in [root, tokens, &value] {
+                for &k in keys {
+                    if let Some(v) = container.get(k).and_then(Value::as_f64)
+                        && v.is_finite()
+                    {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        };
+
+        Ok(Self {
+            input_tokens: u64_of(&["input_tokens", "inputTokens", "prompt_tokens"]),
+            output_tokens: u64_of(&["output_tokens", "outputTokens", "completion_tokens"]),
+            cache_read_tokens: u64_of(&["cache_read_tokens", "cacheReadTokens"]),
+            cache_write_tokens: u64_of(&["cache_write_tokens", "cacheWriteTokens"]),
+            reasoning_tokens: u64_of(&["reasoning_tokens", "reasoningTokens"]),
+            ai_credits: f64_of(&["ai_credits", "aiCredits", "credits"]),
+            premium_requests: u64_of(&["premium_requests", "premiumRequests"]),
+        })
+    }
+}
+
+// ---------- Structured NDJSON log records ----------
+
+/// Shared correlation & commit-lineage context attached to log records.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrelationContext {
+    pub agent: String,
+    pub repo: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copilot_session_id: Option<String>,
+}
+
+/// Ingestion-ready NDJSON structured log record per ADR 0003 Section 5.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub telemetry_schema_version: u32,
+    pub event_id: String,
+    pub ts: DateTime<Utc>,
+    pub level: LogLevel,
+    pub event: String,
+    pub agent: String,
+    pub repo: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copilot_session_id: Option<String>,
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+impl LogRecord {
+    pub fn new(
+        level: LogLevel,
+        event: impl Into<String>,
+        ctx: &CorrelationContext,
+        ts: DateTime<Utc>,
+        fields: Map<String, Value>,
+    ) -> Self {
+        let issue_trace_id = ctx.issue_trace_id.clone().or_else(|| {
+            ctx.issue_number
+                .filter(|_| !ctx.repo.is_empty())
+                .map(|n| compute_issue_trace_id(&ctx.repo, n))
+        });
+
+        Self {
+            telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+            event_id: Uuid::new_v4().to_string(),
+            ts,
+            level,
+            event: event.into(),
+            agent: ctx.agent.clone(),
+            repo: ctx.repo.clone(),
+            run_id: ctx.run_id.clone(),
+            stage: ctx.stage,
+            issue_number: ctx.issue_number,
+            issue_trace_id,
+            pr_number: ctx.pr_number,
+            base_sha: ctx.base_sha.clone(),
+            head_sha: ctx.head_sha.clone(),
+            merge_commit_sha: ctx.merge_commit_sha.clone(),
+            copilot_session_id: ctx.copilot_session_id.clone(),
+            fields,
+        }
+    }
+
+    /// Serializes this record as a single redacted NDJSON line.
+    pub fn to_redacted_ndjson(&self, redactor: &SecretRedactor) -> String {
+        let raw = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        redactor.redact(&raw)
+    }
+
+    /// Formats this record as a single redacted human-readable line for interactive sessions.
+    pub fn to_redacted_pretty(&self, redactor: &SecretRedactor) -> String {
+        let level_str = match self.level {
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Info => "INFO ",
+            LogLevel::Warn => "WARN ",
+            LogLevel::Error => "ERROR",
+        };
+        let ts_str = self.ts.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let stage_part = self
+            .stage
+            .map_or_default(|s| format!(" stage={}", s.as_str()));
+        let issue_part = self.issue_number.map_or_default(|n| format!(" issue=#{n}"));
+        let pr_part = self.pr_number.map_or_default(|n| format!(" pr=#{n}"));
+        let fields_summary = if self.fields.is_empty() {
+            String::new()
+        } else {
+            let pairs: Vec<String> = self
+                .fields
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => format!("{k}={s}"),
+                    other => format!("{k}={other}"),
+                })
+                .collect();
+            format!(" {}", pairs.join(" "))
+        };
+
+        let raw = format!(
+            "{ts_str} [{level_str}] {}{stage_part}{issue_part}{pr_part}{fields_summary}",
+            self.event
+        );
+        redactor.redact(&raw)
+    }
+}
+
+/// Helper for building canonical event field maps cleanly.
+pub fn fields_from_serialize<T: Serialize>(payload: &T) -> Map<String, Value> {
+    match serde_json::to_value(payload) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Canonical ADR 0003 event catalog names.
+pub mod events {
+    pub const RUNNER_STARTED: &str = "runner.started";
+    pub const STAGE_TRANSITION: &str = "stage.transition";
+    pub const WORK_CLAIMED: &str = "work.claimed";
+    pub const PROMPT_RENDERED: &str = "prompt.rendered";
+    pub const PROMPT_TRUNCATED: &str = "prompt.truncated";
+    pub const LOCK_ACQUIRED: &str = "lock.acquired";
+    pub const LOCK_CONTENTION: &str = "lock.contention";
+    pub const LOCK_RELEASED: &str = "lock.released";
+    pub const COPILOT_INVOKED: &str = "copilot.invoked";
+    pub const COPILOT_THRASHING_DETECTED: &str = "copilot.thrashing_detected";
+    pub const GITHUB_READ: &str = "github.read";
+    pub const COMMAND_COMPLETED: &str = "command.completed";
+    pub const COPILOT_COMPLETED: &str = "copilot.completed";
+    pub const STAGE_OUTPUT_FALLBACK_USED: &str = "stage.output_fallback_used";
+    pub const STAGE_OUTPUT_REPAIRED: &str = "stage.output_repaired";
+    pub const PR_OPENED: &str = "pr.opened";
+    pub const REVIEW_SUBMITTED: &str = "review.submitted";
+    pub const FEEDBACK_COMPLETED: &str = "feedback.completed";
+    pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";
+    pub const CI_FAILURE_CLASSIFIED: &str = "ci.failure.classified";
+    pub const CI_RUN_COMPLETED: &str = "ci.run.completed";
+    pub const RETRY_CHECKED: &str = "retry.checked";
+    pub const BUDGET_EXCEEDED: &str = "budget.exceeded";
+    pub const ESCALATION_TRIGGERED: &str = "escalation.triggered";
+    pub const PR_HANDOFF_HUMAN_MERGE: &str = "pr.handoff_human_merge";
+    pub const PR_MERGED: &str = "pr.merged";
+    pub const ISSUE_COMPLETED: &str = "issue.completed";
+    pub const BACKLOG_UPDATED: &str = "backlog.updated";
+}
+
+// ---------- Metrics records & port traits ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricKind {
+    Counter,
+    Histogram,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricRecord {
+    pub telemetry_schema_version: u32,
+    pub event_id: String,
+    pub ts: DateTime<Utc>,
+    pub name: String,
+    pub kind: MetricKind,
+    pub value: f64,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl MetricRecord {
+    pub fn counter(
+        name: impl Into<String>,
+        value: f64,
+        labels: BTreeMap<String, String>,
+        ts: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+            event_id: Uuid::new_v4().to_string(),
+            ts,
+            name: name.into(),
+            kind: MetricKind::Counter,
+            value,
+            labels,
+        }
+    }
+
+    pub fn histogram(
+        name: impl Into<String>,
+        value: f64,
+        labels: BTreeMap<String, String>,
+        ts: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+            event_id: Uuid::new_v4().to_string(),
+            ts,
+            name: name.into(),
+            kind: MetricKind::Histogram,
+            value,
+            labels,
+        }
+    }
+}
+
+/// Outbound port for emitting structured log records (implemented by `fabrica-observability`).
+pub trait TelemetrySink: Send + Sync {
+    fn emit(&self, record: LogRecord);
+}
+
+/// Outbound port for recording canonical `fabrica.*` metrics (implemented by `fabrica-observability`).
+pub trait MetricsSinkPort: Send + Sync {
+    fn record(&self, metric: MetricRecord);
+}
+
+/// No-op sink for unit tests or disabled telemetry.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTelemetrySink;
+
+impl TelemetrySink for NoopTelemetrySink {
+    fn emit(&self, _record: LogRecord) {}
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopMetricsSinkPort;
+
+impl MetricsSinkPort for NoopMetricsSinkPort {
+    fn record(&self, _metric: MetricRecord) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::SecretString;
+
+    #[test]
+    fn issue_trace_id_is_deterministic_case_insensitive_and_32_hex() {
+        let a = compute_issue_trace_id("TimFPark/Fabrica", 10);
+        let b = compute_issue_trace_id("timfpark/fabrica", 10);
+        let c = compute_issue_trace_id("timfpark/fabrica", 11);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(a, ZERO_TRACE_ID);
+    }
+
+    #[test]
+    fn otel_resource_attributes_and_traceparent_merge_cleanly() {
+        let ctx = OtelCorrelationContext {
+            agent: "agent-a".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-1".to_string(),
+            stage: Some(Stage::Review),
+            issue_number: Some(10),
+            issue_trace_id: Some("4d8f2a1c9b7e3051a6c4e2d8f0193b7a".to_string()),
+            pr_number: Some(25),
+        };
+        let merged = build_otel_resource_attributes(Some("service.name=fabrica,env=dev"), &ctx);
+        assert!(merged.contains("service.name=fabrica"));
+        assert!(merged.contains("fabrica.agent=agent-a"));
+        assert!(merged.contains("fabrica.stage=review"));
+        assert!(merged.contains("fabrica.issue=10"));
+        assert!(merged.contains("fabrica.pr=25"));
+
+        let tp = build_traceparent("4d8f2a1c9b7e3051a6c4e2d8f0193b7a", "0123456789abcdef");
+        assert_eq!(
+            tp,
+            "00-4d8f2a1c9b7e3051a6c4e2d8f0193b7a-0123456789abcdef-01"
+        );
+    }
+
+    #[test]
+    fn command_classifier_supports_builtins_and_custom_patterns() {
+        let cfg = CommandPatternsConfig {
+            build: vec![r"\bmy-custom-build\b".to_string()],
+            test: vec![],
+            check: vec![],
+        };
+        let classifier = CommandClassifier::from_config(&cfg);
+        assert_eq!(
+            classifier.classify("./tools/check"),
+            Some(CommandCategory::Check)
+        );
+        assert_eq!(
+            classifier.classify("cargo clippy --workspace"),
+            Some(CommandCategory::Check)
+        );
+        assert_eq!(
+            classifier.classify("cargo test -p fabrica-core"),
+            Some(CommandCategory::Test)
+        );
+        assert_eq!(
+            classifier.classify("cargo build --release"),
+            Some(CommandCategory::Build)
+        );
+        assert_eq!(
+            classifier.classify("my-custom-build --fast"),
+            Some(CommandCategory::Build)
+        );
+        assert_eq!(classifier.classify("echo hello"), None);
+        assert!(is_gh_command("gh pr view 42 --json title"));
+        assert!(!is_gh_command("echo gh_not_a_cmd"));
+    }
+
+    #[test]
+    fn command_fingerprint_normalizes_env_and_temp_paths() {
+        let a = compute_command_fingerprint(
+            "RUST_LOG=debug cargo test --manifest-path /tmp/abc123/Cargo.toml",
+        );
+        let b = compute_command_fingerprint("cargo   test --manifest-path /tmp/xyz999/Cargo.toml");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn log_record_redacts_secrets_and_includes_mandatory_base_fields() {
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new("super-secret-token-123"));
+        let ctx = CorrelationContext {
+            agent: "adam".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-123".to_string(),
+            stage: Some(Stage::Readiness),
+            issue_number: Some(10),
+            ..Default::default()
+        };
+        let mut fields = Map::new();
+        fields.insert(
+            "detail".to_string(),
+            Value::String("leaked super-secret-token-123 and ghp_abcdefghijklmnop".to_string()),
+        );
+        let ts = DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let record = LogRecord::new(LogLevel::Info, events::COPILOT_INVOKED, &ctx, ts, fields);
+        let ndjson = record.to_redacted_ndjson(&redactor);
+        assert!(!ndjson.contains("super-secret-token-123"));
+        assert!(!ndjson.contains("ghp_"));
+        assert!(ndjson.contains("\"telemetry_schema_version\":1"));
+        assert!(ndjson.contains("\"issue_trace_id\":"));
+    }
+
+    #[test]
+    fn parses_copilot_usage_flat_and_nested_json() {
+        let flat = r#"{"input_tokens":100,"output_tokens":50,"cache_read_tokens":20,"ai_credits":1.5,"premium_requests":1}"#;
+        let parsed = CopilotUsage::parse_json_str(flat).unwrap();
+        assert_eq!(parsed.input_tokens, Some(100));
+        assert_eq!(parsed.output_tokens, Some(50));
+        assert_eq!(parsed.ai_credits, Some(1.5));
+
+        let nested =
+            r#"{"usage":{"tokens":{"inputTokens":200,"outputTokens":80},"aiCredits":2.25}}"#;
+        let parsed2 = CopilotUsage::parse_json_str(nested).unwrap();
+        assert_eq!(parsed2.input_tokens, Some(200));
+        assert_eq!(parsed2.output_tokens, Some(80));
+        assert_eq!(parsed2.ai_credits, Some(2.25));
+    }
+}
