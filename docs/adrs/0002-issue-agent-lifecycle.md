@@ -376,7 +376,7 @@ Merging directly after resolving conflicts against `main` avoids an extra CI cyc
 
 Subsequent ADRs will specify:
 
-* Outer runner implementation language, packaging, and downstream repository adoption model (tracked in Issue #3)
+* Outer runner implementation language, packaging, and downstream repository adoption model (established in [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md))
 * Exact Backlog Issue markdown schema, parser tolerance rules, and lock-lease edge-case handling (established in [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md))
 * Prompt templates, structured output contracts between the outer runner and each Copilot CLI stage, and observability/logging formats (established in [ADR 0003](./0003-stage-prompts-contracts-observability.md))
 * Deterministic test-validity verification for bug fixes and new tests (tracked in Issue #17)
