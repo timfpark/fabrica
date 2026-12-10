@@ -15,15 +15,19 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
+fabrica-copilot.workspace = true
 fabrica-core.workspace = true
 fabrica-git.workspace = true
 fabrica-github.workspace = true
+fabrica-observability.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

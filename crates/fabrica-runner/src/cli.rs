@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use fabrica_core::config::{CliOverrides, LogFormat, ReasoningEffort};
+use fabrica_core::stage::Stage;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -23,6 +24,9 @@ pub enum Command {
 
     /// Run startup health checks (tool versions, Copilot flags, auth decoupling, config, Backlog discovery).
     Doctor(DoctorArgs),
+
+    /// Dry-run render and validate a stage prompt template with `origin/main` overrides (ADR 0003).
+    RenderPrompt(RenderPromptArgs),
 
     /// Print `SemVer`, commit SHA, target triple, and supported schema versions.
     Version(VersionArgs),
@@ -116,4 +120,26 @@ pub struct VersionArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderPromptArgs {
+    #[command(flatten)]
+    pub overrides: SharedOverrides,
+
+    /// Canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`).
+    #[arg(long)]
+    pub stage: Stage,
+
+    /// Synthetic or target GitHub issue number.
+    #[arg(long, default_value_t = 1)]
+    pub issue: u64,
+
+    /// Optional pull request number for PR-scoped stages.
+    #[arg(long)]
+    pub pr: Option<u64>,
+
+    /// Optional changed file paths for assembling Stage 4 `scoped_guides` from `origin/main`.
+    #[arg(long = "changed-file")]
+    pub changed_files: Vec<String>,
 }

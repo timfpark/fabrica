@@ -1,9 +1,14 @@
+pub mod attempt;
 pub mod config;
+pub mod copilot;
 pub mod diagnostics;
 pub mod http;
+pub mod output;
+pub mod prompt;
 pub mod routing;
 pub mod secret;
 pub mod stage;
+pub mod telemetry;
 pub mod worktree;
 
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;

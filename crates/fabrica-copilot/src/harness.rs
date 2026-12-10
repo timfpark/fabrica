@@ -1,0 +1,1458 @@
+use crate::ephemeral::{DEFAULT_MAX_RETAINED_FAILED_LOGS, EphemeralDirError, EphemeralStageDir};
+use crate::settings::{SandboxSettingsSetupError, ensure_copilot_sandbox_settings};
+use chrono::Utc;
+use fabrica_core::config::{FabricaConfig, LogLevel};
+use fabrica_core::copilot::{
+    CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
+    GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals, ReadOnlyCredentialProvider,
+    ReadOnlyTokenLease, StageOutcome, StreamObservation, ThrashingAlert, build_copilot_args,
+    build_copilot_child_env, check_git_post_conditions, classify_nonzero_exit,
+    is_otel_enabled_from_env,
+};
+use fabrica_core::output::{
+    CiFixStatus, ConflictResolutionStatus, ExtractionSource, FeedbackStatus, ImplementationStatus,
+    OutputValidationContext, ParsedStageOutput, StageOutput, parse_and_validate_stage_output,
+};
+use fabrica_core::prompt::render_repair_prompt;
+use fabrica_core::secret::SecretRedactor;
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{
+    CommandClassifier, CommandSource, CopilotUsage, CorrelationContext, HostProfile, LogRecord,
+    METRIC_COMMAND_DURATION_MS, METRIC_COPILOT_CREDITS, METRIC_COPILOT_TOKENS,
+    METRIC_STAGE_DURATION_MS, MetricRecord, MetricsSinkPort, OtelCorrelationContext, TelemetrySink,
+    compute_issue_trace_id, events, new_span_id_hex,
+};
+#[cfg(unix)]
+use process_wrap::tokio::ProcessSession;
+use process_wrap::tokio::TokioCommandWrap;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use uuid::Uuid;
+
+#[cfg(unix)]
+const POSIX_SIGTERM: i32 = 15;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HarnessError {
+    #[error("{0}")]
+    EphemeralDir(#[from] EphemeralDirError),
+
+    #[error("{0}")]
+    SandboxSettings(#[from] SandboxSettingsSetupError),
+
+    #[error("failed to spawn copilot subprocess: {0}")]
+    Spawn(String),
+
+    #[error("failed to acquire read-only GitHub credential: {0}")]
+    ReadOnlyCredential(String),
+
+    #[error("cumulative issue credit budget exceeded ({spent:.2} > {limit:.2})")]
+    IssueBudgetExceeded { spent: f64, limit: f64 },
+}
+
+/// Request describing a single Copilot CLI stage execution.
+#[derive(Debug, Clone)]
+pub struct StageExecutionRequest {
+    pub stage: Stage,
+    pub workdir: PathBuf,
+    /// Exact base commit SHA recorded when the stage worktree was created.
+    pub base_sha: String,
+    /// Rendered prompt markdown to write to `<ephemeral_dir>/prompt.md`.
+    pub rendered_prompt: String,
+    pub correlation: CorrelationContext,
+    pub validation_ctx: OutputValidationContext,
+    pub host_profile: HostProfile,
+    /// Optional explicit `COPILOT_HOME` to verify/configure sandbox auth isolation.
+    pub copilot_home: Option<PathBuf>,
+    /// Optional timeout override (defaults to `config.timeouts.for_stage(stage)`).
+    pub timeout_override: Option<Duration>,
+}
+
+/// Deterministic outcome and telemetry summary of a stage invocation.
+#[derive(Debug, Clone)]
+pub struct StageExecutionResult {
+    pub session_id: String,
+    pub outcome: StageOutcome,
+    pub exit_code: Option<i32>,
+    pub parsed_output: Option<ParsedStageOutput>,
+    pub repaired: bool,
+    pub duration_ms: u64,
+    pub timing_totals: LocalTimingTotals,
+    pub usage: Option<CopilotUsage>,
+    pub thrashing_alert: Option<ThrashingAlert>,
+    pub retained_log_dir: Option<PathBuf>,
+    pub detail: Option<String>,
+    pub issue_budget_exceeded: bool,
+}
+
+/// Non-interactive Copilot CLI stage invocation harness per ADR 0003.
+pub struct CopilotStageHarness {
+    copilot_bin: String,
+    gh_bin: String,
+    teardown_grace: Duration,
+    max_retained_failed_logs: usize,
+    redactor: Arc<RwLock<SecretRedactor>>,
+    telemetry: Arc<dyn TelemetrySink>,
+    metrics: Arc<dyn MetricsSinkPort>,
+    credentials: Arc<dyn ReadOnlyCredentialProvider>,
+    git_verifier: Arc<dyn GitPostConditionVerifier>,
+}
+
+impl CopilotStageHarness {
+    pub fn new(
+        redactor: Arc<RwLock<SecretRedactor>>,
+        telemetry: Arc<dyn TelemetrySink>,
+        metrics: Arc<dyn MetricsSinkPort>,
+        credentials: Arc<dyn ReadOnlyCredentialProvider>,
+        git_verifier: Arc<dyn GitPostConditionVerifier>,
+    ) -> Self {
+        Self {
+            copilot_bin: "copilot".to_string(),
+            gh_bin: "gh".to_string(),
+            teardown_grace: Duration::from_secs(DEFAULT_TEARDOWN_GRACE_SECONDS),
+            max_retained_failed_logs: DEFAULT_MAX_RETAINED_FAILED_LOGS,
+            redactor,
+            telemetry,
+            metrics,
+            credentials,
+            git_verifier,
+        }
+    }
+
+    #[must_use]
+    pub fn with_binaries(
+        mut self,
+        copilot_bin: impl Into<String>,
+        gh_bin: impl Into<String>,
+    ) -> Self {
+        self.copilot_bin = copilot_bin.into();
+        self.gh_bin = gh_bin.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_teardown_grace(mut self, grace: Duration) -> Self {
+        self.teardown_grace = grace;
+        self
+    }
+
+    /// Executes a complete Copilot CLI stage with credential isolation, streaming telemetry,
+    /// timeout/thrashing teardown, Git post-condition checks, optional single repair pass,
+    /// cumulative credit accounting, and redacted failure-log retention.
+    pub async fn execute_stage(
+        &self,
+        config: &FabricaConfig,
+        req: &StageExecutionRequest,
+        issue_budget: &mut IssueCreditBudget,
+    ) -> Result<StageExecutionResult, HarnessError> {
+        let session_id = Uuid::new_v4().to_string();
+        let mut corr = req.correlation.clone();
+        corr.stage = Some(req.stage);
+        corr.copilot_session_id = Some(session_id.clone());
+        if corr.issue_trace_id.is_none()
+            && let Some(issue) = corr.issue_number
+            && !corr.repo.is_empty()
+        {
+            corr.issue_trace_id = Some(compute_issue_trace_id(&corr.repo, issue));
+        }
+
+        // Pre-stage cumulative per-issue credit check (ADR 0003 Section 2).
+        if issue_budget.is_exceeded() {
+            let limit = issue_budget.limit().unwrap_or(0.0);
+            self.emit_budget_exceeded(&corr, "issue", issue_budget.spent(), limit);
+            return Err(HarnessError::IssueBudgetExceeded {
+                spent: issue_budget.spent(),
+                limit,
+            });
+        }
+
+        if config.copilot.sandbox
+            && let Some(copilot_home) = &req.copilot_home
+        {
+            ensure_copilot_sandbox_settings(copilot_home)?;
+        }
+
+        let ephemeral = EphemeralStageDir::create()?;
+        ephemeral.write_prompt(&req.rendered_prompt)?;
+
+        // Acquire optional read-only GitHub credential, register it with the redactor,
+        // and provision per-invocation GH_CONFIG_DIR.
+        let repo_for_cred = if corr.repo.is_empty() {
+            config.repo.as_deref().unwrap_or("")
+        } else {
+            &corr.repo
+        };
+
+        let lease: Option<ReadOnlyTokenLease> = if repo_for_cred.is_empty() {
+            None
+        } else {
+            self.credentials
+                .acquire_for_repo(repo_for_cred)
+                .await
+                .map_err(|e| HarnessError::ReadOnlyCredential(self.redact(&e.to_string())))?
+        };
+
+        if let Some(ref active_lease) = lease {
+            if let Ok(mut guard) = self.redactor.write() {
+                guard.register(&active_lease.token);
+            }
+            let redactor_snap = self.redactor_snapshot();
+            if let Err(err) = ephemeral
+                .provision_gh_config_dir(&self.gh_bin, &active_lease.token, &redactor_snap)
+                .await
+            {
+                ephemeral.purge_gh_config_dir();
+                let _ = self.credentials.revoke(active_lease).await;
+                return Err(HarnessError::EphemeralDir(err));
+            }
+        }
+
+        let timeout = req
+            .timeout_override
+            .unwrap_or_else(|| Duration::from_secs(config.timeouts.for_stage(req.stage)));
+
+        let spec = CopilotInvocationSpec::from_config(
+            config,
+            req.stage,
+            &req.workdir,
+            ephemeral.root(),
+            session_id.clone(),
+            lease.is_some(),
+            false,
+        );
+
+        self.emit_copilot_invoked(&corr, &spec, timeout);
+
+        let run_result = self
+            .run_copilot_process(
+                config,
+                &spec,
+                &ephemeral,
+                &corr,
+                &req.host_profile,
+                timeout,
+                config.copilot.max_consecutive_identical_tool_failures,
+            )
+            .await;
+
+        // Unconditionally purge GH_CONFIG_DIR and revoke minted App token on exit (ADR 0003).
+        ephemeral.purge_gh_config_dir();
+        if let Some(ref active_lease) = lease {
+            let _ = self.credentials.revoke(active_lease).await;
+        }
+
+        let raw = run_result?;
+
+        let mut total_usage = read_usage_file(ephemeral.usage_file());
+        let mut total_duration_ms = raw.duration_ms;
+
+        if let Some(ref usage) = total_usage
+            && let Some(credits) = usage.ai_credits
+        {
+            issue_budget.record_spend(credits);
+        }
+
+        // Determine initial outcome & run optional bounded single repair pass on schema_error.
+        let mut repaired = false;
+        let mut parsed_output: Option<ParsedStageOutput> = None;
+        let mut detail: Option<String> = None;
+        let mut outcome: StageOutcome;
+
+        if raw.timed_out {
+            outcome = StageOutcome::Timeout;
+            detail = Some(format!(
+                "stage '{}' exceeded wall-clock timeout of {}s",
+                req.stage.as_str(),
+                timeout.as_secs()
+            ));
+        } else if let Some(ref alert) = raw.thrashing_alert {
+            outcome = StageOutcome::ToolThrashing;
+            detail = Some(format!(
+                "tool '{}' failed {} consecutive times (threshold {})",
+                alert.tool_name, alert.consecutive_failures, alert.threshold
+            ));
+        } else if raw.exit_code != Some(0) {
+            outcome =
+                classify_nonzero_exit(raw.exit_code.unwrap_or(-1), &raw.stderr, &raw.stream_errors);
+            detail = Some(self.redact(raw.stderr.trim()));
+        } else {
+            let assistant_msg = raw.final_assistant_message.as_deref().unwrap_or("");
+            match parse_and_validate_stage_output(req.stage, assistant_msg, &req.validation_ctx) {
+                Ok(parsed) => {
+                    if parsed.source == ExtractionSource::TrailingJsonFallback {
+                        self.emit_output_fallback(&corr, "missing_sentinels");
+                    }
+                    parsed_output = Some(parsed);
+                    outcome = StageOutcome::Success;
+                }
+                Err(first_err) => {
+                    let validation_errors = first_err.error_messages();
+                    let repair_res = self
+                        .run_single_repair_pass(
+                            config,
+                            req,
+                            &corr,
+                            assistant_msg,
+                            &validation_errors,
+                            timeout,
+                        )
+                        .await;
+
+                    match repair_res {
+                        Ok(repair_out) => {
+                            total_duration_ms =
+                                total_duration_ms.saturating_add(repair_out.duration_ms);
+                            if let Some(ref ru) = repair_out.usage {
+                                if let Some(c) = ru.ai_credits {
+                                    issue_budget.record_spend(c);
+                                }
+                                total_usage = merge_usage(total_usage, Some(ru.clone()));
+                            }
+                            if let Some(repaired_parsed) = repair_out.parsed {
+                                repaired = true;
+                                if repaired_parsed.source == ExtractionSource::TrailingJsonFallback
+                                {
+                                    self.emit_output_fallback(&corr, "missing_sentinels");
+                                }
+                                self.emit_output_repaired(&corr, &validation_errors, true);
+                                parsed_output = Some(repaired_parsed);
+                                outcome = StageOutcome::Success;
+                            } else {
+                                self.emit_output_repaired(&corr, &validation_errors, false);
+                                outcome = StageOutcome::SchemaError;
+                                detail = Some(self.redact(&validation_errors.join("; ")));
+                            }
+                        }
+                        Err(repair_err) => {
+                            self.emit_output_repaired(&corr, &validation_errors, false);
+                            outcome = StageOutcome::SchemaError;
+                            detail = Some(self.redact(&format!(
+                                "{}; repair error: {repair_err}",
+                                validation_errors.join("; ")
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify post-exit Git invariants whenever output succeeded (or read-only stage exited 0).
+        if outcome == StageOutcome::Success
+            && let Some(ref parsed) = parsed_output
+        {
+            let require_new_commits = output_requires_new_commits(&parsed.output);
+            match self
+                .git_verifier
+                .inspect_worktree(&req.workdir, &req.base_sha)
+            {
+                Ok(wt_state) => {
+                    if let Err(violation) = check_git_post_conditions(
+                        req.stage,
+                        &req.base_sha,
+                        &wt_state,
+                        require_new_commits,
+                    ) {
+                        outcome = StageOutcome::ContractViolation;
+                        detail = Some(violation);
+                        parsed_output = None;
+                    }
+                }
+                Err(git_err) => {
+                    outcome = StageOutcome::ContractViolation;
+                    detail = Some(self.redact(&git_err.to_string()));
+                    parsed_output = None;
+                }
+            }
+        }
+
+        // Check cumulative per-issue credit budget after stage completion.
+        let issue_budget_exceeded = issue_budget.is_exceeded();
+        if issue_budget_exceeded {
+            self.emit_budget_exceeded(
+                &corr,
+                "issue",
+                issue_budget.spent(),
+                issue_budget.limit().unwrap_or(0.0),
+            );
+        }
+
+        // Retain redacted copilot-logs/ on non-success exits when failed_log_dir is configured.
+        let retained_log_dir = if !outcome.is_success()
+            && let Some(ref failed_dir) = config.observability.failed_log_dir
+        {
+            let redactor_snap = self.redactor_snapshot();
+            ephemeral
+                .retain_redacted_logs(
+                    &PathBuf::from(failed_dir),
+                    &session_id,
+                    &redactor_snap,
+                    self.max_retained_failed_logs,
+                )
+                .ok()
+        } else {
+            None
+        };
+
+        self.emit_copilot_completed(
+            &corr,
+            &spec.model,
+            outcome,
+            raw.exit_code,
+            total_duration_ms,
+            &raw.timing_totals,
+            total_usage.as_ref(),
+        );
+        self.record_stage_metrics(
+            &corr,
+            &spec.model,
+            outcome,
+            total_duration_ms,
+            total_usage.as_ref(),
+        );
+
+        Ok(StageExecutionResult {
+            session_id,
+            outcome,
+            exit_code: raw.exit_code,
+            parsed_output,
+            repaired,
+            duration_ms: total_duration_ms,
+            timing_totals: raw.timing_totals,
+            usage: total_usage,
+            thrashing_alert: raw.thrashing_alert,
+            retained_log_dir,
+            detail,
+            issue_budget_exceeded,
+        })
+    }
+
+    async fn run_single_repair_pass(
+        &self,
+        config: &FabricaConfig,
+        req: &StageExecutionRequest,
+        corr: &CorrelationContext,
+        malformed_response: &str,
+        validation_errors: &[String],
+        timeout: Duration,
+    ) -> Result<RepairPassResult, HarnessError> {
+        let repair_ephemeral = EphemeralStageDir::create()?;
+        let repair_prompt = render_repair_prompt(req.stage, malformed_response, validation_errors);
+        repair_ephemeral.write_prompt(&repair_prompt)?;
+
+        let repair_session_id = Uuid::new_v4().to_string();
+        let mut repair_corr = corr.clone();
+        repair_corr.copilot_session_id = Some(repair_session_id.clone());
+
+        let repair_spec = CopilotInvocationSpec::from_config(
+            config,
+            req.stage,
+            &req.workdir,
+            repair_ephemeral.root(),
+            repair_session_id,
+            false, // Repair pass receives empty GH_CONFIG_DIR and no read credential
+            true,
+        );
+
+        let raw = self
+            .run_copilot_process(
+                config,
+                &repair_spec,
+                &repair_ephemeral,
+                &repair_corr,
+                &req.host_profile,
+                timeout,
+                config.copilot.max_consecutive_identical_tool_failures,
+            )
+            .await?;
+
+        repair_ephemeral.purge_gh_config_dir();
+        let usage = read_usage_file(repair_ephemeral.usage_file());
+
+        let parsed = if !raw.timed_out && raw.thrashing_alert.is_none() && raw.exit_code == Some(0)
+        {
+            let msg = raw.final_assistant_message.as_deref().unwrap_or("");
+            parse_and_validate_stage_output(req.stage, msg, &req.validation_ctx).ok()
+        } else {
+            None
+        };
+
+        Ok(RepairPassResult {
+            parsed,
+            duration_ms: raw.duration_ms,
+            usage,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_copilot_process(
+        &self,
+        config: &FabricaConfig,
+        spec: &CopilotInvocationSpec,
+        ephemeral: &EphemeralStageDir,
+        corr: &CorrelationContext,
+        host_profile: &HostProfile,
+        timeout: Duration,
+        thrashing_threshold: u32,
+    ) -> Result<RawProcessRun, HarnessError> {
+        let args = build_copilot_args(spec);
+
+        let otel_enabled = is_otel_enabled_from_env(|k| std::env::var(k).ok());
+        let existing_otel_attrs = std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok();
+        let otel_ctx = OtelCorrelationContext {
+            agent: corr.agent.clone(),
+            repo: corr.repo.clone(),
+            run_id: corr.run_id.clone(),
+            stage: corr.stage,
+            issue_number: corr.issue_number,
+            issue_trace_id: corr.issue_trace_id.clone(),
+            pr_number: corr.pr_number,
+        };
+        let span_id = new_span_id_hex();
+        let child_env = build_copilot_child_env(
+            ephemeral.gh_config_dir(),
+            (!corr.repo.is_empty()).then_some(corr.repo.as_str()),
+            spec.has_read_only_gh_credential,
+            otel_enabled,
+            existing_otel_attrs.as_deref(),
+            Some(&otel_ctx),
+            Some(&span_id),
+        );
+
+        let mut wrap = TokioCommandWrap::with_new(&self.copilot_bin, |cmd| {
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for key in &child_env.removals {
+                cmd.env_remove(key);
+            }
+            for (k, v) in &child_env.overrides {
+                cmd.env(k, v);
+            }
+        });
+
+        #[cfg(unix)]
+        wrap.wrap(ProcessSession);
+
+        let started = Instant::now();
+        let mut child = wrap
+            .spawn()
+            .map_err(|e| HarnessError::Spawn(self.redact(&e.to_string())))?;
+
+        let stdout = child
+            .stdout()
+            .take()
+            .ok_or_else(|| HarnessError::Spawn("failed to capture copilot stdout".to_string()))?;
+        let stderr = child
+            .stderr()
+            .take()
+            .ok_or_else(|| HarnessError::Spawn("failed to capture copilot stderr".to_string()))?;
+
+        // Drain stderr concurrently to prevent pipe deadlock.
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut reader = stderr;
+            let _ = reader.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let classifier = CommandClassifier::from_config(&config.observability.command_patterns);
+        let mut tracker = CopilotStreamTracker::new(classifier, thrashing_threshold);
+        let mut reader = BufReader::new(stdout).lines();
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut timed_out = false;
+        let mut thrashing_alert: Option<ThrashingAlert> = None;
+
+        loop {
+            let read_fut = reader.next_line();
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                line_res = read_fut => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let observations = tracker.process_line(&line, now_ms);
+                            for obs in observations {
+                                match obs {
+                                    StreamObservation::CommandCompleted(ev) => {
+                                        self.emit_command_completed(corr, &ev, host_profile);
+                                        self.record_command_metric(corr, &ev);
+                                    }
+                                    StreamObservation::GithubRead(ev) => {
+                                        self.emit_github_read(corr, &ev);
+                                    }
+                                    StreamObservation::ThrashingDetected(alert) => {
+                                        self.emit_thrashing_detected(corr, &alert);
+                                        thrashing_alert = Some(alert);
+                                    }
+                                }
+                            }
+                            if thrashing_alert.is_some() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let exit_code = if timed_out || thrashing_alert.is_some() {
+            teardown_process_group(child.as_mut(), self.teardown_grace).await;
+            None
+        } else {
+            // Wait for child exit with remaining timeout budget.
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(wait_res) =
+                tokio::time::timeout(remaining, std::pin::Pin::from(child.wait())).await
+            {
+                wait_res.ok().and_then(|s| s.code())
+            } else {
+                timed_out = true;
+                teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                None
+            }
+        };
+
+        let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(RawProcessRun {
+            exit_code,
+            timed_out,
+            thrashing_alert,
+            final_assistant_message: tracker.final_assistant_message().map(ToString::to_string),
+            stream_errors: tracker.stream_errors().to_vec(),
+            timing_totals: tracker.timing_totals().clone(),
+            stderr: stderr_text,
+            duration_ms,
+        })
+    }
+
+    fn redactor_snapshot(&self) -> SecretRedactor {
+        self.redactor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let guard = self
+            .redactor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redact(text)
+    }
+
+    fn emit_copilot_invoked(
+        &self,
+        corr: &CorrelationContext,
+        spec: &CopilotInvocationSpec,
+        timeout: Duration,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("model".to_string(), json!(spec.model));
+        fields.insert(
+            "reasoning_effort".to_string(),
+            match spec.reasoning_effort {
+                Some(e) => json!(e.as_str()),
+                None => Value::Null,
+            },
+        );
+        fields.insert("timeout_seconds".to_string(), json!(timeout.as_secs()));
+        fields.insert(
+            "workdir_mode".to_string(),
+            json!(match spec.stage.workspace_mode() {
+                fabrica_core::stage::WorkspaceMode::ReadOnly => "read_only",
+                fabrica_core::stage::WorkspaceMode::ReadWrite => "read_write",
+            }),
+        );
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::COPILOT_INVOKED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_thrashing_detected(&self, corr: &CorrelationContext, alert: &ThrashingAlert) {
+        let mut fields = Map::new();
+        fields.insert("tool_name".to_string(), json!(alert.tool_name));
+        fields.insert(
+            "consecutive_failures".to_string(),
+            json!(alert.consecutive_failures),
+        );
+        fields.insert("threshold".to_string(), json!(alert.threshold));
+        fields.insert("signature_hash".to_string(), json!(alert.signature_hash));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::COPILOT_THRASHING_DETECTED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_github_read(
+        &self,
+        corr: &CorrelationContext,
+        ev: &fabrica_core::copilot::ObservedGhReadEvent,
+    ) {
+        let level = if ev.exit_code == 0 {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let mut fields = Map::new();
+        fields.insert("command".to_string(), json!(self.redact(&ev.command)));
+        fields.insert("exit_code".to_string(), json!(ev.exit_code));
+        fields.insert("duration_ms".to_string(), json!(ev.duration_ms));
+        self.telemetry.emit(LogRecord::new(
+            level,
+            events::GITHUB_READ,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_command_completed(
+        &self,
+        corr: &CorrelationContext,
+        ev: &fabrica_core::copilot::ObservedCommandEvent,
+        host_profile: &HostProfile,
+    ) {
+        let level = if ev.passed {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let mut fields = Map::new();
+        fields.insert("source".to_string(), json!(CommandSource::CopilotTool));
+        fields.insert("category".to_string(), json!(ev.category));
+        fields.insert("command".to_string(), json!(self.redact(&ev.command)));
+        fields.insert(
+            "command_fingerprint".to_string(),
+            json!(ev.command_fingerprint),
+        );
+        fields.insert("cache_state".to_string(), json!(ev.cache_state));
+        fields.insert("host_profile".to_string(), json!(host_profile));
+        fields.insert("exit_code".to_string(), json!(ev.exit_code));
+        fields.insert("passed".to_string(), json!(ev.passed));
+        fields.insert("duration_ms".to_string(), json!(ev.duration_ms));
+        self.telemetry.emit(LogRecord::new(
+            level,
+            events::COMMAND_COMPLETED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_output_fallback(&self, corr: &CorrelationContext, reason: &str) {
+        let mut fields = Map::new();
+        fields.insert("reason".to_string(), json!(reason));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::STAGE_OUTPUT_FALLBACK_USED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_output_repaired(
+        &self,
+        corr: &CorrelationContext,
+        validation_errors: &[String],
+        succeeded: bool,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("validation_errors".to_string(), json!(validation_errors));
+        fields.insert("succeeded".to_string(), json!(succeeded));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::STAGE_OUTPUT_REPAIRED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn emit_budget_exceeded(
+        &self,
+        corr: &CorrelationContext,
+        scope: &str,
+        credits_used: f64,
+        credit_limit: f64,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("scope".to_string(), json!(scope));
+        fields.insert("credits_used".to_string(), json!(credits_used));
+        fields.insert("credit_limit".to_string(), json!(credit_limit));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BUDGET_EXCEEDED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_copilot_completed(
+        &self,
+        corr: &CorrelationContext,
+        model: &str,
+        outcome: StageOutcome,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        totals: &LocalTimingTotals,
+        usage: Option<&CopilotUsage>,
+    ) {
+        let level = if outcome.is_success() {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let mut fields = Map::new();
+        fields.insert("model".to_string(), json!(model));
+        fields.insert("outcome".to_string(), json!(outcome.as_str()));
+        fields.insert("exit_code".to_string(), json!(exit_code));
+        fields.insert("duration_ms".to_string(), json!(duration_ms));
+        fields.insert("local_build_ms".to_string(), json!(totals.local_build_ms));
+        fields.insert("local_test_ms".to_string(), json!(totals.local_test_ms));
+        fields.insert("local_check_ms".to_string(), json!(totals.local_check_ms));
+        if let Some(u) = usage {
+            if let Some(v) = u.input_tokens {
+                fields.insert("input_tokens".to_string(), json!(v));
+            }
+            if let Some(v) = u.output_tokens {
+                fields.insert("output_tokens".to_string(), json!(v));
+            }
+            if let Some(v) = u.cache_read_tokens {
+                fields.insert("cache_read_tokens".to_string(), json!(v));
+            }
+            if let Some(v) = u.cache_write_tokens {
+                fields.insert("cache_write_tokens".to_string(), json!(v));
+            }
+            if let Some(v) = u.reasoning_tokens {
+                fields.insert("reasoning_tokens".to_string(), json!(v));
+            }
+            if let Some(v) = u.ai_credits {
+                fields.insert("ai_credits".to_string(), json!(v));
+            }
+            if let Some(v) = u.premium_requests {
+                fields.insert("premium_requests".to_string(), json!(v));
+            }
+        }
+        self.telemetry.emit(LogRecord::new(
+            level,
+            events::COPILOT_COMPLETED,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
+    fn record_command_metric(
+        &self,
+        corr: &CorrelationContext,
+        ev: &fabrica_core::copilot::ObservedCommandEvent,
+    ) {
+        let mut labels = BTreeMap::new();
+        labels.insert("repo".to_string(), corr.repo.clone());
+        if let Some(stage) = corr.stage {
+            labels.insert("stage".to_string(), stage.as_str().to_string());
+        }
+        labels.insert("category".to_string(), ev.category.as_str().to_string());
+        labels.insert(
+            "outcome".to_string(),
+            if ev.passed { "passed" } else { "failed" }.to_string(),
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let value = ev.duration_ms as f64;
+        self.metrics.record(MetricRecord::histogram(
+            METRIC_COMMAND_DURATION_MS,
+            value,
+            labels,
+            Utc::now(),
+        ));
+    }
+
+    fn record_stage_metrics(
+        &self,
+        corr: &CorrelationContext,
+        model: &str,
+        outcome: StageOutcome,
+        duration_ms: u64,
+        usage: Option<&CopilotUsage>,
+    ) {
+        let now = Utc::now();
+        let stage_str = corr.stage.map_or("unknown", Stage::as_str).to_string();
+
+        let mut dur_labels = BTreeMap::new();
+        dur_labels.insert("repo".to_string(), corr.repo.clone());
+        dur_labels.insert("stage".to_string(), stage_str.clone());
+        dur_labels.insert("outcome".to_string(), outcome.as_str().to_string());
+        #[allow(clippy::cast_precision_loss)]
+        let dur_f64 = duration_ms as f64;
+        self.metrics.record(MetricRecord::histogram(
+            METRIC_STAGE_DURATION_MS,
+            dur_f64,
+            dur_labels,
+            now,
+        ));
+
+        if let Some(u) = usage {
+            let token_pairs = [
+                ("input", u.input_tokens),
+                ("output", u.output_tokens),
+                ("cache_read", u.cache_read_tokens),
+                ("cache_write", u.cache_write_tokens),
+                ("reasoning", u.reasoning_tokens),
+            ];
+            for (token_type, val_opt) in token_pairs {
+                if let Some(v) = val_opt {
+                    let mut labels = BTreeMap::new();
+                    labels.insert("repo".to_string(), corr.repo.clone());
+                    labels.insert("stage".to_string(), stage_str.clone());
+                    labels.insert("model".to_string(), model.to_string());
+                    labels.insert("token_type".to_string(), token_type.to_string());
+                    #[allow(clippy::cast_precision_loss)]
+                    let val_f64 = v as f64;
+                    self.metrics.record(MetricRecord::counter(
+                        METRIC_COPILOT_TOKENS,
+                        val_f64,
+                        labels,
+                        now,
+                    ));
+                }
+            }
+            if let Some(credits) = u.ai_credits {
+                let mut labels = BTreeMap::new();
+                labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("stage".to_string(), stage_str);
+                labels.insert("model".to_string(), model.to_string());
+                self.metrics.record(MetricRecord::counter(
+                    METRIC_COPILOT_CREDITS,
+                    credits,
+                    labels,
+                    now,
+                ));
+            }
+        }
+    }
+}
+
+struct RawProcessRun {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    thrashing_alert: Option<ThrashingAlert>,
+    final_assistant_message: Option<String>,
+    stream_errors: Vec<String>,
+    timing_totals: LocalTimingTotals,
+    stderr: String,
+    duration_ms: u64,
+}
+
+struct RepairPassResult {
+    parsed: Option<ParsedStageOutput>,
+    duration_ms: u64,
+    usage: Option<CopilotUsage>,
+}
+
+/// Performs POSIX process-group teardown: `SIGTERM` -> wait `grace` (default 15s) -> `SIGKILL`.
+async fn teardown_process_group(
+    child: &mut dyn process_wrap::tokio::TokioChildWrapper,
+    grace: Duration,
+) {
+    #[cfg(unix)]
+    {
+        let _ = child.signal(POSIX_SIGTERM);
+        if tokio::time::timeout(grace, std::pin::Pin::from(child.wait()))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(5), std::pin::Pin::from(child.wait())).await;
+}
+
+fn read_usage_file(path: &std::path::Path) -> Option<CopilotUsage> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    CopilotUsage::parse_json_str(&raw).ok()
+}
+
+fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Option<CopilotUsage> {
+    match (first, second) {
+        (None, other) | (other, None) => other,
+        (Some(primary), Some(repair)) => {
+            let sum_counts = |lhs: Option<u64>, rhs: Option<u64>| match (lhs, rhs) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                (Some(val), None) | (None, Some(val)) => Some(val),
+                (None, None) => None,
+            };
+            let sum_credits = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
+                (Some(left), Some(right)) => Some(left + right),
+                (Some(val), None) | (None, Some(val)) => Some(val),
+                (None, None) => None,
+            };
+            Some(CopilotUsage {
+                input_tokens: sum_counts(primary.input_tokens, repair.input_tokens),
+                output_tokens: sum_counts(primary.output_tokens, repair.output_tokens),
+                cache_read_tokens: sum_counts(primary.cache_read_tokens, repair.cache_read_tokens),
+                cache_write_tokens: sum_counts(
+                    primary.cache_write_tokens,
+                    repair.cache_write_tokens,
+                ),
+                reasoning_tokens: sum_counts(primary.reasoning_tokens, repair.reasoning_tokens),
+                ai_credits: sum_credits(primary.ai_credits, repair.ai_credits),
+                premium_requests: sum_counts(primary.premium_requests, repair.premium_requests),
+            })
+        }
+    }
+}
+
+const fn output_requires_new_commits(output: &StageOutput) -> bool {
+    match output {
+        StageOutput::Implementation(o) => matches!(o.status, ImplementationStatus::Completed),
+        StageOutput::Feedback(o) => {
+            matches!(o.status, FeedbackStatus::Addressed) && o.commits_created
+        }
+        StageOutput::CiFix(o) => matches!(o.status, CiFixStatus::Fixed),
+        StageOutput::ConflictResolution(o) => {
+            matches!(o.status, ConflictResolutionStatus::Resolved)
+        }
+        StageOutput::Readiness(_) | StageOutput::Review(_) | StageOutput::Followup(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabrica_core::copilot::{
+        BoxFuture, CredentialLeaseError, GitVerifyError, GitWorktreeState,
+    };
+    use fabrica_core::secret::SecretString;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct CapturingTelemetry(std::sync::Mutex<Vec<LogRecord>>);
+
+    impl TelemetrySink for CapturingTelemetry {
+        fn emit(&self, record: LogRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingMetrics(std::sync::Mutex<Vec<MetricRecord>>);
+
+    impl MetricsSinkPort for CapturingMetrics {
+        fn record(&self, metric: MetricRecord) {
+            self.0.lock().unwrap().push(metric);
+        }
+    }
+
+    struct MockCredentialProvider {
+        token: SecretString,
+        revoked: Arc<AtomicBool>,
+    }
+
+    impl ReadOnlyCredentialProvider for MockCredentialProvider {
+        fn acquire_for_repo<'a>(
+            &'a self,
+            _repo: &'a str,
+        ) -> BoxFuture<'a, Result<Option<ReadOnlyTokenLease>, CredentialLeaseError>> {
+            let tok = self.token.clone();
+            Box::pin(async move {
+                Ok(Some(ReadOnlyTokenLease {
+                    token: tok,
+                    revocable: true,
+                }))
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _lease: &'a ReadOnlyTokenLease,
+        ) -> BoxFuture<'a, Result<(), CredentialLeaseError>> {
+            let revoked = self.revoked.clone();
+            Box::pin(async move {
+                revoked.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    struct StaticGitVerifier(GitWorktreeState);
+
+    impl GitPostConditionVerifier for StaticGitVerifier {
+        fn inspect_worktree(
+            &self,
+            _workdir: &Path,
+            _base_sha: &str,
+        ) -> Result<GitWorktreeState, GitVerifyError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn base_request(workdir: PathBuf, copilot_home: PathBuf) -> StageExecutionRequest {
+        StageExecutionRequest {
+            stage: Stage::Readiness,
+            workdir,
+            base_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            rendered_prompt: "Test stage prompt".to_string(),
+            correlation: CorrelationContext {
+                agent: "agent-a".to_string(),
+                repo: "octo/demo".to_string(),
+                run_id: "run-1".to_string(),
+                issue_number: Some(10),
+                ..Default::default()
+            },
+            validation_ctx: OutputValidationContext::default(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: false,
+            },
+            copilot_home: Some(copilot_home),
+            timeout_override: Some(Duration::from_secs(10)),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_executes_stage_scrubs_env_provisions_and_revokes_gh_and_records_telemetry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        let env_dump = tmp.path().join("env.txt");
+
+        let fake_gh = write_exec_script(
+            tmp.path(),
+            "fake-gh",
+            "#!/bin/sh\ncat >/dev/null\nmkdir -p \"$GH_CONFIG_DIR\"\necho 'authenticated' > \"$GH_CONFIG_DIR/hosts.yml\"\nexit 0\n",
+        );
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot",
+            &format!(
+                r#"#!/bin/sh
+usage_file=""
+log_dir=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  if [ "$prev" = "--log-dir" ]; then log_dir="$arg"; fi
+  prev="$arg"
+done
+printf 'GH_TOKEN=%s\nGH_CONFIG_DIR=%s\nGH_REPO=%s\nGIT_CONFIG_KEY_0=%s\n' "${{GH_TOKEN:-}}" "${{GH_CONFIG_DIR:-}}" "${{GH_REPO:-}}" "${{GIT_CONFIG_KEY_0:-}}" > "{}"
+echo '{{"input_tokens":100,"output_tokens":40,"ai_credits":1.5}}' > "$usage_file"
+echo '{{"type":"tool.execution_start","data":{{"toolCallId":"t1","toolName":"bash","arguments":{{"command":"gh issue view 10 --json title"}}}}}}'
+echo '{{"type":"tool.execution_complete","data":{{"toolCallId":"t1","success":true,"exitCode":0,"durationMs":42}}}}'
+echo '{{"type":"tool.execution_start","data":{{"toolCallId":"t2","toolName":"bash","arguments":{{"command":"cargo test"}}}}}}'
+echo '{{"type":"tool.execution_complete","data":{{"toolCallId":"t2","success":true,"exitCode":0,"durationMs":120}}}}'
+printf '{{"type":"assistant.message","data":{{"content":"<!-- fabrica:output:start -->\\n```json\\n{{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Ready\\",\\"verdict\\":\\"ready\\"}}\\n```\\n<!-- fabrica:output:end -->"}}}}\n'
+exit 0
+"#,
+                env_dump.display()
+            ),
+        );
+
+        let revoked = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let metrics = Arc::new(CapturingMetrics::default());
+        let redactor = Arc::new(RwLock::new(SecretRedactor::new()));
+        let verifier = Arc::new(StaticGitVerifier(GitWorktreeState {
+            clean: true,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        }));
+
+        let harness = CopilotStageHarness::new(
+            redactor.clone(),
+            telemetry.clone(),
+            metrics.clone(),
+            Arc::new(MockCredentialProvider {
+                token: SecretString::new("ghs_minted_readonly_token_999"),
+                revoked: revoked.clone(),
+            }),
+            verifier,
+        )
+        .with_binaries(
+            fake_copilot.display().to_string(),
+            fake_gh.display().to_string(),
+        );
+
+        let cfg = FabricaConfig::default();
+        let req = base_request(tmp.path().to_path_buf(), copilot_home.clone());
+        let mut budget = IssueCreditBudget::new(Some(10.0), 0.0);
+
+        let result = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, StageOutcome::Success);
+        assert!(!result.repaired);
+        assert!(result.parsed_output.is_some());
+        assert_eq!(result.timing_totals.local_test_ms, 120);
+        assert!((budget.spent() - 1.5).abs() < 1e-6);
+        assert!(
+            revoked.load(Ordering::SeqCst),
+            "minted token must be revoked"
+        );
+
+        // Verify env isolation
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped.contains("GH_TOKEN=\n"));
+        assert!(dumped.contains("GH_REPO=octo/demo\n"));
+        assert!(dumped.contains("GIT_CONFIG_KEY_0=credential.helper\n"));
+
+        // Verify sandbox settings were configured
+        let settings = std::fs::read_to_string(copilot_home.join("settings.json")).unwrap();
+        assert!(
+            fabrica_core::diagnostics::parse_copilot_sandbox_settings(&settings)
+                .unwrap()
+                .is_compliant()
+        );
+
+        // Verify telemetry events and metrics emitted
+        let emitted: Vec<String> = telemetry
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.event.clone())
+            .collect();
+        assert!(emitted.contains(&events::COPILOT_INVOKED.to_string()));
+        assert!(emitted.contains(&events::GITHUB_READ.to_string()));
+        assert!(emitted.contains(&events::COMMAND_COMPLETED.to_string()));
+        assert!(emitted.contains(&events::COPILOT_COMPLETED.to_string()));
+        assert!(!metrics.0.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_performs_single_non_mutating_repair_pass_on_malformed_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        let counter_file = tmp.path().join("call-count");
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-repair",
+            &format!(
+                r#"#!/bin/sh
+cnt=0
+if [ -f "{0}" ]; then cnt=$(cat "{0}"); fi
+cnt=$((cnt + 1))
+echo "$cnt" > "{0}"
+if [ "$cnt" -eq 1 ]; then
+  printf '{{"type":"assistant.message","data":{{"content":"Oops no sentinel JSON"}}}}\n'
+else
+  # Verify repair pass denies shell & write
+  case "$*" in
+    *"--deny-tool=shell"*) ;;
+    *) echo "missing --deny-tool=shell" >&2; exit 2 ;;
+  esac
+  printf '{{"type":"assistant.message","data":{{"content":"<!-- fabrica:output:start -->\\n```json\\n{{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Repaired\\",\\"verdict\\":\\"ready\\"}}\\n```\\n<!-- fabrica:output:end -->"}}}}\n'
+fi
+exit 0
+"#,
+                counter_file.display()
+            ),
+        );
+
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+
+        let cfg = FabricaConfig::default();
+        let req = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Success);
+        assert!(res.repaired);
+        assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
+        assert!(
+            telemetry
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::STAGE_OUTPUT_REPAIRED)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_terminates_early_on_tool_thrashing_and_retains_redacted_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        let failed_logs = tmp.path().join("failed-logs");
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-thrash",
+            r#"#!/bin/sh
+log_dir=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--log-dir" ]; then log_dir="$arg"; fi
+  prev="$arg"
+done
+echo "leaked ghp_abcdefghijklmnop12345" > "$log_dir/debug.log"
+for i in 1 2 3; do
+  echo "{\"type\":\"tool.execution_start\",\"data\":{\"toolCallId\":\"c$i\",\"toolName\":\"bash\",\"arguments\":{\"command\":\"false\"}}}"
+  echo "{\"type\":\"tool.execution_complete\",\"data\":{\"toolCallId\":\"c$i\",\"success\":false,\"exitCode\":1}}"
+done
+sleep 30
+"#,
+        );
+
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh")
+        .with_teardown_grace(Duration::from_millis(200));
+
+        let mut cfg = FabricaConfig::default();
+        cfg.copilot.max_consecutive_identical_tool_failures = 3;
+        cfg.observability.failed_log_dir = Some(failed_logs.display().to_string());
+
+        let req = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::ToolThrashing);
+        assert!(res.thrashing_alert.is_some());
+        let retained = res
+            .retained_log_dir
+            .expect("failed logs should be retained");
+        let content = std::fs::read_to_string(retained.join("debug.log")).unwrap();
+        assert!(!content.contains("ghp_"));
+        assert!(content.contains("[REDACTED]"));
+        assert!(
+            telemetry
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::COPILOT_THRASHING_DETECTED)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_enforces_timeout_with_process_group_sigterm_then_sigkill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+
+        // Traps SIGTERM so teardown must escalate to SIGKILL after grace window!
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-hang",
+            "#!/bin/sh\ntrap '' TERM\nsleep 60\n",
+        );
+
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CapturingTelemetry::default()),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh")
+        .with_teardown_grace(Duration::from_millis(150));
+
+        let cfg = FabricaConfig::default();
+        let mut req = base_request(tmp.path().to_path_buf(), copilot_home);
+        req.timeout_override = Some(Duration::from_millis(200));
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Timeout);
+        assert!(
+            res.duration_ms < 5_000,
+            "SIGKILL must reap trapped process promptly"
+        );
+    }
+}

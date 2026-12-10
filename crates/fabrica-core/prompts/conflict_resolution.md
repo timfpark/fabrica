@@ -1,0 +1,54 @@
+---
+title: Stage 5c Conflict Resolution Prompt
+description: Built-in Fabrica prompt template for Stage 5c (conflict_resolution) merging main cleanly
+stage: conflict_resolution
+schema_version: 1
+---
+
+## Objective
+
+You are executing Stage 5c (`{{stage}}`) for repository `{{repo}}` on Pull Request #{{pr_number}} (branch `{{head_branch}}`, head `{{head_sha}}`, base `{{base_branch}}`, attempt {{attempt_number}} of {{max_attempts}}) for GitHub Issue #{{issue_number}}.
+
+Resolve all merge conflicts with `origin/{{base_branch}}` while preserving both the upstream changes on `{{base_branch}}` and the intent of Issue #{{issue_number}}.
+
+## Execution rules
+
+* Resolve every conflicted file listed below and verify zero unmerged paths remain (`git diff --name-only --diff-filter=U` empty).
+* Complete the merge commit cleanly so `.git/MERGE_HEAD` does not remain, `git status --porcelain` is empty, and `origin/{{base_branch}}` is an ancestor of `HEAD`.
+* Re-run local build, lint, and test checks after resolving conflicts.
+* Do **not** run `git push`, force-push, or rebase onto `{{base_branch}}`; the outer runner pushes the merge commit and posts the `sync` attempt marker.
+* If resolving the conflict requires a product or architectural decision, abort the merge and set `status: "unresolvable"` with a concrete `blocking_reason`.
+
+## Repository context
+
+### Agent guide
+
+{{agents_guide}}
+
+### Architecture Decision Records index
+
+{{adr_index}}
+
+### Relevant ADRs
+
+{{relevant_adrs}}
+
+## Issue context
+
+### Issue title
+
+{{issue_title}}
+
+### Issue body
+
+{{issue_body}}
+
+### Issue comments
+
+{{issue_comments}}
+
+## Conflict context
+
+### Conflicted files
+
+{{conflict_files}}
