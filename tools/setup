@@ -2,9 +2,19 @@
 set -euo pipefail
 
 readonly BACKLOG_LABEL="fabrica:backlog"
-readonly BACKLOG_LABEL_COLOR="1d76db"
-readonly BACKLOG_LABEL_DESCRIPTION="Identifies the open central Backlog Issue"
 readonly BACKLOG_TITLE="Backlog"
+
+# ADR 0002 coordination labels (name|hex_color|description).
+# Keep aligned with the future `fabrica init` contract in ADR 0005.
+readonly -a LIFECYCLE_LABELS=(
+  "fabrica:backlog|1d76db|Identifies the open central Backlog Issue"
+  "needs-review|fbca04|Pull request awaits Stage 4 peer review"
+  "needs-clarification|d93f0b|Specification needs human answers or decomposition before claiming"
+  "needs-human|b60205|Requires human intervention, close confirmation, or manual merge"
+  "needs-triage|5319e7|New or follow-up issue awaiting human triage before entering backlog"
+  "require-human-merge|e99695|Forces Stage 6 to stop at the human merge gate before merging"
+  "blocked|6e7781|Issue is blocked and excluded from autonomous agent claiming"
+)
 
 REMOTE="origin"
 REPO=""
@@ -15,7 +25,10 @@ usage() {
 Usage: tools/setup [options]
 
 Provision a GitHub repository for Fabrica:
-  1. Ensure the central Backlog Issue exists with an empty work-item table,
+  1. Ensure all ADR 0002 coordination labels exist (fabrica:backlog,
+     needs-review, needs-clarification, needs-human, needs-triage,
+     require-human-merge, and blocked).
+  2. Ensure the central Backlog Issue exists with an empty work-item table,
      the 'fabrica:backlog' label, and pinned status.
 
 Options:
@@ -138,10 +151,12 @@ ensure_label() {
   local name="$2"
   local color="$3"
   local description="$4"
+  local labels_json="${5:-}"
 
-  local labels_json
-  labels_json="$(gh label list --repo "$repo" --search "$name" --limit 100 --json name)"
-  labels_json="${labels_json:-[]}"
+  if [[ -z "$labels_json" ]]; then
+    labels_json="$(gh label list --repo "$repo" --search "$name" --limit 100 --json name)"
+    labels_json="${labels_json:-[]}"
+  fi
 
   if jq -e --arg name "$name" 'any(.[]; (.name | ascii_downcase) == ($name | ascii_downcase))' <<<"$labels_json" >/dev/null; then
     log "Label '${name}' already exists in ${repo}."
@@ -149,7 +164,7 @@ ensure_label() {
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    log "[dry-run] Would create label '${name}' in ${repo}."
+    log "[dry-run] Would create label '${name}' (#${color}: ${description}) in ${repo}."
     return 0
   fi
 
@@ -157,7 +172,26 @@ ensure_label() {
     --repo "$repo" \
     --color "$color" \
     --description "$description" >/dev/null
-  log "Created label '${name}' in ${repo}."
+  log "Created label '${name}' (#${color}) in ${repo}."
+}
+
+ensure_lifecycle_labels() {
+  local repo="$1"
+  local cached_labels_json=""
+  local cached_count=0
+
+  cached_labels_json="$(gh label list --repo "$repo" --limit 1000 --json name)"
+  cached_labels_json="${cached_labels_json:-[]}"
+  cached_count="$(jq 'length' <<<"$cached_labels_json")"
+  if [[ "$cached_count" -ge 1000 ]]; then
+    cached_labels_json=""
+  fi
+
+  local spec name color description
+  for spec in "${LIFECYCLE_LABELS[@]}"; do
+    IFS='|' read -r name color description <<<"$spec"
+    ensure_label "$repo" "$name" "$color" "$description" "$cached_labels_json"
+  done
 }
 
 backlog_issue_body() {
@@ -171,8 +205,6 @@ EOF
 
 ensure_backlog_issue() {
   local repo="$1"
-
-  ensure_label "$repo" "$BACKLOG_LABEL" "$BACKLOG_LABEL_COLOR" "$BACKLOG_LABEL_DESCRIPTION"
 
   local issues_json
   issues_json="$(gh issue list \
@@ -278,6 +310,7 @@ main() {
   log "Target repository: ${target_repo}"
 
   verify_repo "$target_repo"
+  ensure_lifecycle_labels "$target_repo"
   ensure_backlog_issue "$target_repo"
 }
 
