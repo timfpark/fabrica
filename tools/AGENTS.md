@@ -16,11 +16,12 @@ estimated_reading_time: 2
 
 ## Tool inventory
 
-| Tool             | Purpose                                                                           | When to run                                                                   |
-|------------------|-----------------------------------------------------------------------------------|-------------------------------------------------------------------------------|
-| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing ADR 0002 coordination labels and the central Backlog Issue  |
-| [check](./check) | Validates feature branch usage, Conventional Commits, and Markdown compliance     | Before committing changes or opening a pull request                           |
-| [pr](./pr)       | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review                 |
+| Tool                           | Purpose                                                                           | When to run                                                                       |
+|--------------------------------|-----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing ADR 0002 coordination labels and the central Backlog Issue      |
+| [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease | Around every edit to the central Backlog Issue (supports `--gh-user <login>`)     |
+| [check](./check)               | Validates feature branch usage, Conventional Commits, and Markdown compliance     | Before committing changes or opening a pull request                               |
+| [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review                     |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
 
@@ -30,5 +31,6 @@ See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage 
 * Run `./tools/check` before committing changes and resolve all reported failures before pushing or opening a pull request.
 * Use `./tools/pr` once checks are clean to create a Conventional Commit, push the feature branch, and open a pull request via `gh` (preview with `./tools/pr --dry-run` when needed).
 * Preview repository mutations with `./tools/setup --dry-run` before running `./tools/setup` against a live GitHub repository.
+* Use `./tools/backlog-lock` (`acquire`/`verify`/`release` or `exec`) to guard manual or scripted Backlog Issue updates per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md); pass `--gh-user timfpark` (or set `FABRICA_BACKLOG_GH_USER=timfpark`) when using the `timfpark` `gh` keyring profile.
 * Keep scripts in `tools/` self-contained, executable, and deterministic so both humans and agents can invoke them consistently.
 * When adding or changing a script in `tools/`, update both [tools/README.md](./README.md) and this inventory.

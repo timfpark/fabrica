@@ -21,11 +21,12 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 
 ## Available tools
 
-| Tool             | Purpose                                                                          |
-|------------------|----------------------------------------------------------------------------------|
-| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage  |
-| [check](./check) | Runs deterministic validation checks across the repository                       |
-| [pr](./pr)       | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR    |
+| Tool                           | Purpose                                                                           |
+|--------------------------------|-----------------------------------------------------------------------------------|
+| [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   |
+| [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
+| [check](./check)               | Runs deterministic validation checks across the repository                        |
+| [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
 
 ## `tools/setup`
 
@@ -66,6 +67,40 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 # Provision a different Git remote or explicit owner/repo
 ./tools/setup --remote upstream
 ./tools/setup --repo owner/name
+```
+
+## `tools/backlog-lock`
+
+`tools/backlog-lock` deterministically manages the central Backlog Issue Git-ref lease (`refs/fabrica/locks/backlog`) per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md):
+
+* `status`: inspects current lock state (`unlocked`, `locked`, or `expired`), holder, metadata, and GitHub server-clock expiry without modifying GitHub.
+* `acquire` (alias `lock`): creates a canonical ADR 0004 orphan lock commit reusing the default branch tree, atomically creates `refs/fabrica/locks/backlog`, applies equal-jitter exponential backoff on contention, cleans up expired locks using jittered SHA re-checks, and records the lock SHA in `<git-common-dir>/fabrica-backlog-lock.json`.
+* `verify`: runs the ADR 0004 pre-write ownership and remaining-TTL fencing check (`object.sha == expected_sha` and `remaining_ttl >= --min-remaining-ttl`).
+* `release` (alias `unlock`): performs safe SHA-checked release, deleting `refs/fabrica/locks/backlog` only when it still points to the expected lock commit SHA.
+* `exec` (alias `with-lock`): acquires the lock, executes a command with matching `gh` auth and `FABRICA_BACKLOG_LOCK_*` environment variables, and always performs safe SHA-checked release on exit or interruption.
+
+### Backlog lock prerequisites
+
+* `bash`, `git` (when resolving the repository from a remote), `gh`, and `jq`
+* A GitHub identity with `Contents: write` (for `refs/fabrica/locks/backlog`) and `Issues: write` (for Backlog Issue edits); pass `--gh-user <login>` (for example, `--gh-user timfpark`) or set `FABRICA_BACKLOG_GH_USER=<login>` to authenticate through a stored `gh` keyring profile when `GH_TOKEN` lacks `Issues: write`
+
+### Backlog lock usage
+
+```bash
+# Inspect current lock state using the timfpark gh keyring profile
+./tools/backlog-lock status --gh-user timfpark
+
+# Preview lock acquisition without modifying GitHub
+./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2 --dry-run
+
+# Acquire, verify pre-write fencing, and safely release the lock
+./tools/backlog-lock acquire --gh-user timfpark --purpose complete --issue 2
+./tools/backlog-lock verify --gh-user timfpark
+./tools/backlog-lock release --gh-user timfpark
+
+# Run a Backlog Issue edit inside a lock with automatic SHA-checked release
+./tools/backlog-lock exec --gh-user timfpark --purpose complete --issue 2 -- \
+  gh issue edit 1 --body-file /tmp/backlog.md
 ```
 
 ## `tools/check`
