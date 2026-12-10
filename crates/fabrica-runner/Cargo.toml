@@ -1,0 +1,29 @@
+[package]
+name = "fabrica-runner"
+description = "Deterministic outer Issue Agent runner CLI for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fabrica"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+fabrica-core.workspace = true
+fabrica-git.workspace = true
+fabrica-github.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true

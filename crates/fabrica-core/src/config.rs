@@ -1,0 +1,1763 @@
+use crate::SUPPORTED_CONFIG_VERSION;
+use crate::stage::Stage;
+use globset::Glob;
+use regex::Regex;
+use semver::Version;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+/// Distinguishes an omitted YAML key from an explicit `null` or concrete value.
+#[derive(Debug, Default)]
+enum Nullable<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<T> Nullable<T> {
+    fn apply_to(self, target: &mut Option<T>) {
+        match self {
+            Self::Missing => {}
+            Self::Null => *target = None,
+            Self::Value(v) => *target = Some(v),
+        }
+    }
+
+    fn apply_with<F>(self, target: &mut Option<T>, map: F)
+    where
+        F: FnOnce(T) -> Option<T>,
+    {
+        match self {
+            Self::Missing => {}
+            Self::Null => *target = None,
+            Self::Value(v) => *target = map(v),
+        }
+    }
+}
+
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Nullable<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(match Option::<T>::deserialize(deserializer)? {
+        Some(v) => Nullable::Value(v),
+        None => Nullable::Null,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReasoningEffort {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "minimal" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(ConfigError::InvalidValue {
+                field: "reasoning_effort".to_string(),
+                message: format!(
+                    "unsupported reasoning effort '{other}' (expected one of: none, minimal, low, medium, high, xhigh, max)"
+                ),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeStrategy {
+    Squash,
+    Merge,
+    Rebase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Json,
+    Pretty,
+}
+
+impl FromStr for LogFormat {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "json" => Ok(Self::Json),
+            "pretty" => Ok(Self::Pretty),
+            other => Err(ConfigError::InvalidValue {
+                field: "observability.log_format".to_string(),
+                message: format!("unsupported log format '{other}' (expected 'json' or 'pretty')"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CopilotLogLevel {
+    None,
+    Error,
+    Warning,
+    Info,
+    Debug,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricsSink {
+    None,
+    Jsonl,
+    Otlp,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerConfig {
+    pub min_version: Option<Version>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogConfig {
+    pub label: String,
+    pub issue: Option<u64>,
+}
+
+impl Default for BacklogConfig {
+    fn default() -> Self {
+        Self {
+            label: "fabrica:backlog".to_string(),
+            issue: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelsConfig {
+    pub default: String,
+    pub readiness: Option<String>,
+    pub implementation: Option<String>,
+    pub review: Option<String>,
+    pub feedback: Option<String>,
+    pub ci_fix: Option<String>,
+    pub conflict_resolution: Option<String>,
+    pub followup: Option<String>,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            default: "gemini-4-neon".to_string(),
+            readiness: None,
+            implementation: None,
+            review: Some("claude-opus-5.5".to_string()),
+            feedback: None,
+            ci_fix: None,
+            conflict_resolution: None,
+            followup: None,
+        }
+    }
+}
+
+impl ModelsConfig {
+    pub fn stage_override(&self, stage: Stage) -> Option<&str> {
+        match stage {
+            Stage::Readiness => self.readiness.as_deref(),
+            Stage::Implementation => self.implementation.as_deref(),
+            Stage::Review => self.review.as_deref(),
+            Stage::Feedback => self.feedback.as_deref(),
+            Stage::CiFix => self.ci_fix.as_deref(),
+            Stage::ConflictResolution => self.conflict_resolution.as_deref(),
+            Stage::Followup => self.followup.as_deref(),
+        }
+    }
+
+    pub fn set_stage_override(&mut self, stage: Stage, model: Option<String>) {
+        match stage {
+            Stage::Readiness => self.readiness = model,
+            Stage::Implementation => self.implementation = model,
+            Stage::Review => self.review = model,
+            Stage::Feedback => self.feedback = model,
+            Stage::CiFix => self.ci_fix = model,
+            Stage::ConflictResolution => self.conflict_resolution = model,
+            Stage::Followup => self.followup = model,
+        }
+    }
+
+    pub fn resolve(&self, stage: Stage) -> &str {
+        self.stage_override(stage).unwrap_or(&self.default)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningEffortConfig {
+    pub default: Option<ReasoningEffort>,
+    pub readiness: Option<ReasoningEffort>,
+    pub implementation: Option<ReasoningEffort>,
+    pub review: Option<ReasoningEffort>,
+    pub feedback: Option<ReasoningEffort>,
+    pub ci_fix: Option<ReasoningEffort>,
+    pub conflict_resolution: Option<ReasoningEffort>,
+    pub followup: Option<ReasoningEffort>,
+}
+
+impl ReasoningEffortConfig {
+    pub fn stage_override(&self, stage: Stage) -> Option<ReasoningEffort> {
+        match stage {
+            Stage::Readiness => self.readiness,
+            Stage::Implementation => self.implementation,
+            Stage::Review => self.review,
+            Stage::Feedback => self.feedback,
+            Stage::CiFix => self.ci_fix,
+            Stage::ConflictResolution => self.conflict_resolution,
+            Stage::Followup => self.followup,
+        }
+    }
+
+    pub fn set_stage_override(&mut self, stage: Stage, effort: Option<ReasoningEffort>) {
+        match stage {
+            Stage::Readiness => self.readiness = effort,
+            Stage::Implementation => self.implementation = effort,
+            Stage::Review => self.review = effort,
+            Stage::Feedback => self.feedback = effort,
+            Stage::CiFix => self.ci_fix = effort,
+            Stage::ConflictResolution => self.conflict_resolution = effort,
+            Stage::Followup => self.followup = effort,
+        }
+    }
+
+    pub fn resolve(&self, stage: Stage) -> Option<ReasoningEffort> {
+        self.stage_override(stage).or(self.default)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollingConfig {
+    pub interval_seconds: u64,
+    pub ci_poll_interval_seconds: u64,
+    pub ci_timeout_seconds: u64,
+    pub review_claim_timeout_seconds: u64,
+}
+
+impl Default for PollingConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 60,
+            ci_poll_interval_seconds: 30,
+            ci_timeout_seconds: 1800,
+            review_claim_timeout_seconds: 900,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksConfig {
+    pub local_command: Option<String>,
+    pub local_timeout_seconds: u64,
+}
+
+impl Default for ChecksConfig {
+    fn default() -> Self {
+        Self {
+            local_command: Some("./tools/check".to_string()),
+            local_timeout_seconds: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    pub wait_for_ci: bool,
+    pub required_approvals: u8,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            wait_for_ci: true,
+            required_approvals: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitsConfig {
+    pub max_active_issues_per_agent: u32,
+    pub max_active_backlog_items: u32,
+    pub max_local_fix_attempts: u32,
+    pub max_review_rounds: u32,
+    pub max_ci_fix_attempts: u32,
+    pub max_ci_infra_reruns: u32,
+    pub max_sync_attempts: u32,
+    pub max_review_failures: u32,
+    pub max_credits_per_issue: Option<f64>,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_active_issues_per_agent: 1,
+            max_active_backlog_items: 3,
+            max_local_fix_attempts: 2,
+            max_review_rounds: 3,
+            max_ci_fix_attempts: 2,
+            max_ci_infra_reruns: 2,
+            max_sync_attempts: 3,
+            max_review_failures: 3,
+            max_credits_per_issue: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocksConfig {
+    pub backlog_ttl_seconds: u64,
+    pub max_acquire_attempts: u32,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub clock_skew_grace_seconds: u64,
+    pub min_remaining_ttl_seconds: u64,
+    pub verify_delay_ms: u64,
+    pub max_verify_retries: u32,
+}
+
+impl Default for LocksConfig {
+    fn default() -> Self {
+        Self {
+            backlog_ttl_seconds: 60,
+            max_acquire_attempts: 5,
+            initial_backoff_ms: 500,
+            max_backoff_ms: 8000,
+            clock_skew_grace_seconds: 5,
+            min_remaining_ttl_seconds: 10,
+            verify_delay_ms: 250,
+            max_verify_retries: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConfig {
+    pub strategy: MergeStrategy,
+    pub delete_branch: bool,
+    pub require_human_paths: Vec<String>,
+}
+
+impl Default for MergeConfig {
+    fn default() -> Self {
+        Self {
+            strategy: MergeStrategy::Squash,
+            delete_branch: true,
+            require_human_paths: vec![
+                ".fabrica/**".to_string(),
+                ".github/workflows/**".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopilotConfig {
+    pub max_ai_credits: Option<f64>,
+    pub sandbox: bool,
+    pub max_consecutive_identical_tool_failures: u32,
+}
+
+impl Default for CopilotConfig {
+    fn default() -> Self {
+        Self {
+            max_ai_credits: None,
+            sandbox: true,
+            max_consecutive_identical_tool_failures: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptBudgetsConfig {
+    pub issue_body_bytes: usize,
+    pub comments_bytes: usize,
+    pub adrs_bytes: usize,
+    pub scoped_guides_bytes: usize,
+    pub pr_diff_bytes: usize,
+    pub ci_logs_bytes: usize,
+    pub total_prompt_bytes: usize,
+}
+
+impl Default for PromptBudgetsConfig {
+    fn default() -> Self {
+        Self {
+            issue_body_bytes: 32_768,
+            comments_bytes: 49_152,
+            adrs_bytes: 32_768,
+            scoped_guides_bytes: 32_768,
+            pr_diff_bytes: 65_536,
+            ci_logs_bytes: 49_152,
+            total_prompt_bytes: 196_608,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptsConfig {
+    pub dir: String,
+    pub budgets: PromptBudgetsConfig,
+}
+
+impl Default for PromptsConfig {
+    fn default() -> Self {
+        Self {
+            dir: ".fabrica/prompts".to_string(),
+            budgets: PromptBudgetsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeoutsConfig {
+    pub readiness_seconds: u64,
+    pub implementation_seconds: u64,
+    pub review_seconds: u64,
+    pub feedback_seconds: u64,
+    pub ci_fix_seconds: u64,
+    pub conflict_resolution_seconds: u64,
+    pub followup_seconds: u64,
+}
+
+impl Default for TimeoutsConfig {
+    fn default() -> Self {
+        Self {
+            readiness_seconds: 300,
+            implementation_seconds: 1800,
+            review_seconds: 600,
+            feedback_seconds: 900,
+            ci_fix_seconds: 900,
+            conflict_resolution_seconds: 600,
+            followup_seconds: 300,
+        }
+    }
+}
+
+impl TimeoutsConfig {
+    pub const fn for_stage(&self, stage: Stage) -> u64 {
+        match stage {
+            Stage::Readiness => self.readiness_seconds,
+            Stage::Implementation => self.implementation_seconds,
+            Stage::Review => self.review_seconds,
+            Stage::Feedback => self.feedback_seconds,
+            Stage::CiFix => self.ci_fix_seconds,
+            Stage::ConflictResolution => self.conflict_resolution_seconds,
+            Stage::Followup => self.followup_seconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandPatternsConfig {
+    pub build: Vec<String>,
+    pub test: Vec<String>,
+    pub check: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    pub log_format: LogFormat,
+    pub log_level: LogLevel,
+    pub copilot_log_level: CopilotLogLevel,
+    pub failed_log_dir: Option<String>,
+    pub metrics_sink: MetricsSink,
+    pub metrics_file: Option<String>,
+    pub extra_secret_env_vars: Vec<String>,
+    pub command_patterns: CommandPatternsConfig,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_format: LogFormat::Json,
+            log_level: LogLevel::Info,
+            copilot_log_level: CopilotLogLevel::Error,
+            failed_log_dir: None,
+            metrics_sink: MetricsSink::None,
+            metrics_file: None,
+            extra_secret_env_vars: Vec::new(),
+            command_patterns: CommandPatternsConfig::default(),
+        }
+    }
+}
+
+/// Complete resolved Fabrica Issue Agent configuration (`version: 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabricaConfig {
+    pub version: u32,
+    pub repo: Option<String>,
+    pub runner: RunnerConfig,
+    pub backlog: BacklogConfig,
+    pub models: ModelsConfig,
+    pub reasoning_effort: ReasoningEffortConfig,
+    pub polling: PollingConfig,
+    pub checks: ChecksConfig,
+    pub review: ReviewConfig,
+    pub limits: LimitsConfig,
+    pub locks: LocksConfig,
+    pub merge: MergeConfig,
+    pub copilot: CopilotConfig,
+    pub prompts: PromptsConfig,
+    pub timeouts: TimeoutsConfig,
+    pub observability: ObservabilityConfig,
+}
+
+impl Default for FabricaConfig {
+    fn default() -> Self {
+        Self {
+            version: SUPPORTED_CONFIG_VERSION,
+            repo: None,
+            runner: RunnerConfig::default(),
+            backlog: BacklogConfig::default(),
+            models: ModelsConfig::default(),
+            reasoning_effort: ReasoningEffortConfig::default(),
+            polling: PollingConfig::default(),
+            checks: ChecksConfig::default(),
+            review: ReviewConfig::default(),
+            limits: LimitsConfig::default(),
+            locks: LocksConfig::default(),
+            merge: MergeConfig::default(),
+            copilot: CopilotConfig::default(),
+            prompts: PromptsConfig::default(),
+            timeouts: TimeoutsConfig::default(),
+            observability: ObservabilityConfig::default(),
+        }
+    }
+}
+
+/// Partial YAML schema supporting optional fields and explicit `null` overrides.
+#[derive(Debug, Default, Deserialize)]
+struct RawFabricaConfig {
+    version: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    repo: Nullable<String>,
+    runner: Option<RawRunnerConfig>,
+    backlog: Option<RawBacklogConfig>,
+    models: Option<RawModelsConfig>,
+    reasoning_effort: Option<RawReasoningEffortConfig>,
+    polling: Option<RawPollingConfig>,
+    checks: Option<RawChecksConfig>,
+    review: Option<RawReviewConfig>,
+    limits: Option<RawLimitsConfig>,
+    locks: Option<RawLocksConfig>,
+    merge: Option<RawMergeConfig>,
+    copilot: Option<RawCopilotConfig>,
+    prompts: Option<RawPromptsConfig>,
+    timeouts: Option<RawTimeoutsConfig>,
+    observability: Option<RawObservabilityConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRunnerConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    min_version: Nullable<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawBacklogConfig {
+    label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    issue: Nullable<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawModelsConfig {
+    default: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    readiness: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    implementation: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    review: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    feedback: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    ci_fix: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    conflict_resolution: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    followup: Nullable<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawReasoningEffortConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    default: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    readiness: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    implementation: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    review: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    feedback: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    ci_fix: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    conflict_resolution: Nullable<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    followup: Nullable<ReasoningEffort>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPollingConfig {
+    interval_seconds: Option<u64>,
+    ci_poll_interval_seconds: Option<u64>,
+    ci_timeout_seconds: Option<u64>,
+    review_claim_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawChecksConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    local_command: Nullable<String>,
+    local_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawReviewConfig {
+    wait_for_ci: Option<bool>,
+    required_approvals: Option<u8>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawLimitsConfig {
+    max_active_issues_per_agent: Option<u32>,
+    max_active_backlog_items: Option<u32>,
+    max_local_fix_attempts: Option<u32>,
+    max_review_rounds: Option<u32>,
+    max_ci_fix_attempts: Option<u32>,
+    max_ci_infra_reruns: Option<u32>,
+    max_sync_attempts: Option<u32>,
+    max_review_failures: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    max_credits_per_issue: Nullable<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawLocksConfig {
+    backlog_ttl_seconds: Option<u64>,
+    max_acquire_attempts: Option<u32>,
+    initial_backoff_ms: Option<u64>,
+    max_backoff_ms: Option<u64>,
+    clock_skew_grace_seconds: Option<u64>,
+    min_remaining_ttl_seconds: Option<u64>,
+    verify_delay_ms: Option<u64>,
+    max_verify_retries: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawMergeConfig {
+    strategy: Option<MergeStrategy>,
+    delete_branch: Option<bool>,
+    require_human_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCopilotConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    max_ai_credits: Nullable<f64>,
+    sandbox: Option<bool>,
+    max_consecutive_identical_tool_failures: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPromptBudgetsConfig {
+    issue_body_bytes: Option<usize>,
+    comments_bytes: Option<usize>,
+    adrs_bytes: Option<usize>,
+    scoped_guides_bytes: Option<usize>,
+    pr_diff_bytes: Option<usize>,
+    ci_logs_bytes: Option<usize>,
+    total_prompt_bytes: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPromptsConfig {
+    dir: Option<String>,
+    budgets: Option<RawPromptBudgetsConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTimeoutsConfig {
+    readiness_seconds: Option<u64>,
+    implementation_seconds: Option<u64>,
+    review_seconds: Option<u64>,
+    feedback_seconds: Option<u64>,
+    ci_fix_seconds: Option<u64>,
+    conflict_resolution_seconds: Option<u64>,
+    followup_seconds: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCommandPatternsConfig {
+    build: Option<Vec<String>>,
+    test: Option<Vec<String>>,
+    check: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawObservabilityConfig {
+    log_format: Option<LogFormat>,
+    log_level: Option<LogLevel>,
+    copilot_log_level: Option<CopilotLogLevel>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    failed_log_dir: Nullable<String>,
+    metrics_sink: Option<MetricsSink>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    metrics_file: Nullable<String>,
+    extra_secret_env_vars: Option<Vec<String>>,
+    command_patterns: Option<RawCommandPatternsConfig>,
+}
+
+/// Environment overrides defined by ADRs 0002, 0003, and Issue #8.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EnvOverrides {
+    pub repo: Option<String>,
+    pub model: Option<String>,
+    pub stage_models: BTreeMap<Stage, String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub stage_reasoning_efforts: BTreeMap<Stage, ReasoningEffort>,
+    pub max_ai_credits: Option<f64>,
+    pub max_credits_per_issue: Option<f64>,
+    pub log_format: Option<LogFormat>,
+}
+
+impl EnvOverrides {
+    pub fn from_lookup<F>(mut lookup: F) -> Result<Self, ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut overrides = Self::default();
+
+        if let Some(val) = non_empty(lookup("FABRICA_REPO")) {
+            overrides.repo = Some(val);
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_MODEL")) {
+            overrides.model = Some(val);
+        }
+        for stage in Stage::ALL {
+            let key = format!("FABRICA_MODEL_{}", stage.env_suffix());
+            if let Some(val) = non_empty(lookup(&key)) {
+                overrides.stage_models.insert(stage, val);
+            }
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_REASONING_EFFORT")) {
+            overrides.reasoning_effort =
+                Some(val.parse().map_err(|_| ConfigError::InvalidValue {
+                    field: "FABRICA_REASONING_EFFORT".to_string(),
+                    message: format!("invalid reasoning effort '{val}'"),
+                })?);
+        }
+        for stage in Stage::ALL {
+            let key = format!("FABRICA_REASONING_EFFORT_{}", stage.env_suffix());
+            if let Some(val) = non_empty(lookup(&key)) {
+                let parsed = val.parse().map_err(|_| ConfigError::InvalidValue {
+                    field: key.clone(),
+                    message: format!("invalid reasoning effort '{val}'"),
+                })?;
+                overrides.stage_reasoning_efforts.insert(stage, parsed);
+            }
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_MAX_AI_CREDITS")) {
+            let parsed = val.parse::<f64>().map_err(|_| ConfigError::InvalidValue {
+                field: "FABRICA_MAX_AI_CREDITS".to_string(),
+                message: format!("expected positive number, got '{val}'"),
+            })?;
+            overrides.max_ai_credits = Some(parsed);
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_MAX_CREDITS_PER_ISSUE")) {
+            let parsed = val.parse::<f64>().map_err(|_| ConfigError::InvalidValue {
+                field: "FABRICA_MAX_CREDITS_PER_ISSUE".to_string(),
+                message: format!("expected positive number, got '{val}'"),
+            })?;
+            overrides.max_credits_per_issue = Some(parsed);
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_LOG_FORMAT")) {
+            overrides.log_format = Some(val.parse().map_err(|_| ConfigError::InvalidValue {
+                field: "FABRICA_LOG_FORMAT".to_string(),
+                message: format!("invalid log format '{val}' (expected 'json' or 'pretty')"),
+            })?);
+        }
+
+        Ok(overrides)
+    }
+}
+
+/// CLI flag overrides (highest precedence layer).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CliOverrides {
+    pub repo: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub max_ai_credits: Option<f64>,
+    pub max_credits_per_issue: Option<f64>,
+    pub log_format: Option<LogFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDiversityWarning {
+    pub implementation_model: String,
+    pub review_model: String,
+    pub family: String,
+}
+
+impl fmt::Display for ModelDiversityWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "implementation model '{}' and review model '{}' resolve to the same model family '{}' (ADR 0002 recommends distinct model families for independent peer code review)",
+            self.implementation_model, self.review_model, self.family
+        )
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to parse .fabrica/config.yml: {0}")]
+    Yaml(#[from] serde_yaml_ng::Error),
+
+    #[error("missing required field 'version' in .fabrica/config.yml")]
+    MissingVersion,
+
+    #[error(
+        "unsupported .fabrica/config.yml version {found}; this runner supports version {SUPPORTED_CONFIG_VERSION}"
+    )]
+    UnsupportedVersion { found: u32 },
+
+    #[error("invalid configuration value for '{field}': {message}")]
+    InvalidValue { field: String, message: String },
+
+    #[error(
+        "runner version {current} is older than required runner.min_version {required} declared in .fabrica/config.yml"
+    )]
+    RunnerVersionTooOld { current: Version, required: Version },
+}
+
+impl FabricaConfig {
+    /// Parses `.fabrica/config.yml` YAML and merges overrides in strict ADR 0002/0003/0005 precedence:
+    /// `CLI flags > environment variables > .fabrica/config.yml > built-in defaults`.
+    pub fn load_from_yaml_str(
+        yaml: Option<&str>,
+        env: &EnvOverrides,
+        cli: &CliOverrides,
+    ) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+
+        if let Some(raw_yaml) = yaml {
+            let raw: RawFabricaConfig = serde_yaml_ng::from_str(raw_yaml)?;
+            let version = raw.version.ok_or(ConfigError::MissingVersion)?;
+            if version != SUPPORTED_CONFIG_VERSION {
+                return Err(ConfigError::UnsupportedVersion { found: version });
+            }
+            config.version = version;
+            config.apply_raw(raw)?;
+        }
+
+        config.apply_env(env);
+        config.apply_cli(cli);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_raw(&mut self, raw: RawFabricaConfig) -> Result<(), ConfigError> {
+        raw.repo.apply_with(&mut self.repo, |s| non_empty(Some(s)));
+
+        if let Some(runner) = raw.runner {
+            match runner.min_version {
+                Nullable::Missing => {}
+                Nullable::Null => self.runner.min_version = None,
+                Nullable::Value(raw_ver) => {
+                    self.runner.min_version = match non_empty(Some(raw_ver)) {
+                        Some(ver) => {
+                            let parsed =
+                                Version::parse(&ver).map_err(|e| ConfigError::InvalidValue {
+                                    field: "runner.min_version".to_string(),
+                                    message: format!("invalid SemVer '{ver}': {e}"),
+                                })?;
+                            Some(parsed)
+                        }
+                        None => None,
+                    };
+                }
+            }
+        }
+
+        if let Some(backlog) = raw.backlog {
+            if let Some(label) = backlog.label {
+                self.backlog.label = label;
+            }
+            backlog.issue.apply_to(&mut self.backlog.issue);
+        }
+
+        if let Some(models) = raw.models {
+            if let Some(default) = models.default {
+                self.models.default = default;
+            }
+            models.readiness.apply_to(&mut self.models.readiness);
+            models
+                .implementation
+                .apply_to(&mut self.models.implementation);
+            models.review.apply_to(&mut self.models.review);
+            models.feedback.apply_to(&mut self.models.feedback);
+            models.ci_fix.apply_to(&mut self.models.ci_fix);
+            models
+                .conflict_resolution
+                .apply_to(&mut self.models.conflict_resolution);
+            models.followup.apply_to(&mut self.models.followup);
+        }
+
+        if let Some(re) = raw.reasoning_effort {
+            re.default.apply_to(&mut self.reasoning_effort.default);
+            re.readiness.apply_to(&mut self.reasoning_effort.readiness);
+            re.implementation
+                .apply_to(&mut self.reasoning_effort.implementation);
+            re.review.apply_to(&mut self.reasoning_effort.review);
+            re.feedback.apply_to(&mut self.reasoning_effort.feedback);
+            re.ci_fix.apply_to(&mut self.reasoning_effort.ci_fix);
+            re.conflict_resolution
+                .apply_to(&mut self.reasoning_effort.conflict_resolution);
+            re.followup.apply_to(&mut self.reasoning_effort.followup);
+        }
+
+        if let Some(polling) = raw.polling {
+            if let Some(v) = polling.interval_seconds {
+                self.polling.interval_seconds = v;
+            }
+            if let Some(v) = polling.ci_poll_interval_seconds {
+                self.polling.ci_poll_interval_seconds = v;
+            }
+            if let Some(v) = polling.ci_timeout_seconds {
+                self.polling.ci_timeout_seconds = v;
+            }
+            if let Some(v) = polling.review_claim_timeout_seconds {
+                self.polling.review_claim_timeout_seconds = v;
+            }
+        }
+
+        if let Some(checks) = raw.checks {
+            checks
+                .local_command
+                .apply_with(&mut self.checks.local_command, |s| non_empty(Some(s)));
+            if let Some(v) = checks.local_timeout_seconds {
+                self.checks.local_timeout_seconds = v;
+            }
+        }
+
+        if let Some(review) = raw.review {
+            if let Some(v) = review.wait_for_ci {
+                self.review.wait_for_ci = v;
+            }
+            if let Some(v) = review.required_approvals {
+                self.review.required_approvals = v;
+            }
+        }
+
+        if let Some(limits) = raw.limits {
+            if let Some(v) = limits.max_active_issues_per_agent {
+                self.limits.max_active_issues_per_agent = v;
+            }
+            if let Some(v) = limits.max_active_backlog_items {
+                self.limits.max_active_backlog_items = v;
+            }
+            if let Some(v) = limits.max_local_fix_attempts {
+                self.limits.max_local_fix_attempts = v;
+            }
+            if let Some(v) = limits.max_review_rounds {
+                self.limits.max_review_rounds = v;
+            }
+            if let Some(v) = limits.max_ci_fix_attempts {
+                self.limits.max_ci_fix_attempts = v;
+            }
+            if let Some(v) = limits.max_ci_infra_reruns {
+                self.limits.max_ci_infra_reruns = v;
+            }
+            if let Some(v) = limits.max_sync_attempts {
+                self.limits.max_sync_attempts = v;
+            }
+            if let Some(v) = limits.max_review_failures {
+                self.limits.max_review_failures = v;
+            }
+            limits
+                .max_credits_per_issue
+                .apply_to(&mut self.limits.max_credits_per_issue);
+        }
+
+        if let Some(locks) = raw.locks {
+            if let Some(v) = locks.backlog_ttl_seconds {
+                self.locks.backlog_ttl_seconds = v;
+            }
+            if let Some(v) = locks.max_acquire_attempts {
+                self.locks.max_acquire_attempts = v;
+            }
+            if let Some(v) = locks.initial_backoff_ms {
+                self.locks.initial_backoff_ms = v;
+            }
+            if let Some(v) = locks.max_backoff_ms {
+                self.locks.max_backoff_ms = v;
+            }
+            if let Some(v) = locks.clock_skew_grace_seconds {
+                self.locks.clock_skew_grace_seconds = v;
+            }
+            if let Some(v) = locks.min_remaining_ttl_seconds {
+                self.locks.min_remaining_ttl_seconds = v;
+            }
+            if let Some(v) = locks.verify_delay_ms {
+                self.locks.verify_delay_ms = v;
+            }
+            if let Some(v) = locks.max_verify_retries {
+                self.locks.max_verify_retries = v;
+            }
+        }
+
+        if let Some(merge) = raw.merge {
+            if let Some(v) = merge.strategy {
+                self.merge.strategy = v;
+            }
+            if let Some(v) = merge.delete_branch {
+                self.merge.delete_branch = v;
+            }
+            if let Some(v) = merge.require_human_paths {
+                self.merge.require_human_paths = v;
+            }
+        }
+
+        if let Some(copilot) = raw.copilot {
+            copilot
+                .max_ai_credits
+                .apply_to(&mut self.copilot.max_ai_credits);
+            if let Some(v) = copilot.sandbox {
+                self.copilot.sandbox = v;
+            }
+            if let Some(v) = copilot.max_consecutive_identical_tool_failures {
+                self.copilot.max_consecutive_identical_tool_failures = v;
+            }
+        }
+
+        if let Some(prompts) = raw.prompts {
+            if let Some(dir) = prompts.dir {
+                self.prompts.dir = dir;
+            }
+            if let Some(b) = prompts.budgets {
+                if let Some(v) = b.issue_body_bytes {
+                    self.prompts.budgets.issue_body_bytes = v;
+                }
+                if let Some(v) = b.comments_bytes {
+                    self.prompts.budgets.comments_bytes = v;
+                }
+                if let Some(v) = b.adrs_bytes {
+                    self.prompts.budgets.adrs_bytes = v;
+                }
+                if let Some(v) = b.scoped_guides_bytes {
+                    self.prompts.budgets.scoped_guides_bytes = v;
+                }
+                if let Some(v) = b.pr_diff_bytes {
+                    self.prompts.budgets.pr_diff_bytes = v;
+                }
+                if let Some(v) = b.ci_logs_bytes {
+                    self.prompts.budgets.ci_logs_bytes = v;
+                }
+                if let Some(v) = b.total_prompt_bytes {
+                    self.prompts.budgets.total_prompt_bytes = v;
+                }
+            }
+        }
+
+        if let Some(timeouts) = raw.timeouts {
+            if let Some(v) = timeouts.readiness_seconds {
+                self.timeouts.readiness_seconds = v;
+            }
+            if let Some(v) = timeouts.implementation_seconds {
+                self.timeouts.implementation_seconds = v;
+            }
+            if let Some(v) = timeouts.review_seconds {
+                self.timeouts.review_seconds = v;
+            }
+            if let Some(v) = timeouts.feedback_seconds {
+                self.timeouts.feedback_seconds = v;
+            }
+            if let Some(v) = timeouts.ci_fix_seconds {
+                self.timeouts.ci_fix_seconds = v;
+            }
+            if let Some(v) = timeouts.conflict_resolution_seconds {
+                self.timeouts.conflict_resolution_seconds = v;
+            }
+            if let Some(v) = timeouts.followup_seconds {
+                self.timeouts.followup_seconds = v;
+            }
+        }
+
+        if let Some(obs) = raw.observability {
+            if let Some(v) = obs.log_format {
+                self.observability.log_format = v;
+            }
+            if let Some(v) = obs.log_level {
+                self.observability.log_level = v;
+            }
+            if let Some(v) = obs.copilot_log_level {
+                self.observability.copilot_log_level = v;
+            }
+            obs.failed_log_dir
+                .apply_with(&mut self.observability.failed_log_dir, |s| {
+                    non_empty(Some(s))
+                });
+            if let Some(v) = obs.metrics_sink {
+                self.observability.metrics_sink = v;
+            }
+            obs.metrics_file
+                .apply_with(&mut self.observability.metrics_file, |s| non_empty(Some(s)));
+            if let Some(v) = obs.extra_secret_env_vars {
+                self.observability.extra_secret_env_vars = v;
+            }
+            if let Some(cp) = obs.command_patterns {
+                if let Some(v) = cp.build {
+                    self.observability.command_patterns.build = v;
+                }
+                if let Some(v) = cp.test {
+                    self.observability.command_patterns.test = v;
+                }
+                if let Some(v) = cp.check {
+                    self.observability.command_patterns.check = v;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_env(&mut self, env: &EnvOverrides) {
+        if let Some(repo) = &env.repo {
+            self.repo = Some(repo.clone());
+        }
+
+        // Per ADR 0003: FABRICA_MODEL_<STAGE> > FABRICA_MODEL > models.<stage> > models.default.
+        if let Some(global_model) = &env.model {
+            self.models.default.clone_from(global_model);
+            for stage in Stage::ALL {
+                self.models.set_stage_override(stage, None);
+            }
+        }
+        for (&stage, model) in &env.stage_models {
+            self.models.set_stage_override(stage, Some(model.clone()));
+        }
+
+        // Per ADR 0003: FABRICA_REASONING_EFFORT_<STAGE> > FABRICA_REASONING_EFFORT >
+        // reasoning_effort.<stage> > reasoning_effort.default.
+        if let Some(global_effort) = env.reasoning_effort {
+            self.reasoning_effort.default = Some(global_effort);
+            for stage in Stage::ALL {
+                self.reasoning_effort.set_stage_override(stage, None);
+            }
+        }
+        for (&stage, &effort) in &env.stage_reasoning_efforts {
+            self.reasoning_effort
+                .set_stage_override(stage, Some(effort));
+        }
+
+        if let Some(v) = env.max_ai_credits {
+            self.copilot.max_ai_credits = Some(v);
+        }
+        if let Some(v) = env.max_credits_per_issue {
+            self.limits.max_credits_per_issue = Some(v);
+        }
+        if let Some(v) = env.log_format {
+            self.observability.log_format = v;
+        }
+    }
+
+    fn apply_cli(&mut self, cli: &CliOverrides) {
+        if let Some(repo) = &cli.repo {
+            self.repo = Some(repo.clone());
+        }
+        if let Some(model) = &cli.model {
+            self.models.default.clone_from(model);
+            for stage in Stage::ALL {
+                self.models.set_stage_override(stage, None);
+            }
+        }
+        if let Some(effort) = cli.reasoning_effort {
+            self.reasoning_effort.default = Some(effort);
+            for stage in Stage::ALL {
+                self.reasoning_effort.set_stage_override(stage, None);
+            }
+        }
+        if let Some(v) = cli.max_ai_credits {
+            self.copilot.max_ai_credits = Some(v);
+        }
+        if let Some(v) = cli.max_credits_per_issue {
+            self.limits.max_credits_per_issue = Some(v);
+        }
+        if let Some(v) = cli.log_format {
+            self.observability.log_format = v;
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.version != SUPPORTED_CONFIG_VERSION {
+            return Err(ConfigError::UnsupportedVersion {
+                found: self.version,
+            });
+        }
+
+        if let Some(repo) = &self.repo {
+            validate_repo_slug(repo)?;
+        }
+
+        if self.backlog.label.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.label".to_string(),
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.backlog.issue == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.issue".to_string(),
+                message: "issue number must be >= 1".to_string(),
+            });
+        }
+
+        if self.models.default.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "models.default".to_string(),
+                message: "must not be empty".to_string(),
+            });
+        }
+        for stage in Stage::ALL {
+            if let Some(model) = self.models.stage_override(stage)
+                && model.trim().is_empty()
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("models.{}", stage.as_str()),
+                    message: "must not be empty when specified".to_string(),
+                });
+            }
+        }
+
+        require_positive_u64("polling.interval_seconds", self.polling.interval_seconds)?;
+        require_positive_u64(
+            "polling.ci_poll_interval_seconds",
+            self.polling.ci_poll_interval_seconds,
+        )?;
+        require_positive_u64(
+            "polling.ci_timeout_seconds",
+            self.polling.ci_timeout_seconds,
+        )?;
+        require_positive_u64(
+            "polling.review_claim_timeout_seconds",
+            self.polling.review_claim_timeout_seconds,
+        )?;
+
+        require_positive_u64(
+            "checks.local_timeout_seconds",
+            self.checks.local_timeout_seconds,
+        )?;
+
+        if !(1..=2).contains(&self.review.required_approvals) {
+            return Err(ConfigError::InvalidValue {
+                field: "review.required_approvals".to_string(),
+                message: "must be 1 or 2".to_string(),
+            });
+        }
+
+        require_positive_u32(
+            "limits.max_active_issues_per_agent",
+            self.limits.max_active_issues_per_agent,
+        )?;
+        require_positive_u32(
+            "limits.max_active_backlog_items",
+            self.limits.max_active_backlog_items,
+        )?;
+        require_positive_u32("limits.max_review_rounds", self.limits.max_review_rounds)?;
+        require_positive_u32(
+            "limits.max_review_failures",
+            self.limits.max_review_failures,
+        )?;
+        if let Some(credits) = self.limits.max_credits_per_issue {
+            require_positive_f64("limits.max_credits_per_issue", credits)?;
+        }
+
+        require_positive_u64("locks.backlog_ttl_seconds", self.locks.backlog_ttl_seconds)?;
+        require_positive_u32(
+            "locks.max_acquire_attempts",
+            self.locks.max_acquire_attempts,
+        )?;
+        require_positive_u64("locks.initial_backoff_ms", self.locks.initial_backoff_ms)?;
+        if self.locks.max_backoff_ms < self.locks.initial_backoff_ms {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.max_backoff_ms".to_string(),
+                message: "must be >= locks.initial_backoff_ms".to_string(),
+            });
+        }
+        if self.locks.min_remaining_ttl_seconds >= self.locks.backlog_ttl_seconds {
+            return Err(ConfigError::InvalidValue {
+                field: "locks.min_remaining_ttl_seconds".to_string(),
+                message: "must be < locks.backlog_ttl_seconds".to_string(),
+            });
+        }
+
+        for pattern in &self.merge.require_human_paths {
+            Glob::new(pattern).map_err(|e| ConfigError::InvalidValue {
+                field: "merge.require_human_paths".to_string(),
+                message: format!("invalid glob pattern '{pattern}': {e}"),
+            })?;
+        }
+
+        if let Some(credits) = self.copilot.max_ai_credits {
+            require_positive_f64("copilot.max_ai_credits", credits)?;
+        }
+        require_positive_u32(
+            "copilot.max_consecutive_identical_tool_failures",
+            self.copilot.max_consecutive_identical_tool_failures,
+        )?;
+
+        if self.prompts.dir.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "prompts.dir".to_string(),
+                message: "must not be empty".to_string(),
+            });
+        }
+        require_positive_usize(
+            "prompts.budgets.issue_body_bytes",
+            self.prompts.budgets.issue_body_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.comments_bytes",
+            self.prompts.budgets.comments_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.adrs_bytes",
+            self.prompts.budgets.adrs_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.scoped_guides_bytes",
+            self.prompts.budgets.scoped_guides_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.pr_diff_bytes",
+            self.prompts.budgets.pr_diff_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.ci_logs_bytes",
+            self.prompts.budgets.ci_logs_bytes,
+        )?;
+        require_positive_usize(
+            "prompts.budgets.total_prompt_bytes",
+            self.prompts.budgets.total_prompt_bytes,
+        )?;
+
+        for stage in Stage::ALL {
+            require_positive_u64(
+                &format!("timeouts.{}_seconds", stage.as_str()),
+                self.timeouts.for_stage(stage),
+            )?;
+        }
+
+        if self.observability.metrics_sink == MetricsSink::Jsonl
+            && self.observability.metrics_file.is_none()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "observability.metrics_file".to_string(),
+                message: "required when observability.metrics_sink is 'jsonl'".to_string(),
+            });
+        }
+
+        for (category, patterns) in [
+            ("build", &self.observability.command_patterns.build),
+            ("test", &self.observability.command_patterns.test),
+            ("check", &self.observability.command_patterns.check),
+        ] {
+            for pat in patterns {
+                Regex::new(pat).map_err(|e| ConfigError::InvalidValue {
+                    field: format!("observability.command_patterns.{category}"),
+                    message: format!("invalid regex '{pat}': {e}"),
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks `runner.min_version` against the running binary's `SemVer`.
+    pub fn check_runner_min_version(&self, current: &Version) -> Result<(), ConfigError> {
+        if let Some(required) = &self.runner.min_version
+            && current < required
+        {
+            return Err(ConfigError::RunnerVersionTooOld {
+                current: current.clone(),
+                required: required.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn resolved_model(&self, stage: Stage) -> &str {
+        self.models.resolve(stage)
+    }
+
+    pub fn resolved_reasoning_effort(&self, stage: Stage) -> Option<ReasoningEffort> {
+        self.reasoning_effort.resolve(stage)
+    }
+
+    /// Checks ADR 0002 Section 2 cross-model family diversity between `implementation` and `review`.
+    pub fn check_model_diversity(&self) -> Option<ModelDiversityWarning> {
+        let impl_model = self.resolved_model(Stage::Implementation);
+        let review_model = self.resolved_model(Stage::Review);
+        let impl_family = model_family(impl_model);
+        let review_family = model_family(review_model);
+        if impl_family == review_family {
+            Some(ModelDiversityWarning {
+                implementation_model: impl_model.to_string(),
+                review_model: review_model.to_string(),
+                family: impl_family,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalizes a model identifier into its canonical model family name.
+pub fn model_family(model: &str) -> String {
+    let normalized = model.trim().to_ascii_lowercase();
+    let tail = normalized
+        .rsplit_once('/')
+        .map_or(normalized.as_str(), |(_, rhs)| rhs);
+
+    if tail.starts_with("claude") {
+        "claude".to_string()
+    } else if tail.starts_with("gemini") {
+        "gemini".to_string()
+    } else if tail.starts_with("gpt")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("codex")
+    {
+        "openai".to_string()
+    } else if tail.starts_with("grok") {
+        "grok".to_string()
+    } else if tail.starts_with("mai") {
+        "mai".to_string()
+    } else if tail.starts_with("llama") {
+        "llama".to_string()
+    } else if tail.starts_with("mistral") || tail.starts_with("codestral") {
+        "mistral".to_string()
+    } else if tail.starts_with("deepseek") {
+        "deepseek".to_string()
+    } else if tail.starts_with("qwen") {
+        "qwen".to_string()
+    } else {
+        tail.split(['-', '_', '.'])
+            .next()
+            .unwrap_or(tail)
+            .to_string()
+    }
+}
+
+pub fn validate_repo_slug(repo: &str) -> Result<(), ConfigError> {
+    let trimmed = repo.trim();
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2
+        || parts[0].is_empty()
+        || parts[1].is_empty()
+        || parts.iter().any(|p| {
+            p.chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        })
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "repo".to_string(),
+            message: format!("expected '<owner>/<name>', got '{repo}'"),
+        });
+    }
+    Ok(())
+}
+
+fn non_empty(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn require_positive_u64(field: &str, value: u64) -> Result<(), ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: "must be > 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn require_positive_u32(field: &str, value: u32) -> Result<(), ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: "must be > 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn require_positive_usize(field: &str, value: usize) -> Result<(), ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: "must be > 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn require_positive_f64(field: &str, value: f64) -> Result<(), ConfigError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: "must be a finite positive number".to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn loads_repo_config_yml_cleanly() {
+        let yaml = include_str!("../../../.fabrica/config.yml");
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("repo .fabrica/config.yml should load");
+
+        assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.repo, None);
+        assert_eq!(cfg.backlog.label, "fabrica:backlog");
+        assert_eq!(cfg.backlog.issue, None);
+        assert_eq!(cfg.resolved_model(Stage::Implementation), "gemini-4-neon");
+        assert_eq!(cfg.resolved_model(Stage::Review), "claude-opus-5.5");
+        assert!(cfg.check_model_diversity().is_none());
+        assert_eq!(cfg.checks.local_command.as_deref(), Some("./tools/check"));
+        assert_eq!(cfg.checks.local_timeout_seconds, 300);
+        assert!(cfg.review.wait_for_ci);
+        assert_eq!(cfg.review.required_approvals, 1);
+        assert_eq!(cfg.limits.max_active_backlog_items, 3);
+        assert_eq!(cfg.limits.max_review_failures, 3);
+        assert_eq!(cfg.locks.initial_backoff_ms, 500);
+        assert_eq!(cfg.locks.max_verify_retries, 1);
+        assert_eq!(cfg.merge.strategy, MergeStrategy::Squash);
+        assert!(cfg.copilot.sandbox);
+        assert_eq!(cfg.prompts.budgets.scoped_guides_bytes, 32_768);
+        assert_eq!(cfg.timeouts.implementation_seconds, 1800);
+        assert_eq!(cfg.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn enforces_strict_precedence_cli_over_env_over_yaml_over_defaults() {
+        let yaml = "
+version: 1
+repo: yaml-org/yaml-repo
+models:
+  default: gemini-4-neon
+  review: claude-opus-5.5
+  feedback: gpt-5.3-codex
+reasoning_effort:
+  default: low
+  review: high
+limits:
+  max_credits_per_issue: 12.5
+copilot:
+  max_ai_credits: 4.0
+observability:
+  log_format: json
+";
+        let env_map: HashMap<&str, &str> = HashMap::from([
+            ("FABRICA_REPO", "env-org/env-repo"),
+            ("FABRICA_MODEL", "gpt-5.6-sol"),
+            ("FABRICA_MODEL_REVIEW", "claude-sonnet-5.5"),
+            ("FABRICA_REASONING_EFFORT", "medium"),
+            ("FABRICA_REASONING_EFFORT_REVIEW", "xhigh"),
+            ("FABRICA_MAX_AI_CREDITS", "7.5"),
+            ("FABRICA_MAX_CREDITS_PER_ISSUE", "25.0"),
+            ("FABRICA_LOG_FORMAT", "pretty"),
+        ]);
+        let env = EnvOverrides::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()))
+            .expect("env overrides parse");
+
+        // Env > YAML > defaults
+        let cfg_env = FabricaConfig::load_from_yaml_str(Some(yaml), &env, &CliOverrides::default())
+            .expect("config loads");
+        assert_eq!(cfg_env.repo.as_deref(), Some("env-org/env-repo"));
+        assert_eq!(cfg_env.resolved_model(Stage::Implementation), "gpt-5.6-sol");
+        assert_eq!(cfg_env.resolved_model(Stage::Feedback), "gpt-5.6-sol");
+        assert_eq!(cfg_env.resolved_model(Stage::Review), "claude-sonnet-5.5");
+        assert_eq!(
+            cfg_env.resolved_reasoning_effort(Stage::Implementation),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            cfg_env.resolved_reasoning_effort(Stage::Review),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(cfg_env.copilot.max_ai_credits, Some(7.5));
+        assert_eq!(cfg_env.limits.max_credits_per_issue, Some(25.0));
+        assert_eq!(cfg_env.observability.log_format, LogFormat::Pretty);
+
+        // CLI > Env > YAML > defaults
+        let cli = CliOverrides {
+            repo: Some("cli-org/cli-repo".to_string()),
+            model: Some("gemini-4-argon".to_string()),
+            reasoning_effort: Some(ReasoningEffort::Max),
+            max_ai_credits: Some(9.0),
+            max_credits_per_issue: Some(30.0),
+            log_format: Some(LogFormat::Json),
+        };
+        let cfg_cli = FabricaConfig::load_from_yaml_str(Some(yaml), &env, &cli).unwrap();
+        assert_eq!(cfg_cli.repo.as_deref(), Some("cli-org/cli-repo"));
+        assert_eq!(
+            cfg_cli.resolved_model(Stage::Implementation),
+            "gemini-4-argon"
+        );
+        assert_eq!(cfg_cli.resolved_model(Stage::Review), "gemini-4-argon");
+        assert_eq!(
+            cfg_cli.resolved_reasoning_effort(Stage::Review),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(cfg_cli.copilot.max_ai_credits, Some(9.0));
+        assert_eq!(cfg_cli.limits.max_credits_per_issue, Some(30.0));
+        assert_eq!(cfg_cli.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn explicit_null_in_yaml_overrides_builtin_non_null_defaults() {
+        let yaml = "
+version: 1
+models:
+  default: gemini-4-neon
+  review: null
+checks:
+  local_command: null
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
+        assert_eq!(cfg.checks.local_command, None);
+        let warning = cfg
+            .check_model_diversity()
+            .expect("identical families must warn");
+        assert_eq!(warning.family, "gemini");
+    }
+
+    #[test]
+    fn rejects_unsupported_major_version_and_invalid_fields() {
+        let err = FabricaConfig::load_from_yaml_str(
+            Some("version: 2\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::UnsupportedVersion { found: 2 }));
+
+        let err = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\nobservability:\n  metrics_sink: jsonl\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { .. }));
+
+        let err = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\nreview:\n  required_approvals: 3\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn checks_runner_min_version_and_model_diversity() {
+        let yaml = r#"
+version: 1
+runner:
+  min_version: "0.2.0"
+models:
+  default: claude-sonnet-5.5
+  review: claude-opus-5.5
+"#;
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+
+        assert!(
+            cfg.check_runner_min_version(&Version::new(0, 1, 0))
+                .is_err()
+        );
+        assert!(cfg.check_runner_min_version(&Version::new(0, 2, 0)).is_ok());
+
+        let warn = cfg.check_model_diversity().expect("same claude family");
+        assert_eq!(warn.family, "claude");
+    }
+}
