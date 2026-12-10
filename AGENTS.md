@@ -14,17 +14,17 @@ estimated_reading_time: 2
 
 ## Repository map
 
-| Path                                                    | Contents                                                                                                 |
-|---------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
-| [.fabrica/config.yml](./.fabrica/config.yml)            | Shared Issue Agent configuration (`version: 1`: models, checks, review/merge gates, limits, locks, OTel) |
-| [docs/](./docs/AGENTS.md)                               | Documentation map and operating conventions (`docs/adrs/`, `docs/previous-work/`)                        |
-| [docs/adrs/](./docs/adrs/README.md)                     | Architecture Decision Records and index; read `Decision summary` sections before editing                 |
-| [tools/](./tools/AGENTS.md)                             | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`, `tools/pr`)    |
-| [.github/ISSUE_TEMPLATE/](./.github/ISSUE_TEMPLATE/)    | GitHub issue forms defaulting human-filed issues to `needs-triage` per ADR 0002                          |
-| [.github/workflows/](./.github/workflows/ci.yml)        | GitHub Actions CI workflow running `./tools/check` on pull requests and pushes to `main`                 |
-| [.devcontainer/](./.devcontainer/devcontainer.json)     | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)                      |
-| [README.md](./README.md)                                | Project goals, quickstart, and identity setup                                                            |
-| [AGENTS.md](./AGENTS.md)                                | Repository map and working rules for agents                                                              |
+| Path                                                    | Contents                                                                                                                    |
+|---------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| [.fabrica/config.yml](./.fabrica/config.yml)            | Shared Issue Agent configuration (`version: 1`: models, checks, review/merge gates, limits, locks, OTel)                    |
+| [docs/](./docs/AGENTS.md)                               | Documentation map and operating conventions (`docs/adrs/`, `docs/previous-work/`)                                           |
+| [docs/adrs/](./docs/adrs/README.md)                     | Architecture Decision Records and index; read `Decision summary` sections before editing                                    |
+| [tools/](./tools/AGENTS.md)                             | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`, `tools/pr`, `tools/backlog-lock`) |
+| [.github/ISSUE_TEMPLATE/](./.github/ISSUE_TEMPLATE/)    | GitHub issue forms defaulting human-filed issues to `needs-triage` per ADR 0002                                             |
+| [.github/workflows/](./.github/workflows/ci.yml)        | GitHub Actions CI workflow running `./tools/check` on pull requests and pushes to `main`                                    |
+| [.devcontainer/](./.devcontainer/devcontainer.json)     | Dev container image and official CLI features (`git`, `gh`, `copilot`, Node.js LTS)                                         |
+| [README.md](./README.md)                                | Project goals, quickstart, and identity setup                                                                               |
+| [AGENTS.md](./AGENTS.md)                                | Repository map and working rules for agents                                                                                 |
 
 ## Operating conventions
 
@@ -60,4 +60,5 @@ Fabrica tracks work in GitHub Issues using a central Backlog Issue paired with i
 * Read the central Backlog Issue (discovered via `.fabrica/config.yml` or the `fabrica:backlog` label) via `gh issue view` to inspect priority order, owners, and prerequisites.
 * Claim individual work-item issues via assignee and verify sole ownership before editing the central Backlog Issue.
 * Guard every edit to the central Backlog Issue with the atomic `refs/fabrica/locks/backlog` lease, surgical row patching, and post-write verification per [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md) and [ADR 0004](./docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
+* Use `./tools/backlog-lock` (`acquire`, `verify`, `release`, `status`, or `exec`) for deterministic locking and unlocking around Backlog Issue updates. When editing `timfpark/fabrica`'s Backlog Issue interactively (or when `GH_TOKEN` lacks `Issues: write`), pass `--gh-user timfpark` (or set `FABRICA_BACKLOG_GH_USER=timfpark`) so `tools/backlog-lock` authenticates through the `timfpark` `gh` keyring profile.
 * File newly discovered follow-up stories as individual issues labeled `needs-triage` and assigned to a human rather than inserting un-triaged items directly into the prioritized Backlog Issue table.
