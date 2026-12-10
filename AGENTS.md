@@ -2,7 +2,7 @@
 title: Agent Guide
 description: Repository map and operating conventions for GitHub Copilot CLI and coding agents working in Fabrica
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ms.topic: reference
 keywords:
   - agents
@@ -16,6 +16,7 @@ estimated_reading_time: 2
 
 | Path                                                | Contents                                                                                              |
 |-----------------------------------------------------|-------------------------------------------------------------------------------------------------------|
+| [docs/](./docs/AGENTS.md)                           | Documentation map and operating conventions (`docs/adrs/`, `docs/previous-work/`)                     |
 | [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and index; read `Decision summary` sections before editing              |
 | [tools/](./tools/AGENTS.md)                         | Inventory and operating conventions for repository scripts (`tools/setup`, `tools/check`, `tools/pr`) |
 | [.github/workflows/](./.github/workflows/ci.yml)    | GitHub Actions CI workflow running `./tools/check` on pull requests and pushes to `main`              |

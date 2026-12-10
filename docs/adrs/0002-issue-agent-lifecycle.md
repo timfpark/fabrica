@@ -2,7 +2,7 @@
 title: "ADR 0002: Issue Agent Core Lifecycle"
 description: Defines the seven-stage state machine, outer runner architecture, peer-pool code review, three-tier work selection, concurrency-safe backlog edits, and repository configuration for the Fabrica Issue Agent
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ms.topic: concept
 subsystems:
   - agent
@@ -16,20 +16,20 @@ keywords:
   - github copilot cli
   - backlog
   - code review
-estimated_reading_time: 12
+estimated_reading_time: 14
 ---
 
 ## Decision summary
 
-* Status: Accepted (2026-12-09)
+* Status: Accepted (2026-12-09); amended 2026-12-10 to add deterministic pre-push local checks, CI-before-review gating, reserved-path human merge gates, CI failure attribution, expanded readiness verdicts, cross-model diversity and optional multi-approval review, and repo-wide CONWIP and rate-limit controls
 * Subsystems: `agent`, `backlog`, `config`
-* An Issue Agent operates as a deterministic outer state-machine runner using a single per-agent `GH_TOKEN` identity. It owns polling, work claiming, Git worktrees, `gh` CLI mutations, and GitHub-backed retry budgets, while invoking fresh, stage-scoped GitHub Copilot CLI (`copilot`) sessions for each reasoning stage.
-* The lifecycle follows seven stages: Identify and Claim Work, Assess Readiness, Implement and Open PR, Peer Code Review, PR Convergence Loop (feedback, CI, and `main` sync), Merge and Backlog Update, and Follow-up Discovery and Cleanup.
-* Stage 1 uses a three-tier priority order to select work: (1) resume or advance actionable owned work, (2) claim an open peer PR awaiting review (`needs-review` where `author != @me`), and (3) claim the next eligible issue from the central Backlog Issue.
-* Stage 4 (Peer Code Review) is executed asynchronously by an independent peer agent from the agent pool using its own `GH_TOKEN`, while the authoring agent retains ownership of the issue and PR across Stages 5 through 7, mirroring human engineering workflows and staying compatible with strict branch protection rules.
+* An Issue Agent operates as a deterministic outer state-machine runner using a single per-agent `GH_TOKEN` identity. It owns polling, work claiming, Git worktrees, deterministic local verification (`checks.local_command`), `gh` CLI mutations, and GitHub-backed retry budgets, while invoking fresh, stage-scoped GitHub Copilot CLI (`copilot`) sessions for each reasoning stage.
+* The lifecycle follows seven stages: Identify and Claim Work, Assess Readiness (supporting `ready`, `needs_clarification`, `already_resolved`, and `too_complex` verdicts), Implement and Open PR, Peer Code Review, PR Convergence Loop (feedback, attributed CI failure handling, and `main` sync), Merge and Backlog Update (guarded by a human reserved-path merge gate), and Follow-up Discovery and Cleanup.
+* Stage 1 uses a three-tier priority order to select work: (1) resume or advance actionable owned work, (2) claim an open peer PR awaiting review (`needs-review` where `author != @me` and CI is green when `review.wait_for_ci` is enabled), and (3) claim the next eligible issue from the central Backlog Issue subject to per-agent and repo-wide CONWIP caps (`limits.max_active_backlog_items`).
+* Stage 4 (Peer Code Review) is executed asynchronously by one or more independent peer agents (`review.required_approvals`, default `1`) from the agent pool using their own `GH_TOKEN` identities, while the authoring agent retains ownership of the issue and PR across Stages 5 through 7, mirroring human engineering workflows and staying compatible with strict branch protection rules. Cross-model family diversity between `implementation` and `review` is an explicit principle checked at runner startup.
 * Issue Agents update the central Backlog Issue directly when claiming, releasing, or closing work, protected by an atomic short-TTL Git-ref lock (`refs/fabrica/locks/backlog`), surgical row patching, and post-write verification.
 * Retry counters (`review_rounds`, `ci_fix_attempts`, `sync_attempts`) are derived from GitHub PR state rather than runner memory so retry limits remain enforced across restarts and peer review round-trips.
-* Target repository metadata, Backlog Issue discovery, per-stage models, polling intervals, and retry caps live in a repository-tracked `.fabrica/config.yml` file with local CLI flag and environment variable overrides. Clarifications, escalations, and follow-up triage issues route back to the issue creator (with a timeline fallback when an issue was filed by an agent) rather than a static human roster.
+* Target repository metadata, Backlog Issue discovery, deterministic local check command (`./tools/check`), per-stage models, review/merge policies, polling intervals, and retry/CONWIP caps live in a repository-tracked `.fabrica/config.yml` file with local CLI flag and environment variable overrides. Clarifications, escalations, reserved-path merge handoffs, and follow-up triage issues route back to the issue creator (with a timeline fallback when an issue was filed by an agent) rather than a static human roster.
 
 ## Context
 
@@ -83,10 +83,21 @@ polling:
   ci_timeout_seconds: 1800
   review_claim_timeout_seconds: 900
 
+checks:
+  local_command: ./tools/check # Deterministic local verification gate run before pushing (null to disable)
+  local_timeout_seconds: 300
+
+review:
+  wait_for_ci: true            # Require PR CI checks to pass on headRefOid before Stage 4 claims the PR
+  required_approvals: 1        # Distinct non-author peer approvals required before merge (1 or 2)
+
 limits:
   max_active_issues_per_agent: 1
+  max_active_backlog_items: 3  # Repo-wide CONWIP cap across all agents (checked in Stage 1 Tier 3)
+  max_local_fix_attempts: 2    # Local worktree fix loops when checks.local_command fails before push
   max_review_rounds: 3
-  max_ci_fix_attempts: 3
+  max_ci_fix_attempts: 2       # Reduced from 3 because checks.local_command catches local failures pre-push
+  max_ci_infra_reruns: 2       # Bounded gh run rerun --failed attempts for classified infra flakes
   max_sync_attempts: 3
 
 locks:
@@ -96,15 +107,20 @@ locks:
 merge:
   strategy: squash # squash | merge | rebase
   delete_branch: true
+  require_human_paths:         # Reserved paths that stop before auto-merge and require human sign-off
+    - .fabrica/**
+    - .github/workflows/**
 ```
 
 Discovery rules resolve in strict precedence order (CLI flags, then environment variables, then `.fabrica/config.yml`, then built-in defaults):
 
 * Target repository: resolved from `--repo` or `FABRICA_REPO`, then `.fabrica/config.yml` `repo`, then the local clone's `origin` remote via `gh repo view --json nameWithOwner`.
 * Central Backlog Issue: resolved from `backlog.issue` when set; otherwise discovered with `gh issue list --label <backlog.label> --state open --json number`. If zero or multiple open issues match when no explicit number is configured, the runner logs a fatal configuration error rather than guessing.
-* Human routing: clarifications (Stage 2), escalations (Stage 5), and follow-up triage issues (Stage 7) are assigned to the issue creator (`issue.author`, or the completed parent issue's creator for Stage 7 follow-ups) rather than a static list in `.fabrica/config.yml`. If that creator is an agent or bot account (for example, a previously triaged Stage 7 follow-up), the runner inspects the issue timeline and assigns the human who removed `needs-triage`, falling back to the central Backlog Issue's creator and finally leaving the issue unassigned under its `needs-*` label if no human account is found.
+* Human routing: clarifications and complexity bounces (Stage 2), escalations (Stage 5), reserved-path merge handoffs (Stage 6), and follow-up triage issues (Stage 7) are assigned to the issue creator (`issue.author`, or the completed parent issue's creator for Stage 7 follow-ups) rather than a static list in `.fabrica/config.yml`. If that creator is an agent or bot account (for example, a previously triaged Stage 7 follow-up), the runner inspects the issue timeline and assigns the human who removed `needs-triage`, falling back to the central Backlog Issue's creator and finally leaving the issue unassigned under its `needs-*` label if no human account is found.
 * Decoupled peer identities: Copilot CLI credentials remain separate from repository actor credentials per [ADR 0001](./0001-monorepo-structure.md). Each Issue Agent instance runs with a single per-agent `GH_TOKEN` (for example, a pool of distinct identities such as `adam`, `betty`, `charlie`, `dale`, and `edith`). No runner holds another agent's token, and no tokens are stored in `.fabrica/config.yml`.
-* Per-stage models: resolved from stage-specific environment overrides (`FABRICA_MODEL_<STAGE>`), then `FABRICA_MODEL`, then `models.<stage>`, then `models.default`.
+* Per-stage models and cross-model diversity: resolved from stage-specific environment overrides (`FABRICA_MODEL_<STAGE>`), then `FABRICA_MODEL`, then `models.<stage>`, then `models.default`. Fabrica treats cross-model family diversity between authoring (`implementation`) and reviewing (`review`) as an explicit quality principle to reduce correlated blind spots (for example pairing a Gemini family implementation model with a Claude family review model). At startup and config refresh, the runner checks the resolved model families for `implementation` and `review` and logs a warning if both resolve to the same model family.
+* Deterministic local verification command: `checks.local_command` links the repository's developer-runnable validation entrypoint (such as `./tools/check` in this repository) into the runner so human contributors and autonomous agents execute the exact same deterministic gate before pushing.
+* GitHub API rate-limit hygiene: all runner `gh` polling loops use conditional requests (`ETag` / `If-None-Match` so `304 Not Modified` polls do not burn primary API quota) and inspect `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` response headers, applying adaptive backoff with randomized jitter before primary or secondary rate limits are exhausted.
 
 ### 3. Direct Backlog Issue edits with atomic Git-ref locking
 
@@ -134,125 +150,151 @@ Each agent in the pool runs a continuous state machine driven by three-tier work
                        +-----------------------------------+
                        | 1. Identify & Claim Work          |<----------------------+
                        |  Tier 1: Actionable owned work    |                       |
-                       |  Tier 2: Peer PR (needs-review)   |                       |
+                       |  Tier 2: Peer PR (needs-review    |                       |
+                       |          + CI green if enabled)   |                       |
                        |  Tier 3: Next backlog issue       |                       |
+                       |          (within CONWIP cap)      |                       |
                        +---+-------------+-------------+---+                       |
                            |             |             |                           |
       Tier 2: peer PR      |   no work   |             | Tier 3: new issue         |
       (author != @me)      |   -> sleep  |             v                           |
             |              |   & retry   |   +---------+-------------+             |
-            v              |             |   | 2. Assess Readiness   +--> needs    |
-   +--------+------------+ |             |   | (clean main + thread) |    clarif. -+
-   | 4. Peer Code Review | |             |   +---------+-------------+             |
-   | (fresh checkout +   | |             |             | ready                     |
+            v              |             |   | 2. Assess Readiness   +--> clarif.  |
+   +--------+------------+ |             |   | (clean main + thread) |    resolved |
+   | 4. Peer Code Review | |             |   +---------+-------------+    or too   |
+   | (fresh checkout +   | |             |             | ready            complex -+
    |  peer GH_TOKEN;     | |             |             v                           |
    |  post review, clear | |             |   +---------+-------------+             |
-   |  needs-review &     | |             |   | 3. Implement & Open PR|             |
-   |  PR assignee)       | |             |   | (worktree, push, open |             |
-   +--------+------------+ |             |   |  PR + needs-review)   +-------------+
-            |              |             |   +-----------------------+  (author free
-            +--------------|-------------|----------------------------+  for Tier 2)
-                           |             |                                         |
+   |  needs-review when  | |             |   | 3. Implement, Verify  |             |
+   |  approvals met &    | |             |   |    & Open PR          |             |
+   |  unassign PR)       | |             |   | (worktree, local      |             |
+   +--------+------------+ |             |   |  check gate, push, PR |             |
+            |              |             |   |  + needs-review)      +-------------+
+            +--------------|-------------|---+-----------------------+ (author free
+                           |             |                              for Tier 2)|
             Tier 1: author |             | (Tier 1 also resumes                    |
             PR actionable  |             |  own Stage 2/3/4/5)                     |
             (needs-review  |             |                                         |
              cleared or    |             v                                         |
              CI failed)    |   +---------+-----------------+  retry budget         |
-                           +-->| 5. PR Convergence Loop    |  exceeded             |
-                               |  5a. Assess & Fix Feedback+--> needs-human,       |
-                               |      (push + needs-review |    unassign, clear    |
-                               |       -> Stage 1)         |    backlog, cleanup --+
-                               |  5b. Watch & Fix CI       |                       |
+                           +-->| 5. PR Convergence Loop    |  exceeded /           |
+                               |  5a. Assess & Fix Feedback|  unknown CI break     |
+                               |      (local gate, push,   +--> needs-human,       |
+                               |       needs-review -> 1)  |    unassign, clear    |
+                               |  5b. Attribute & Fix CI   |    backlog, cleanup --+
                                |  5c. Sync main & Re-check |                       |
                                +-------------+-------------+                       |
                                              | approved + CI green + up to date    |
                                              v                                     |
+                               +-------------+-------------+  reserved path or     |
+                               | 6. Merge & Backlog Update |  require-human-merge  |
+                               | (reserved-path gate; else +--> needs-human,       |
+                               |  merge PR, close issue,   |    handoff summary,   |
+                               |  update backlog & deps)   |    cleanup -----------+
                                +-------------+-------------+                       |
-                               | 6. Merge & Backlog Update |                       |
-                               | (merge PR, close issue,   |                       |
-                               |  update backlog & deps)   |                       |
-                               +-------------+-------------+                       |
-                                             |                                     |
+                                             | merged                              |
                                              v                                     |
                                +-------------+-------------+                       |
                                | 7. Follow-up & Cleanup    |                       |
-                               | (file triage issues,      |                       |
-                               |  remove worktree & branch)+-----------------------+
+                               | (file triage & convention |                       |
+                               |  issues, remove worktree) +-----------------------+
                                +---------------------------+
 ```
 
 #### Stage 1: Identify and claim work
 
-Every poll cycle evaluates work in a strict three-tier priority order so active work finishes before new work begins and peer reviews stay responsive without deadlocking the pool:
+Every poll cycle evaluates work in a strict three-tier priority order so active work finishes before new work begins and peer reviews stay responsive without deadlocking the pool. All polling queries use conditional requests (`ETag` / `If-None-Match`) and respect GitHub rate-limit headers (`X-RateLimit-Remaining`, `Retry-After`) with jittered backoff:
 
 1. Tier 1 (Resume or advance actionable owned work): The runner inspects GitHub state for work already assigned to `@me` (excluding items labeled `needs-clarification` or `needs-human`):
    * Interrupted peer review: An open PR labeled `needs-review` where `author != @me` and `@me` is assigned on the PR resumes Stage 4 immediately.
    * Owned issue without an open PR: An open issue assigned to `@me` with no linked open PR resumes Stage 2 or Stage 3.
-   * Actionable authored PR: An open issue assigned to `@me` whose linked PR is ready for author action resumes Stage 5 (or Stage 6 if already approved, green, and up to date). An authored PR is actionable when `needs-review` is absent (for example, a peer completed Stage 4 with `APPROVE` or `REQUEST_CHANGES`), or when CI checks have failed on the current head SHA. When the authored PR is simply awaiting peer review (`needs-review` is present and CI is not failing), Tier 1 skips it so the agent does not block idle and can service Tier 2 peer reviews.
+   * Actionable authored PR: An open issue assigned to `@me` whose linked PR is ready for author action resumes Stage 5 (or Stage 6 if already approved by `review.required_approvals` peers, green, and up to date). An authored PR is actionable when `needs-review` is absent (for example, peers completed Stage 4 with `APPROVE` or `REQUEST_CHANGES`), or when CI checks have failed on the current head SHA. When the authored PR is awaiting CI completion or peer review (`needs-review` is present and CI is not failing), Tier 1 skips it so the agent does not block idle and can service Tier 2 peer reviews.
    * Worktree reconstruction: If an owned PR or branch is resumed after a restart or on another host where no local worktree exists, the runner creates a fresh local worktree directly from the remote PR branch (`git fetch` and `git worktree add`).
 2. Tier 2 (Claim an open peer PR for code review): If Tier 1 yields no actionable work, the runner queries open PRs carrying `needs-review` (excluding `needs-human`) where `author != @me` and either no PR assignee is set or an existing PR assignee's claim has exceeded `polling.review_claim_timeout_seconds` without a submitted review.
+   * Cheap verification before review (`review.wait_for_ci`): When `review.wait_for_ci` is `true` (default), Tier 2 skips any PR whose required CI checks on the current `headRefOid` are still pending or failing (treating repositories with zero configured checks as passing). Sequencing cheap deterministic checks (local `checks.local_command` and CI) ahead of Stage 4 prevents peer agents from spending `review` tokens on lint or test failures and eliminates the race between Stage 4 review and Stage 5b CI fixes.
+   * Multi-approval eligibility (`review.required_approvals`): When `review.required_approvals > 1`, Tier 2 skips PRs for which `@me` has already submitted an active `APPROVE` review on the current `headRefOid` so each required approval comes from a distinct non-author peer.
    * Ownership separation: Issue assignment remains with the author (matching the Backlog Issue `Owner` column), while PR assignment acts exclusively as the temporary Stage 4 review claim. This prevents Stage 1 resume collisions between author and reviewer.
    * Claim protocol: The candidate reviewer assigns itself to the PR (`gh pr edit <pr> --add-assignee @me`), pauses for a short randomized jitter, and verifies sole PR assignment via the PR's assignment timeline (unassigning itself and trying the next candidate if an earlier peer claimed first). If replacing a timed-out reviewer, the runner removes the stale assignee first. Upon confirming the claim, the runner enters Stage 4.
-3. Tier 3 (Claim a new backlog issue): Only when Tier 1 and Tier 2 yield no work and the agent owns fewer than `limits.max_active_issues_per_agent` open issues, the runner fetches the central Backlog Issue and scans rows in top-to-bottom priority order for the first eligible candidate:
+3. Tier 3 (Claim a new backlog issue): Only when Tier 1 and Tier 2 yield no work and the agent owns fewer than `limits.max_active_issues_per_agent` open issues, the runner fetches the central Backlog Issue and first enforces the repo-wide CONWIP ceiling (`limits.max_active_backlog_items`): if the number of backlog rows with a non-empty `Owner` (or active agent-authored open PRs) is already at or above `limits.max_active_backlog_items`, the runner skips Tier 3 so concurrent agents do not trigger merge-conflict storms, CI queue congestion, or API throttling. Otherwise, it scans rows in top-to-bottom priority order for the first eligible candidate:
    * The `Owner` column in the backlog table is empty.
    * All issue numbers listed in the `Prerequisite` column are closed (or `None`).
    * Fetching the individual issue confirms it is `OPEN`, has no assignees, and has none of the blocking labels (`needs-triage`, `needs-clarification`, `needs-human`, `blocked`).
    * Two-step claim protocol: The runner assigns itself to the individual issue (`gh issue edit <n> --add-assignee @me`), pauses for a short randomized jitter, and verifies sole ownership from the assignment timeline (unassigning itself and moving to the next row if another agent's assignment timestamp precedes its own). Once sole ownership is verified, it acquires `refs/fabrica/locks/backlog`, records `@<agent>` in the Backlog Issue `Owner` column, verifies the edit, releases the lock, and enters Stage 2.
 
-If none of the three tiers yields work, the runner sleeps for `polling.interval_seconds` and repeats Stage 1.
+If none of the three tiers yields work, the runner sleeps for `polling.interval_seconds` (adjusted upward when rate-limit backoff applies) and repeats Stage 1.
 
 #### Stage 2: Assess readiness
 
 Readiness runs before creating a feature worktree so issues bounced back to humans leave no orphaned branches or worktrees behind. The runner updates a clean local checkout of `origin/main`, loads the issue body, comment history, and linked context, and launches a fresh Copilot CLI session with the `readiness` model.
 
-The session evaluates whether the issue specification is clear, complete, and actionable against the current codebase and active ADRs:
+The session evaluates whether the issue specification is clear, complete, not already satisfied on `main`, and appropriately scoped for a single reviewable PR against the current codebase and active ADRs:
 
-* If clarifications are required, the runner posts a structured comment on the issue detailing the specific ambiguities, relevant file references, and concrete questions to answer. It adds the `needs-clarification` label, removes the agent's assignee, assigns the resolved human owner (the issue creator, or the timeline fallback if agent-authored), clears the `Owner` cell and notes `Needs clarification` in the Backlog Issue under lock, and returns to Stage 1. When a human later answers and clears `needs-clarification` (and unassigns themselves), the issue becomes eligible again on the next poll.
-* If no clarifications are needed, the runner proceeds to Stage 3.
+* `already_resolved`: If `main` already satisfies every acceptance criterion, the runner does not unilaterally close the issue; instead it posts structured evidence citing the commits, file paths, and symbols verifying each criterion, applies `needs-human` for human close confirmation, removes the agent's assignee, assigns the resolved human owner, clears the `Owner` cell and notes `Appears already resolved` in the Backlog Issue under lock, and returns to Stage 1.
+* `too_complex`: If the issue spans too many independent subsystems or deliverables to produce a small, cleanly reviewable PR in a single story, the runner posts the complexity rationale along with a high-level suggested split, applies `needs-clarification`, removes the agent's assignee, assigns the resolved human owner, clears the `Owner` cell and notes `Too complex; needs decomposition` in the Backlog Issue under lock, and returns to Stage 1. (Automated multi-issue decomposition drafting is deferred to follow-up Issue `#18`.)
+* `needs_clarification`: If specifications are ambiguous or incomplete, the runner posts a structured comment on the issue detailing the specific ambiguities, relevant file references, and concrete questions to answer. It adds the `needs-clarification` label, removes the agent's assignee, assigns the resolved human owner (the issue creator, or the timeline fallback if agent-authored), clears the `Owner` cell and notes `Needs clarification` in the Backlog Issue under lock, and returns to Stage 1. When a human later answers and clears `needs-clarification` (and unassigns themselves), the issue becomes eligible again on the next poll.
+* `ready`: If the issue is clear, unresolved, and well-scoped for a single reviewable PR, the runner proceeds to Stage 3.
 
 #### Stage 3: Implement and open PR
 
 The runner creates an isolated local Git worktree and branch from `origin/main` (using the naming convention `issue/<n>-<slug>`). It launches a fresh Copilot CLI session inside that worktree using the `implementation` model, passing the issue specification, comments, and repository instructions (`AGENTS.md` and applicable ADRs).
 
-The implementation session builds the change end to end, writes or updates focused tests, runs local validation commands, and commits its changes on the feature branch. Once the session exits cleanly, the runner pushes the branch with the agent's `GH_TOKEN`, creates a pull request targeting `main` via `gh pr create` with `Closes #<n>` in the body, applies the `needs-review` label, and updates the Backlog Issue `Outcome` under lock (for example, `PR #<pr> awaiting review`) while retaining issue assignment and backlog ownership.
+The implementation session builds the change end to end, writes or updates focused tests, runs local validation commands, and commits its changes on the feature branch. Once the session exits cleanly and passes Git post-condition checks, the outer runner enforces a **deterministic local verification gate** before pushing:
 
-Instead of blocking idle while waiting for review, the authoring agent returns immediately to Stage 1 so it can review peers' PRs in Tier 2 while its own PR awaits a peer reviewer. If the implementation session produces no commits or fails fatally, the runner executes Human Escalation and cleans up.
+* If `checks.local_command` is configured (for example `./tools/check`), the runner executes it directly in the feature worktree (bounded by `checks.local_timeout_seconds`) rather than trusting advisory LLM-reported test output.
+* If `checks.local_command` fails, the runner loops locally inside the worktree up to `limits.max_local_fix_attempts`: it invokes a fresh `ci_fix` Copilot CLI session with the failing command and output (with `pr_number: null` because no PR exists yet), verifies new commits and a clean working tree, and re-runs `checks.local_command`.
+* If the local gate still fails after `limits.max_local_fix_attempts`, or if the implementation session produces no commits or fails fatally, the runner executes Human Escalation and cleans up without pushing a broken branch or opening a failing PR.
+
+Once the local verification gate passes (or when `checks.local_command` is `null`), the runner pushes the branch with the agent's `GH_TOKEN`, creates a pull request targeting `main` via `gh pr create` with `Closes #<n>` and a runner-verified validation summary in the body, applies the `needs-review` label, and updates the Backlog Issue `Outcome` under lock (for example, `PR #<pr> awaiting checks/review`) while retaining issue assignment and backlog ownership. With `review.wait_for_ci: true`, peers wait until CI checks pass on `headRefOid` before claiming the PR in Stage 1 Tier 2.
+
+Instead of blocking idle while waiting for CI or peer review, the authoring agent returns immediately to Stage 1 so it can review peers' green PRs in Tier 2 while its own PR progresses.
 
 #### Stage 4: Peer code review
 
 A peer agent (`pr.author != @me`) that claimed the PR in Stage 1 Tier 2 executes Stage 4 using its own `GH_TOKEN`. Because the reviewer is an independent process and distinct GitHub identity from the author, two invariants hold automatically without sharing credentials:
 
-* The review session runs against an isolated clean checkout (or worktree) of the PR head SHA with only the issue specification, codebase, ADRs, and PR diff (`gh pr diff`), eliminating author-session confirmation bias.
+* The review session runs against an isolated clean checkout (or worktree) of the PR head SHA with only the issue specification, codebase, ADRs, trusted `origin/main` instruction guides (per [ADR 0003](./0003-stage-prompts-contracts-observability.md)), and PR diff, eliminating author-session confirmation bias.
 * GitHub accepts formal `APPROVE` and `REQUEST_CHANGES` reviews under strict branch protection rules, including *"Require approval of the most recent reviewable push"*, because the reviewer neither authored the PR nor pushed its commits.
 
-The peer runner launches a fresh Copilot CLI session using the `review` model and posts its structured review on the PR via `gh pr review` (approving when no blocking issues remain, or requesting changes with concrete file and line feedback). Immediately after submitting the review, the peer removes the `needs-review` label, unassigns itself from the PR (`gh pr edit <pr> --remove-assignee @me`), removes its temporary review worktree, and returns to Stage 1.
+The peer runner launches a fresh Copilot CLI session using the `review` model and submits its structured `commit_id`-pinned review on the PR via the GitHub Reviews API (approving when no blocking issues remain, or requesting changes with concrete file and line feedback). Immediately after submitting the review, the peer unassigns itself from the PR (`gh pr edit <pr> --remove-assignee @me`), removes its temporary review worktree, and updates `needs-review` as follows before returning to Stage 1:
+
+* On `REQUEST_CHANGES`: remove `needs-review` immediately so the authoring agent resumes Stage 5a.
+* On `APPROVE`: count distinct non-author peer approvals on the current `headRefOid`; remove `needs-review` once the count reaches `review.required_approvals` (default `1`). When `review.required_approvals > 1` and additional approvals are still needed, leave `needs-review` intact so another distinct peer can claim the PR in Tier 2.
 
 #### Stage 5: PR convergence loop
 
-The authoring agent resumes its PR from Stage 1 Tier 1 once `needs-review` is cleared (or when CI fails). Pull request finalization is modeled as a bounded convergence loop rather than a single linear pass because fixing review feedback, fixing CI failures, and merging `main` all push new commits that invalidate prior CI results and may dismiss prior approvals.
+The authoring agent resumes its PR from Stage 1 Tier 1 once `needs-review` is cleared (or when CI fails). Pull request finalization is modeled as a bounded convergence loop rather than a single linear pass because fixing review feedback, fixing CI failures, and merging `main` all push new commits that invalidate prior CI results and may dismiss prior approvals. Whenever Stages 5a, 5b, or 5c create new commits locally, the outer runner runs `checks.local_command` (when configured, bounded by `limits.max_local_fix_attempts`) before pushing so local regressions never waste CI minutes or peer review tokens.
 
 Because the author returns to Stage 1 between peer review rounds and any agent may restart mid-flight, retry budgets are derived from GitHub state rather than held solely in runner memory:
 
 * `review_rounds`: counted from `CHANGES_REQUESTED` reviews submitted on the PR.
-* `ci_fix_attempts` and `sync_attempts`: derived from lightweight structured marker comments posted by the runner on the PR when executing a fix or sync cycle (for example, `<!-- fabrica:attempt type=ci_fix count=1 head=<sha> -->`).
+* `ci_fix_attempts` and `sync_attempts`: derived from lightweight structured marker comments posted by the runner on the PR when executing a fix or sync cycle (for example, `<!-- fabrica:attempt v=1 type=ci_fix count=1 head=<sha> -->`).
 
 Each counter is checked against `limits` in `.fabrica/config.yml` before invoking the corresponding sub-phase:
 
-* Sub-phase 5a (Assess and address feedback): The runner fetches all unresolved PR review comments and reviews, including Stage 4 peer reviews and any human or GitHub Copilot Code Review comments. When unresolved feedback exists, a fresh Copilot CLI session (`feedback` model) evaluates every item in the author's worktree: implementing justified changes or drafting a clear technical rationale when declining an item. The runner pushes any new commits and posts itemized replies on the PR. If `REQUEST_CHANGES` is active or branch protection requires re-approval after new pushes, the runner applies `needs-review` and returns to Stage 1 so an independent peer performs the next Stage 4 review.
-* Sub-phase 5b (Watch and fix CI): The runner monitors GitHub Actions checks on the current PR head SHA until all required checks reach a terminal state (bounded by `polling.ci_timeout_seconds`). If any check fails, the runner checks `ci_fix_attempts`, downloads failing job logs (`gh run view --log-failed`), invokes a fresh Copilot CLI session (`ci_fix` model) to diagnose and repair the failure, pushes the fix, records the attempt marker comment, and re-enters Stage 5b (applying `needs-review` and returning to Stage 1 if branch protection dismissed prior approvals).
-* Sub-phase 5c (Sync with `main` and check mergeability): Once CI passes and reviews are satisfied, the runner inspects PR mergeability (`gh pr view --json mergeStateStatus,mergeable,reviewDecision,headRefOid`). If the branch is behind `main` or has merge conflicts, the runner checks `sync_attempts`, fetches `origin/main`, merges `origin/main` into the worktree branch, and invokes a fresh Copilot CLI session (`conflict_resolution` model) if conflicts occur. After pushing and posting a PR comment summarizing the merge, conflict resolutions, and sync attempt marker, the runner loops back to Stage 5b (and re-applies `needs-review` if approvals were dismissed) so CI and review requirements verify the newly merged head commit before merging.
+* Sub-phase 5a (Assess and address feedback): The runner fetches all unresolved PR review comments and reviews, including Stage 4 peer reviews and any human or GitHub Copilot Code Review comments. When unresolved feedback exists, a fresh Copilot CLI session (`feedback` model) evaluates every item in the author's worktree: implementing justified changes or drafting a clear technical rationale when declining an item. After any new commits pass `checks.local_command`, the runner pushes the branch and posts itemized replies on the PR. If `REQUEST_CHANGES` is active or branch protection requires re-approval after new pushes, the runner applies `needs-review` and returns to Stage 1 so independent peers perform the next Stage 4 review once CI is green.
+* Sub-phase 5b (Attribute, watch, and fix CI): The runner monitors GitHub Actions checks on the current PR head SHA until all required checks reach a terminal state (bounded by `polling.ci_timeout_seconds`). When any check fails, the outer runner deterministically classifies the failure before invoking `ci_fix` by checking the latest `main` workflow status for matching check names and inspecting runner/job conclusions:
+  * `pr_regression`: The check passes on `main` (or the failure is attributable to PR changes). The runner checks `ci_fix_attempts` against `limits.max_ci_fix_attempts` (default `2`), downloads failing job logs (`gh run view --log-failed`), invokes a fresh Copilot CLI session (`ci_fix` model) to diagnose and repair the failure, runs `checks.local_command` locally, pushes the fix, records the attempt marker comment, and re-enters Stage 5b (or applies `needs-review` and returns to Stage 1 if branch protection dismissed prior approvals or peer review is still pending).
+  * `inherited_from_main`: The same check is currently failing on `main`. The runner does **not** invoke `ci_fix` (preventing agents from wasting tokens or weakening tests to mask an upstream break); it posts a diagnostic status comment and pauses or escalates cleanly to `needs-human` without consuming `ci_fix_attempts` if `main` remains red beyond the wait window.
+  * `infra_flake`: The failure reflects GitHub Actions infrastructure or runner instability (such as `startup_failure`, lost runner, or transient platform error). The runner triggers `gh run rerun --failed` up to `limits.max_ci_infra_reruns` (default `2`) without invoking `ci_fix` or consuming `ci_fix_attempts`, escalating to `needs-human` if flakes persist.
+  * `unknown`: Attribution cannot confirm whether the failure is PR-local or inherited (for example, no recent `main` check baseline exists or logs are inconclusive). The runner **never** auto-merges on `unknown` and escalates cleanly to `needs-human` with the failing check details.
+* Sub-phase 5c (Sync with `main` and check mergeability): Once CI passes and `review.required_approvals` reviews are satisfied, the runner inspects PR mergeability (`gh pr view --json mergeStateStatus,mergeable,reviewDecision,headRefOid`). If the branch is behind `main` or has merge conflicts, the runner checks `sync_attempts`, fetches `origin/main`, merges `origin/main` into the worktree branch, invokes a fresh Copilot CLI session (`conflict_resolution` model) if conflicts occur, and verifies `checks.local_command` locally. After pushing and posting a PR comment summarizing the merge, conflict resolutions, and sync attempt marker, the runner loops back to Stage 5b (and re-applies `needs-review` if approvals were dismissed) so CI and review requirements verify the newly merged head commit before merging.
 
 If any retry counter or CI timeout is exceeded, the runner executes the **Human Escalation** path: it posts a diagnostic summary on the PR and issue explaining what failed and what was attempted, removes `needs-review` if present, applies the `needs-human` label, removes its own issue assignee, assigns the resolved human owner (the issue creator, or the timeline fallback if agent-authored), clears the `Owner` cell in the Backlog Issue under lock (noting `Needs human`), removes the local worktree, and returns to Stage 1.
 
 #### Stage 6: Merge and backlog update
 
-When the PR is approved, all required checks pass on the latest head SHA, and the branch is cleanly mergeable against `main`, the runner merges the PR via `gh pr merge` using the configured `merge.strategy` (deleting the remote feature branch when `merge.delete_branch` is true).
+When the PR has `review.required_approvals` distinct non-author approvals on the latest head SHA, all required checks pass (with zero `unknown` or unresolved CI failures), and the branch is cleanly mergeable against `main`, the runner first evaluates the **human reserved-path merge gate**:
+
+* Inspect the PR's changed file paths against `merge.require_human_paths` (glob patterns, defaulting to `.fabrica/**` and `.github/workflows/**` so agents can never self-modify factory configuration, prompt overrides, or CI workflows without human sign-off) and check whether either the PR or linked issue carries the optional `require-human-merge` label.
+* If any changed path matches `merge.require_human_paths` or `require-human-merge` is present, the runner stops **before** `gh pr merge`: it posts a concise merge-readiness summary listing the matched reserved paths and verification results, applies `needs-human` on both the PR and linked issue (preventing another agent from re-claiming the issue), removes `@me` from issue assignees, assigns the resolved human owner, updates the Backlog Issue under lock (clearing `Owner` and setting `Outcome` to `Ready for human merge: PR #<pr>`), removes the local worktree, and returns to Stage 1 so a human reviews and merges manually.
+
+Otherwise, the runner merges the PR via `gh pr merge` using the configured `merge.strategy` (deleting the remote feature branch when `merge.delete_branch` is true).
 
 The runner verifies that the linked issue closed via `Closes #<n>` (closing it explicitly with `gh issue close` if needed). It then acquires `refs/fabrica/locks/backlog`, removes the completed issue's row from the Backlog Issue table, updates any remaining rows whose `Prerequisite` column referenced `#<n>` (stripping `#<n>` or replacing the last resolved prerequisite with `None`), verifies the write, and releases the lock.
 
 #### Stage 7: Follow-up discovery and cleanup
 
-After merging, the runner invokes a fresh Copilot CLI session (`followup` model) over the closed issue, merged PR diff, review threads, and conflict notes to identify consequential deferred work, discovered edge cases, or follow-up stories that were intentionally scoped out.
+After merging, the runner invokes a fresh Copilot CLI session (`followup` model) over the closed issue, merged PR diff, review threads, and conflict notes to identify consequential deferred work, discovered edge cases, follow-up stories that were intentionally scoped out, or convention and instruction improvements (for example, updates to `AGENTS.md`, subdirectory guides, or `.fabrica/prompts/<stage>.append.md` when human or peer code review surfaced an undocumented repository standard).
 
 For each warranted follow-up (constrained to genuine deliverables rather than trivial nits), the runner creates a new GitHub Issue referencing the completed issue and PR, applies the `needs-triage` label, and assigns the resolved human owner (the completed parent issue's creator, or the timeline fallback if agent-authored). Issue Agents never insert un-triaged issues directly into the prioritized Backlog Issue table; humans review triaged stories and place them in priority order.
 
@@ -262,15 +304,17 @@ Finally, the runner removes the local Git worktree (`git worktree remove --force
 
 The lifecycle relies on five lightweight repository labels to coordinate state between peer Issue Agents and humans:
 
-| Label                 | Applied by                         | Meaning                                                                             |
-|-----------------------|------------------------------------|-------------------------------------------------------------------------------------|
-| `fabrica:backlog`     | Human / setup                      | Identifies the open central Backlog Issue when `backlog.issue` is unset             |
-| `needs-review`        | Author agent (Stages 3, 5)         | Pull request awaits Stage 4 peer review; removed when a peer submits its review     |
-| `needs-clarification` | Agent (Stage 2)                    | Specification requires human answers before any agent may re-claim it               |
-| `needs-human`         | Agent (Stages 3-5)                 | Execution hit a fatal error or exhausted retry caps; awaits human action            |
-| `needs-triage`        | Issue template / Agent (Stage 7)   | New or follow-up issue awaiting human triage; blocks agent claims until removed     |
+| Label                 | Applied by                       | Meaning                                                                             |
+|-----------------------|----------------------------------|-------------------------------------------------------------------------------------|
+| `fabrica:backlog`     | Human / setup                    | Identifies the open central Backlog Issue when `backlog.issue` is unset             |
+| `needs-review`        | Author agent (Stages 3, 5)       | Pull request awaits Stage 4 peer review; removed when required approvals are met    |
+| `needs-clarification` | Agent (Stage 2)                  | Specification needs human answers or decomposition before any agent may re-claim it |
+| `needs-human`         | Agent (Stages 2-6)               | Hit an error, retry cap, already-resolved check, or reserved-path merge gate        |
+| `needs-triage`        | Issue template / Agent (Stage 7) | New or follow-up issue awaiting human triage; blocks agent claims until removed     |
 
 Newly created issues default to `needs-triage` (through repository issue templates for human-filed issues and automatically in Stage 7 for agent-filed follow-ups). Because Stage 1 Tier 3 requires both membership in the central Backlog Issue and the absence of `needs-triage`, no work is executed until a human explicitly triages the issue, removes `needs-triage`, and places it in priority order.
+
+Repositories may also apply an optional `require-human-merge` label to any issue or PR to force Stage 6 to stop at the human merge gate even when the PR does not touch a path in `merge.require_human_paths`.
 
 ## Alternatives considered
 
@@ -312,22 +356,32 @@ Merging directly after resolving conflicts against `main` avoids an extra CI cyc
 
 * Each agent process holds only a single per-agent `GH_TOKEN` identity, enforcing least-privilege credentials and realistic multi-actor GitHub collaboration across a homogeneous agent pool.
 * Three-tier work selection prioritizes finishing owned work and unblocking peer reviews ahead of claiming new issues, preventing pool-wide review deadlocks without requiring dedicated reviewer-only bots.
-* Keeping Stages 5 through 7 with the authoring agent while peers execute Stage 4 satisfies strict GitHub branch protection rules, including *"Require approval of the most recent reviewable push"*, and eliminates author-session confirmation bias.
+* Deterministic pre-push local verification (`checks.local_command`), CI-before-review gating (`review.wait_for_ci`), and CI failure attribution shift cheap feedback left, avoid wasting review tokens on broken PRs, and stop `ci_fix` from masking inherited `main` breaks or runner flakes.
+* Keeping Stages 5 through 7 with the authoring agent while independent cross-model peers execute Stage 4 (`review.required_approvals`) satisfies strict GitHub branch protection rules, including *"Require approval of the most recent reviewable push"*, and eliminates author-session confirmation bias.
+* The human reserved-path merge gate (`merge.require_human_paths` and `require-human-merge`) prevents autonomous agents from self-modifying factory configuration, prompts, CI workflows, or other high-risk paths without explicit human merge sign-off.
+* Repo-wide CONWIP limits (`limits.max_active_backlog_items`) and conditional/rate-limit-aware polling keep multi-agent pools from triggering merge-conflict storms, CI congestion, or GitHub API throttling.
 * Concurrent Issue Agents can claim work, update ownership, and unblock dependent backlog items immediately without needing a separate backlog synchronization GitHub Action.
 * Fresh per-stage Copilot CLI sessions and GitHub-backed retry counters prevent context drift, support specialized models per stage, and recover cleanly across agent restarts or host switches.
-* Bounded convergence loops and explicit human escalation (`needs-clarification`, `needs-human`, `needs-triage`) prevent infinite token loops while keeping humans in control of ambiguity and prioritization.
+* Bounded convergence loops, expanded Stage 2 readiness verdicts (`already_resolved`, `too_complex`), and explicit human escalation (`needs-clarification`, `needs-human`, `needs-triage`) prevent infinite token loops while keeping humans in control of ambiguity, scope, and prioritization.
 
 ### Trade-offs and follow-up work
 
-* Adopting repositories must run at least two Issue Agent instances with distinct `GH_TOKEN` identities (or provide human reviewers) so every PR can be reviewed and approved by a non-author peer, and grant `contents: write` to allow PR branch pushes, merges, and atomic `refs/fabrica/locks/backlog` lease creation.
-* Asynchronous peer review introduces a brief pickup latency between PR creation (or feedback fixes) and peer review execution, bounded by `polling.interval_seconds` and peer availability.
+* Adopting repositories must run at least `review.required_approvals + 1` Issue Agent instances with distinct `GH_TOKEN` identities (at least two by default, or three when `required_approvals: 2`, unless human reviewers participate) so every PR can be reviewed and approved by distinct non-author peers, and grant `contents: write` to allow PR branch pushes, merges, and atomic `refs/fabrica/locks/backlog` lease creation.
+* Asynchronous peer review and `review.wait_for_ci: true` introduce pickup latency between PR creation (or feedback fixes), CI completion, and peer review execution, trading raw speed for lower wasted review spend and fewer stale-head races.
 * Simultaneous human edits to the central Backlog Issue in the GitHub web UI do not acquire the Git-ref lock; while post-write verification catches and retries overwritten edits, heavy concurrent human restructuring of the table during active agent runs may still require occasional retries.
+* When Stage 6 stops at the human reserved-path merge gate, a human must merge the PR and finalize or close the corresponding Backlog Issue row if no automated post-merge reconciliation is running yet.
 * The deterministic outer runner itself must be implemented in a chosen runtime stack, and the Backlog Issue markdown table parser/formatter and structured attempt marker comments must follow strict, documented schemas.
 
 ## Follow-up decisions
 
 Subsequent ADRs will specify:
 
-* Outer runner implementation language, packaging, and downstream repository adoption model
-* Exact Backlog Issue markdown schema, parser tolerance rules, and lock-lease edge-case handling
+* Outer runner implementation language, packaging, and downstream repository adoption model (tracked in Issue #3)
+* Exact Backlog Issue markdown schema, parser tolerance rules, and lock-lease edge-case handling (tracked in Issue #4)
 * Prompt templates, structured output contracts between the outer runner and each Copilot CLI stage, and observability/logging formats (established in [ADR 0003](./0003-stage-prompts-contracts-observability.md))
+* Deterministic test-validity verification for bug fixes and new tests (tracked in Issue #17)
+* Automated issue decomposition stage for oversized backlog items bounced by Stage 2 (tracked in Issue #18)
+* Software factory telemetry database, central state ledger, and outbox-first GitHub writes (tracked in Issue #19)
+* Optional pre-implementation design critique phase and multi-model decision council (tracked in Issue #20)
+* Pluggable verification gates and multimodal UI/visual review support (tracked in Issue #21)
+* Post-merge outcome verification, production telemetry ingestion, and soak evaluation (tracked in Issue #22)

@@ -2,7 +2,7 @@
 title: "ADR 0003: Stage Prompt Templates, Runner-Copilot Output Contracts, and Observability"
 description: Defines stage prompt template architecture and overrides, non-interactive Copilot CLI invocation contracts, structured per-stage JSON output schemas, GitHub PR attempt marker comments, and structured logging with credential redaction
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ms.topic: concept
 subsystems:
   - agent
@@ -14,18 +14,18 @@ keywords:
   - structured output
   - observability
   - logging
-estimated_reading_time: 14
+estimated_reading_time: 16
 ---
 
 ## Decision summary
 
-* Status: Accepted (2026-12-09); amended 2026-12-09 to add read-only `gh` access, build and CI timing telemetry, and hardened invocation and output contracts
+* Status: Accepted (2026-12-09); amended 2026-12-09 to add read-only `gh` access, build and CI timing telemetry, and hardened invocation and output contracts; amended 2026-12-10 to add path-scoped `origin/main` instruction injection for Stage 4, expanded readiness and follow-up contracts, runner-verified PR check summaries, unattended sandboxing/egress defaults, tool-thrashing detection, per-issue credit ceilings, and reviewer-effectiveness telemetry
 * Subsystems: `agent`
-* Built-in stage prompts use plain Markdown templates with single-pass `{{variable}}` interpolation, deterministic context-injection byte budgets, explicit untrusted-data XML boundary tags, and repository-level overrides loaded exclusively from `origin/main` under `.fabrica/prompts/` (supporting append mode by default and replace mode while preserving an immutable runner safety and output envelope).
-* The outer runner invokes GitHub Copilot CLI (`copilot`) non-interactively with structured output, untrusted-folder execution by default (preventing PR hooks and workspace MCP servers from running), and file-based prompt delivery. Stages run `gh` directly with a separate, short-lived, read-only GitHub credential so GitHub enforces the read-only boundary server-side; the agent's repository `GH_TOKEN`, Git credential helpers, and SSH agent stay unreachable from the `copilot` process tree, and the outer runner exclusively owns Git pushes and GitHub mutations.
-* Every Copilot CLI stage returns a machine-readable JSON object wrapped in `<!-- fabrica:output:start -->` and `<!-- fabrica:output:end -->` delimiters conforming to a versioned per-stage schema (`schema_version: 1`) paired with runner-side Git invariants, explicit verdict-to-action rules, one bounded non-mutating repair pass on malformed output, and deterministic fallback or escalation rules (including bounded peer review failure retries and `commit_id`-pinned review submission).
+* Built-in stage prompts use plain Markdown templates with single-pass `{{variable}}` interpolation, deterministic context-injection byte budgets, explicit untrusted-data XML boundary tags, and repository-level overrides loaded exclusively from `origin/main` under `.fabrica/prompts/` (supporting append mode by default and replace mode while preserving an immutable runner safety and output envelope). In Stage 4 (`review`), the runner retains `--no-custom-instructions` to block PR-branch instruction tampering and deterministically injects path-scoped `AGENTS.md` and `.github/instructions/` guides from `origin/main` under `scoped_guides`.
+* The outer runner invokes GitHub Copilot CLI (`copilot`) non-interactively with structured output, untrusted-folder execution by default (preventing PR hooks and workspace MCP servers from running), unattended sandboxing (`copilot.sandbox: true` by default, or network-restricted containers), and file-based prompt delivery. Stages run `gh` directly with a separate, short-lived, read-only GitHub credential so GitHub enforces the read-only boundary server-side; the agent's repository `GH_TOKEN`, Git credential helpers, and SSH agent stay unreachable from the `copilot` process tree, and the outer runner exclusively owns Git pushes and GitHub mutations.
+* Every Copilot CLI stage returns a machine-readable JSON object wrapped in `<!-- fabrica:output:start -->` and `<!-- fabrica:output:end -->` delimiters conforming to a versioned per-stage schema (`schema_version: 1`) paired with runner-side Git invariants, deterministic pre-push local checks, runner-verified PR validation summaries, explicit verdict-to-action rules (including `already_resolved` and `too_complex` readiness verdicts and Stage 7 convention/instruction proposals), one bounded non-mutating repair pass on malformed output, tool-thrashing early termination, and deterministic fallback or escalation rules (including bounded peer review failure retries and `commit_id`-pinned review submission).
 * GitHub PR retry counters (`ci_fix_attempts`, `sync_attempts`, and `review_failures`) are encoded in canonical single-line `<!-- fabrica:attempt v=1 ... -->` PR conversation comments with exact 40-character commit SHAs, parsed with code-fence stripping, role-appropriate author filtering, and deduplication, and reset cleanly when a human removes the `needs-human` label.
-* The outer runner emits ingestion-ready NDJSON structured logs to `stderr` (with `telemetry_schema_version`, `event_id`, commit-lineage join keys, and execution-environment metadata) covering stage transitions, lock latency, Copilot usage from `--usage-output-file`, runner-measured local build and test command durations, remote CI check and wait timings, retry checks, and escalation reasons. It enforces four-layer credential redaction across logs and GitHub comments, retains Copilot diagnostic logs on failure while always purging credentials, and exposes optional OpenTelemetry attribute propagation and pluggable metrics sinks so an optional software factory database can ingest telemetry and verify whether changes delivered their claimed operational outcomes (such as build-time reductions).
+* The outer runner emits ingestion-ready NDJSON structured logs to `stderr` (with `telemetry_schema_version`, `event_id`, commit-lineage join keys, and execution-environment metadata) covering stage transitions, lock latency, Copilot usage from `--usage-output-file`, cumulative per-issue credit budgets (`limits.max_credits_per_issue`), runner-measured local build/test/gate durations, remote CI check/wait timings and failure classifications, reviewer-effectiveness events (`review.submitted`, `feedback.completed`), retry checks, tool-thrashing stops, and escalation reasons. It enforces four-layer credential redaction across logs and GitHub comments, retains Copilot diagnostic logs on failure while always purging credentials, and exposes optional OpenTelemetry attribute propagation and pluggable metrics sinks so an optional software factory database can ingest telemetry and verify whether changes delivered their claimed operational outcomes (such as build-time reductions).
 
 ## Context
 
@@ -71,27 +71,30 @@ GitHub issues, comments, pull request descriptions, diffs, and CI logs may conta
 
 All templates share a base variable set, and stage templates receive additional context specific to their phase:
 
-| Scope                 | Variables                                                                                                                    |
-|-----------------------|------------------------------------------------------------------------------------------------------------------------------|
-| Common                | `repo`, `stage`, `issue_number`, `issue_title`, `issue_body`, `issue_comments`, `adr_index`, `relevant_adrs`, `agents_guide` |
-| `review`              | `pr_number`, `pr_title`, `pr_body`, `pr_diff`, `base_branch`, `head_branch`, `head_sha`                                      |
-| `feedback`            | `pr_number`, `pr_title`, `pr_body`, `review_threads`, `head_branch`, `head_sha`, `review_round`, `max_review_rounds`         |
-| `ci_fix`              | `pr_number`, `head_branch`, `head_sha`, `failed_checks`, `failed_ci_logs`, `attempt_number`, `max_attempts`                  |
-| `conflict_resolution` | `pr_number`, `base_branch`, `head_branch`, `head_sha`, `conflict_files`, `attempt_number`, `max_attempts`                    |
-| `followup`            | `pr_number`, `pr_title`, `pr_diff`, `review_threads`, `merge_commit_sha`                                                     |
+| Scope                 | Variables                                                                                                                                         |
+|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
+| Common                | `repo`, `stage`, `issue_number`, `issue_title`, `issue_body`, `issue_comments`, `adr_index`, `relevant_adrs`, `agents_guide`                      |
+| `review`              | `pr_number`, `pr_title`, `pr_body`, `pr_diff`, `base_branch`, `head_branch`, `head_sha`, `scoped_guides`                                          |
+| `feedback`            | `pr_number`, `pr_title`, `pr_body`, `review_threads`, `head_branch`, `head_sha`, `review_round`, `max_review_rounds`                              |
+| `ci_fix`              | `pr_number` (nullable during pre-push local gate), `head_branch`, `head_sha`, `failed_checks`, `failed_ci_logs`, `attempt_number`, `max_attempts` |
+| `conflict_resolution` | `pr_number`, `base_branch`, `head_branch`, `head_sha`, `conflict_files`, `attempt_number`, `max_attempts`                                         |
+| `followup`            | `pr_number`, `pr_title`, `pr_diff`, `review_threads`, `merge_commit_sha`                                                                          |
+
+Stages 2, 3, 5a, 5b, 5c, and 7 do **not** pass `--no-custom-instructions`, so Copilot CLI loads repository `AGENTS.md`, subdirectory `AGENTS.md` files, and `.github/instructions/*.instructions.md` natively. Because Stage 4 (`review`) passes `--no-custom-instructions` to block PR-branch instruction tampering, the runner deterministically assembles `scoped_guides` exclusively from `origin/main` by collecting `.github/copilot-instructions.md` (if present), every subdirectory `AGENTS.md` along the directory prefixes of files changed in the PR diff, and any `.github/instructions/*.instructions.md` files whose `applyTo` globs intersect changed paths.
 
 #### Context-injection budgets and deterministic truncation
 
 To prevent oversized payloads from exhausting model context windows or inflating token cost, the runner enforces deterministic UTF-8 byte budgets per context category before assembling the final prompt. Every truncation inserts an explicit `[truncated: <n> bytes omitted]` marker and records a `prompt.truncated` log event.
 
-| Artifact category | Config key           | Default budget | Truncation policy                                                                                  |
-|-------------------|----------------------|----------------|----------------------------------------------------------------------------------------------------|
-| Issue body        | `issue_body_bytes`   | `32768`        | Head-preserving; retains specification and acceptance criteria from the start of the body          |
-| Comments/threads  | `comments_bytes`     | `49152`        | Prioritizes unresolved threads and newest comments; drops oldest resolved chatter first            |
-| ADR context       | `adrs_bytes`         | `32768`        | Always includes `docs/adrs/README.md` plus `Decision summary` sections of subsystem-matched ADRs   |
-| PR diff           | `pr_diff_bytes`      | `65536`        | Strips binary and lockfile noise first; appends `git diff --stat` and file list when truncated     |
-| Failed CI logs    | `ci_logs_bytes`      | `49152`        | Tail-preserving per failing job so final errors, assertions, and stack traces survive              |
-| Total prompt cap  | `total_prompt_bytes` | `196608`       | Hard ceiling across the assembled prompt; trims lowest-priority artifacts proportionally if needed |
+| Artifact category | Config key            | Default budget | Truncation policy                                                                                   |
+|-------------------|-----------------------|----------------|-----------------------------------------------------------------------------------------------------|
+| Issue body        | `issue_body_bytes`    | `32768`        | Head-preserving; retains specification and acceptance criteria from the start of the body           |
+| Comments/threads  | `comments_bytes`      | `49152`        | Prioritizes unresolved threads and newest comments; drops oldest resolved chatter first             |
+| ADR context       | `adrs_bytes`          | `32768`        | Always includes `docs/adrs/README.md` plus `Decision summary` sections of subsystem-matched ADRs    |
+| Scoped guides     | `scoped_guides_bytes` | `32768`        | Prioritizes deepest path-matched `AGENTS.md` and `.github/instructions/` from `origin/main` first   |
+| PR diff           | `pr_diff_bytes`       | `65536`        | Strips binary and lockfile noise first; appends `git diff --stat` and file list when truncated      |
+| Failed CI logs    | `ci_logs_bytes`       | `49152`        | Tail-preserving per failing job so final errors, assertions, and stack traces survive               |
+| Total prompt cap  | `total_prompt_bytes`  | `196608`       | Hard ceiling across the assembled prompt; trims lowest-priority artifacts proportionally if needed  |
 
 When `pr_diff` or `relevant_adrs` is truncated, the prompt informs Copilot that full files and Git history remain directly inspectable inside its local working directory.
 
@@ -140,7 +143,7 @@ copilot \
 Key behavioral guarantees of these flags:
 
 * Structured event capture (`--output-format json --stream off --no-color`) emits JSONL objects to stdout so the runner extracts the final assistant message and tool error telemetry without scraping terminal formatting.
-* Headless determinism and untrusted-folder execution (`--no-ask-user --no-auto-update --sync-session=off`, omitting `--trust-folder`): in `-p` mode, running in an untrusted folder executes normally while skipping workspace MCP servers, plugins, and repository hooks (`.github/hooks/`, `.github/copilot/settings.json`). The runner places worktrees outside any previously trusted parent folder and scrubs `COPILOT_ALLOW_ALL` from the child environment (because `COPILOT_ALLOW_ALL=true` implicitly trusts the folder). Stage 4 (`review`) additionally passes `--no-custom-instructions` so an untrusted PR head cannot alter `AGENTS.md` or `.github/copilot-instructions.md` to influence its own review; the runner injects `agents_guide` from `origin/main` instead.
+* Headless determinism and untrusted-folder execution (`--no-ask-user --no-auto-update --sync-session=off`, omitting `--trust-folder`): in `-p` mode, running in an untrusted folder executes normally while skipping workspace MCP servers, plugins, and repository hooks (`.github/hooks/`, `.github/copilot/settings.json`). The runner places worktrees outside any previously trusted parent folder and scrubs `COPILOT_ALLOW_ALL` from the child environment (because `COPILOT_ALLOW_ALL=true` implicitly trusts the folder). Stage 4 (`review`) additionally passes `--no-custom-instructions` so an untrusted PR head cannot alter `AGENTS.md` or `.github/copilot-instructions.md` to influence its own review; instead, the runner injects root `agents_guide` plus path-matched `scoped_guides` (subdirectory `AGENTS.md`, `.github/copilot-instructions.md`, and matching `.github/instructions/*.instructions.md`) exclusively from `origin/main`. All other stages omit `--no-custom-instructions` and use repository instruction files natively.
 * Tool-surface isolation (`--disable-builtin-mcps`) removes built-in GitHub MCP servers (`github-mcp-server`, `githubiq`). Live GitHub reads use `gh` with a read-only credential instead (see [Read-only GitHub access through `gh`](#read-only-github-access-through-gh)), so repository access never uses the Copilot subscription identity.
 * File-based prompt delivery avoids OS `ARG_MAX` limits, relies solely on documented `copilot` CLI flags, and keeps issue bodies, comments, and CI logs out of OS process tables (`ps` / `/proc/<pid>/cmdline`). The runner writes the assembled prompt to `<ephemeral_dir>/prompt.md` (mode `0600`) inside a fresh per-invocation mode-`0700` directory containing no `.github/` metadata, grants read-only access via `--add-dir <ephemeral_dir>` and `--deny-tool="write(<ephemeral_dir>/**)"`, and passes a short static `-p` directive pointing to `prompt.md`. Any overflow artifact exceeding inline budgets is placed alongside `prompt.md` in the same read-only directory.
 
@@ -153,10 +156,18 @@ Therefore, the outer runner enforces strict environment and credential isolation
 * Scrub `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `COPILOT_ALLOW_ALL`, `GIT_ASKPASS`, `SSH_ASKPASS`, and `SSH_AUTH_SOCK` from the `copilot` subprocess environment before spawning.
 * Always redirect `GH_CONFIG_DIR` to a per-invocation mode-`0700` directory inside `<ephemeral_dir>` (empty when no read-only credential is configured; populated solely with the short-lived read-only token when configured) so `gh` can never fall back to host `~/.config/gh` credentials.
 * Disable Git credential helpers and interactive prompts by setting `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=credential.helper`, and `GIT_CONFIG_VALUE_0=` (clearing any repo-local or worktree credential helper as well).
-* Authenticate Copilot CLI independently via `COPILOT_GITHUB_TOKEN` (when explicitly provided for headless containers) or an isolated `COPILOT_HOME` credential store whose `settings.json` sets `sandbox.auth.gh: false` and `sandbox.auth.git: false` (preventing Copilot's sandbox proxy from exporting Copilot's own GitHub token into `gh` or `git` when `--sandbox` is enabled). The runner intentionally preserves `HOME` (rather than blanking it) so language toolchains and caches (`~/.nvm`, `~/.cargo`, `~/.cache`) keep working during implementation and CI-fix stages, relying on container isolation (per [ADR 0001](./0001-monorepo-structure.md)) or `--sandbox` to prevent access to host keychains.
+* Authenticate Copilot CLI independently via `COPILOT_GITHUB_TOKEN` (when explicitly provided for headless containers) or an isolated `COPILOT_HOME` credential store whose `settings.json` sets `sandbox.auth.gh: false` and `sandbox.auth.git: false` (preventing Copilot's sandbox proxy from exporting Copilot's own GitHub token into `gh` or `git` when `--sandbox` is enabled).
 * Pass `--secret-env-vars` naming `COPILOT_GITHUB_TOKEN`, `COPILOT_PROVIDER_API_KEY`, `COPILOT_PROVIDER_BEARER_TOKEN`, and any additional repository-configured secret variable names so Copilot strips them from child shell/MCP environments and masks them in JSON output.
 * Conversely, `gh` subprocesses launched by the outer runner receive `GH_TOKEN` and never receive `COPILOT_GITHUB_TOKEN` or `COPILOT_PROVIDER_*` variables.
 * Model-invoked `gh` commands inside a stage authenticate only with the separate read-only credential described below, never with the agent's `GH_TOKEN`.
+
+#### Unattended sandboxing, network egress, and filesystem isolation
+
+Because mutating stages run with `--allow-all-tools`, prompt text and `--deny-tool` command patterns do not constrain arbitrary code executed during builds or tests. Unattended deployments therefore treat process, filesystem, and network isolation as a primary security boundary:
+
+* `copilot.sandbox` defaults to `true` so `--sandbox` is passed on supported hosts by default. Hosts or container runtimes that cannot enable `--sandbox` must explicitly set `copilot.sandbox: false` and enforce equivalent isolation at the container boundary (per [ADR 0001](./0001-monorepo-structure.md)).
+* Network egress isolation: unattended mutating stages should run inside a network-restricted environment (blocking arbitrary outbound internet egress and internal production or metadata endpoints, allowing only required model API and read-only GitHub/package-mirror endpoints) so compromised dependencies or prompt injections cannot exfiltrate source code or access unrelated services.
+* Cross-worktree and host filesystem hygiene: while the runner preserves `HOME` so language toolchains and caches (`~/.nvm`, `~/.cargo`, `~/.cache`) work during implementation and CI-fix stages, unattended multi-agent hosts should isolate each worker inside its own container or dedicated user/sandbox boundary so mutating stages cannot access host keychains or pollute sibling worktrees' caches and state.
 
 #### Read-only GitHub access through `gh`
 
@@ -220,7 +231,9 @@ Model resolution follows the strict precedence established in [ADR 0002](./0002-
 
 Optional reasoning effort resolves identically (`FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`) and is passed via `--reasoning-effort` only when non-null. Optional per-session credit caps resolve from `FABRICA_MAX_AI_CREDITS` > `copilot.max_ai_credits` and are passed via `--max-ai-credits` only when non-null.
 
-#### Timeouts, process teardown, and exit-code classification
+An optional cumulative per-issue credit ceiling resolves from `FABRICA_MAX_CREDITS_PER_ISSUE` > `limits.max_credits_per_issue`. Because `--max-ai-credits` only bounds a single Copilot session, the outer runner accumulates `ai_credits` reported in `--usage-output-file` across stages for an issue/PR (incorporating optional `credits=` metadata from runner PR comments or a configured telemetry store across restarts). Before invoking a new stage and after each stage completes, if cumulative spend exceeds `limits.max_credits_per_issue`, the runner emits `budget.exceeded` and executes Human Escalation (`needs-human`) cleanly rather than continuing multi-round retries.
+
+#### Timeouts, tool-thrashing detection, process teardown, and exit-code classification
 
 Each stage enforces a wall-clock timeout configured under `timeouts` in `.fabrica/config.yml`:
 
@@ -234,9 +247,11 @@ Each stage enforces a wall-clock timeout configured under `timeouts` in `.fabric
 | `conflict_resolution` | `600`                     |
 | `followup`            | `300`                     |
 
-The runner launches `copilot` in its own OS process group (POSIX `setsid` / process group leader). When a wall-clock timeout expires, the runner sends `SIGTERM` to the entire process group, waits 15 seconds for clean shutdown and usage file flushing, and sends `SIGKILL` to the process group if any child process survives.
+The runner launches `copilot` in its own OS process group (POSIX `setsid` / process group leader). While streaming `--output-format json` tool events, the runner also watches for **tool-thrashing**: if the model issues `copilot.max_consecutive_identical_tool_failures` (default `5`) consecutive failing tool calls with the same normalized tool name and arguments signature, the runner emits `copilot.thrashing_detected`, terminates the process group early (rather than burning tokens until the stage wall-clock timeout), and classifies the outcome as `tool_thrashing`.
 
-Runner exit handling maps subprocess results into six deterministic outcome classifications:
+When a wall-clock timeout or tool-thrashing stop triggers, the runner sends `SIGTERM` to the entire process group, waits 15 seconds for clean shutdown and usage file flushing, and sends `SIGKILL` to the process group if any child process survives.
+
+Runner exit handling maps subprocess results into seven deterministic outcome classifications:
 
 | Outcome              | Trigger condition                                                                           | Runner action                                                                                                                                                                        |
 |----------------------|---------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -245,6 +260,7 @@ Runner exit handling maps subprocess results into six deterministic outcome clas
 | `transient_error`    | Non-zero exit with rate-limit, HTTP `429`/`5xx`, or transient network signature             | Retry with exponential backoff and jitter (up to 3 local retries); does not consume PR retry budgets                                                                                 |
 | `fatal_config_error` | Non-zero exit with authentication failure, unknown model, invalid CLI flag, or policy block | Stop retrying immediately; log fatal error and escalate or halt runner                                                                                                               |
 | `timeout`            | Wall-clock timeout triggered process-group termination                                      | Retry once for read-only stages (`readiness`, `review`, `followup`); record a Stage 4 `review_failure` if still timed out in `review`; escalate to `needs-human` for mutating stages |
+| `tool_thrashing`     | Consecutive identical failing tool calls reached configured threshold                       | Terminate process group early; record a Stage 4 `review_failure` in `review`, or discard partial mutating state and escalate to `needs-human`                                        |
 | `contract_violation` | Read-only stage mutated worktree, or mutating stage violated required Git post-conditions   | Discard invalid state and execute Human Escalation (or record a Stage 4 `review_failure` and release claim)                                                                          |
 
 ### 3. Structured output contracts per stage
@@ -280,7 +296,7 @@ Every stage payload MUST include three common envelope fields:
      "schema_version": 1,
      "stage": "readiness",
      "summary": "Two acceptance criteria require clarification before implementation.",
-     "verdict": "ready | needs_clarification",
+     "verdict": "ready | needs_clarification | already_resolved | too_complex",
      "questions": [
        {
          "id": "q1",
@@ -290,12 +306,25 @@ Every stage payload MUST include three common envelope fields:
          "suggested_default": "Optional concrete default if acceptable"
        }
      ],
+     "resolution_evidence": [
+       {
+         "criterion": "Acceptance criterion already satisfied on main",
+         "evidence": "Implemented in commit abc1234 and covered by unit tests",
+         "refs": ["src/example.ts", "abc1234"]
+       }
+     ],
+     "complexity_rationale": null,
+     "suggested_subtasks": [],
      "acceptance_criteria_checked": ["Criterion 1", "Criterion 2"],
      "assumptions": ["Non-blocking assumption recorded for traceability"]
    }
    ```
 
-   Semantic invariant: `verdict == "ready"` requires `questions` to be empty; `verdict == "needs_clarification"` requires at least one question.
+   Semantic invariants:
+   * `verdict == "ready"` requires `questions` and `resolution_evidence` to be empty and `complexity_rationale` to be `null`.
+   * `verdict == "needs_clarification"` requires at least one item in `questions`.
+   * `verdict == "already_resolved"` requires at least one item in `resolution_evidence`.
+   * `verdict == "too_complex"` requires a non-empty `complexity_rationale` (and may include optional short outlines in `suggested_subtasks` to assist human decomposition).
 
 2. Stage 3 (`implementation`):
 
@@ -322,7 +351,7 @@ Every stage payload MUST include three common envelope fields:
    }
    ```
 
-   Semantic and Git invariants: `status == "blocked"` requires a non-empty `blocking_reason`. When `status == "completed"`, the runner independently verifies `git rev-list --count <base_sha>..HEAD >= 1` (using the exact `base_sha` recorded when the feature worktree was created, rather than the shared `origin/main` ref which concurrent fetches can advance) and a clean working tree (`git status --porcelain` empty); if no commits exist or uncommitted changes remain, the runner overrides to `contract_violation` and escalates to `needs-human`. The runner appends `Closes #<issue_number>` to the PR body deterministically. Entries in `tests_run` (in Stages 3, 5b, and 5c) are advisory summaries for PR descriptions and comments; authoritative local build, test, and check outcomes and durations are measured by the runner from Copilot CLI tool events (see Section 5).
+   Semantic and Git invariants: `status == "blocked"` requires a non-empty `blocking_reason`. When `status == "completed"`, the runner independently verifies `git rev-list --count <base_sha>..HEAD >= 1` (using the exact `base_sha` recorded when the feature worktree was created, rather than the shared `origin/main` ref which concurrent fetches can advance) and a clean working tree (`git status --porcelain` empty); if no commits exist or uncommitted changes remain, the runner overrides to `contract_violation` and escalates to `needs-human`. Before pushing or creating the PR, the runner executes `checks.local_command` (when configured in `.fabrica/config.yml`, looping locally via `ci_fix` up to `limits.max_local_fix_attempts` on failure per [ADR 0002](./0002-issue-agent-lifecycle.md)). The runner appends `Closes #<issue_number>` to the PR body deterministically and renders the PR's `## Validation` section from the runner's own `checks.local_command` gate result and runner-observed `command.completed` telemetry rather than trusting advisory LLM-reported `tests_run` entries.
 
 3. Stage 4 (`review`):
 
@@ -394,7 +423,7 @@ Every stage payload MUST include three common envelope fields:
    }
    ```
 
-   Semantic and Git invariants: `status == "unfixable"` requires a non-empty `blocking_reason` and triggers Human Escalation immediately without wasting remaining `ci_fix_attempts`. When `status == "fixed"`, the runner verifies at least one new commit exists beyond the failing `headRefOid` and the working tree is clean before pushing and posting the `ci_fix` attempt marker.
+   Semantic and Git invariants: `status == "unfixable"` requires a non-empty `blocking_reason` and triggers Human Escalation immediately without wasting remaining `ci_fix_attempts`. When `status == "fixed"`, the runner verifies at least one new commit exists beyond the failing `headRefOid` and the working tree is clean, then runs `checks.local_command` (when configured) before pushing and posting the `ci_fix` attempt marker. When `ci_fix` is invoked by the pre-push local verification gate in Stage 3 (before a PR exists), `pr_number` is `null` and the runner re-runs `checks.local_command` locally without posting a PR attempt marker.
 
 6. Stage 5c (`conflict_resolution`):
 
@@ -420,7 +449,7 @@ Every stage payload MUST include three common envelope fields:
    }
    ```
 
-   Semantic and Git invariants: `status == "unresolvable"` requires a non-empty `blocking_reason` and triggers Human Escalation immediately without wasting remaining `sync_attempts`. When `status == "resolved"`, the runner verifies zero unmerged paths (`git diff --name-only --diff-filter=U` empty), no leftover merge state (`.git/MERGE_HEAD` absent), a clean working tree, and a new head commit containing `origin/main` as an ancestor before pushing and posting the `sync` attempt marker.
+   Semantic and Git invariants: `status == "unresolvable"` requires a non-empty `blocking_reason` and triggers Human Escalation immediately without wasting remaining `sync_attempts`. When `status == "resolved"`, the runner verifies zero unmerged paths (`git diff --name-only --diff-filter=U` empty), no leftover merge state (`.git/MERGE_HEAD` absent), a clean working tree, and a new head commit containing `origin/main` as an ancestor, then runs `checks.local_command` (when configured) before pushing and posting the `sync` attempt marker.
 
 7. Stage 7 (`followup`):
 
@@ -428,9 +457,10 @@ Every stage payload MUST include three common envelope fields:
    {
      "schema_version": 1,
      "stage": "followup",
-     "summary": "Identified one deferred follow-up story from review discussion.",
+     "summary": "Identified one deferred follow-up story and one repository guide update from review discussion.",
      "proposals": [
        {
+         "category": "feature | bug | tech_debt | conventions",
          "title": "Add configurable OTLP batch flush interval",
          "rationale": "Deferred during PR review to keep initial harness focused.",
          "subsystems": ["agent", "config"],
@@ -441,27 +471,29 @@ Every stage payload MUST include three common envelope fields:
    }
    ```
 
-   Semantic invariant: `proposals` contains between `0` and `5` items (additional items are rejected by schema validation to prevent backlog noise). The runner appends backlinks to the completed parent issue and merged PR, applies `needs-triage`, and assigns the resolved human owner per [ADR 0002](./0002-issue-agent-lifecycle.md).
+   Semantic invariant: `proposals` contains between `0` and `5` items (additional items are rejected by schema validation to prevent backlog noise). Proposals with `category: "conventions"` close the repository instruction-learning loop by proposing concrete updates to `AGENTS.md`, subdirectory guides, `.github/instructions/`, or `.fabrica/prompts/<stage>.append.md` whenever human or peer review feedback surfaced an undocumented repository standard or recurring mistake. The runner appends backlinks to the completed parent issue and merged PR, applies `needs-triage`, and assigns the resolved human owner per [ADR 0002](./0002-issue-agent-lifecycle.md).
 
 #### Verdict and status to runner action mapping
 
 Every valid stage outcome maps deterministically to a runner transition:
 
-| Stage                 | Verdict / status      | Runner action                                                                                                                                       |
-|-----------------------|-----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
-| `readiness`           | `ready`               | Proceed to Stage 3 (`implementation`)                                                                                                               |
-| `readiness`           | `needs_clarification` | Post formatted `questions`, apply `needs-clarification`, unassign agent, assign human owner, clear backlog `Owner` under lock                       |
-| `implementation`      | `completed`           | Verify `<base_sha>..HEAD >= 1` and clean tree, push branch, open PR with `Closes #<n>` and `needs-review`, return to Stage 1                        |
-| `implementation`      | `blocked`             | Execute Human Escalation (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                                  |
-| `review`              | `approve`             | Verify `headRefOid` unchanged, submit `APPROVE` review pinned to `commit_id`, remove `needs-review`, unassign PR, cleanup                           |
-| `review`              | `request_changes`     | Verify `headRefOid` unchanged, submit `REQUEST_CHANGES` review pinned to `commit_id`, remove `needs-review`, unassign PR, cleanup                   |
-| `feedback`            | `addressed`           | Push any new commits detected by Git, post itemized thread replies (`implemented`/`declined`/`deferred`), re-apply `needs-review` if required       |
-| `feedback`            | `blocked`             | Execute Human Escalation (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                                  |
-| `ci_fix`              | `fixed`               | Verify new commit and clean tree, push branch, post `ci_fix` attempt marker, return to Stage 5b (or Stage 1 if `needs-review` re-applied)           |
-| `ci_fix`              | `unfixable`           | Execute Human Escalation immediately (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                      |
-| `conflict_resolution` | `resolved`            | Verify clean merge with `origin/main` ancestor, push branch, post `sync` attempt marker, loop to Stage 5b (or Stage 1 if `needs-review` re-applied) |
-| `conflict_resolution` | `unresolvable`        | Abort merge and execute Human Escalation immediately (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)      |
-| `followup`            | `0..5 proposals`      | File each proposal as a `needs-triage` issue assigned to the resolved human owner, then remove local worktree and branch                            |
+| Stage                 | Verdict / status      | Runner action                                                                                                                                                      |
+|-----------------------|-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `readiness`           | `ready`               | Proceed to Stage 3 (`implementation`)                                                                                                                              |
+| `readiness`           | `needs_clarification` | Post formatted `questions`, apply `needs-clarification`, unassign agent, assign human owner, clear backlog `Owner` under lock                                      |
+| `readiness`           | `already_resolved`    | Post formatted `resolution_evidence`, apply `needs-human`, unassign agent, assign human owner, clear backlog `Owner` (`Appears already resolved`) under lock       |
+| `readiness`           | `too_complex`         | Post `complexity_rationale` and `suggested_subtasks`, apply `needs-clarification`, unassign agent, assign human owner, clear backlog `Owner` under lock            |
+| `implementation`      | `completed`           | Verify `<base_sha>..HEAD >= 1` and clean tree, run `checks.local_command`, push branch, open PR with `Closes #<n>`, runner-verified validation, and `needs-review` |
+| `implementation`      | `blocked`             | Execute Human Escalation (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                                                 |
+| `review`              | `approve`             | Verify `headRefOid` unchanged, submit `APPROVE` pinned to `commit_id`, emit `review.submitted`, clear `needs-review` once `required_approvals` met, unassign PR    |
+| `review`              | `request_changes`     | Verify `headRefOid` unchanged, submit `REQUEST_CHANGES` pinned to `commit_id`, emit `review.submitted`, remove `needs-review`, unassign PR, cleanup                |
+| `feedback`            | `addressed`           | Run `checks.local_command` if new commits exist, push, post itemized thread replies, emit `feedback.completed`, re-apply `needs-review` if required                |
+| `feedback`            | `blocked`             | Execute Human Escalation (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                                                 |
+| `ci_fix`              | `fixed`               | Verify new commit and clean tree, run `checks.local_command`, push branch (when PR exists), post `ci_fix` attempt marker, return to Stage 5b or Stage 1            |
+| `ci_fix`              | `unfixable`           | Execute Human Escalation immediately (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                                     |
+| `conflict_resolution` | `resolved`            | Verify clean merge with `origin/main` ancestor, run `checks.local_command`, push branch, post `sync` attempt marker, loop to Stage 5b or Stage 1                   |
+| `conflict_resolution` | `unresolvable`        | Abort merge and execute Human Escalation immediately (`needs-human`, post `blocking_reason`, unassign, clear backlog `Owner`, remove worktree)                     |
+| `followup`            | `0..5 proposals`      | File each proposal (including `conventions` instruction updates) as a `needs-triage` issue assigned to the resolved human owner, then clean up worktree & branch   |
 
 #### Validation, repair pass, and terminal fallback rules
 
@@ -497,8 +529,9 @@ Grammar and field definitions:
 * `from` (optional; emitted by writers for `ci_fix` and `sync`): exact 40-character lowercase hex SHA of the PR head immediately before the attempt.
 * `agent` (optional; emitted by writers): GitHub login of the posting agent.
 * `at` (optional; emitted by writers): UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+* `credits` (optional; emitted by writers when available): non-negative decimal recording AI credits consumed by the associated stage invocation to support cross-restart `limits.max_credits_per_issue` accounting without an external database.
 
-Writers emit keys in canonical order (`v`, `type`, `count`, `head`, `from`, `agent`, `at`). Parsers accept keys in any order and ignore unknown keys.
+Writers emit keys in canonical order (`v`, `type`, `count`, `head`, `from`, `agent`, `at`, `credits`). Parsers accept keys in any order and ignore unknown keys.
 
 #### Human reset via `needs-human` label removal
 
@@ -560,28 +593,33 @@ Every log record includes eight mandatory base fields (`telemetry_schema_version
 
 Canonical event catalog emitted by the outer runner:
 
-| Event name                   | Level         | Required event-specific fields                                                                                                                                           |
-|------------------------------|---------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `runner.started`             | `info`        | `version`, `config_source`, `backlog_issue`, `host_profile`                                                                                                              |
-| `stage.transition`           | `info`        | `from_stage`, `to_stage`, `reason`, `duration_ms`                                                                                                                        |
-| `work.claimed`               | `info`        | `tier` (`1`, `2`, `3`), `target_type` (`issue`, `pr`), `target_number`                                                                                                   |
-| `prompt.rendered`            | `debug`       | `template_source` (`builtin`, `override`), `append_files`, `rendered_bytes`, `truncated`                                                                                 |
-| `prompt.truncated`           | `warn`        | `category`, `original_bytes`, `budget_bytes`, `omitted_bytes`                                                                                                            |
-| `lock.acquired`              | `info`        | `lock_ref`, `lock_id`, `attempt`, `wait_ms`                                                                                                                              |
-| `lock.contention`            | `warn`        | `lock_ref`, `holder`, `attempt`, `backoff_ms`, `expired`                                                                                                                 |
-| `lock.released`              | `info`        | `lock_ref`, `lock_id`, `hold_ms`, `verified`                                                                                                                             |
-| `copilot.invoked`            | `info`        | `model`, `reasoning_effort`, `timeout_seconds`, `workdir_mode`                                                                                                           |
-| `github.read`                | `info`/`warn` | `command` (redacted, bounded), `exit_code`, `duration_ms`                                                                                                                |
-| `command.completed`          | `info`/`warn` | `category` (`build`, `test`, `check`), `command`, `command_fingerprint`, `cache_state` (`cold`, `warm`, `unknown`), `host_profile`, `exit_code`, `passed`, `duration_ms` |
-| `copilot.completed`          | `info`/`warn` | `model`, `outcome`, `exit_code`, `duration_ms`, `local_build_ms`, `local_test_ms`, `local_check_ms`, `--usage-output-file`                                               |
-| `stage.output_fallback_used` | `warn`        | `reason` (for example `missing_sentinels`)                                                                                                                               |
-| `stage.output_repaired`      | `warn`        | `validation_errors`, `succeeded`                                                                                                                                         |
-| `ci.check.completed`         | `info`/`warn` | `workflow_name`, `check_name`, `check_run_id`, `branch_context` (`pr`, `main`), `run_attempt`, `runner_label`, `conclusion`, `duration_ms`                               |
-| `ci.run.completed`           | `info`/`warn` | `branch_context` (`pr`, `main`), `outcome` (`passed`, `failed`, `cancelled`), `wait_ms`, `check_count`, `failed_count`                                                   |
-| `retry.checked`              | `info`        | `counter` (`review_rounds`, `ci_fix_attempts`, `sync_attempts`, `review_failures`), `current`, `limit`, `exceeded`                                                       |
-| `escalation.triggered`       | `warn`        | `label` (`needs-clarification`, `needs-human`), `reason_code`, `assigned_to`                                                                                             |
-| `pr.merged`                  | `info`        | `strategy`, `base_sha`, `head_sha`, `merge_commit_sha`, `branch_deleted`                                                                                                 |
-| `backlog.updated`            | `info`        | `action` (`claim`, `outcome`, `release`, `complete`), `affected_issues`                                                                                                  |
+| Event name                   | Level         | Required event-specific fields                                                                                                                                                                                      |
+|------------------------------|---------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `runner.started`             | `info`        | `version`, `config_source`, `backlog_issue`, `host_profile`                                                                                                                                                         |
+| `stage.transition`           | `info`        | `from_stage`, `to_stage`, `reason`, `duration_ms`                                                                                                                                                                   |
+| `work.claimed`               | `info`        | `tier` (`1`, `2`, `3`), `target_type` (`issue`, `pr`), `target_number`                                                                                                                                              |
+| `prompt.rendered`            | `debug`       | `template_source` (`builtin`, `override`), `append_files`, `rendered_bytes`, `truncated`                                                                                                                            |
+| `prompt.truncated`           | `warn`        | `category`, `original_bytes`, `budget_bytes`, `omitted_bytes`                                                                                                                                                       |
+| `lock.acquired`              | `info`        | `lock_ref`, `lock_id`, `attempt`, `wait_ms`                                                                                                                                                                         |
+| `lock.contention`            | `warn`        | `lock_ref`, `holder`, `attempt`, `backoff_ms`, `expired`                                                                                                                                                            |
+| `lock.released`              | `info`        | `lock_ref`, `lock_id`, `hold_ms`, `verified`                                                                                                                                                                        |
+| `copilot.invoked`            | `info`        | `model`, `reasoning_effort`, `timeout_seconds`, `workdir_mode`                                                                                                                                                      |
+| `copilot.thrashing_detected` | `warn`        | `tool_name`, `consecutive_failures`, `threshold`, `signature_hash`                                                                                                                                                  |
+| `github.read`                | `info`/`warn` | `command` (redacted, bounded), `exit_code`, `duration_ms`                                                                                                                                                           |
+| `command.completed`          | `info`/`warn` | `source` (`copilot_tool`, `runner_gate`), `category` (`build`, `test`, `check`), `command`, `command_fingerprint`, `cache_state` (`cold`, `warm`, `unknown`), `host_profile`, `exit_code`, `passed`, `duration_ms`  |
+| `copilot.completed`          | `info`/`warn` | `model`, `outcome`, `exit_code`, `duration_ms`, `local_build_ms`, `local_test_ms`, `local_check_ms`, `--usage-output-file`                                                                                          |
+| `stage.output_fallback_used` | `warn`        | `reason` (for example `missing_sentinels`)                                                                                                                                                                          |
+| `stage.output_repaired`      | `warn`        | `validation_errors`, `succeeded`                                                                                                                                                                                    |
+| `review.submitted`           | `info`        | `verdict` (`approve`, `request_changes`), `blocking_count`, `non_blocking_count`, `model`, `head_sha`, `required_approvals`, `approvals_count`                                                                      |
+| `feedback.completed`         | `info`        | `status` (`addressed`, `blocked`), `implemented_count`, `declined_count`, `deferred_count`, `commits_created`, `review_round`                                                                                       |
+| `ci.check.completed`         | `info`/`warn` | `workflow_name`, `check_name`, `check_run_id`, `branch_context` (`pr`, `main`), `run_attempt`, `runner_label`, `conclusion`, `duration_ms`                                                                          |
+| `ci.failure.classified`      | `info`/`warn` | `check_name`, `classification` (`pr_regression`, `inherited_from_main`, `infra_flake`, `unknown`), `main_status`, `action` (`ci_fix`, `rerun`, `wait`, `escalate`)                                                  |
+| `ci.run.completed`           | `info`/`warn` | `branch_context` (`pr`, `main`), `outcome` (`passed`, `failed`, `cancelled`), `wait_ms`, `check_count`, `failed_count`                                                                                              |
+| `retry.checked`              | `info`        | `counter` (`local_fix_attempts`, `review_rounds`, `ci_fix_attempts`, `ci_infra_reruns`, `sync_attempts`, `review_failures`), `current`, `limit`, `exceeded`                                                         |
+| `budget.exceeded`            | `warn`        | `scope` (`session`, `issue`), `credits_used`, `credit_limit`                                                                                                                                                        |
+| `escalation.triggered`       | `warn`        | `label` (`needs-clarification`, `needs-human`), `reason_code`, `assigned_to`                                                                                                                                        |
+| `pr.merged`                  | `info`        | `strategy`, `base_sha`, `head_sha`, `merge_commit_sha`, `branch_deleted`                                                                                                                                            |
+| `backlog.updated`            | `info`        | `action` (`claim`, `outcome`, `release`, `complete`), `affected_issues`                                                                                                                                             |
 
 #### Build, test, and CI timing telemetry
 
@@ -607,7 +645,7 @@ The database storage engine, ingestion collector, structured claim-declaration f
 
 #### Diagnostic log retention on failure
 
-When a stage exits with `success`, the runner deletes its ephemeral directory (including `copilot-logs/`, `prompt.md`, and `GH_CONFIG_DIR`) immediately. When a stage exits with any non-`success` outcome (`schema_error`, `timeout`, `contract_violation`, `transient_error`, or `fatal_config_error`), the runner still deletes `GH_CONFIG_DIR` and revokes any minted read-only token unconditionally, but preserves the redacted `copilot-logs/` directory under `observability.failed_log_dir` (defaulting to a runner-managed local directory, keyed by `copilot_session_id` with bounded retention) so operators can diagnose CLI or model failures after the fact.
+When a stage exits with `success`, the runner deletes its ephemeral directory (including `copilot-logs/`, `prompt.md`, and `GH_CONFIG_DIR`) immediately. When a stage exits with any non-`success` outcome (`schema_error`, `timeout`, `tool_thrashing`, `contract_violation`, `transient_error`, or `fatal_config_error`), the runner still deletes `GH_CONFIG_DIR` and revokes any minted read-only token unconditionally, but preserves the redacted `copilot-logs/` directory under `observability.failed_log_dir` (defaulting to a runner-managed local directory, keyed by `copilot_session_id` with bounded retention) so operators can diagnose CLI or model failures after the fact.
 
 #### Credential redaction guarantees
 
@@ -632,6 +670,8 @@ Observability works out of the box with zero external services via NDJSON logs a
   * `fabrica.lock.wait_ms` and `fabrica.lock.hold_ms` (histograms, labels: `repo`, `lock_ref`)
   * `fabrica.copilot.tokens` (counter, labels: `repo`, `stage`, `model`, `token_type`)
   * `fabrica.copilot.credits` (counter, labels: `repo`, `stage`, `model`)
+  * `fabrica.review.findings.count` (counter, labels: `repo`, `model`, `severity`, `verdict`)
+  * `fabrica.feedback.dispositions.count` (counter, labels: `repo`, `action`)
   * `fabrica.escalation.count` (counter, labels: `repo`, `stage`, `label`, `reason_code`)
   * `fabrica.pr.merged.count` (counter, labels: `repo`, `strategy`)
 
@@ -652,11 +692,13 @@ reasoning_effort:
   followup: null
 
 copilot:
-  max_ai_credits: null      # Optional per-session soft credit cap (--max-ai-credits)
-  sandbox: false            # Pass --sandbox when running on supported hosts
+  max_ai_credits: null                      # Optional per-session soft credit cap (--max-ai-credits)
+  sandbox: true                             # Default unattended posture; set false only inside network-restricted containers
+  max_consecutive_identical_tool_failures: 5 # Early-terminate stage on repeated identical failing tool calls
 
 limits:
   max_review_failures: 3    # Maximum Stage 4 peer review failures per PR head SHA before escalation
+  max_credits_per_issue: null # Optional cumulative AI credit ceiling across stages for a single issue/PR
 
 prompts:
   dir: .fabrica/prompts
@@ -664,6 +706,7 @@ prompts:
     issue_body_bytes: 32768
     comments_bytes: 49152
     adrs_bytes: 32768
+    scoped_guides_bytes: 32768
     pr_diff_bytes: 65536
     ci_logs_bytes: 49152
     total_prompt_bytes: 196608
@@ -747,8 +790,9 @@ Bundling a database client and schema migrations directly into the outer runner 
 ### Trade-offs and follow-up work
 
 * Relying on sentinel-delimited JSON inside assistant responses requires maintaining strict schema validation and a bounded repair pass, and future Copilot CLI releases with native structured-output flags may allow simplifying extraction in a `schema_version: 2` revision.
-* Reading `.fabrica/prompts/` exclusively from `origin/main` (and passing `--no-custom-instructions` in Stage 4) means a pull request that edits a prompt override or `AGENTS.md` cannot test its own modified Stage 4 review prompt on itself until merged; contributors can validate prompt changes locally via unit tests and dry-run prompt rendering in Issue #10.
-* Keeping Stage 4 strictly read-only prevents peer reviewers from running local build or test scripts; reviewers rely on GitHub Actions CI checks (inspectable via read-only `gh`) for execution verification while focusing on static code review.
+* Reading `.fabrica/prompts/` and `scoped_guides` exclusively from `origin/main` (while passing `--no-custom-instructions` in Stage 4) prevents PR-branch instruction tampering while keeping subdirectory `AGENTS.md` and `.github/instructions/` rules visible to peer reviewers; however, a pull request that edits a prompt override or `AGENTS.md` cannot test its own modified Stage 4 review prompt on itself until merged (contributors can validate prompt changes locally via unit tests and dry-run prompt rendering in Issue #10).
+* Keeping Stage 4 strictly read-only prevents peer reviewers from running local build or test scripts; reviewers rely on runner-verified pre-push local checks and GitHub Actions CI checks (inspectable via read-only `gh`) for execution verification while focusing on static code review.
+* Defaulting `copilot.sandbox` to `true` improves unattended safety on supported hosts, but teams deploying in containers or OS environments without `--sandbox` support must explicitly configure `copilot.sandbox: false` alongside container-level filesystem and network egress isolation.
 * Live GitHub reads require adopting repositories to register a read-only GitHub App (or issue a fine-grained token) in addition to per-agent `GH_TOKEN` identities. Without one, stages fall back to injected prompt context only.
 * Model-invoked commands can read the read-only credential, and `gh` output reaches the model without runner-side XML framing or byte caps, relying on prompt instructions and Copilot CLI's own large-output handling instead.
 * Classifying local build, test, and check commands from shell tool invocations relies on pattern matching and `command_fingerprint` normalization; repositories with bespoke build or test wrapper scripts may need to configure `observability.command_patterns` in `.fabrica/config.yml` for accurate categorization and longitudinal comparison.
@@ -761,4 +805,9 @@ Subsequent ADRs and implementation stories will settle the remaining adjacent bo
 * Backlog Issue markdown schema, parser tolerance rules, and `refs/fabrica/locks/backlog` lock-lease edge cases (tracked in Issue #4)
 * Outer runner implementation language, packaging format, minimum `copilot` CLI version check, read-only GitHub App registration, and downstream repository adoption model (tracked in Issue #3)
 * Concrete prompt template files, JSON Schema validators, read-only credential minting and `GH_CONFIG_DIR` provisioning, attempt marker parser, and redacting logger implementation (tracked in Issue #10)
-* Software factory telemetry database architecture, ingestion pipeline, structured outcome-claim declarations, and automated pre-merge/post-merge verification evaluators (follow-up ADR to be filed as `needs-triage`)
+* Deterministic test-validity verification for bug fixes and new tests (tracked in Issue #17)
+* Automated issue decomposition stage for oversized backlog items (tracked in Issue #18)
+* Software factory telemetry database architecture, central state ledger, outbox-first GitHub writes, and analytical queries (tracked in Issue #19)
+* Optional pre-implementation design critique phase and multi-model decision council (tracked in Issue #20)
+* Pluggable verification gates and multimodal UI/visual review support (tracked in Issue #21)
+* Post-merge outcome verification, structured claim declarations, production telemetry ingestion, and soak evaluation (tracked in Issue #22)
