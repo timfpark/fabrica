@@ -2,7 +2,7 @@
 title: Tools Agent Guide
 description: Inventory and operating conventions for command-line scripts in the Fabrica tools directory
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ms.topic: reference
 keywords:
   - agents
@@ -16,11 +16,11 @@ estimated_reading_time: 2
 
 ## Tool inventory
 
-| Tool             | Purpose                                                                           | When to run                                                            |
-|------------------|-----------------------------------------------------------------------------------|------------------------------------------------------------------------|
-| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing a repository's `fabrica:backlog` label and issue     |
-| [check](./check) | Validates feature branch usage, Conventional Commits, and Markdown compliance     | Before committing changes or opening a pull request                    |
-| [pr](./pr)       | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review          |
+| Tool             | Purpose                                                                           | When to run                                                                   |
+|------------------|-----------------------------------------------------------------------------------|-------------------------------------------------------------------------------|
+| [setup](./setup) | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing ADR 0002 coordination labels and the central Backlog Issue  |
+| [check](./check) | Validates feature branch usage, Conventional Commits, and Markdown compliance     | Before committing changes or opening a pull request                           |
+| [pr](./pr)       | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review                 |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
 

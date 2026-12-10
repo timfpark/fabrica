@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-10
 ms.topic: reference
 keywords:
   - tools
@@ -29,12 +29,24 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 
 ## `tools/setup`
 
-`tools/setup` idempotently provisions a GitHub repository resolved from the `origin` Git remote:
+`tools/setup` idempotently provisions a GitHub repository resolved from the `origin` Git remote (staying aligned with the future `fabrica init` contract in [ADR 0005](../docs/adrs/0005-outer-runner-runtime-packaging-and-adoption.md)):
 
-1. Ensures the `fabrica:backlog` label exists in the repository.
-2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md) and [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md).
+1. Ensures all seven [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels exist in the repository without overwriting existing labels.
+2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md), [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
 
-If a single open `fabrica:backlog` issue already exists, the script leaves its contents untouched and pins it if needed. If multiple open `fabrica:backlog` issues exist, the script exits with an error instead of creating another duplicate.
+If a single open `fabrica:backlog` issue already exists, the script leaves its contents untouched and pins it if needed. If multiple open `fabrica:backlog` issues exist, the script exits with an error instead of creating another duplicate. Repository-tracked configuration lives in [.fabrica/config.yml](../.fabrica/config.yml) and human-filed issue templates live in [.github/ISSUE_TEMPLATE/](../.github/ISSUE_TEMPLATE/).
+
+### Coordination labels
+
+| Label                 | Color     | Description                                                          |
+|-----------------------|-----------|----------------------------------------------------------------------|
+| `fabrica:backlog`     | `#1d76db` | Identifies the open central Backlog Issue                            |
+| `needs-review`        | `#fbca04` | Pull request awaits Stage 4 peer review                              |
+| `needs-clarification` | `#d93f0b` | Specification needs human answers or decomposition before claiming   |
+| `needs-human`         | `#b60205` | Requires human intervention, close confirmation, or manual merge     |
+| `needs-triage`        | `#5319e7` | New or follow-up issue awaiting human triage before entering backlog |
+| `require-human-merge` | `#e99695` | Forces Stage 6 to stop at the human merge gate before merging        |
+| `blocked`             | `#6e7781` | Issue is blocked and excluded from autonomous agent claiming         |
 
 ### Prerequisites
 
