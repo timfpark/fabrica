@@ -803,7 +803,7 @@ Bundling a database client and schema migrations directly into the outer runner 
 Subsequent ADRs and implementation stories will settle the remaining adjacent boundaries:
 
 * Backlog Issue markdown schema, parser tolerance rules, and `refs/fabrica/locks/backlog` lock-lease edge cases (established in [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md))
-* Outer runner implementation language, packaging format, minimum `copilot` CLI version check, read-only GitHub App registration, and downstream repository adoption model (tracked in Issue #3)
+* Outer runner implementation language, packaging format, minimum `copilot` CLI version check, read-only GitHub App registration, and downstream repository adoption model (established in [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md))
 * Concrete prompt template files, JSON Schema validators, read-only credential minting and `GH_CONFIG_DIR` provisioning, attempt marker parser, and redacting logger implementation (tracked in Issue #10)
 * Deterministic test-validity verification for bug fixes and new tests (tracked in Issue #17)
 * Automated issue decomposition stage for oversized backlog items (tracked in Issue #18)

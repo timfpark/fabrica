@@ -137,4 +137,4 @@ Future ADRs will settle the remaining architectural boundaries:
 
 * Issue Agent lifecycle, claiming protocol, Git-ref locking, and review/merge gate criteria (established in [ADR 0002](./0002-issue-agent-lifecycle.md))
 * Backlog table schema, parser tolerance rules, and lock-lease edge-case handling (established in [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md))
-* Downstream consumption and packaging model (reusable GitHub Workflows, Copilot customization bundles, and any orchestrator runtime language)
+* Downstream consumption and packaging model (reusable GitHub Workflows, Copilot customization bundles, and any orchestrator runtime language) (established in [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md))

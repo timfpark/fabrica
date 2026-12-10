@@ -446,5 +446,5 @@ Comparing the commit message's `expires_at` timestamp against each agent's local
 Subsequent ADRs and implementation stories build directly on this contract:
 
 * Concrete parser, surgical row patcher, and `refs/fabrica/locks/backlog` lease client implementation and unit test suite (tracked in Issue #9)
-* Outer runner implementation language, packaging, and downstream repository adoption model (tracked in Issue #3)
+* Outer runner implementation language, packaging, and downstream repository adoption model (established in [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md))
 * Software factory telemetry database, central state ledger, and outbox-first GitHub writes that can eventually subsume or reconcile direct Backlog Issue mutations (tracked in Issue #19)
