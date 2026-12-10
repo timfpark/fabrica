@@ -23,6 +23,8 @@ estimated_reading_time: 1
 * `prompt`: Embedded seven-stage Markdown templates, single-pass `{{variable_name}}` interpolation, `<untrusted_*>` XML framing, deterministic UTF-8 byte budgets, `origin/main` override assembly, Stage 4 `scoped_guides`, and repair-pass prompt generation.
 * `output`: Sentinel and narrow trailing fenced-JSON extraction plus versioned (`schema_version: 1`) per-stage schema and semantic invariant validation.
 * `attempt`: Canonical single-line `fabrica:attempt` PR marker and `fabrica:trace` anchor parser/writer with code-fence stripping, author filtering, SHA deduplication, and `needs-human` reset windowing.
+* `backlog`: ADR 0004 Backlog Issue Markdown table parser (fence/comment/marker handling, escaped pipes, CRLF/LF, malformed/duplicate row classification, CONWIP counter), prerequisite parser, three-color DFS cycle detector, surgical line/cell row patcher with pre-write invariant self-check, and semantic post-write verification/precondition evaluators.
+* `backlog_lock`: Canonical `refs/fabrica/locks/backlog` commit metadata parser/formatter, TTL clamping, server-clock expiry + grace math, pre-write ownership/TTL fencing, equal-jitter backoff, and stale-delete jitter calculations.
 * `telemetry`: Deterministic `issue_trace_id`, W3C `TRACEPARENT` and `OTEL_RESOURCE_ATTRIBUTES` builders, command classification and fingerprinting, `--usage-output-file` parsing, canonical NDJSON log records, and telemetry/metrics port traits.
 * `copilot`: Deterministic `copilot` CLI flag and scrubbed child-environment builders, JSONL stream and tool-thrashing tracker, seven exit classifications, cumulative credit budget, and outbound port traits.
 * `secret`: `SecretString` (redacted `Debug`, zeroized on drop) and `SecretRedactor`.

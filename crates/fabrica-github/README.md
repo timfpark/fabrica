@@ -22,3 +22,6 @@ estimated_reading_time: 1
 * `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure.
 * `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`.
 * `routing`: GitHub-backed human-owner resolution combining issue author, `needs-triage` timeline unlabel events, and Backlog Issue creator queries.
+* `prerequisites`: Read-only, per-poll-cycle memoized live GitHub prerequisite evaluator mapping `COMPLETED`/`null`, `OPEN`, `NOT_PLANNED`, `DUPLICATE`, `404`/`410`, and pull requests alongside three-color DFS cycle anomalies.
+* `backlog_lock`: Atomic `refs/fabrica/locks/backlog` Git-ref lease client with fresh orphan commits, `422` contention equal-jitter backoff, server-clock stale takeover, pre-write ownership/TTL fencing, and safe SHA-checked release.
+* `backlog`: Locked Backlog Issue mutation coordinator implementing surgical patching, semantic post-write verification, bounded concurrent human UI conflict reconciliation, and stage-specific fallbacks.

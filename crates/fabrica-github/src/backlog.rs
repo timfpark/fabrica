@@ -1,0 +1,1383 @@
+use crate::backlog_lock::{
+    BacklogLockClient, BacklogLockLease, LockError, LockRuntime, SystemLockRuntime,
+};
+use crate::gh::{GhClient, GhError, GhExecutor};
+use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
+use fabrica_core::backlog::{
+    BacklogMutation, BacklogPatchError, BacklogSchemaError, ConflictPrecondition,
+    RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition, patch_backlog_body,
+    verify_backlog_mutation,
+};
+use fabrica_core::config::{LocksConfig, LogLevel};
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
+};
+use serde_json::{Map, json};
+use std::time::Duration;
+
+const STAGE6_EXHAUSTION_RETRY_DELAY_SECS: u64 = 10;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BacklogCoordinatorError {
+    #[error("GitHub API error: {0}")]
+    Gh(#[from] GhError),
+
+    #[error("lock error: {0}")]
+    Lock(#[from] LockError),
+
+    #[error("backlog patch error: {0}")]
+    Patch(#[from] BacklogPatchError),
+}
+
+/// Terminal outcome of a locked Backlog Issue mutation under ADR 0004 Sections 4–5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacklogMutationOutcome {
+    /// Mutation persisted and passed semantic post-write verification.
+    Updated { verify_retries: u32, no_op: bool },
+    /// Aborted without mutating GitHub due to table-level `backlog.schema_error`.
+    AbortedSchemaError(BacklogSchemaError),
+    /// Aborted without mutating GitHub due to targeted `backlog.row_malformed`.
+    AbortedMalformedTargetRow {
+        issue_number: u64,
+        reason: RowMalformedReason,
+    },
+    /// Target row was not present in the backlog table (for non-idempotent actions).
+    AbortedRowNotFound { issue_number: u64 },
+    /// Concurrent human edit superseded the row (`human_superseded`); claim rolled back if Stage 1.
+    ConflictAbortedHumanSuperseded {
+        details: String,
+        claim_rolled_back: bool,
+    },
+    /// Stage 1 claim failed acquisition exhaustion and rolled back individual issue assignee.
+    AcquireExhaustedClaimRolledBack,
+    /// Stage 3 outcome update hit acquisition exhaustion; logged and proceeded.
+    AcquireExhaustedProceeded,
+    /// Stage 2/3–5 release or Stage 6 complete hit acquisition exhaustion and posted diagnostic note.
+    AcquireExhaustedNotedOnIssue,
+    /// Stage 1 claim failed verification after bounded retries and rolled back individual issue assignee.
+    VerificationFailedClaimRolledBack { retries_attempted: u32 },
+    /// Stages 2–6 failed verification after bounded retries and posted concise diagnostic note.
+    VerificationFailedNotedOnIssue { retries_attempted: u32 },
+}
+
+/// Coordinates locked Backlog Issue mutations, pre-write fencing, semantic post-write
+/// verification, concurrent human UI conflict reconciliation, and stage-specific fallbacks
+/// per ADR 0004 Sections 4–5.
+pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRuntime> {
+    gh: &'a GhClient<E>,
+    repo: String,
+    backlog_issue_number: u64,
+    lock_client: BacklogLockClient<'a, E, R>,
+    telemetry: &'a dyn TelemetrySink,
+    corr: CorrelationContext,
+}
+
+impl<'a, E: GhExecutor> BacklogCoordinator<'a, E, SystemLockRuntime> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        gh: &'a GhClient<E>,
+        repo: impl Into<String>,
+        backlog_issue_number: u64,
+        default_branch: Option<String>,
+        locks: LocksConfig,
+        holder: impl Into<String>,
+        run_id: impl Into<String>,
+        telemetry: &'a dyn TelemetrySink,
+        metrics: &'a dyn MetricsSinkPort,
+        corr: CorrelationContext,
+    ) -> Self {
+        Self::with_runtime(
+            gh,
+            repo,
+            backlog_issue_number,
+            default_branch,
+            locks,
+            holder,
+            run_id,
+            telemetry,
+            metrics,
+            corr,
+            SystemLockRuntime,
+        )
+    }
+}
+
+impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_runtime(
+        gh: &'a GhClient<E>,
+        repo: impl Into<String>,
+        backlog_issue_number: u64,
+        default_branch: Option<String>,
+        locks: LocksConfig,
+        holder: impl Into<String>,
+        run_id: impl Into<String>,
+        telemetry: &'a dyn TelemetrySink,
+        metrics: &'a dyn MetricsSinkPort,
+        corr: CorrelationContext,
+        runtime: R,
+    ) -> Self {
+        let repo_str = repo.into();
+        let lock_client = BacklogLockClient::with_runtime(
+            gh,
+            repo_str.clone(),
+            default_branch,
+            locks,
+            holder,
+            run_id,
+            telemetry,
+            metrics,
+            corr.clone(),
+            runtime,
+        );
+        Self {
+            gh,
+            repo: repo_str,
+            backlog_issue_number,
+            lock_client,
+            telemetry,
+            corr,
+        }
+    }
+
+    pub const fn lock_client(&self) -> &BacklogLockClient<'a, E, R> {
+        &self.lock_client
+    }
+
+    /// Executes a complete ADR 0004 locked Backlog Issue mutation with guaranteed safe
+    /// SHA-checked lock release on every exit path.
+    pub async fn apply_mutation(
+        &self,
+        mutation: &BacklogMutation,
+    ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        let Some(lease) = self.acquire_with_stage_recovery(mutation).await? else {
+            return self.handle_acquire_exhausted_fallback(mutation).await;
+        };
+
+        let mut active_lease = Some(lease);
+        let result = self.apply_mutation_inner(&mut active_lease, mutation).await;
+
+        // Always execute safe SHA-checked release on every exit path.
+        if let Some(remaining_lease) = active_lease.take() {
+            let release_result = self.lock_client.release(remaining_lease).await;
+            if let (Ok(_), Err(release_err)) = (&result, release_result) {
+                return Err(BacklogCoordinatorError::Lock(release_err));
+            }
+        }
+
+        result
+    }
+
+    async fn acquire_with_stage_recovery(
+        &self,
+        mutation: &BacklogMutation,
+    ) -> Result<Option<BacklogLockLease>, BacklogCoordinatorError> {
+        match self
+            .lock_client
+            .acquire(mutation.lock_purpose(), Some(mutation.issue_number()))
+            .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(LockError::AcquireExhausted { .. }) => {
+                // ADR 0004 Section 4: Stage 6 completion waits 10s and runs one final cycle.
+                if matches!(mutation, BacklogMutation::Complete { .. }) {
+                    self.lock_client
+                        .runtime()
+                        .sleep(Duration::from_secs(STAGE6_EXHAUSTION_RETRY_DELAY_SECS))
+                        .await;
+                    match self
+                        .lock_client
+                        .acquire(mutation.lock_purpose(), Some(mutation.issue_number()))
+                        .await
+                    {
+                        Ok(lease) => Ok(Some(lease)),
+                        Err(LockError::AcquireExhausted { .. }) => Ok(None),
+                        Err(other) => Err(BacklogCoordinatorError::Lock(other)),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(other) => Err(BacklogCoordinatorError::Lock(other)),
+        }
+    }
+
+    async fn apply_mutation_inner(
+        &self,
+        active_lease: &mut Option<BacklogLockLease>,
+        mutation: &BacklogMutation,
+    ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        let max_fencing_restarts = self.lock_client.locks_config().max_acquire_attempts.max(1);
+        let max_verify_retries = self.lock_client.locks_config().max_verify_retries;
+        let verify_delay = Duration::from_millis(self.lock_client.locks_config().verify_delay_ms);
+
+        let mut fencing_restarts: u32 = 0;
+
+        loop {
+            let (backlog_issue, _) = self
+                .gh
+                .get_issue_uncached(&self.repo, self.backlog_issue_number)
+                .await?;
+            let current_body = backlog_issue.body.unwrap_or_default();
+
+            let patched = match patch_backlog_body(&current_body, Some(&self.repo), mutation) {
+                Ok(p) => p,
+                Err(BacklogPatchError::SchemaError(err)) => {
+                    self.emit_schema_error(&err, Some(mutation.issue_number()));
+                    return Ok(BacklogMutationOutcome::AbortedSchemaError(err));
+                }
+                Err(BacklogPatchError::MalformedTargetRow {
+                    issue_number,
+                    row_index,
+                    raw_issue,
+                    reason,
+                }) => {
+                    self.emit_row_malformed(row_index, &raw_issue, &reason, Some(issue_number));
+                    return Ok(BacklogMutationOutcome::AbortedMalformedTargetRow {
+                        issue_number,
+                        reason,
+                    });
+                }
+                Err(BacklogPatchError::RowNotFound { issue_number }) => {
+                    return Ok(BacklogMutationOutcome::AbortedRowNotFound { issue_number });
+                }
+                Err(other) => return Err(BacklogCoordinatorError::Patch(other)),
+            };
+
+            if matches!(mutation, BacklogMutation::Complete { .. }) {
+                for (row_index, raw_issue, reason) in &patched.preserved_malformed_rows {
+                    self.emit_row_malformed(
+                        *row_index,
+                        raw_issue,
+                        reason,
+                        Some(mutation.issue_number()),
+                    );
+                }
+            }
+
+            if !patched.changed {
+                self.emit_backlog_updated(mutation, 0);
+                return Ok(BacklogMutationOutcome::Updated {
+                    verify_retries: 0,
+                    no_op: true,
+                });
+            }
+
+            // Pre-write ownership and remaining-TTL fencing immediately before mutating GitHub.
+            let lease_ref = active_lease
+                .as_ref()
+                .expect("active lease present before pre-write fencing");
+            if let Err(err) = self.lock_client.verify_pre_write_fencing(lease_ref).await {
+                match err {
+                    LockError::OwnershipLost { .. } | LockError::InsufficientTtl { .. } => {
+                        if let Some(old_lease) = active_lease.take() {
+                            let _ = self.lock_client.release(old_lease).await;
+                        }
+                        if fencing_restarts + 1 < max_fencing_restarts {
+                            fencing_restarts += 1;
+                            match self
+                                .lock_client
+                                .acquire(mutation.lock_purpose(), Some(mutation.issue_number()))
+                                .await
+                            {
+                                Ok(new_lease) => {
+                                    *active_lease = Some(new_lease);
+                                    continue;
+                                }
+                                Err(LockError::AcquireExhausted { .. }) => {
+                                    return self.handle_acquire_exhausted_fallback(mutation).await;
+                                }
+                                Err(other) => return Err(BacklogCoordinatorError::Lock(other)),
+                            }
+                        }
+                        return self.handle_acquire_exhausted_fallback(mutation).await;
+                    }
+                    other => return Err(BacklogCoordinatorError::Lock(other)),
+                }
+            }
+
+            // Submit the surgical patch.
+            self.gh
+                .update_issue_body(&self.repo, self.backlog_issue_number, &patched.body)
+                .await?;
+
+            // Semantic post-write verification and bounded concurrent human edit reconciliation.
+            let mut verify_attempt: u32 = 0;
+            loop {
+                self.lock_client.runtime().sleep(verify_delay).await;
+
+                let (fresh_issue, _) = self
+                    .gh
+                    .get_issue_uncached(&self.repo, self.backlog_issue_number)
+                    .await?;
+                let fresh_body = fresh_issue.body.unwrap_or_default();
+
+                match verify_backlog_mutation(&fresh_body, Some(&self.repo), mutation) {
+                    VerificationOutcome::Verified => {
+                        self.emit_backlog_updated(mutation, verify_attempt);
+                        return Ok(BacklogMutationOutcome::Updated {
+                            verify_retries: verify_attempt,
+                            no_op: false,
+                        });
+                    }
+                    VerificationOutcome::SchemaError(schema_err) => {
+                        self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
+                        self.emit_verification_failed(mutation, verify_attempt);
+                        return self
+                            .handle_verification_failed_fallback(mutation, verify_attempt)
+                            .await;
+                    }
+                    VerificationOutcome::Failed { .. } => {
+                        if verify_attempt >= max_verify_retries {
+                            self.emit_verification_failed(mutation, verify_attempt);
+                            return self
+                                .handle_verification_failed_fallback(mutation, verify_attempt)
+                                .await;
+                        }
+
+                        match check_conflict_retry_precondition(
+                            &fresh_body,
+                            Some(&self.repo),
+                            mutation,
+                        ) {
+                            ConflictPrecondition::SchemaError(schema_err) => {
+                                self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
+                                self.emit_verification_failed(mutation, verify_attempt);
+                                return self
+                                    .handle_verification_failed_fallback(mutation, verify_attempt)
+                                    .await;
+                            }
+                            ConflictPrecondition::HumanSuperseded { details } => {
+                                self.emit_conflict_aborted(mutation, "human_superseded");
+                                return self
+                                    .handle_human_superseded_fallback(mutation, details)
+                                    .await;
+                            }
+                            ConflictPrecondition::CanRetry { prerequisites } => {
+                                // For Stage 1 claim, ensure no new unsatisfied prerequisites were added.
+                                if let BacklogMutation::Claim { issue_number, .. } = mutation
+                                    && !prerequisites.is_empty()
+                                {
+                                    let mut resolver = PrerequisiteResolver::new(
+                                        self.gh,
+                                        &self.repo,
+                                        self.backlog_issue_number,
+                                        self.telemetry,
+                                        self.corr_for(Some(*issue_number)),
+                                    );
+                                    let status = resolver
+                                        .evaluate_prerequisites_for_issue(
+                                            *issue_number,
+                                            &prerequisites,
+                                        )
+                                        .await?;
+                                    if status != RowEligibilityStatus::Eligible {
+                                        self.emit_conflict_aborted(mutation, "human_superseded");
+                                        return self
+                                            .handle_human_superseded_fallback(
+                                                mutation,
+                                                format!(
+                                                    "row #{issue_number} gained unsatisfied prerequisite(s)"
+                                                ),
+                                            )
+                                            .await;
+                                    }
+                                }
+
+                                // Re-verify lock ownership & remaining TTL before retry; re-acquire if needed.
+                                let lease_ref = active_lease
+                                    .as_ref()
+                                    .expect("active lease present before conflict retry");
+                                if let Err(err) =
+                                    self.lock_client.verify_pre_write_fencing(lease_ref).await
+                                {
+                                    match err {
+                                        LockError::OwnershipLost { .. }
+                                        | LockError::InsufficientTtl { .. } => {
+                                            if let Some(old_lease) = active_lease.take() {
+                                                let _ = self.lock_client.release(old_lease).await;
+                                            }
+                                            match self
+                                                .lock_client
+                                                .acquire(
+                                                    mutation.lock_purpose(),
+                                                    Some(mutation.issue_number()),
+                                                )
+                                                .await
+                                            {
+                                                Ok(new_lease) => {
+                                                    *active_lease = Some(new_lease);
+                                                }
+                                                Err(LockError::AcquireExhausted { .. }) => {
+                                                    return self
+                                                        .handle_acquire_exhausted_fallback(mutation)
+                                                        .await;
+                                                }
+                                                Err(other) => {
+                                                    return Err(BacklogCoordinatorError::Lock(
+                                                        other,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        other => return Err(BacklogCoordinatorError::Lock(other)),
+                                    }
+                                }
+
+                                let repatched =
+                                    patch_backlog_body(&fresh_body, Some(&self.repo), mutation)?;
+                                verify_attempt += 1;
+                                self.emit_conflict_retrying(mutation, verify_attempt);
+                                self.gh
+                                    .update_issue_body(
+                                        &self.repo,
+                                        self.backlog_issue_number,
+                                        &repatched.body,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_acquire_exhausted_fallback(
+        &self,
+        mutation: &BacklogMutation,
+    ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        match mutation {
+            BacklogMutation::Claim {
+                issue_number,
+                agent,
+            } => {
+                self.gh
+                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                    .await?;
+                Ok(BacklogMutationOutcome::AcquireExhaustedClaimRolledBack)
+            }
+            BacklogMutation::UpdateOutcome { .. } => {
+                Ok(BacklogMutationOutcome::AcquireExhaustedProceeded)
+            }
+            BacklogMutation::Release { issue_number, .. } => {
+                let note = format!(
+                    "Note: Could not clear the Backlog Issue (#{}) `Owner` cell for #{issue_number} due to `refs/fabrica/locks/backlog` contention. Cleanup continued; please reconcile the backlog row if needed.",
+                    self.backlog_issue_number
+                );
+                self.gh
+                    .comment_issue(&self.repo, *issue_number, &note)
+                    .await?;
+                Ok(BacklogMutationOutcome::AcquireExhaustedNotedOnIssue)
+            }
+            BacklogMutation::Complete { issue_number } => {
+                let note = format!(
+                    "Note: Could not remove completed row #{issue_number} from Backlog Issue #{} due to sustained `refs/fabrica/locks/backlog` contention. Proceeding to cleanup; please remove the row manually if still present.",
+                    self.backlog_issue_number
+                );
+                self.gh
+                    .comment_issue(&self.repo, *issue_number, &note)
+                    .await?;
+                Ok(BacklogMutationOutcome::AcquireExhaustedNotedOnIssue)
+            }
+        }
+    }
+
+    async fn handle_human_superseded_fallback(
+        &self,
+        mutation: &BacklogMutation,
+        details: String,
+    ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        match mutation {
+            BacklogMutation::Claim {
+                issue_number,
+                agent,
+            } => {
+                self.gh
+                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                    .await?;
+                Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
+                    details,
+                    claim_rolled_back: true,
+                })
+            }
+            _ => Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
+                details,
+                claim_rolled_back: false,
+            }),
+        }
+    }
+
+    async fn handle_verification_failed_fallback(
+        &self,
+        mutation: &BacklogMutation,
+        retries_attempted: u32,
+    ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        match mutation {
+            BacklogMutation::Claim {
+                issue_number,
+                agent,
+            } => {
+                self.gh
+                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                    .await?;
+                Ok(BacklogMutationOutcome::VerificationFailedClaimRolledBack { retries_attempted })
+            }
+            BacklogMutation::UpdateOutcome { issue_number, .. }
+            | BacklogMutation::Release { issue_number, .. } => {
+                let note = format!(
+                    "Note: Backlog Issue (#{}) `{}` update for #{issue_number} failed post-write verification after {retries_attempted} retry(ies) due to concurrent edits. Please reconcile the backlog row if needed.",
+                    self.backlog_issue_number,
+                    mutation.action_name()
+                );
+                self.gh
+                    .comment_issue(&self.repo, *issue_number, &note)
+                    .await?;
+                Ok(BacklogMutationOutcome::VerificationFailedNotedOnIssue { retries_attempted })
+            }
+            BacklogMutation::Complete { issue_number } => {
+                let note = format!(
+                    "Note: Backlog Issue (#{}) cleanup for closed issue #{issue_number} encountered sustained concurrent edits and failed post-write verification after {retries_attempted} retry(ies). Proceeding to cleanup.",
+                    self.backlog_issue_number
+                );
+                self.gh
+                    .comment_issue(&self.repo, *issue_number, &note)
+                    .await?;
+                Ok(BacklogMutationOutcome::VerificationFailedNotedOnIssue { retries_attempted })
+            }
+        }
+    }
+
+    fn corr_for(&self, issue_number: Option<u64>) -> CorrelationContext {
+        let mut corr = self.corr.clone();
+        if issue_number.is_some() {
+            corr.issue_number = issue_number;
+        }
+        corr
+    }
+
+    fn emit_schema_error(&self, err: &BacklogSchemaError, issue_number: Option<u64>) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("reason_code".to_string(), json!(err.reason_code()));
+        fields.insert("details".to_string(), json!(err.details()));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Error,
+            events::BACKLOG_SCHEMA_ERROR,
+            &self.corr_for(issue_number),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_row_malformed(
+        &self,
+        row_index: usize,
+        raw_issue: &str,
+        reason: &RowMalformedReason,
+        issue_number: Option<u64>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("row_index".to_string(), json!(row_index));
+        fields.insert("raw_issue".to_string(), json!(raw_issue));
+        fields.insert("reason_code".to_string(), json!(reason.reason_code()));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_ROW_MALFORMED,
+            &self.corr_for(issue_number),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_backlog_updated(&self, mutation: &BacklogMutation, verify_retries: u32) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("action".to_string(), json!(mutation.action_name()));
+        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
+        fields.insert("verify_retries".to_string(), json!(verify_retries));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::BACKLOG_UPDATED,
+            &self.corr_for(Some(mutation.issue_number())),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_conflict_retrying(&self, mutation: &BacklogMutation, attempt: u32) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("action".to_string(), json!(mutation.action_name()));
+        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
+        fields.insert("attempt".to_string(), json!(attempt));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_CONFLICT_RETRYING,
+            &self.corr_for(Some(mutation.issue_number())),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_conflict_aborted(&self, mutation: &BacklogMutation, reason_code: &str) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("action".to_string(), json!(mutation.action_name()));
+        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
+        fields.insert("reason_code".to_string(), json!(reason_code));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_CONFLICT_ABORTED,
+            &self.corr_for(Some(mutation.issue_number())),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_verification_failed(&self, mutation: &BacklogMutation, retries_attempted: u32) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("action".to_string(), json!(mutation.action_name()));
+        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
+        fields.insert("retries_attempted".to_string(), json!(retries_attempted));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Error,
+            events::BACKLOG_VERIFICATION_FAILED,
+            &self.corr_for(Some(mutation.issue_number())),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh::GhCommandOutput;
+    use chrono::{DateTime, TimeZone, Utc};
+    use fabrica_core::backlog_lock::LockCommitMetadata;
+    use fabrica_core::secret::SecretRedactor;
+    use fabrica_core::telemetry::NoopMetricsSinkPort;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct RecordedCall {
+        method: String,
+        endpoint: String,
+        body: Option<String>,
+    }
+
+    struct QueueExecutor {
+        responses: Mutex<VecDeque<GhCommandOutput>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl QueueExecutor {
+        fn new(responses: Vec<GhCommandOutput>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl GhExecutor for QueueExecutor {
+        fn exec(
+            &self,
+            args: &[String],
+            _cwd: Option<&Path>,
+            _env_overrides: &[(String, String)],
+            _env_removals: &[String],
+        ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            let method = args
+                .windows(2)
+                .find(|w| w[0] == "--method")
+                .map_or_else(String::new, |w| w[1].clone());
+            let endpoint = args
+                .iter()
+                .find(|a| a.starts_with("/repos/"))
+                .cloned()
+                .unwrap_or_default();
+            let body = args
+                .windows(2)
+                .find(|w| w[0] == "--input")
+                .and_then(|w| std::fs::read_to_string(&w[1]).ok());
+            self.calls.lock().unwrap().push(RecordedCall {
+                method,
+                endpoint,
+                body,
+            });
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("queued mock response");
+            std::future::ready(Ok(next))
+        }
+    }
+
+    struct TestRuntime {
+        now: DateTime<Utc>,
+        sleeps_ms: Mutex<Vec<u64>>,
+        counter: AtomicUsize,
+    }
+
+    impl TestRuntime {
+        fn new(now: DateTime<Utc>) -> Self {
+            Self {
+                now,
+                sleeps_ms: Mutex::new(Vec::new()),
+                counter: AtomicUsize::new(1),
+            }
+        }
+
+        fn sleeps(&self) -> Vec<u64> {
+            self.sleeps_ms.lock().unwrap().clone()
+        }
+    }
+
+    impl LockRuntime for TestRuntime {
+        fn sleep(&self, duration: Duration) -> impl std::future::Future<Output = ()> + Send {
+            self.sleeps_ms
+                .lock()
+                .unwrap()
+                .push(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+            std::future::ready(())
+        }
+        fn next_jitter(&self) -> f64 {
+            0.5
+        }
+        fn now_utc(&self) -> DateTime<Utc> {
+            self.now
+        }
+        fn new_lock_id(&self) -> String {
+            let n = self.counter.fetch_add(1, Ordering::SeqCst);
+            format!("00000000-0000-4000-8000-{n:012}")
+        }
+    }
+
+    struct RecordingSink(Mutex<Vec<LogRecord>>);
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self(Mutex::new(Vec::new()))
+        }
+        fn events(&self) -> Vec<LogRecord> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TelemetrySink for RecordingSink {
+        fn emit(&self, record: LogRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    fn http_resp(status: u16, reason: &str, date: &str, body: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: i32::from(status >= 400),
+            stdout: format!("HTTP/2.0 {status} {reason}\r\nDate: {date}\r\n\r\n{body}"),
+            stderr: String::new(),
+        }
+    }
+
+    fn issue_resp(number: u64, body_md: &str) -> GhCommandOutput {
+        let json_body = json!({
+            "number": number,
+            "title": "Backlog",
+            "body": body_md,
+            "state": "open",
+            "labels": [],
+            "assignees": []
+        })
+        .to_string();
+        http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
+    }
+
+    fn acquire_sequence(sha: &str) -> Vec<GhCommandOutput> {
+        vec![
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"commit":{"tree":{"sha":"tree-1"}}}"#,
+            ),
+            http_resp(
+                201,
+                "Created",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                &json!({"sha": sha, "message": "ok", "committer": {"date": "2026-12-10T18:30:00Z"}})
+                    .to_string(),
+            ),
+            http_resp(201, "Created", "Thu, 10 Dec 2026 18:30:00 GMT", "{}"),
+        ]
+    }
+
+    fn release_sequence(sha: &str) -> Vec<GhCommandOutput> {
+        vec![
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:15 GMT",
+                &json!({"object": {"sha": sha}}).to_string(),
+            ),
+            http_resp(204, "No Content", "Thu, 10 Dec 2026 18:30:15 GMT", ""),
+        ]
+    }
+
+    fn corr() -> CorrelationContext {
+        CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: "example-org/example-repo".to_string(),
+            run_id: "run-1".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_once_after_benign_human_ui_overwrite_and_succeeds() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // Human saved browser snapshot adding row #10, wiping our claim on #9!
+        let overwritten_by_human = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+| 10 | #10 Human added | `docs` | | New | None |
+";
+        // After our bounded retry, both our claim on #9 AND the human's new row #10 are present!
+        let verified_after_retry = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-alpha` | In progress | None |
+| 10 | #10 Human added | `docs` | | New | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        // Initial read
+        responses.push(issue_resp(1, initial_body));
+        // Pre-write fencing OK
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // PATCH #1
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 -> sees human overwrite (row #9 still unclaimed, row #10 added)
+        responses.push(issue_resp(1, overwritten_by_human));
+        // Retry pre-write fencing OK
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // PATCH #2 (re-applied onto overwritten_by_human, preserving row #10!)
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        // Verification GET #2 -> passes semantic predicate!
+        responses.push(issue_resp(1, verified_after_retry));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 1,
+                no_op: false
+            }
+        );
+
+        // Confirm second PATCH preserved the human's newly added row #10!
+        let patches: Vec<_> = gh
+            .executor_for_test()
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 2);
+        let second_patch_body = patches[1].body.as_deref().unwrap();
+        assert!(second_patch_body.contains("#10 Human added"));
+        assert!(second_patch_body.contains("`@agent-alpha`"));
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_CONFLICT_RETRYING && e.fields["attempt"] == json!(1)
+        }));
+        assert!(events.iter().any(|e| e.event == events::BACKLOG_UPDATED));
+        assert!(events.iter().any(|e| e.event == events::LOCK_RELEASED));
+    }
+
+    #[tokio::test]
+    async fn aborts_claim_on_human_superseded_and_rolls_back_issue_assignee() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // Human explicitly assigned #9 to maintainer-carol in the UI!
+        let human_superseded = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@maintainer-carol` | Handling manually | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, human_superseded));
+        // Rollback assignee DELETE /repos/.../issues/9/assignees
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/9/assignees"))
+        );
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_CONFLICT_ABORTED
+                && e.fields["reason_code"] == json!("human_superseded")
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.event == events::BACKLOG_CONFLICT_RETRYING)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6_complete_waits_10s_and_retries_once_on_exhaustion_then_notes_closed_issue() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+        let active_meta = LockCommitMetadata::new(
+            "beta-lock",
+            "agent-beta",
+            "run-b",
+            fabrica_core::backlog_lock::LockPurpose::Claim,
+            Some(5),
+            now,
+            60,
+        )
+        .format_message();
+
+        let locks = LocksConfig {
+            max_acquire_attempts: 1,
+            ..LocksConfig::default()
+        };
+
+        // Cycle 1: tree sha + attempt 1 -> 422 against unexpired lock
+        // Sleep 10s
+        // Cycle 2 (final): attempt 1 (tree sha cached!) -> 422 against unexpired lock
+        // Fallback: POST diagnostic comment on closed issue #9
+        let responses = vec![
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"commit":{"tree":{"sha":"tree-1"}}}"#,
+            ),
+            http_resp(
+                201,
+                "Created",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"sha":"my-1","message":"ok","committer":{"date":"2026-12-10T18:30:00Z"}}"#,
+            ),
+            http_resp(422, "Unprocessable Entity", "Thu, 10 Dec 2026 18:30:00 GMT", "{}"),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"object":{"sha":"beta-sha"}}"#,
+            ),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                &json!({"sha":"beta-sha","message":active_meta,"committer":{"date":"2026-12-10T18:30:00Z"}}).to_string(),
+            ),
+            // Second (final) cycle after 10s wait
+            http_resp(
+                201,
+                "Created",
+                "Thu, 10 Dec 2026 18:30:10 GMT",
+                r#"{"sha":"my-2","message":"ok","committer":{"date":"2026-12-10T18:30:10Z"}}"#,
+            ),
+            http_resp(422, "Unprocessable Entity", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:10 GMT",
+                r#"{"object":{"sha":"beta-sha"}}"#,
+            ),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:10 GMT",
+                &json!({"sha":"beta-sha","message":active_meta,"committer":{"date":"2026-12-10T18:30:00Z"}}).to_string(),
+            ),
+            // Comment on closed issue #9
+            http_resp(201, "Created", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"),
+        ];
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            locks,
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(9))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::AcquireExhaustedNotedOnIssue
+        );
+        assert_eq!(coord.lock_client().runtime().sleeps(), vec![10_000]);
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "POST" && c.endpoint.ends_with("/issues/9/comments"))
+        );
+    }
+
+    #[tokio::test]
+    async fn fails_safe_without_mutating_on_malformed_target_row_and_releases_lock() {
+        let malformed_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Dup 1 | `backlog` | | | None |
+| 9 | #9 Dup 2 | `backlog` | | | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, malformed_body));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedMalformedTargetRow {
+                issue_number: 9,
+                reason: RowMalformedReason::DuplicateIssueNumber { issue_number: 9 }
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            !calls.iter().any(|c| c.method == "PATCH"),
+            "must never PATCH Backlog Issue when target row is malformed"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "DELETE"
+                    && c.endpoint.ends_with("/git/refs/fabrica/locks/backlog")),
+            "must release lock safely on fail-safe abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborts_write_on_pre_write_fencing_loss_reacquires_and_completes() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        let claimed = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-alpha` | In progress | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, body));
+        // Pre-write fencing detects another agent's SHA -> MUST abort PATCH, release (skipping DELETE), and re-acquire!
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Safe release check on old lease -> still other-sha (no DELETE)
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Re-acquire fresh lock (tree sha is already cached!)
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:12Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            "{}",
+        ));
+        // Re-read Backlog Issue
+        responses.push(issue_resp(1, body));
+        // Pre-write fencing passes on lock-sha-2
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:13 GMT",
+            r#"{"object":{"sha":"lock-sha-2"}}"#,
+        ));
+        // Single PATCH
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:13 GMT", "{}"));
+        // Verification GET succeeds
+        responses.push(issue_resp(1, claimed));
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 0,
+                no_op: false
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must only PATCH after fencing succeeds"
+        );
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::LOCK_OWNERSHIP_LOST && e.fields["phase"] == json!("pre_write")
+        }));
+    }
+
+    #[tokio::test]
+    async fn emits_verification_failed_and_rolls_back_claim_after_sustained_conflicts() {
+        let unclaimed = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unclaimed));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification #1 overwritten
+        responses.push(issue_resp(1, unclaimed));
+        // Retry fencing OK + PATCH #2
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        // Verification #2 STILL overwritten (retry budget = 1 exhausted!)
+        responses.push(issue_resp(1, unclaimed));
+        // Rollback assignee DELETE
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::VerificationFailedClaimRolledBack {
+                retries_attempted: 1
+            }
+        );
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_VERIFICATION_FAILED
+                && e.fields["retries_attempted"] == json!(1)
+                && e.fields["action"] == json!("claim")
+        }));
+    }
+}
