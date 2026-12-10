@@ -8,16 +8,22 @@
     "ghcr.io/devcontainers/features/copilot-cli:1": {},
     "ghcr.io/devcontainers/features/node:1": {
       "version": "lts"
+    },
+    "ghcr.io/devcontainers/features/rust:1": {
+      "version": "1.100.0",
+      "profile": "default"
     }
   },
-  "postCreateCommand": "git --version && gh --version && copilot --version && node --version",
+  "postCreateCommand": "git --version && gh --version && copilot --version && node --version && rustc --version && cargo --version && sccache --version",
   "customizations": {
     "vscode": {
       "extensions": [
         "github.copilot-chat",
         "davidanson.vscode-markdownlint",
         "redhat.vscode-yaml",
-        "editorconfig.editorconfig"
+        "editorconfig.editorconfig",
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml"
       ]
     }
   },

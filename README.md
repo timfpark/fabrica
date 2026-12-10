@@ -26,20 +26,22 @@ Fabrica provides reusable infrastructure for operating a GitHub-native "software
 
 ## Repository layout
 
-| Path                                                | Purpose                                                                  |
-|-----------------------------------------------------|--------------------------------------------------------------------------|
-| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index                         |
-| [tools/](./tools/README.md)                         | Repository provisioning, validation, and administration scripts          |
-| [.github/workflows/](./.github/workflows/ci.yml)    | GitHub Actions CI workflow validating pull requests and pushes to `main` |
-| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                            |
-| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents                 |
-| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                            |
+| Path                                                | Purpose                                                                                          |
+|-----------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| [Cargo.toml](./Cargo.toml)                          | Unified Rust Cargo workspace (`fabrica-core`, `fabrica-git`, `fabrica-github`, `fabrica-runner`) |
+| [crates/](./crates/)                                | Contract (`fabrica-core`), Implementation (`fabrica-git`, `fabrica-github`), Binary (`fabrica`)  |
+| [docs/adrs/](./docs/adrs/README.md)                 | Architecture Decision Records and decision index                                                 |
+| [tools/](./tools/README.md)                         | Repository provisioning, validation, and administration scripts                                  |
+| [.github/workflows/](./.github/workflows/ci.yml)    | GitHub Actions CI workflow validating pull requests and pushes to `main`                         |
+| [.devcontainer/](./.devcontainer/devcontainer.json) | Reproducible development container definition                                                    |
+| [AGENTS.md](./AGENTS.md)                            | Repository map and working conventions for coding agents                                         |
+| [README.md](./README.md)                            | Project overview, goals, and onboarding guide                                                    |
 
 ## Getting started
 
-Open this repository in a Dev Container (VS Code Dev Containers, GitHub Codespaces, or the Dev Container CLI) to launch an environment pre-installed with `git`, `gh`, `copilot`, Node.js LTS, `jq`, `ripgrep`, and `shellcheck`.
+Open this repository in a Dev Container (VS Code Dev Containers, GitHub Codespaces, or the Dev Container CLI) to launch an environment pre-installed with `git`, `gh`, `copilot`, Node.js LTS, the pinned Rust toolchain (`rustfmt`, `clippy`), `sccache`, `jq`, `ripgrep`, and `shellcheck`.
 
-The container configures npm globally via `/etc/npmrc` (`NPM_CONFIG_GLOBALCONFIG=/etc/npmrc`) to use the `https://packagefeedproxy.microsoft.io/npm/` registry proxy during feature installation and across every shell and Node.js version in the container.
+The container configures npm globally via `/etc/npmrc` (`NPM_CONFIG_GLOBALCONFIG=/etc/npmrc`) to use the `https://packagefeedproxy.microsoft.io/npm/` registry proxy during feature installation and across every shell and Node.js version in the container, and sets `RUSTC_WRAPPER=sccache` (`SCCACHE_DIR=/var/cache/sccache`) for fast multi-worktree incremental Rust builds.
 
 Verify the core tools and npm registry configuration after the container finishes building:
 
@@ -47,7 +49,11 @@ Verify the core tools and npm registry configuration after the container finishe
 git --version
 gh --version
 copilot --version
+rustc --version
+cargo --version
+sccache --version
 npm config get registry
+cargo run --bin fabrica -- doctor
 ```
 
 ### Configuring decoupled identities

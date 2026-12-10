@@ -1,0 +1,434 @@
+use fabrica_core::worktree::{WorktreePathError, issue_branch_name, validate_worktree_base_dir};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorktreeError {
+    #[error("git command failed ({args:?}): {stderr}")]
+    GitCommand { args: Vec<String>, stderr: String },
+
+    #[error("io error during worktree operation: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("{0}")]
+    InvalidPath(#[from] WorktreePathError),
+
+    #[error("worktree invariant violated: {0}")]
+    InvariantViolation(String),
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+
+    if !output.status.success() {
+        return Err(WorktreeError::GitCommand {
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Refreshes `origin/main` cleanly and returns its commit SHA.
+pub fn refresh_origin_main(repo_root: &Path) -> Result<String, WorktreeError> {
+    run_git(repo_root, &["fetch", "origin", "main", "--prune"])?;
+    run_git(repo_root, &["rev-parse", "refs/remotes/origin/main"])
+}
+
+/// Reads a tracked file directly from `origin/main` without touching the working tree.
+pub fn read_file_from_origin_main(
+    repo_root: &Path,
+    relative_path: &str,
+) -> Result<String, WorktreeError> {
+    let spec = format!("refs/remotes/origin/main:{relative_path}");
+    run_git(repo_root, &["show", &spec])
+}
+
+/// Resolves the Git repository root (`--show-toplevel`) from `dir`.
+pub fn resolve_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
+    let raw = run_git(dir, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(raw))
+}
+
+/// RAII guard for a Git worktree (detached or feature branch).
+///
+/// Automatically removes the worktree (and optionally deletes the local feature branch)
+/// when dropped or when [`WorktreeGuard::cleanup`] is invoked explicitly.
+#[derive(Debug)]
+pub struct WorktreeGuard {
+    repo_root: PathBuf,
+    path: PathBuf,
+    branch: Option<String>,
+    base_sha: String,
+    delete_branch_on_cleanup: bool,
+    cleaned: bool,
+}
+
+impl WorktreeGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// Exact base commit SHA recorded when the worktree was created (used for Stage 3/5 invariants).
+    pub fn base_sha(&self) -> &str {
+        &self.base_sha
+    }
+
+    /// Verifies read-only stage invariants: working tree is clean and `HEAD` matches `expected_sha`.
+    pub fn verify_clean_and_at_sha(&self, expected_sha: &str) -> Result<(), WorktreeError> {
+        let status = run_git(&self.path, &["status", "--porcelain"])?;
+        if !status.is_empty() {
+            return Err(WorktreeError::InvariantViolation(format!(
+                "worktree '{}' has uncommitted or untracked changes",
+                self.path.display()
+            )));
+        }
+        let head = run_git(&self.path, &["rev-parse", "HEAD"])?;
+        if head != expected_sha {
+            return Err(WorktreeError::InvariantViolation(format!(
+                "worktree HEAD '{head}' drifted from expected '{expected_sha}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Explicitly performs forced worktree removal and local branch deletion.
+    pub fn cleanup(mut self) -> Result<(), WorktreeError> {
+        self.cleanup_inner()
+    }
+
+    fn cleanup_inner(&mut self) -> Result<(), WorktreeError> {
+        if self.cleaned {
+            return Ok(());
+        }
+        self.cleaned = true;
+
+        let path_str = self.path.display().to_string();
+        if run_git(
+            &self.repo_root,
+            &["worktree", "remove", "--force", &path_str],
+        )
+        .is_err()
+        {
+            if self.path.exists() {
+                std::fs::remove_dir_all(&self.path)?;
+            }
+            let _ = run_git(&self.repo_root, &["worktree", "prune"]);
+        }
+
+        if self.delete_branch_on_cleanup
+            && let Some(branch) = &self.branch
+        {
+            let _ = run_git(&self.repo_root, &["branch", "-D", branch]);
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
+    }
+}
+
+/// Manages creation and lifecycle of isolated Git worktrees outside trusted parent folders.
+#[derive(Debug, Clone)]
+pub struct WorktreeManager {
+    repo_root: PathBuf,
+    base_dir: PathBuf,
+}
+
+impl WorktreeManager {
+    /// Creates a `WorktreeManager` after verifying `base_dir` sits outside `repo_root`
+    /// and outside every previously trusted parent folder (ADR 0003).
+    pub fn new(
+        repo_root: impl AsRef<Path>,
+        base_dir: impl AsRef<Path>,
+        trusted_dirs: &[PathBuf],
+    ) -> Result<Self, WorktreeError> {
+        let repo_root = canonicalize_best_effort(repo_root.as_ref());
+        let base_dir = canonicalize_best_effort(base_dir.as_ref());
+        validate_worktree_base_dir(&base_dir, &repo_root, trusted_dirs)?;
+        std::fs::create_dir_all(&base_dir)?;
+        Ok(Self {
+            repo_root,
+            base_dir,
+        })
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    /// Creates a detached read-only worktree at `origin/main` (Stages 2 & 7).
+    pub fn create_detached_at_origin_main(
+        &self,
+        label: &str,
+    ) -> Result<WorktreeGuard, WorktreeError> {
+        let origin_main_sha = refresh_origin_main(&self.repo_root)?;
+        self.create_detached_at_commit(&origin_main_sha, label)
+    }
+
+    /// Creates a detached read-only worktree at an exact commit SHA (Stage 4 PR `headRefOid`).
+    pub fn create_detached_at_commit(
+        &self,
+        commit_sha: &str,
+        label: &str,
+    ) -> Result<WorktreeGuard, WorktreeError> {
+        let dir = self.unique_worktree_dir(label);
+        let dir_str = dir.display().to_string();
+        run_git(
+            &self.repo_root,
+            &["worktree", "add", "--detach", &dir_str, commit_sha],
+        )?;
+        let actual_sha = run_git(&dir, &["rev-parse", "HEAD"])?;
+        Ok(WorktreeGuard {
+            repo_root: self.repo_root.clone(),
+            path: dir,
+            branch: None,
+            base_sha: actual_sha,
+            delete_branch_on_cleanup: false,
+            cleaned: false,
+        })
+    }
+
+    /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/main`
+    /// and records the exact `base_sha`.
+    pub fn create_feature_worktree(
+        &self,
+        issue_number: u64,
+        title_or_slug: &str,
+    ) -> Result<WorktreeGuard, WorktreeError> {
+        let base_sha = refresh_origin_main(&self.repo_root)?;
+        let branch = issue_branch_name(issue_number, title_or_slug);
+        let dir = self.unique_worktree_dir(&format!("issue-{issue_number}"));
+        let dir_str = dir.display().to_string();
+
+        // Remove any stale local branch with the same name before creating cleanly.
+        let _ = run_git(&self.repo_root, &["branch", "-D", &branch]);
+        run_git(
+            &self.repo_root,
+            &["worktree", "add", "-b", &branch, &dir_str, &base_sha],
+        )?;
+
+        Ok(WorktreeGuard {
+            repo_root: self.repo_root.clone(),
+            path: dir,
+            branch: Some(branch),
+            base_sha,
+            delete_branch_on_cleanup: true,
+            cleaned: false,
+        })
+    }
+
+    /// Reconstructs a local worktree from a remote PR branch after a restart (Stage 1 / Stage 5).
+    pub fn reconstruct_remote_pr_worktree(
+        &self,
+        remote_branch: &str,
+    ) -> Result<WorktreeGuard, WorktreeError> {
+        let _ = refresh_origin_main(&self.repo_root)?;
+        let refspec = format!("refs/heads/{remote_branch}:refs/remotes/origin/{remote_branch}");
+        run_git(&self.repo_root, &["fetch", "origin", &refspec])?;
+
+        let remote_ref = format!("refs/remotes/origin/{remote_branch}");
+        let dir = self.unique_worktree_dir("pr-resume");
+        let dir_str = dir.display().to_string();
+
+        let _ = run_git(&self.repo_root, &["branch", "-D", remote_branch]);
+        run_git(
+            &self.repo_root,
+            &[
+                "worktree",
+                "add",
+                "--track",
+                "-b",
+                remote_branch,
+                &dir_str,
+                &remote_ref,
+            ],
+        )?;
+
+        let base_sha = run_git(&dir, &["merge-base", "refs/remotes/origin/main", "HEAD"])
+            .or_else(|_| run_git(&dir, &["rev-parse", "HEAD"]))?;
+
+        Ok(WorktreeGuard {
+            repo_root: self.repo_root.clone(),
+            path: dir,
+            branch: Some(remote_branch.to_string()),
+            base_sha,
+            delete_branch_on_cleanup: true,
+            cleaned: false,
+        })
+    }
+
+    fn unique_worktree_dir(&self, prefix: &str) -> PathBuf {
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        self.base_dir.join(format!("{safe_prefix}-{short_id}"))
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        && let Some(name) = path.file_name()
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        run_git(dir, args).expect("test git command should succeed")
+    }
+
+    fn init_origin_and_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let clone = root.path().join("clone");
+        let seed = root.path().join("seed");
+
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(seed.join(".fabrica/config.yml"), "version: 1\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: initial commit"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "main"]);
+
+        git(
+            root.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+        git(&clone, &["config", "user.name", "Synthetic Test Bot"]);
+        git(
+            &clone,
+            &["config", "user.email", "test-bot@example.invalid"],
+        );
+
+        (root, origin, clone)
+    }
+
+    #[test]
+    fn worktree_lifecycle_detached_feature_reconstruct_and_raii_cleanup() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_parent = tempdir().unwrap();
+        let wt_base = wt_parent.path().join("fabrica-wt");
+
+        let mgr = WorktreeManager::new(&clone, &wt_base, &[]).unwrap();
+
+        // 1. Read config directly from origin/main
+        let cfg_text = read_file_from_origin_main(&clone, ".fabrica/config.yml").unwrap();
+        assert_eq!(cfg_text.trim(), "version: 1");
+
+        // 2. Detached read-only worktree at origin/main + RAII drop cleanup
+        let main_sha = refresh_origin_main(&clone).unwrap();
+        let detached_path = {
+            let guard = mgr.create_detached_at_origin_main("stage2").unwrap();
+            assert_eq!(guard.base_sha(), main_sha);
+            assert!(guard.path().exists());
+            guard.verify_clean_and_at_sha(&main_sha).unwrap();
+            guard.path().to_path_buf()
+        };
+        assert!(
+            !detached_path.exists(),
+            "RAII drop must remove detached worktree"
+        );
+
+        // 3. Feature worktree creation recording base_sha, push remote PR branch, then cleanup
+        let pr_branch = {
+            let guard = mgr.create_feature_worktree(8, "Bootstrap runner").unwrap();
+            assert_eq!(guard.base_sha(), main_sha);
+            assert_eq!(guard.branch(), Some("issue/8-bootstrap-runner"));
+            std::fs::write(guard.path().join("hello.txt"), "hi\n").unwrap();
+            git(guard.path(), &["add", "hello.txt"]);
+            git(guard.path(), &["commit", "-m", "feat: add hello"]);
+            git(
+                guard.path(),
+                &["push", "-u", "origin", "issue/8-bootstrap-runner"],
+            );
+            let pr_sha = git(guard.path(), &["rev-parse", "HEAD"]);
+            let branch_name = guard.branch().unwrap().to_string();
+            let wt_path = guard.path().to_path_buf();
+            guard.cleanup().unwrap();
+            assert!(!wt_path.exists());
+            let branches = git(&clone, &["branch", "--list", &branch_name]);
+            assert!(
+                branches.is_empty(),
+                "local branch must be deleted on cleanup"
+            );
+
+            // 4. Stage 4 detached worktree at exact PR headRefOid
+            let review_guard = mgr.create_detached_at_commit(&pr_sha, "stage4").unwrap();
+            assert_eq!(review_guard.base_sha(), pr_sha);
+            review_guard.verify_clean_and_at_sha(&pr_sha).unwrap();
+            review_guard.cleanup().unwrap();
+
+            branch_name
+        };
+
+        // 5. Reconstruct remote PR branch worktree after simulated restart
+        let resumed = mgr.reconstruct_remote_pr_worktree(&pr_branch).unwrap();
+        assert_eq!(resumed.branch(), Some(pr_branch.as_str()));
+        assert_eq!(resumed.base_sha(), main_sha);
+        assert!(resumed.path().join("hello.txt").exists());
+        let resumed_path = resumed.path().to_path_buf();
+        resumed.cleanup().unwrap();
+        assert!(!resumed_path.exists());
+    }
+
+    #[test]
+    fn rejects_worktree_base_inside_trusted_parent_folder() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let trusted = tempdir().unwrap();
+        let nested = trusted.path().join("sub/wt");
+
+        let err =
+            WorktreeManager::new(&clone, &nested, &[trusted.path().to_path_buf()]).unwrap_err();
+        assert!(matches!(
+            err,
+            WorktreeError::InvalidPath(WorktreePathError::InsideTrustedParent { .. })
+        ));
+    }
+}

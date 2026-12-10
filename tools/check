@@ -12,6 +12,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 readonly REPO_ROOT
 
 ALLOW_DEFAULT_BRANCH="false"
+SKIP_RUST="false"
 TARGET_PATHS=()
 
 usage() {
@@ -25,9 +26,11 @@ Checks:
   2. Conventional Commits format for commits ahead of the base branch
   3. Markdown YAML frontmatter structure and required fields
   4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
+  5. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
+  --skip-rust             Skip Cargo workspace checks (for split CI jobs)
   -h, --help              Show this help message and exit
 
 Arguments:
@@ -464,11 +467,71 @@ check_markdown() {
   return "$status"
 }
 
+ensure_cargo_in_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+  if [[ -x "${cargo_bin}/cargo" ]]; then
+    export PATH="${cargo_bin}:${PATH}"
+  fi
+}
+
+check_rust() {
+  if [[ "$SKIP_RUST" == "true" ]]; then
+    log "Skipping Rust workspace checks (--skip-rust)."
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]]; then
+    return 0
+  fi
+
+  ensure_cargo_in_path
+  if ! command -v cargo >/dev/null 2>&1; then
+    err "Required command 'cargo' (Rust toolchain) not found in PATH."
+    return 1
+  fi
+
+  local status=0
+
+  log "Checking Rust formatting (cargo fmt --all -- --check)..."
+  if ! (cd "$REPO_ROOT" && cargo fmt --all -- --check); then
+    status=1
+  fi
+
+  log "Building Rust workspace (cargo build --workspace --locked)..."
+  if ! (cd "$REPO_ROOT" && cargo build --workspace --locked); then
+    status=1
+  fi
+
+  log "Checking Rust lints (cargo clippy --workspace --all-targets --locked -- -D warnings)..."
+  if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings); then
+    status=1
+  fi
+
+  log "Running Rust tests (cargo test --workspace --locked)..."
+  if ! (cd "$REPO_ROOT" && cargo test --workspace --locked); then
+    status=1
+  fi
+
+  return "$status"
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --allow-default-branch)
         ALLOW_DEFAULT_BRANCH="true"
+        shift
+        ;;
+      --skip-rust)
+        SKIP_RUST="true"
         shift
         ;;
       -h|--help)
@@ -509,6 +572,10 @@ main() {
   fi
 
   if ! check_markdown; then
+    status=1
+  fi
+
+  if ! check_rust; then
     status=1
   fi
 

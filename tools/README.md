@@ -25,6 +25,7 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 |--------------------------------|-----------------------------------------------------------------------------------|
 | [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   |
 | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
+| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
 | [check](./check)               | Runs deterministic validation checks across the repository                        |
 | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
 
@@ -103,6 +104,29 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
   gh issue edit 1 --body-file /tmp/backlog.md
 ```
 
+## `tools/cli`
+
+`tools/cli` builds the `fabrica` binary from `crates/fabrica-runner` in Cargo `--release` mode and `exec`s it with all command-line arguments forwarded verbatim while preserving the caller's working directory. Cargo build progress writes to `stderr`, keeping `stdout` clean for `--json` output.
+
+### CLI prerequisites
+
+* `bash`
+* Rust toolchain (`cargo`) matching `rust-toolchain.toml`
+
+### CLI usage
+
+```bash
+# Run startup health checks against the current repository
+./tools/cli doctor
+
+# Emit machine-readable JSON diagnostics
+./tools/cli doctor --json
+
+# Inspect CLI version or subcommand help
+./tools/cli version
+./tools/cli --help
+```
+
 ## `tools/check`
 
 `tools/check` runs deterministic validation checks across the repository before committing or opening a pull request:
@@ -111,11 +135,13 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
 3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
 4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
+5. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (skipped when `--skip-rust` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 
 * `bash` and `git`
 * Node.js (`npx`) or a matching local `markdownlint-cli2` binary
+* Rust toolchain (`cargo`, `rustfmt`, `clippy`) matching `rust-toolchain.toml` (unless `--skip-rust` is passed)
 
 ### Check usage
 
@@ -125,6 +151,9 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 # Validate specific Markdown files or directories
 ./tools/check README.md docs/
+
+# Skip Rust workspace checks (for example, when CI runs Rust in parallel jobs)
+./tools/check --skip-rust
 
 # Allow running checks on the default branch (for example, after pulling main)
 ./tools/check --allow-default-branch

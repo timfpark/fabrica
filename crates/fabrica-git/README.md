@@ -1,0 +1,25 @@
+---
+title: fabrica-git
+description: Implementation crate providing Git worktree lifecycle management and origin/main read utilities
+author: Tim Park
+ms.date: 2026-12-10
+ms.topic: reference
+keywords:
+  - rust
+  - implementation
+  - git
+  - worktrees
+estimated_reading_time: 1
+---
+
+## Overview
+
+* **Crate kind:** Implementation (library only)
+* **Workspace dependencies:** `fabrica-core`
+
+`fabrica-git` encapsulates local Git repository and worktree side effects per ADRs 0002, 0003, and 0005:
+
+* Clean `origin/main` refresh and `git show origin/main:<path>` reads for tamper-resistant config loading.
+* Detached read-only worktrees at `origin/main` (Stages 2 and 7) and exact PR `headRefOid` (Stage 4).
+* Feature worktree creation (`issue/<n>-<slug>`) recording exact `base_sha`, plus remote PR branch reconstruction after runner restarts.
+* Placement validation outside the main repository root and trusted parent directories, with RAII `WorktreeGuard` forced cleanup.

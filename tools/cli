@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+
+err() {
+  printf 'error: %s\n' "$*" >&2
+}
+
+ensure_cargo_in_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local cargo_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
+  if [[ -x "${cargo_bin}/cargo" ]]; then
+    export PATH="${cargo_bin}:${PATH}"
+  fi
+}
+
+main() {
+  ensure_cargo_in_path
+  if ! command -v cargo >/dev/null 2>&1; then
+    err "Required command 'cargo' (Rust toolchain) not found in PATH."
+    exit 1
+  fi
+
+  cargo build \
+    --release \
+    --manifest-path "${REPO_ROOT}/Cargo.toml" \
+    --package fabrica-runner \
+    --bin fabrica
+
+  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  local bin_path
+  if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+    bin_path="${target_dir}/${CARGO_BUILD_TARGET}/release/fabrica"
+  else
+    bin_path="${target_dir}/release/fabrica"
+  fi
+
+  if [[ ! -x "$bin_path" ]]; then
+    err "Built CLI binary not found or not executable: ${bin_path}"
+    exit 1
+  fi
+
+  exec "$bin_path" "$@"
+}
+
+main "$@"
