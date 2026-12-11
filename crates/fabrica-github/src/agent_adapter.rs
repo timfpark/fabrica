@@ -9,8 +9,13 @@ use fabrica_core::agent::{
     BacklogPort, BacklogScanResult, BacklogScanSnapshot, CreatedPullRequest, EligibleBacklogItem,
     GitHubAgentPort, IssueAssignmentEvent,
 };
+use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{BacklogMutation, parse_backlog_document};
 use fabrica_core::config::{FabricaConfig, LogLevel};
+use fabrica_core::convergence::{
+    AgentPullRequestDetail, CheckRunInfo, PrReview, PrReviewThread, ReviewSubmissionOutcome,
+    ReviewSubmissionRequest,
+};
 use fabrica_core::copilot::BoxFuture;
 use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
 use fabrica_core::telemetry::{
@@ -47,6 +52,20 @@ fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
         author: raw.user.map(|u| u.login),
         labels: raw.labels.into_iter().map(|l| l.name).collect(),
         assignees: raw.assignees.into_iter().map(|a| a.login).collect(),
+    }
+}
+
+fn map_pr_detail(raw: GhPullRequest) -> AgentPullRequestDetail {
+    let mergeable = raw.mergeable;
+    let mergeable_state = raw.mergeable_state.clone();
+    let review_decision = raw.review_decision.clone();
+    let created_at = raw.created_at;
+    AgentPullRequestDetail {
+        pr: map_pr(raw),
+        mergeable,
+        mergeable_state,
+        review_decision,
+        created_at,
     }
 }
 
@@ -254,6 +273,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn remove_issue_label<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .remove_label_optional(repo, issue_number, label)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn comment_issue<'a>(
         &'a self,
         repo: &'a str,
@@ -308,6 +341,141 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
             )
             .await
             .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_pr_uncached<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>> {
+        Box::pin(async move {
+            let raw = self
+                .gh
+                .get_pr_uncached(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))?;
+            Ok(map_pr_detail(raw))
+        })
+    }
+
+    fn get_pr_reviews<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrReview>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_pr_reviews(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_pr_review_threads<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_pr_review_threads(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn submit_pr_review<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        request: &'a ReviewSubmissionRequest,
+    ) -> BoxFuture<'a, Result<ReviewSubmissionOutcome, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .submit_pr_review(repo, pr_number, request)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn reply_to_review_thread<'a>(
+        &'a self,
+        _repo: &'a str,
+        _pr_number: u64,
+        thread_id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .reply_to_review_thread(thread_id, body)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_pr_conversation_comments<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_pr_conversation_comments(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_needs_human_unlabel_events<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_needs_human_unlabel_events(repo, pr_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_check_runs<'a>(
+        &'a self,
+        repo: &'a str,
+        git_ref: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_check_runs_info(repo, git_ref)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn get_failed_run_logs<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_failed_run_logs(repo, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn rerun_failed_workflow<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .rerun_failed_workflow(repo, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
 }

@@ -1,6 +1,12 @@
-use crate::attempt::{TraceAnchor, parse_trace_anchor};
+use crate::attempt::{
+    NeedsHumanUnlabelEvent, PrConversationComment, TraceAnchor, parse_trace_anchor,
+};
 use crate::backlog::{BacklogMutation, BacklogSchemaError, RowMalformedReason};
 use crate::config::FabricaConfig;
+use crate::convergence::{
+    AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
+    PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+};
 use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
     ThrashingAlert,
@@ -8,7 +14,7 @@ use crate::copilot::{
 use crate::output::{
     ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
 };
-use crate::prompt::PromptOverrides;
+use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
 use crate::stage::Stage;
@@ -848,6 +854,13 @@ pub trait GitHubAgentPort: Send + Sync {
         labels: &'a [String],
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    fn remove_issue_label<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
     fn comment_issue<'a>(
         &'a self,
         repo: &'a str,
@@ -871,6 +884,69 @@ pub trait GitHubAgentPort: Send + Sync {
         backlog_issue_number: u64,
         agent_logins: &'a [String],
     ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>>;
+
+    fn get_pr_uncached<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>>;
+
+    fn get_pr_reviews<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrReview>, AgentPortError>>;
+
+    fn get_pr_review_threads<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>>;
+
+    fn submit_pr_review<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        request: &'a ReviewSubmissionRequest,
+    ) -> BoxFuture<'a, Result<ReviewSubmissionOutcome, AgentPortError>>;
+
+    fn reply_to_review_thread<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        thread_id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn get_pr_conversation_comments<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>>;
+
+    fn get_needs_human_unlabel_events<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
+
+    fn get_check_runs<'a>(
+        &'a self,
+        repo: &'a str,
+        git_ref: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>>;
+
+    fn get_failed_run_logs<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<String, AgentPortError>>;
+
+    fn rerun_failed_workflow<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 }
 
 /// Outbound port for ADR 0004 backlog scanning and locked mutations (implemented by `fabrica-github`).
@@ -903,11 +979,23 @@ pub trait GitWorkspacePort: Send + Sync {
         stage: Stage,
     ) -> Result<PromptOverrides, AgentPortError>;
 
+    fn load_scoped_guides(
+        &self,
+        changed_files: &[String],
+    ) -> Result<ScopedGuideSources, AgentPortError>;
+
     fn read_origin_main_file(&self, relative_path: &str) -> Option<String>;
 
     fn create_detached_readiness_worktree(
         &self,
         label: &str,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
+
+    fn create_detached_review_worktree(
+        &self,
+        pr_number: u64,
+        head_sha: &str,
+        head_ref: &str,
     ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
 
     fn create_feature_worktree(
@@ -916,7 +1004,25 @@ pub trait GitWorkspacePort: Send + Sync {
         title_or_slug: &str,
     ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
 
+    fn reconstruct_remote_pr_worktree(
+        &self,
+        remote_branch: &str,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
+
+    fn compute_pr_diff(
+        &self,
+        workdir: &Path,
+        base_branch: &str,
+        head_sha: &str,
+    ) -> Result<PrDiffSnapshot, AgentPortError>;
+
     fn current_head_sha(&self, workdir: &Path) -> Result<String, AgentPortError>;
+
+    fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError>;
+
+    fn merge_origin_main(&self, workdir: &Path) -> Result<MergeOriginMainResult, AgentPortError>;
+
+    fn abort_merge(&self, workdir: &Path) -> Result<(), AgentPortError>;
 
     fn push_branch(
         &self,

@@ -1,3 +1,4 @@
+use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::worktree::{WorktreePathError, issue_branch_name, validate_worktree_base_dir};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ pub enum WorktreeError {
     InvariantViolation(String),
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+fn run_git_raw(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -34,13 +35,139 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    Ok(run_git_raw(repo_dir, args)?.trim().to_string())
 }
 
 /// Refreshes `origin/main` cleanly and returns its commit SHA.
 pub fn refresh_origin_main(repo_root: &Path) -> Result<String, WorktreeError> {
     run_git(repo_root, &["fetch", "origin", "main", "--prune"])?;
     run_git(repo_root, &["rev-parse", "refs/remotes/origin/main"])
+}
+
+/// Ensures a PR commit SHA is present in the local repository object database by fetching
+/// from `origin` (branch ref, `pull/<n>/head`, or direct SHA) after refreshing `origin/main`.
+pub fn fetch_pr_commit(
+    repo_root: &Path,
+    pr_number: u64,
+    head_sha: &str,
+    head_ref: &str,
+) -> Result<(), WorktreeError> {
+    let _ = refresh_origin_main(repo_root)?;
+    let commit_spec = format!("{head_sha}^{{commit}}");
+    if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
+        return Ok(());
+    }
+
+    if !head_ref.trim().is_empty() {
+        let branch_refspec = format!("refs/heads/{head_ref}:refs/remotes/origin/{head_ref}");
+        let _ = run_git(repo_root, &["fetch", "origin", &branch_refspec]);
+        if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let pr_ref = format!("pull/{pr_number}/head");
+    let _ = run_git(repo_root, &["fetch", "origin", &pr_ref]);
+    if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
+        return Ok(());
+    }
+
+    let _ = run_git(repo_root, &["fetch", "origin", head_sha]);
+    run_git(repo_root, &["cat-file", "-e", &commit_spec]).map(|_| ())
+}
+
+/// Computes the unified diff, diff stat, and changed file list for `base_branch...head_sha`.
+pub fn compute_pr_diff(
+    workdir: &Path,
+    base_branch: &str,
+    head_sha: &str,
+) -> Result<PrDiffSnapshot, WorktreeError> {
+    let base_ref = format!("refs/remotes/origin/{base_branch}");
+    let range = format!("{base_ref}...{head_sha}");
+    let unified_diff = run_git_raw(workdir, &["diff", "--unified=3", &range])?;
+    let diff_stat = run_git(workdir, &["diff", "--stat", &range])?;
+    let names_raw = run_git(workdir, &["diff", "--name-only", &range])?;
+    let changed_files = names_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    Ok(PrDiffSnapshot {
+        unified_diff,
+        diff_stat,
+        changed_files,
+    })
+}
+
+/// Returns `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
+pub fn is_origin_main_ancestor(workdir: &Path) -> Result<bool, WorktreeError> {
+    let _ = refresh_origin_main(workdir)?;
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "refs/remotes/origin/main",
+            "HEAD",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()?;
+    Ok(status.success())
+}
+
+/// Refreshes `origin/main` and merges it into `HEAD` in `workdir`.
+///
+/// If merge conflicts occur, leaves the worktree in the conflicted state so Stage 5c
+/// (`conflict_resolution`) can inspect and resolve them, returning the unmerged file list.
+pub fn merge_origin_main(workdir: &Path) -> Result<MergeOriginMainResult, WorktreeError> {
+    if is_origin_main_ancestor(workdir)? {
+        return Ok(MergeOriginMainResult::AlreadyUpToDate);
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["merge", "--no-edit", "refs/remotes/origin/main"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+
+    if output.status.success() {
+        let new_head_sha = current_head_sha(workdir)?;
+        return Ok(MergeOriginMainResult::MergedCleanly { new_head_sha });
+    }
+
+    let unmerged_raw = run_git(workdir, &["diff", "--name-only", "--diff-filter=U"])?;
+    let conflict_files: Vec<String> = unmerged_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if !conflict_files.is_empty() {
+        return Ok(MergeOriginMainResult::Conflicts { conflict_files });
+    }
+
+    Err(WorktreeError::GitCommand {
+        args: vec![
+            "merge".to_string(),
+            "--no-edit".to_string(),
+            "refs/remotes/origin/main".to_string(),
+        ],
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
+}
+
+/// Aborts an in-progress merge in `workdir` (benign no-op if no merge is in progress).
+pub fn abort_merge(workdir: &Path) -> Result<(), WorktreeError> {
+    let _ = run_git(workdir, &["merge", "--abort"]);
+    Ok(())
 }
 
 /// Reads a tracked file directly from `origin/main` without touching the working tree.
@@ -279,6 +406,17 @@ impl WorktreeManager {
         })
     }
 
+    /// Fetches the PR head commit and creates a detached read-only Stage 4 review worktree.
+    pub fn create_detached_review_worktree(
+        &self,
+        pr_number: u64,
+        head_sha: &str,
+        head_ref: &str,
+    ) -> Result<WorktreeGuard, WorktreeError> {
+        fetch_pr_commit(&self.repo_root, pr_number, head_sha, head_ref)?;
+        self.create_detached_at_commit(head_sha, &format!("review-pr-{pr_number}"))
+    }
+
     /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/main`
     /// and records the exact `base_sha`.
     pub fn create_feature_worktree(
@@ -505,5 +643,78 @@ mod tests {
             err,
             WorktreeError::InvalidPath(WorktreePathError::InsideTrustedParent { .. })
         ));
+    }
+
+    #[test]
+    fn pr_diff_and_merge_origin_main_cover_clean_and_conflicting_paths() {
+        let (tmp, origin, clone) = init_origin_and_clone();
+        let wt_parent = tempdir().unwrap();
+        let mgr = WorktreeManager::new(&clone, wt_parent.path().join("wt"), &[]).unwrap();
+
+        // Create a feature branch and commit a file
+        let feat = mgr.create_feature_worktree(12, "convergence").unwrap();
+        std::fs::write(feat.path().join("shared.txt"), "branch-line\n").unwrap();
+        git(feat.path(), &["add", "shared.txt"]);
+        git(feat.path(), &["commit", "-m", "feat: add shared"]);
+        let feat_sha = current_head_sha(feat.path()).unwrap();
+        let feat_branch = feat.branch().unwrap().to_string();
+        git(feat.path(), &["push", "-u", "origin", &feat_branch]);
+
+        // Stage 4 detached review worktree + PR diff snapshot
+        let review = mgr
+            .create_detached_review_worktree(42, &feat_sha, &feat_branch)
+            .unwrap();
+        let diff = compute_pr_diff(review.path(), "main", &feat_sha).unwrap();
+        assert_eq!(diff.changed_files, vec!["shared.txt".to_string()]);
+        assert!(diff.unified_diff.contains("+branch-line"));
+        review.cleanup().unwrap();
+
+        // Already up to date before main advances
+        assert!(matches!(
+            merge_origin_main(feat.path()).unwrap(),
+            MergeOriginMainResult::AlreadyUpToDate
+        ));
+
+        // Advance origin/main on a non-conflicting file -> clean merge
+        let pusher = tmp.path().join("pusher");
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &pusher.display().to_string(),
+            ],
+        );
+        git(&pusher, &["config", "user.name", "Synthetic Bot"]);
+        git(&pusher, &["config", "user.email", "bot@example.invalid"]);
+        std::fs::write(pusher.join("other.txt"), "main-only\n").unwrap();
+        git(&pusher, &["add", "other.txt"]);
+        git(&pusher, &["commit", "-m", "chore: advance main cleanly"]);
+        git(&pusher, &["push", "origin", "main"]);
+
+        assert!(!is_origin_main_ancestor(feat.path()).unwrap());
+        let clean_res = merge_origin_main(feat.path()).unwrap();
+        assert!(matches!(
+            clean_res,
+            MergeOriginMainResult::MergedCleanly { .. }
+        ));
+        assert!(is_origin_main_ancestor(feat.path()).unwrap());
+
+        // Advance origin/main on the same file -> conflict detection + abort_merge
+        std::fs::write(pusher.join("shared.txt"), "main-conflict\n").unwrap();
+        git(&pusher, &["add", "shared.txt"]);
+        git(&pusher, &["commit", "-m", "chore: conflicting main change"]);
+        git(&pusher, &["push", "origin", "main"]);
+
+        let conflict_res = merge_origin_main(feat.path()).unwrap();
+        assert_eq!(
+            conflict_res,
+            MergeOriginMainResult::Conflicts {
+                conflict_files: vec!["shared.txt".to_string()],
+            }
+        );
+        abort_merge(feat.path()).unwrap();
+        assert_eq!(git(feat.path(), &["status", "--porcelain"]), "");
+        feat.cleanup().unwrap();
     }
 }

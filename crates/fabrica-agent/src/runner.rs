@@ -7,16 +7,21 @@ use fabrica_core::agent::{
     TIER1_EXCLUDED_LABELS, count_conwip_active_items, extract_decision_summary,
     extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, is_issue_eligible_for_tier3_claim,
-    is_issue_resumable_in_tier1, resolve_pr_title, select_relevant_adr_paths,
+    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier3_claim,
+    is_issue_resumable_in_tier1, pr_links_issue, resolve_pr_title, select_relevant_adr_paths,
     verify_sole_ownership,
 };
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
+use fabrica_core::convergence::{
+    CiCheckStatus, find_timed_out_pr_assignees, has_peer_active_approval,
+    is_authored_pr_actionable, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
+    summarize_check_runs,
+};
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::output::{
     CiFixStatus, ImplementationOutput, ImplementationStatus, OutputValidationContext,
-    ReadinessVerdict, StageOutput,
+    ReadinessVerdict, ReviewVerdict, StageOutput,
 };
 use fabrica_core::prompt::{
     AdrSummaryEntry, CommentEntry, FailedJobLog, PromptContext, render_stage_prompt,
@@ -25,12 +30,12 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CacheState, CommandSource, CorrelationContext, HostProfile, LogRecord,
-    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, MetricRecord, MetricsSinkPort,
-    TelemetrySink, bound_command_for_log, compute_issue_trace_id, events,
+    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord,
+    MetricsSinkPort, TelemetrySink, bound_command_for_log, compute_issue_trace_id, events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -93,6 +98,31 @@ pub enum CycleOutcome {
         branch: String,
         local_fix_attempts: u32,
     },
+    PeerReviewSubmitted {
+        pr_number: u64,
+        verdict: ReviewVerdict,
+        needs_review_removed: bool,
+    },
+    PeerReviewDiscardedStale {
+        pr_number: u64,
+        reviewed_head_sha: String,
+        live_head_sha: String,
+    },
+    PeerReviewFailed {
+        pr_number: u64,
+        escalated: bool,
+        reason_code: String,
+    },
+    PrAwaitingReview {
+        issue_number: u64,
+        pr_number: u64,
+        head_sha: String,
+    },
+    ReadyForMerge {
+        issue_number: u64,
+        pr_number: u64,
+        head_sha: String,
+    },
     Escalated {
         issue_number: u64,
         reason_code: String,
@@ -105,19 +135,33 @@ pub struct AgentRunSummary {
     pub last_outcome: CycleOutcome,
 }
 
-enum StageAttemptOutcome {
+pub(crate) enum StageAttemptOutcome {
     Completed(Box<StageRunResult>),
     Cancelled,
     BudgetExceeded { spent: f64, limit: f64 },
     Failed { reason_code: String, detail: String },
 }
 
-/// Deterministic outer Issue Agent runner implementing Stages 1 (Tiers 1 & 3), 2, and 3
+pub(crate) enum LocalGateOutcome {
+    Passed {
+        local_fix_attempts: u32,
+        last_gate_result: Option<LocalGateCommandResult>,
+        observed_commands: Vec<ObservedCommandEvent>,
+    },
+    Cancelled,
+    Escalated {
+        stage: Stage,
+        reason_code: String,
+        detail: String,
+    },
+}
+
+/// Deterministic outer Issue Agent runner implementing Stages 1–5
 /// per ADRs 0002, 0003, 0004, and 0005.
 pub struct IssueAgentRunner {
-    config: FabricaConfig,
-    ctx: RunnerContext,
-    ports: RunnerPorts,
+    pub(crate) config: FabricaConfig,
+    pub(crate) ctx: RunnerContext,
+    pub(crate) ports: RunnerPorts,
     transient_retry_base_delay: Duration,
 }
 
@@ -174,13 +218,15 @@ impl IssueAgentRunner {
         }
     }
 
-    /// Executes a single Stage 1 poll cycle and, if work is claimed/resumed, runs Stages 2 & 3.
+    /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
+    /// and Tier 3 (new Backlog issue) per ADR 0002.
+    #[allow(clippy::too_many_lines)]
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
 
-        // Stage 1: fetch assigned open issues and open PRs once for both Tier 1 and Tier 3.
+        // Stage 1: fetch assigned open issues and open PRs once for Tiers 1, 2, and 3.
         let assigned_issues = self
             .ports
             .github
@@ -188,7 +234,27 @@ impl IssueAgentRunner {
             .await?;
         let open_prs = self.ports.github.list_open_prs(&self.ctx.repo).await?;
 
-        // ---------- Stage 1 Tier 1: Resume owned open issue without an open PR ----------
+        // ---------- Stage 1 Tier 1a: Resume interrupted peer review ----------
+        if let Some(interrupted_pr) = open_prs
+            .iter()
+            .find(|pr| is_interrupted_peer_review(pr, &self.ctx.agent_login))
+            .cloned()
+        {
+            self.refresh_config_from_origin_main()?;
+            let live_detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, interrupted_pr.number)
+                .await?;
+            if is_interrupted_peer_review(&live_detail.pr, &self.ctx.agent_login) {
+                let issue_num = Self::resolve_pr_issue_number(&live_detail.pr);
+                let corr = self.pr_corr(issue_num, live_detail.pr.number, Some(Stage::Review));
+                self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
+                return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
+            }
+        }
+
+        // ---------- Stage 1 Tier 1b: Resume owned open issue without an open PR ----------
         if let Some(resumable) = assigned_issues.iter().find(|issue| {
             is_issue_resumable_in_tier1(
                 issue,
@@ -214,19 +280,226 @@ impl IssueAgentRunner {
             );
 
             let subsystems = extract_subsystems_from_issue_body(&live_issue.body);
-            return self
-                .execute_claimed_issue(live_issue, subsystems, claimed_at)
-                .await;
+            return Box::pin(self.execute_claimed_issue(live_issue, subsystems, claimed_at)).await;
         }
 
-        // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
-        // Refresh `.fabrica/config.yml` from `origin/main` before evaluating Tier 3 caps & scan.
+        // ---------- Stage 1 Tier 1c: Advance actionable authored PR (Stage 5) ----------
+        let backlog_issue_number = self.ctx.backlog_issue_number;
+        let authored_candidates: Vec<u64> = assigned_issues
+            .iter()
+            .filter(|issue| {
+                issue.is_open()
+                    && !issue.is_pull_request
+                    && issue.number != backlog_issue_number
+                    && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
+            })
+            .map(|i| i.number)
+            .collect();
+        for issue_number in authored_candidates {
+            let Some(linked_pr) = open_prs.iter().find(|pr| {
+                pr.state.eq_ignore_ascii_case("open")
+                    && pr_links_issue(pr, issue_number)
+                    && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+            }) else {
+                continue;
+            };
+
+            let checks = self
+                .ports
+                .github
+                .get_check_runs(&self.ctx.repo, &linked_pr.head_sha)
+                .await?;
+            let ci_summary = summarize_check_runs(&checks);
+
+            // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2.
+            if !is_authored_pr_actionable(linked_pr, &ci_summary) {
+                continue;
+            }
+
+            self.refresh_config_from_origin_main()?;
+            let live_issue = self
+                .ports
+                .github
+                .get_issue_uncached(&self.ctx.repo, issue_number)
+                .await?;
+            let live_detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, linked_pr.number)
+                .await?;
+            if has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN]) {
+                continue;
+            }
+
+            let corr = self.pr_corr(Some(live_issue.number), live_detail.pr.number, None);
+            self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
+            return Box::pin(self.execute_stage5_convergence(live_issue, live_detail)).await;
+        }
+
+        // Refresh `.fabrica/config.yml` from `origin/main` before Tier 2 & Tier 3 evaluations.
         self.refresh_config_from_origin_main()?;
 
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
 
+        // ---------- Stage 1 Tier 2: Claim an open peer PR for Stage 4 code review ----------
+        let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+        for candidate_pr in open_prs
+            .iter()
+            .filter(|pr| is_peer_pr_candidate_for_tier2(pr, &self.ctx.agent_login))
+        {
+            if self.ports.runtime.is_shutdown() {
+                return Ok(CycleOutcome::Shutdown);
+            }
+
+            // Skip PRs actively claimed by another peer unless timed out beyond `review_claim_timeout_seconds`.
+            let stale_assignees = if candidate_pr.assignees.is_empty() {
+                Vec::new()
+            } else {
+                let timeline = self
+                    .ports
+                    .github
+                    .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                let now = self.ports.runtime.now_utc();
+                match find_timed_out_pr_assignees(
+                    &candidate_pr.assignees,
+                    &timeline,
+                    now,
+                    claim_timeout,
+                ) {
+                    Some(stale) => stale,
+                    None => continue,
+                }
+            };
+
+            // Enforce `review.wait_for_ci` (default true; zero checks treated as passing).
+            let pr_checks = if self.config.review.wait_for_ci {
+                let checks = self
+                    .ports
+                    .github
+                    .get_check_runs(&self.ctx.repo, &candidate_pr.head_sha)
+                    .await?;
+                let summary = summarize_check_runs(&checks);
+                if summary.status != CiCheckStatus::Passed {
+                    continue;
+                }
+                checks
+            } else {
+                Vec::new()
+            };
+
+            // Enforce `review.required_approvals > 1`: skip PRs `@me` already approved on `headRefOid`.
+            let pr_author = candidate_pr.author.as_deref().unwrap_or("");
+            if self.config.review.required_approvals > 1 {
+                let reviews = self
+                    .ports
+                    .github
+                    .get_pr_reviews(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                if has_peer_active_approval(
+                    &self.ctx.agent_login,
+                    pr_author,
+                    &candidate_pr.head_sha,
+                    &reviews,
+                ) {
+                    continue;
+                }
+            }
+
+            // Claim via PR assignee + jitter + timeline verification (preserving issue assignee for author).
+            if !stale_assignees.is_empty() {
+                self.ports
+                    .github
+                    .remove_issue_assignees(&self.ctx.repo, candidate_pr.number, &stale_assignees)
+                    .await?;
+            }
+
+            self.ports
+                .github
+                .add_issue_assignees(
+                    &self.ctx.repo,
+                    candidate_pr.number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+
+            let jitter = self.ports.runtime.claim_jitter_duration();
+            if self.ports.runtime.sleep_or_shutdown(jitter).await {
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_assignees(
+                        &self.ctx.repo,
+                        candidate_pr.number,
+                        std::slice::from_ref(&self.ctx.agent_login),
+                    )
+                    .await;
+                return Ok(CycleOutcome::Shutdown);
+            }
+
+            let verified_detail = self
+                .ports
+                .github
+                .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
+                .await?;
+            let timeline = self
+                .ports
+                .github
+                .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
+                .await?;
+
+            match verify_sole_ownership(
+                &self.ctx.agent_login,
+                &verified_detail.pr.assignees,
+                &timeline,
+            ) {
+                OwnershipVerification::SoleOwner => {}
+                OwnershipVerification::LostRace { .. } => {
+                    self.ports
+                        .github
+                        .remove_issue_assignees(
+                            &self.ctx.repo,
+                            candidate_pr.number,
+                            std::slice::from_ref(&self.ctx.agent_login),
+                        )
+                        .await?;
+                    continue;
+                }
+                OwnershipVerification::NotAssigned => continue,
+            }
+
+            if !is_interrupted_peer_review(&verified_detail.pr, &self.ctx.agent_login) {
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_assignees(
+                        &self.ctx.repo,
+                        candidate_pr.number,
+                        std::slice::from_ref(&self.ctx.agent_login),
+                    )
+                    .await;
+                continue;
+            }
+
+            let now = self.ports.runtime.now_utc();
+            let ready_at = pr_checks
+                .iter()
+                .filter_map(|c| c.completed_at)
+                .max()
+                .or(verified_detail.created_at);
+            let queue_wait_ms = ready_at.and_then(|start| {
+                u64::try_from(now.signed_duration_since(start).num_milliseconds()).ok()
+            });
+
+            let issue_num = Self::resolve_pr_issue_number(&verified_detail.pr);
+            let corr = self.pr_corr(issue_num, verified_detail.pr.number, Some(Stage::Review));
+            self.emit_work_claimed_pr(&corr, 2, verified_detail.pr.number, queue_wait_ms);
+            return Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await;
+        }
+
+        // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
         // Enforce per-agent active issue cap (`limits.max_active_issues_per_agent`).
         let owned_active_count = assigned_issues
             .iter()
@@ -366,9 +639,12 @@ impl IssueAgentRunner {
                         triaged_at,
                         queue_wait_ms,
                     );
-                    return self
-                        .execute_claimed_issue(verified_issue, candidate.subsystems, claimed_at)
-                        .await;
+                    return Box::pin(self.execute_claimed_issue(
+                        verified_issue,
+                        candidate.subsystems,
+                        claimed_at,
+                    ))
+                    .await;
                 }
                 // Coordinator already rolled back individual issue assignee without escalating.
                 BacklogMutationStatus::AcquireExhaustedClaimRolledBack
@@ -769,224 +1045,52 @@ impl IssueAgentRunner {
         }
 
         // ---------- Deterministic pre-push local verification gate (`checks.local_command`) ----------
-        let mut local_fix_attempts: u32 = 0;
-        let mut last_gate_result: Option<LocalGateCommandResult> = None;
-
-        if let Some(local_cmd) = self.config.checks.local_command.clone() {
-            let local_timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
-            let mut prev_stage = Stage::Implementation;
-
-            loop {
-                if self.ports.runtime.is_shutdown() {
-                    let _ = feature_wt.cleanup();
-                    return Ok(CycleOutcome::Shutdown);
-                }
-
-                let cache_state = if last_gate_result.is_none() {
-                    CacheState::Cold
-                } else {
-                    CacheState::Warm
-                };
-
-                let gate_res = match self
-                    .ports
-                    .local_checks
-                    .run_local_check(
-                        feature_wt.path(),
-                        &local_cmd,
-                        local_timeout,
-                        cache_state,
-                        &self.config,
-                    )
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let _ = feature_wt.cleanup();
-                        return self
-                            .escalate_to_human(
-                                issue.number,
-                                prev_stage,
-                                "local_check_error",
-                                &err.to_string(),
-                                local_fix_attempts,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
-
-                if gate_res.cancelled {
-                    let _ = feature_wt.cleanup();
-                    return Ok(CycleOutcome::Shutdown);
-                }
-
-                let gate_head = self
-                    .ports
-                    .git
-                    .current_head_sha(feature_wt.path())
-                    .unwrap_or_else(|_| base_sha.clone());
-                let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
-                gate_corr.base_sha = Some(base_sha.clone());
-                gate_corr.head_sha = Some(gate_head.clone());
-                self.emit_runner_gate_completed(&gate_corr, &gate_res);
-
-                last_gate_result = Some(gate_res.clone());
-                if gate_res.passed {
-                    break;
-                }
-
-                let limit = self.config.limits.max_local_fix_attempts;
-                let exceeded = local_fix_attempts >= limit;
-                self.emit_retry_checked(
-                    &gate_corr,
-                    "local_fix_attempts",
-                    local_fix_attempts,
-                    limit,
-                    exceeded,
-                );
-
-                if exceeded {
-                    let detail = format!(
-                        "Pre-push local verification gate `{local_cmd}` failed after {local_fix_attempts} local fix attempt(s) (exit={:?}, timed_out={}).\n\n```\n{}\n```",
-                        gate_res.exit_code, gate_res.timed_out, gate_res.output_tail
-                    );
-                    let _ = feature_wt.cleanup();
-                    return self
-                        .escalate_to_human(
-                            issue.number,
-                            Stage::CiFix,
-                            "local_check_failed",
-                            &detail,
-                            local_fix_attempts,
-                            &issue_budget,
-                        )
-                        .await;
-                }
-
-                local_fix_attempts = local_fix_attempts.saturating_add(1);
-                let fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
-                self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
-                prev_stage = Stage::CiFix;
-
-                let ci_fix_prompt_ctx = PromptContext {
-                    repo: self.ctx.repo.clone(),
-                    issue_number: issue.number,
-                    issue_title: issue.title.clone(),
-                    issue_body: issue.body.clone(),
-                    issue_comments: comment_entries.clone(),
-                    adr_index: adr_index.clone(),
-                    relevant_adrs: relevant_adrs.clone(),
-                    agents_guide: agents_guide.clone(),
-                    pr_number: None, // Explicitly null during pre-push Stage 3 local gate per ADR 0002 & 0003
-                    head_branch: Some(branch.clone()),
-                    head_sha: Some(gate_head.clone()),
-                    failed_checks: vec![local_cmd.clone()],
-                    failed_ci_logs: vec![FailedJobLog {
-                        job_name: local_cmd.clone(),
-                        log: gate_res.output_tail.clone(),
-                    }],
-                    attempt_number: Some(local_fix_attempts),
-                    max_attempts: Some(limit),
-                    ..Default::default()
-                };
-
-                let ci_fix_rendered =
-                    self.render_prompt_with_telemetry(Stage::CiFix, &ci_fix_prompt_ctx, &fix_corr)?;
-
-                let mut stage_fix_corr = fix_corr.clone();
-                stage_fix_corr.base_sha = Some(base_sha.clone());
-                stage_fix_corr.head_sha = Some(gate_head.clone());
-
-                let ci_fix_req = StageRunRequest {
-                    stage: Stage::CiFix,
-                    workdir: feature_wt.path().to_path_buf(),
-                    // Require at least 1 new commit beyond the failing head_sha.
-                    base_sha: gate_head,
-                    rendered_prompt: ci_fix_rendered,
-                    correlation: stage_fix_corr,
-                    validation_ctx: OutputValidationContext::default(),
-                    host_profile: self.ctx.host_profile.clone(),
-                    copilot_home: self.ctx.copilot_home.clone(),
-                    timeout_override: None,
-                };
-
-                match self
-                    .run_stage_with_retries(&ci_fix_req, &mut issue_budget)
-                    .await
-                {
-                    StageAttemptOutcome::Cancelled => {
-                        let _ = feature_wt.cleanup();
-                        return Ok(CycleOutcome::Shutdown);
-                    }
-                    StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                        let _ = feature_wt.cleanup();
-                        return self
-                            .escalate_to_human(
-                                issue.number,
-                                Stage::CiFix,
-                                "budget_exceeded",
-                                &format!(
-                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
-                                ),
-                                local_fix_attempts,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                    StageAttemptOutcome::Failed {
-                        reason_code,
-                        detail,
-                    } => {
-                        let _ = feature_wt.cleanup();
-                        return self
-                            .escalate_to_human(
-                                issue.number,
-                                Stage::CiFix,
-                                &reason_code,
-                                &detail,
-                                local_fix_attempts,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                    StageAttemptOutcome::Completed(res) => {
-                        observed_commands.extend(res.observed_commands);
-                        if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| p.output) {
-                            if out.status == CiFixStatus::Unfixable {
-                                let detail = out
-                                    .blocking_reason
-                                    .as_deref()
-                                    .unwrap_or("Local ci_fix reported status=unfixable.");
-                                let _ = feature_wt.cleanup();
-                                return self
-                                    .escalate_to_human(
-                                        issue.number,
-                                        Stage::CiFix,
-                                        "ci_fix_unfixable",
-                                        detail,
-                                        local_fix_attempts,
-                                        &issue_budget,
-                                    )
-                                    .await;
-                            }
-                        } else {
-                            let _ = feature_wt.cleanup();
-                            return self
-                                .escalate_to_human(
-                                    issue.number,
-                                    Stage::CiFix,
-                                    "schema_error",
-                                    "Local ci_fix stage did not return a valid CiFixOutput payload.",
-                                    local_fix_attempts,
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-                    }
-                }
+        let (local_fix_attempts, last_gate_result) = match self
+            .run_local_check_gate(
+                &issue,
+                None, // Explicitly null during pre-push Stage 3 local gate per ADR 0002 & 0003
+                feature_wt.path(),
+                &branch,
+                &base_sha,
+                Stage::Implementation,
+                &comment_entries,
+                &agents_guide,
+                &adr_index,
+                &relevant_adrs,
+                &mut issue_budget,
+            )
+            .await?
+        {
+            LocalGateOutcome::Passed {
+                local_fix_attempts,
+                last_gate_result,
+                observed_commands: gate_cmds,
+            } => {
+                observed_commands.extend(gate_cmds);
+                (local_fix_attempts, last_gate_result)
             }
-        }
+            LocalGateOutcome::Cancelled => {
+                let _ = feature_wt.cleanup();
+                return Ok(CycleOutcome::Shutdown);
+            }
+            LocalGateOutcome::Escalated {
+                stage,
+                reason_code,
+                detail,
+            } => {
+                let _ = feature_wt.cleanup();
+                return self
+                    .escalate_to_human(
+                        issue.number,
+                        stage,
+                        &reason_code,
+                        &detail,
+                        self.config.limits.max_local_fix_attempts,
+                        &issue_budget,
+                    )
+                    .await;
+            }
+        };
 
         // ---------- Push branch, open PR, apply `needs-review`, update Backlog ----------
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
@@ -1101,7 +1205,213 @@ impl IssueAgentRunner {
         })
     }
 
-    async fn run_stage_with_retries(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_local_check_gate(
+        &self,
+        issue: &AgentIssue,
+        pr_number: Option<u64>,
+        workdir: &Path,
+        branch: &str,
+        base_sha: &str,
+        initial_stage: Stage,
+        comment_entries: &[CommentEntry],
+        agents_guide: &str,
+        adr_index: &str,
+        relevant_adrs: &[AdrSummaryEntry],
+        issue_budget: &mut IssueCreditBudget,
+    ) -> Result<LocalGateOutcome, AgentError> {
+        let mut local_fix_attempts: u32 = 0;
+        let mut last_gate_result: Option<LocalGateCommandResult> = None;
+        let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
+
+        let Some(local_cmd) = self.config.checks.local_command.clone() else {
+            return Ok(LocalGateOutcome::Passed {
+                local_fix_attempts: 0,
+                last_gate_result: None,
+                observed_commands,
+            });
+        };
+
+        let local_timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
+        let mut prev_stage = initial_stage;
+
+        loop {
+            if self.ports.runtime.is_shutdown() {
+                return Ok(LocalGateOutcome::Cancelled);
+            }
+
+            let cache_state = if last_gate_result.is_none() {
+                CacheState::Cold
+            } else {
+                CacheState::Warm
+            };
+
+            let gate_res = match self
+                .ports
+                .local_checks
+                .run_local_check(
+                    workdir,
+                    &local_cmd,
+                    local_timeout,
+                    cache_state,
+                    &self.config,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    return Ok(LocalGateOutcome::Escalated {
+                        stage: prev_stage,
+                        reason_code: "local_check_error".to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            };
+
+            if gate_res.cancelled {
+                return Ok(LocalGateOutcome::Cancelled);
+            }
+
+            let gate_head = self
+                .ports
+                .git
+                .current_head_sha(workdir)
+                .unwrap_or_else(|_| base_sha.to_string());
+            let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
+            gate_corr.pr_number = pr_number;
+            gate_corr.base_sha = Some(base_sha.to_string());
+            gate_corr.head_sha = Some(gate_head.clone());
+            self.emit_runner_gate_completed(&gate_corr, &gate_res);
+
+            last_gate_result = Some(gate_res.clone());
+            if gate_res.passed {
+                return Ok(LocalGateOutcome::Passed {
+                    local_fix_attempts,
+                    last_gate_result,
+                    observed_commands,
+                });
+            }
+
+            let limit = self.config.limits.max_local_fix_attempts;
+            let exceeded = local_fix_attempts >= limit;
+            self.emit_retry_checked(
+                &gate_corr,
+                "local_fix_attempts",
+                local_fix_attempts,
+                limit,
+                exceeded,
+            );
+
+            if exceeded {
+                let detail = format!(
+                    "Pre-push local verification gate `{local_cmd}` failed after {local_fix_attempts} local fix attempt(s) (exit={:?}, timed_out={}).\n\n```\n{}\n```",
+                    gate_res.exit_code, gate_res.timed_out, gate_res.output_tail
+                );
+                return Ok(LocalGateOutcome::Escalated {
+                    stage: Stage::CiFix,
+                    reason_code: "local_check_failed".to_string(),
+                    detail,
+                });
+            }
+
+            local_fix_attempts = local_fix_attempts.saturating_add(1);
+            let mut fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
+            fix_corr.pr_number = pr_number;
+            self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
+            prev_stage = Stage::CiFix;
+
+            let ci_fix_prompt_ctx = PromptContext {
+                repo: self.ctx.repo.clone(),
+                issue_number: issue.number,
+                issue_title: issue.title.clone(),
+                issue_body: issue.body.clone(),
+                issue_comments: comment_entries.to_vec(),
+                adr_index: adr_index.to_string(),
+                relevant_adrs: relevant_adrs.to_vec(),
+                agents_guide: agents_guide.to_string(),
+                pr_number,
+                head_branch: Some(branch.to_string()),
+                head_sha: Some(gate_head.clone()),
+                failed_checks: vec![local_cmd.clone()],
+                failed_ci_logs: vec![FailedJobLog {
+                    job_name: local_cmd.clone(),
+                    log: gate_res.output_tail.clone(),
+                }],
+                attempt_number: Some(local_fix_attempts),
+                max_attempts: Some(limit),
+                ..Default::default()
+            };
+
+            let ci_fix_rendered =
+                self.render_prompt_with_telemetry(Stage::CiFix, &ci_fix_prompt_ctx, &fix_corr)?;
+
+            let mut stage_fix_corr = fix_corr.clone();
+            stage_fix_corr.base_sha = Some(base_sha.to_string());
+            stage_fix_corr.head_sha = Some(gate_head.clone());
+
+            let ci_fix_req = StageRunRequest {
+                stage: Stage::CiFix,
+                workdir: workdir.to_path_buf(),
+                // Require at least 1 new commit beyond the failing head_sha.
+                base_sha: gate_head,
+                rendered_prompt: ci_fix_rendered,
+                correlation: stage_fix_corr,
+                validation_ctx: OutputValidationContext::default(),
+                host_profile: self.ctx.host_profile.clone(),
+                copilot_home: self.ctx.copilot_home.clone(),
+                timeout_override: None,
+            };
+
+            match self.run_stage_with_retries(&ci_fix_req, issue_budget).await {
+                StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
+                StageAttemptOutcome::BudgetExceeded { spent, limit } => {
+                    self.emit_budget_exceeded(&fix_corr, "issue", spent, limit);
+                    return Ok(LocalGateOutcome::Escalated {
+                        stage: Stage::CiFix,
+                        reason_code: "budget_exceeded".to_string(),
+                        detail: format!(
+                            "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                        ),
+                    });
+                }
+                StageAttemptOutcome::Failed {
+                    reason_code,
+                    detail,
+                } => {
+                    return Ok(LocalGateOutcome::Escalated {
+                        stage: Stage::CiFix,
+                        reason_code,
+                        detail,
+                    });
+                }
+                StageAttemptOutcome::Completed(res) => {
+                    observed_commands.extend(res.observed_commands);
+                    if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| p.output) {
+                        if out.status == CiFixStatus::Unfixable {
+                            let detail = out.blocking_reason.unwrap_or_else(|| {
+                                "Local ci_fix reported status=unfixable.".to_string()
+                            });
+                            return Ok(LocalGateOutcome::Escalated {
+                                stage: Stage::CiFix,
+                                reason_code: "ci_fix_unfixable".to_string(),
+                                detail,
+                            });
+                        }
+                    } else {
+                        return Ok(LocalGateOutcome::Escalated {
+                            stage: Stage::CiFix,
+                            reason_code: "schema_error".to_string(),
+                            detail:
+                                "Local ci_fix stage did not return a valid CiFixOutput payload."
+                                    .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn run_stage_with_retries(
         &self,
         req: &StageRunRequest,
         issue_budget: &mut IssueCreditBudget,
@@ -1325,7 +1635,7 @@ impl IssueAgentRunner {
         })
     }
 
-    fn load_origin_main_guides(
+    pub(crate) fn load_origin_main_guides(
         &self,
         subsystems: &[String],
     ) -> (String, String, Vec<AdrSummaryEntry>) {
@@ -1353,7 +1663,7 @@ impl IssueAgentRunner {
         (agents_guide, adr_index, relevant_adrs)
     }
 
-    fn render_prompt_with_telemetry(
+    pub(crate) fn render_prompt_with_telemetry(
         &self,
         stage: Stage,
         ctx: &PromptContext,
@@ -1426,7 +1736,7 @@ impl IssueAgentRunner {
         }
     }
 
-    fn redact(&self, text: &str) -> String {
+    pub(crate) fn redact(&self, text: &str) -> String {
         self.ports
             .redactor
             .read()
@@ -1434,7 +1744,12 @@ impl IssueAgentRunner {
             .redact(text)
     }
 
-    fn emit_stage_transition(&self, corr: &CorrelationContext, from: Option<Stage>, to: Stage) {
+    pub(crate) fn emit_stage_transition(
+        &self,
+        corr: &CorrelationContext,
+        from: Option<Stage>,
+        to: Stage,
+    ) {
         let mut fields = Map::new();
         fields.insert(
             "from".to_string(),
@@ -1444,6 +1759,60 @@ impl IssueAgentRunner {
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::STAGE_TRANSITION,
+            corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
+    pub(crate) fn emit_work_claimed_pr(
+        &self,
+        corr: &CorrelationContext,
+        tier: u8,
+        pr_number: u64,
+        queue_wait_ms: Option<u64>,
+    ) {
+        let now = self.ports.runtime.now_utc();
+        let mut fields = Map::new();
+        fields.insert("tier".to_string(), json!(tier));
+        fields.insert("target_type".to_string(), json!("pr"));
+        fields.insert("target_number".to_string(), json!(pr_number));
+        if let Some(wait_ms) = queue_wait_ms {
+            fields.insert("queue_wait_ms".to_string(), json!(wait_ms));
+            let mut labels = BTreeMap::new();
+            labels.insert("repo".to_string(), corr.repo.clone());
+            labels.insert("tier".to_string(), tier.to_string());
+            #[allow(clippy::cast_precision_loss)]
+            self.ports.metrics.record(MetricRecord::histogram(
+                METRIC_REVIEW_QUEUE_WAIT_MS,
+                wait_ms as f64,
+                labels,
+                now,
+            ));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            corr,
+            now,
+            fields,
+        ));
+    }
+
+    pub(crate) fn emit_budget_exceeded(
+        &self,
+        corr: &CorrelationContext,
+        scope: &str,
+        credits_used: f64,
+        credit_limit: f64,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("scope".to_string(), json!(scope));
+        fields.insert("credits_used".to_string(), json!(credits_used));
+        fields.insert("credit_limit".to_string(), json!(credit_limit));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BUDGET_EXCEEDED,
             corr,
             self.ports.runtime.now_utc(),
             fields,
@@ -1533,7 +1902,7 @@ impl IssueAgentRunner {
         ));
     }
 
-    fn emit_retry_checked(
+    pub(crate) fn emit_retry_checked(
         &self,
         corr: &CorrelationContext,
         counter: &str,
@@ -1555,7 +1924,7 @@ impl IssueAgentRunner {
         ));
     }
 
-    fn emit_escalation_triggered(
+    pub(crate) fn emit_escalation_triggered(
         &self,
         corr: &CorrelationContext,
         label: &str,
@@ -1596,12 +1965,19 @@ mod tests {
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedPullRequest, EligibleBacklogItem, IssueAssignmentEvent, WorktreeLease,
     };
+    use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
+    use fabrica_core::convergence::{
+        AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
+        PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+    };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
-        CiFixOutput, ExtractionSource, ParsedStageOutput, ReadinessOutput, ReadinessQuestion,
-        ResolutionEvidence, TestRunRecord,
+        CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
+        DispositionAction, ExtractionSource, FeedbackDisposition, FeedbackOutput, FeedbackStatus,
+        FindingSeverity, ParsedStageOutput, ReadinessOutput, ReadinessQuestion, ResolutionEvidence,
+        ResolvedFile, ReviewFinding, ReviewOutput, TestRunRecord,
     };
-    use fabrica_core::prompt::PromptOverrides;
+    use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
     use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
     use fabrica_core::telemetry::{CommandCategory, CopilotUsage, NoopMetricsSinkPort};
     use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -1629,7 +2005,7 @@ mod tests {
     }
 
     struct FakeRuntime {
-        now: DateTime<Utc>,
+        now: Mutex<DateTime<Utc>>,
         shutdown: AtomicBool,
         sleeps: Mutex<Vec<Duration>>,
         shutdown_after_sleeps: Option<usize>,
@@ -1638,7 +2014,7 @@ mod tests {
     impl FakeRuntime {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                now: Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(),
+                now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: None,
@@ -1647,7 +2023,7 @@ mod tests {
 
         fn shutting_down_after(sleeps: usize) -> Arc<Self> {
             Arc::new(Self {
-                now: Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(),
+                now: Mutex::new(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
                 shutdown: AtomicBool::new(false),
                 sleeps: Mutex::new(Vec::new()),
                 shutdown_after_sleeps: Some(sleeps),
@@ -1661,7 +2037,7 @@ mod tests {
 
     impl AgentRuntimePort for FakeRuntime {
         fn now_utc(&self) -> DateTime<Utc> {
-            self.now
+            *self.now.lock().unwrap()
         }
 
         fn is_shutdown(&self) -> bool {
@@ -1670,6 +2046,12 @@ mod tests {
 
         fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool> {
             Box::pin(async move {
+                {
+                    let mut now = self.now.lock().unwrap();
+                    if let Ok(delta) = chrono::Duration::from_std(duration) {
+                        *now += delta;
+                    }
+                }
                 let count = {
                     let mut guard = self.sleeps.lock().unwrap();
                     guard.push(duration);
@@ -1689,17 +2071,34 @@ mod tests {
         }
     }
 
+    type PrMergeableMeta = (Option<bool>, Option<String>, Option<String>);
+
     #[derive(Default)]
     struct FakeGitHubState {
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
         open_prs: Vec<AgentPullRequest>,
+        pr_mergeable: HashMap<u64, PrMergeableMeta>,
+        pr_reviews: HashMap<u64, Vec<PrReview>>,
+        pr_review_threads: HashMap<u64, Vec<PrReviewThread>>,
+        pr_conversation_comments: HashMap<u64, Vec<PrConversationComment>>,
+        needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
+        check_runs: HashMap<String, Vec<CheckRunInfo>>,
+        check_runs_sequence: HashMap<String, VecDeque<Vec<CheckRunInfo>>>,
+        failed_run_logs: HashMap<u64, String>,
+        rerun_workflows: Vec<u64>,
+        submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
+        review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
+        thread_replies: Vec<(u64, String, String)>,
+        removed_labels: Vec<(u64, String)>,
         created_prs: Vec<(String, String, String, String, u64)>,
         posted_comments: Vec<(u64, String)>,
         added_labels: Vec<(u64, Vec<String>)>,
         human_owner: Option<String>,
         closed_issues: Vec<u64>,
+        /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
+        pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
     }
 
     struct FakeGitHub(Mutex<FakeGitHubState>);
@@ -1811,6 +2210,13 @@ mod tests {
                         }
                     }
                 }
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == issue_number) {
+                    for a in assignees {
+                        if !pr.assignees.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                            pr.assignees.push(a.clone());
+                        }
+                    }
+                }
                 let tl = guard.timelines.entry(issue_number).or_default();
                 for a in assignees {
                     tl.push(IssueAssignmentEvent {
@@ -1836,6 +2242,18 @@ mod tests {
                         .assignees
                         .retain(|cur| !assignees.iter().any(|r| r.eq_ignore_ascii_case(cur)));
                 }
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == issue_number) {
+                    pr.assignees
+                        .retain(|cur| !assignees.iter().any(|r| r.eq_ignore_ascii_case(cur)));
+                }
+                let tl = guard.timelines.entry(issue_number).or_default();
+                for a in assignees {
+                    tl.push(IssueAssignmentEvent {
+                        event_type: AssignmentEventType::Unassigned,
+                        assignee: a.clone(),
+                        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 6).unwrap()),
+                    });
+                }
                 Ok(())
             })
         }
@@ -1856,6 +2274,32 @@ mod tests {
                         }
                     }
                 }
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == issue_number) {
+                    for l in labels {
+                        if !pr.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                            pr.labels.push(l.clone());
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        fn remove_issue_label<'a>(
+            &'a self,
+            _repo: &'a str,
+            issue_number: u64,
+            label: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.removed_labels.push((issue_number, label.to_string()));
+                if let Some(issue) = guard.issues.get_mut(&issue_number) {
+                    issue.labels.retain(|l| !l.eq_ignore_ascii_case(label));
+                }
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == issue_number) {
+                    pr.labels.retain(|l| !l.eq_ignore_ascii_case(label));
+                }
                 Ok(())
             })
         }
@@ -1867,11 +2311,29 @@ mod tests {
             body: &'a str,
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             Box::pin(async move {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .posted_comments
-                    .push((issue_number, body.to_string()));
+                let mut guard = self.0.lock().unwrap();
+                guard.posted_comments.push((issue_number, body.to_string()));
+                let next_id = guard
+                    .pr_conversation_comments
+                    .get(&issue_number)
+                    .map_or(1, |v| v.len() + 1);
+                let author = guard
+                    .open_prs
+                    .iter()
+                    .find(|p| p.number == issue_number)
+                    .and_then(|p| p.author.clone())
+                    .unwrap_or_else(|| "agent-alpha".to_string());
+                guard
+                    .pr_conversation_comments
+                    .entry(issue_number)
+                    .or_default()
+                    .push(PrConversationComment {
+                        id: format!("posted-{next_id}"),
+                        author_login: author,
+                        author_association: AuthorAssociation::Member,
+                        created_at: Utc.with_ymd_and_hms(2026, 12, 10, 15, 1, 0).unwrap(),
+                        body: body.to_string(),
+                    });
                 Ok(())
             })
         }
@@ -1919,6 +2381,192 @@ mod tests {
                     },
                     assignee,
                 })
+            })
+        }
+
+        fn get_pr_uncached<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                if let Some(next_sha) = guard
+                    .pr_head_sha_on_get
+                    .get_mut(&pr_number)
+                    .and_then(VecDeque::pop_front)
+                    && let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == pr_number)
+                {
+                    pr.head_sha = next_sha;
+                }
+                let pr = guard
+                    .open_prs
+                    .iter()
+                    .find(|p| p.number == pr_number)
+                    .cloned()
+                    .ok_or_else(|| AgentPortError::GitHub(format!("PR #{pr_number} not found")))?;
+                let (mergeable, mergeable_state, review_decision) = guard
+                    .pr_mergeable
+                    .get(&pr_number)
+                    .cloned()
+                    .unwrap_or((Some(true), Some("clean".to_string()), None));
+                Ok(AgentPullRequestDetail {
+                    pr,
+                    mergeable,
+                    mergeable_state,
+                    review_decision,
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+                })
+            })
+        }
+
+        fn get_pr_reviews<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrReview>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pr_reviews
+                    .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn get_pr_review_threads<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pr_review_threads
+                    .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn submit_pr_review<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            request: &'a ReviewSubmissionRequest,
+        ) -> BoxFuture<'a, Result<ReviewSubmissionOutcome, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.submitted_reviews.push((pr_number, request.clone()));
+                let outcome = guard
+                    .review_submit_outcomes
+                    .pop_front()
+                    .unwrap_or(ReviewSubmissionOutcome::Submitted);
+                Ok(outcome)
+            })
+        }
+
+        fn reply_to_review_thread<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            thread_id: &'a str,
+            body: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard
+                    .thread_replies
+                    .push((pr_number, thread_id.to_string(), body.to_string()));
+                if let Some(threads) = guard.pr_review_threads.get_mut(&pr_number)
+                    && let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
+                {
+                    t.is_resolved = true;
+                }
+                Ok(())
+            })
+        }
+
+        fn get_pr_conversation_comments<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pr_conversation_comments
+                    .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn get_needs_human_unlabel_events<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .needs_human_unlabels
+                    .get(&pr_number)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn get_check_runs<'a>(
+            &'a self,
+            _repo: &'a str,
+            git_ref: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                if let Some(seq) = guard.check_runs_sequence.get_mut(git_ref)
+                    && let Some(next) = seq.pop_front()
+                {
+                    return Ok(next);
+                }
+                Ok(guard.check_runs.get(git_ref).cloned().unwrap_or_default())
+            })
+        }
+
+        fn get_failed_run_logs<'a>(
+            &'a self,
+            _repo: &'a str,
+            run_id: u64,
+        ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .failed_run_logs
+                    .get(&run_id)
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+
+        fn rerun_failed_workflow<'a>(
+            &'a self,
+            _repo: &'a str,
+            run_id: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().rerun_workflows.push(run_id);
+                Ok(())
             })
         }
     }
@@ -2031,6 +2679,10 @@ mod tests {
         live_worktrees: Arc<AtomicUsize>,
         pushed_branches: Mutex<Vec<String>>,
         head_shas: Mutex<VecDeque<String>>,
+        pr_diff: Mutex<PrDiffSnapshot>,
+        origin_main_ancestors: Mutex<VecDeque<bool>>,
+        merge_results: Mutex<VecDeque<MergeOriginMainResult>>,
+        merge_aborted_count: AtomicUsize,
     }
 
     impl FakeGitWorkspace {
@@ -2040,6 +2692,14 @@ mod tests {
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
                 pushed_branches: Mutex::new(Vec::new()),
                 head_shas: Mutex::new(VecDeque::new()),
+                pr_diff: Mutex::new(PrDiffSnapshot {
+                    unified_diff: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n".to_string(),
+                    diff_stat: " src/lib.rs | 1 +\n".to_string(),
+                    changed_files: vec!["src/lib.rs".to_string()],
+                }),
+                origin_main_ancestors: Mutex::new(VecDeque::new()),
+                merge_results: Mutex::new(VecDeque::new()),
+                merge_aborted_count: AtomicUsize::new(0),
             })
         }
 
@@ -2059,6 +2719,13 @@ mod tests {
             _stage: Stage,
         ) -> Result<PromptOverrides, AgentPortError> {
             Ok(PromptOverrides::default())
+        }
+
+        fn load_scoped_guides(
+            &self,
+            _changed_files: &[String],
+        ) -> Result<ScopedGuideSources, AgentPortError> {
+            Ok(ScopedGuideSources::default())
         }
 
         fn read_origin_main_file(&self, relative_path: &str) -> Option<String> {
@@ -2084,6 +2751,20 @@ mod tests {
             )))
         }
 
+        fn create_detached_review_worktree(
+            &self,
+            pr_number: u64,
+            head_sha: &str,
+            _head_ref: &str,
+        ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+            Ok(Box::new(FakeWorktreeLease::new(
+                PathBuf::from(format!("/tmp/fake-wt/review-pr-{pr_number}")),
+                head_sha.to_string(),
+                None,
+                self.live_worktrees.clone(),
+            )))
+        }
+
         fn create_feature_worktree(
             &self,
             issue_number: u64,
@@ -2098,6 +2779,27 @@ mod tests {
             )))
         }
 
+        fn reconstruct_remote_pr_worktree(
+            &self,
+            remote_branch: &str,
+        ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+            Ok(Box::new(FakeWorktreeLease::new(
+                PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}")),
+                "a".repeat(40),
+                Some(remote_branch.to_string()),
+                self.live_worktrees.clone(),
+            )))
+        }
+
+        fn compute_pr_diff(
+            &self,
+            _workdir: &Path,
+            _base_branch: &str,
+            _head_sha: &str,
+        ) -> Result<PrDiffSnapshot, AgentPortError> {
+            Ok(self.pr_diff.lock().unwrap().clone())
+        }
+
         fn current_head_sha(&self, _workdir: &Path) -> Result<String, AgentPortError> {
             Ok(self
                 .head_shas
@@ -2105,6 +2807,32 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| "b".repeat(40)))
+        }
+
+        fn is_origin_main_ancestor(&self, _workdir: &Path) -> Result<bool, AgentPortError> {
+            Ok(self
+                .origin_main_ancestors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true))
+        }
+
+        fn merge_origin_main(
+            &self,
+            _workdir: &Path,
+        ) -> Result<MergeOriginMainResult, AgentPortError> {
+            Ok(self
+                .merge_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(MergeOriginMainResult::AlreadyUpToDate))
+        }
+
+        fn abort_merge(&self, _workdir: &Path) -> Result<(), AgentPortError> {
+            self.merge_aborted_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         fn push_branch(
@@ -3006,6 +3734,87 @@ mod tests {
         ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>> {
             self.inner.resolve_human_owner(r, n, bn, al)
         }
+        fn remove_issue_label<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+            l: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.remove_issue_label(r, n, l)
+        }
+        fn get_pr_uncached<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<AgentPullRequestDetail, AgentPortError>> {
+            self.inner.get_pr_uncached(r, n)
+        }
+        fn get_pr_reviews<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrReview>, AgentPortError>> {
+            self.inner.get_pr_reviews(r, n)
+        }
+        fn get_pr_review_threads<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrReviewThread>, AgentPortError>> {
+            self.inner.get_pr_review_threads(r, n)
+        }
+        fn submit_pr_review<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+            req: &'a ReviewSubmissionRequest,
+        ) -> BoxFuture<'a, Result<ReviewSubmissionOutcome, AgentPortError>> {
+            self.inner.submit_pr_review(r, n, req)
+        }
+        fn reply_to_review_thread<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+            tid: &'a str,
+            body: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.reply_to_review_thread(r, n, tid, body)
+        }
+        fn get_pr_conversation_comments<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>> {
+            self.inner.get_pr_conversation_comments(r, n)
+        }
+        fn get_needs_human_unlabel_events<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+        ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
+            self.inner.get_needs_human_unlabel_events(r, n)
+        }
+        fn get_check_runs<'a>(
+            &'a self,
+            r: &'a str,
+            g: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
+            self.inner.get_check_runs(r, g)
+        }
+        fn get_failed_run_logs<'a>(
+            &'a self,
+            r: &'a str,
+            id: u64,
+        ) -> BoxFuture<'a, Result<String, AgentPortError>> {
+            self.inner.get_failed_run_logs(r, id)
+        }
+        fn rerun_failed_workflow<'a>(
+            &'a self,
+            r: &'a str,
+            id: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.rerun_failed_workflow(r, id)
+        }
     }
 
     #[tokio::test]
@@ -3432,5 +4241,1143 @@ mod tests {
         assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         assert_eq!(runner.config().limits.max_active_backlog_items, 1);
         assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+    }
+
+    fn make_check(
+        id: u64,
+        name: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        run_id: Option<u64>,
+    ) -> CheckRunInfo {
+        CheckRunInfo {
+            id,
+            name: name.to_string(),
+            workflow_name: Some("CI".to_string()),
+            status: status.to_string(),
+            conclusion: conclusion.map(ToString::to_string),
+            started_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 58, 0).unwrap()),
+            completed_at: if status == "completed" {
+                Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 0).unwrap())
+            } else {
+                None
+            },
+            run_id,
+            run_attempt: 1,
+            runner_label: Some("ubuntu-latest".to_string()),
+        }
+    }
+
+    fn make_pr(
+        number: u64,
+        issue_number: u64,
+        author: &str,
+        head_sha: &str,
+        labels: &[&str],
+        assignees: &[&str],
+    ) -> AgentPullRequest {
+        AgentPullRequest {
+            number,
+            title: format!("feat: resolve #{issue_number}"),
+            body: format!("Summary\n\nCloses #{issue_number}"),
+            state: "open".to_string(),
+            head_ref: format!("issue/{issue_number}-work"),
+            head_sha: head_sha.to_string(),
+            base_ref: "main".to_string(),
+            author: Some(author.to_string()),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            assignees: assignees.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tier2_claims_green_peer_pr_handles_422_folding_and_respects_required_approvals() {
+        let sha_own = "1".repeat(40);
+        let sha_red = "2".repeat(40);
+        let sha_green = "3".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        // Own issue #10 with open PR #50 awaiting peer review (CI green, needs-review present) -> MUST be skipped in Tier 1
+        gh_state
+            .issues
+            .insert(10, base_issue(10, &["agent-alpha"], &[]));
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-beta"], &[]));
+        gh_state.open_prs = vec![
+            make_pr(50, 10, "agent-alpha", &sha_own, &[LABEL_NEEDS_REVIEW], &[]),
+            // Peer PR #51 has failing CI -> MUST be skipped when wait_for_ci=true
+            make_pr(51, 11, "agent-beta", &sha_red, &[LABEL_NEEDS_REVIEW], &[]),
+            // Peer PR #52 has green CI and a timed-out stale reviewer -> MUST be claimed!
+            make_pr(
+                52,
+                12,
+                "agent-beta",
+                &sha_green,
+                &[LABEL_NEEDS_REVIEW],
+                &["agent-stale"],
+            ),
+        ];
+        gh_state.timelines.insert(
+            52,
+            vec![IssueAssignmentEvent {
+                event_type: AssignmentEventType::Assigned,
+                assignee: "agent-stale".to_string(),
+                created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_own,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.check_runs.insert(
+            sha_red,
+            vec![make_check(2, "CI", "completed", Some("failure"), Some(11))],
+        );
+        gh_state.check_runs.insert(
+            sha_green.clone(),
+            vec![make_check(3, "CI", "completed", Some("success"), Some(12))],
+        );
+        // Simulate HTTP 422 on initial inline review submission -> runner must fold and retry!
+        gh_state.review_submit_outcomes = VecDeque::from([
+            ReviewSubmissionOutcome::UnprocessableEntity {
+                message: "Line not in diff".to_string(),
+            },
+            ReviewSubmissionOutcome::Submitted,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 2,
+                active_owner_issues: BTreeSet::from([10, 12]),
+                eligible_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Looks good with one minor note.".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM overall.".to_string(),
+                    findings: vec![ReviewFinding {
+                        severity: FindingSeverity::NonBlocking,
+                        path: "src/lib.rs".to_string(),
+                        line: 2,
+                        end_line: None,
+                        side: DiffSide::Right,
+                        comment: "Consider doc comment.".to_string(),
+                        suggestion: None,
+                    }],
+                }),
+                0.5,
+            ))
+        })]);
+
+        // Require 2 distinct peer approvals: approval #1 must leave `needs-review` intact!
+        let mut cfg = FabricaConfig::default();
+        cfg.review.required_approvals = 2;
+
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 52,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: false,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let guard = github.0.lock().unwrap();
+        // Both inline attempt and folded 422 fallback retry were sent with exact commit_id
+        assert_eq!(guard.submitted_reviews.len(), 2);
+        assert_eq!(guard.submitted_reviews[0].1.commit_id, sha_green);
+        assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
+        assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
+        assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
+        // Unassigned after submitting, stale assignee removed, needs-review kept for peer #2
+        let pr52 = guard.open_prs.iter().find(|p| p.number == 52).unwrap();
+        assert_eq!(pr52.assignees.len(), 0);
+        assert!(pr52.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::REVIEW_SUBMITTED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage4_discards_stale_head_and_escalates_after_max_review_failures() {
+        let sha_old = "4".repeat(40);
+        let sha_new = "5".repeat(40);
+
+        // Case A: head moves while Stage 4 runs -> discard stale review, unassign, keep needs-review
+        let mut gh_state = FakeGitHubState {
+            open_prs: vec![make_pr(
+                60,
+                12,
+                "agent-beta",
+                &sha_old,
+                &[LABEL_NEEDS_REVIEW],
+                &["agent-alpha"], // Interrupted Tier 1 peer review
+            )],
+            ..Default::default()
+        };
+        // First get_pr_uncached (Tier 1a verify) returns sha_old; second (pre-submit freshness) returns sha_new!
+        gh_state
+            .pr_head_sha_on_get
+            .insert(60, VecDeque::from([sha_old.clone(), sha_new.clone()]));
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "LGTM".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM".to_string(),
+                    findings: vec![],
+                }),
+                0.3,
+            ))
+        })]);
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        let stale_outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            stale_outcome,
+            CycleOutcome::PeerReviewDiscardedStale {
+                pr_number: 60,
+                reviewed_head_sha: sha_old.clone(),
+                live_head_sha: sha_new.clone(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        {
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.submitted_reviews.len(), 0);
+            let pr60 = g.open_prs.iter().find(|p| p.number == 60).unwrap();
+            assert_eq!(pr60.assignees.len(), 0);
+            assert!(pr60.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        }
+
+        // Case B: terminal Stage 4 failure posts review_failure marker and escalates once max_review_failures reached
+        let mut gh_b = FakeGitHubState::default();
+        gh_b.issues.insert(12, base_issue(12, &["agent-beta"], &[]));
+        gh_b.open_prs = vec![make_pr(
+            61,
+            12,
+            "agent-beta",
+            &sha_old,
+            &[LABEL_NEEDS_REVIEW],
+            &["agent-alpha"],
+        )];
+        // Already 1 prior review_failure by a trusted peer on sha_old; with max_review_failures=2 this triggers escalation!
+        gh_b.pr_conversation_comments.insert(
+            61,
+            vec![PrConversationComment {
+                id: "rf-1".to_string(),
+                author_login: "agent-gamma".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap(),
+                body: format!(
+                    "Failed\n<!-- fabrica:attempt v=1 type=review_failure count=1 head={sha_old} agent=agent-gamma -->"
+                ),
+            }],
+        );
+        let github_b = FakeGitHub::new(gh_b);
+        let git_b = FakeGitWorkspace::new();
+        let telemetry_b = RecordingTelemetry::new();
+        let stages_b = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(StageRunResult {
+                session_id: "s-thrash".to_string(),
+                outcome: StageOutcome::ToolThrashing,
+                exit_code: Some(1),
+                parsed_output: None,
+                repaired: false,
+                duration_ms: 100,
+                timing_totals: LocalTimingTotals::default(),
+                usage: None,
+                thrashing_alert: None,
+                retained_log_dir: None,
+                detail: Some("repeated identical failing tool calls".to_string()),
+                issue_budget_exceeded: false,
+                cancelled: false,
+                observed_commands: vec![],
+            })
+        })]);
+        let mut cfg_b = FabricaConfig::default();
+        cfg_b.limits.max_review_failures = 2;
+        let mut runner_b = make_runner(
+            cfg_b,
+            github_b.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git_b.clone(),
+            stages_b,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry_b.clone(),
+        );
+        let fail_outcome = runner_b.run_once().await.unwrap();
+        assert_eq!(
+            fail_outcome,
+            CycleOutcome::PeerReviewFailed {
+                pr_number: 61,
+                escalated: true,
+                reason_code: "tool_thrashing".to_string(),
+            }
+        );
+        assert_eq!(git_b.live_worktree_count(), 0);
+        let gb = github_b.0.lock().unwrap();
+        assert_eq!(gb.submitted_reviews.len(), 0);
+        assert!(
+            gb.posted_comments
+                .iter()
+                .any(|(n, c)| *n == 61 && c.contains("type=review_failure count=2"))
+        );
+        let pr61 = gb.open_prs.iter().find(|p| p.number == 61).unwrap();
+        assert_eq!(pr61.assignees.len(), 0);
+        assert!(!pr61.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr61.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            telemetry_b
+                .events()
+                .iter()
+                .any(|e| e.event == events::ESCALATION_TRIGGERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_addresses_feedback_runs_local_gate_replies_deferred_and_reapplies_needs_review()
+     {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        // needs-review removed by peer after REQUEST_CHANGES -> actionable in Tier 1c!
+        gh_state.open_prs = vec![make_pr(70, 12, "agent-alpha", &sha_before, &[], &[])];
+        gh_state.pr_reviews.insert(
+            70,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_before.clone()),
+                body: "Please address inline findings".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            70,
+            vec![
+                PrReviewThread {
+                    id: "PRRT_1".to_string(),
+                    is_resolved: false,
+                    is_outdated: false,
+                    path: Some("src/lib.rs".to_string()),
+                    line: Some(10),
+                    comments: vec![],
+                },
+                PrReviewThread {
+                    id: "PRRT_2".to_string(),
+                    is_resolved: false,
+                    is_outdated: false,
+                    path: Some("src/lib.rs".to_string()),
+                    line: Some(20),
+                    comments: vec![],
+                },
+            ],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        // prior_head_sha = sha_before; post_fb_sha = sha_after (proves real commit created)
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            assert_eq!(
+                req.validation_ctx.expected_unresolved_thread_ids,
+                vec!["PRRT_1".to_string(), "PRRT_2".to_string()]
+            );
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Fixed bug and deferred refactor.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![
+                        FeedbackDisposition {
+                            thread_id: "PRRT_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Fixed edge case.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                        FeedbackDisposition {
+                            thread_id: "PRRT_2".to_string(),
+                            action: DispositionAction::Deferred,
+                            rationale: "Out of scope for this story.".to_string(),
+                            commit_sha: None,
+                        },
+                    ],
+                    commits_created: true,
+                    blocking_reason: None,
+                }),
+                0.8,
+            ))
+        })]);
+        let local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            local_checks,
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 70,
+                head_sha: sha_after,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            *git.pushed_branches.lock().unwrap(),
+            vec!["issue/12-work".to_string()]
+        );
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.thread_replies.len(), 2);
+        assert!(guard.thread_replies[1].2.contains("Stage 7 follow-up"));
+        let pr70 = guard.open_prs.iter().find(|p| p.number == 70).unwrap();
+        assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_COMPLETED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5b_ci_attribution_handles_pr_regression_inherited_flake_unknown_and_timeout() {
+        let sha_fail = "c".repeat(40);
+        let sha_fixed = "d".repeat(40);
+
+        // 1. pr_regression -> fetches failed logs, runs ci_fix, local gate, pushes, posts ci_fix attempt marker
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                80,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    10,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(901),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    11,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(900),
+                )],
+            );
+            gh_state
+                .failed_run_logs
+                .insert(901, "assertion left == right failed".to_string());
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                assert!(
+                    req.rendered_prompt
+                        .contains("assertion left == right failed")
+                );
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed failing assertion.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Off-by-one".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: Some("Fixed boundary check".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.6,
+                ))
+            })]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 80,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+            let guard = github.0.lock().unwrap();
+            assert!(guard.posted_comments.iter().any(|(n, c)| {
+                *n == 80 && c.contains(&format!("type=ci_fix count=1 head={sha_fixed}"))
+            }));
+            let evs = telemetry.events();
+            assert!(evs.iter().any(|e| e.event == events::CI_CHECK_COMPLETED));
+            assert!(evs.iter().any(|e| e.event == events::CI_RUN_COMPLETED));
+            assert!(evs.iter().any(|e| e.event == events::CI_FAILURE_CLASSIFIED));
+        }
+
+        // 2. inherited_from_main -> does NOT invoke ci_fix, escalates cleanly without ci_fix marker
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(81, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    20,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(902),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    21,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(900),
+                )],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 30;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]), // MUST NOT invoke ci_fix!
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_inherited_from_main".to_string(),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert!(
+                !g.posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix"))
+            );
+        }
+
+        // 3. infra_flake -> triggers rerun_failed_workflow without invoking ci_fix, then escalates at limit
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(82, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    30,
+                    "Rust CI",
+                    "completed",
+                    Some("startup_failure"),
+                    Some(903),
+                )],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_ci_infra_reruns = 2;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]), // MUST NOT invoke ci_fix!
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "max_ci_infra_reruns_exceeded".to_string(),
+                }
+            );
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![903, 903]);
+        }
+
+        // 4. unknown (no main baseline) -> never auto-merges, escalates cleanly
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(83, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    40,
+                    "Mystery Check",
+                    "completed",
+                    Some("failure"),
+                    None,
+                )],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_failure_unknown".to_string(),
+                }
+            );
+        }
+
+        // 5. ci_timeout_seconds exceeded -> escalates cleanly
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(84, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail,
+                vec![make_check(50, "Slow CI", "in_progress", None, Some(904))],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_timeout".to_string(),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5c_syncs_conflicts_and_converges_to_ready_for_merge_and_aborts_on_unresolvable() {
+        let sha_1 = "e".repeat(40);
+        let sha_2 = "f".repeat(40);
+
+        // Case A: behind/conflicted PR resolves conflicts, passes local check, pushes, posts sync marker,
+        // loops back to 5b with green CI + preserved approval -> ReadyForMerge!
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(90, 12, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                90,
+                (
+                    Some(false),
+                    Some("dirty".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                90,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+            gh_state.check_runs.insert(
+                sha_2.clone(),
+                vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+            );
+            // After push, GitHub sees sha_2 and clean mergeable state.
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true, true]);
+            *git.merge_results.lock().unwrap() =
+                VecDeque::from([MergeOriginMainResult::Conflicts {
+                    conflict_files: vec!["docs/adrs/README.md".to_string()],
+                }]);
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+
+            let gh_for_cb = github.clone();
+            let sha_2_cb = sha_2.clone();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::ConflictResolution);
+                // Simulate remote PR updating to sha_2 and becoming clean after conflict resolution
+                let mut g = gh_for_cb.0.lock().unwrap();
+                if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
+                    p.head_sha = sha_2_cb.clone();
+                }
+                g.pr_mergeable.insert(
+                    90,
+                    (
+                        Some(true),
+                        Some("clean".to_string()),
+                        Some("APPROVED".to_string()),
+                    ),
+                );
+                Ok(ok_stage_result(
+                    StageOutput::ConflictResolution(ConflictResolutionOutput {
+                        schema_version: 1,
+                        stage: Stage::ConflictResolution,
+                        summary: "Resolved ADR table conflict.".to_string(),
+                        status: ConflictResolutionStatus::Resolved,
+                        resolved_files: vec![ResolvedFile {
+                            path: "docs/adrs/README.md".to_string(),
+                            resolution_summary: "Preserved both ADR entries.".to_string(),
+                        }],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.7,
+                ))
+            })]);
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::ReadyForMerge {
+                    issue_number: 12,
+                    pr_number: 90,
+                    head_sha: sha_2.clone(),
+                }
+            );
+            assert_eq!(git.live_worktree_count(), 0);
+            assert!(
+                github
+                    .0
+                    .lock()
+                    .unwrap()
+                    .posted_comments
+                    .iter()
+                    .any(|(n, c)| {
+                        *n == 90 && c.contains(&format!("type=sync count=1 head={sha_2}"))
+                    })
+            );
+        }
+
+        // Case B: conflict_resolution status=unresolvable -> aborts merge and escalates to human
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(91, 12, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                91,
+                (
+                    Some(false),
+                    Some("dirty".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                91,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1,
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let backlog = FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            );
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false]);
+            *git.merge_results.lock().unwrap() =
+                VecDeque::from([MergeOriginMainResult::Conflicts {
+                    conflict_files: vec!["src/core.rs".to_string()],
+                }]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::ConflictResolution(ConflictResolutionOutput {
+                        schema_version: 1,
+                        stage: Stage::ConflictResolution,
+                        summary: "Incompatible schema refactor on main.".to_string(),
+                        status: ConflictResolutionStatus::Unresolvable,
+                        resolved_files: vec![],
+                        tests_run: vec![],
+                        blocking_reason: Some("Major breaking refactor on main".to_string()),
+                    }),
+                    0.4,
+                ))
+            })]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                backlog.clone(),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "conflict_unresolvable".to_string(),
+                }
+            );
+            assert_eq!(git.merge_aborted_count.load(Ordering::SeqCst), 1);
+            assert_eq!(git.live_worktree_count(), 0);
+            let g = github.0.lock().unwrap();
+            assert!(g.issues[&12].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(
+                g.open_prs
+                    .iter()
+                    .find(|p| p.number == 91)
+                    .unwrap()
+                    .labels
+                    .iter()
+                    .any(|l| l == LABEL_NEEDS_HUMAN)
+            );
+            assert_eq!(
+                *backlog.recorded_mutations.lock().unwrap(),
+                vec![BacklogMutation::escalate_needs_human(12, "agent-alpha")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5_honors_needs_human_reset_window_and_enforces_cross_restart_credit_cap() {
+        let sha_1 = "7".repeat(40);
+        let t_old = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let t_reset = Utc.with_ymd_and_hms(2026, 12, 10, 13, 0, 0).unwrap();
+
+        // Case A: Prior CHANGES_REQUESTED before authorized human `needs-human` removal is reset -> does NOT escalate!
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(95, 12, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_reviews.insert(
+            95,
+            vec![
+                PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Old round 1".to_string(),
+                    submitted_at: Some(t_old),
+                },
+                PrReview {
+                    id: 2,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved after human unblock".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.needs_human_unlabels.insert(
+            95,
+            vec![NeedsHumanUnlabelEvent {
+                label: LABEL_NEEDS_HUMAN.to_string(),
+                actor_login: "maintainer-alice".to_string(),
+                actor_has_write_permission: true,
+                created_at: t_reset,
+            }],
+        );
+        gh_state.pr_conversation_comments.insert(
+            95,
+            vec![PrConversationComment {
+                id: "c-old".to_string(),
+                author_login: "agent-alpha".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t_old,
+                body: format!(
+                    "Old ci_fix\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={sha_1} credits=6.0 -->"
+                ),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        // With max_credits_per_issue = 5.0, the 6.0 cumulative credits from prior attempts still triggers budget_exceeded!
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_credits_per_issue = Some(5.0);
+        let github = FakeGitHub::new(gh_state);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            cfg,
+            github,
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "budget_exceeded".to_string(),
+            }
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::BUDGET_EXCEEDED)
+        );
     }
 }
