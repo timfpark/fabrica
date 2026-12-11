@@ -1,8 +1,8 @@
 ---
 title: fabrica-agent
-description: Implementation crate owning the deterministic Issue Agent polling loop, Stage 1-5 state machine, peer code review, PR convergence loop, and pre-push local verification gate
+description: Implementation crate owning the deterministic Issue Agent polling loop, Stages 1-7 state machine, peer code review, PR convergence loop, merge/human reserved-path gate, follow-up discovery, and pre-push local verification gate
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-11
 ms.topic: reference
 keywords:
   - rust
@@ -22,5 +22,6 @@ estimated_reading_time: 1
 * `runner`: Continuous polling loop, single-cycle `--once` execution, `.fabrica/config.yml` refresh from `origin/main`, Stage 1 Tier 1 resume (interrupted peer reviews, owned issues, actionable authored PRs), Tier 2 peer PR claiming (`review.wait_for_ci`, `review.required_approvals`, claim timeout takeover, two-step verification), Tier 3 CONWIP/prerequisite issue claiming, Stage 2 readiness assessment (all four verdicts), Stage 3 implementation, shared pre-push `checks.local_command` / `ci_fix` gate, PR creation with runner-verified `## Validation`, cumulative per-issue credit budgets, and Human Escalation.
 * `stage4`: Stage 4 peer code review in a detached PR `headRefOid` worktree with `--no-custom-instructions` and `origin/main` `scoped_guides`, pre-submit freshness checks, `commit_id`-pinned Reviews API submission with out-of-diff and HTTP `422` `## Findings` folding, multi-approval `needs-review` gating, and bounded `review_failure` retry/escalation.
 * `stage5`: Stage 5 bounded PR convergence loop covering 5a feedback assessment/thread replies, 5b CI watch/attribution (`pr_regression`, `inherited_from_main`, `infra_flake`, `unknown`) with `ci_fix` and `gh run rerun --failed`, 5c `origin/main` sync and `conflict_resolution`, pre-push local checks, GitHub-derived retry counters with human `needs-human` reset windows, and PR/issue Human Escalation.
+* `stage6_7`: Stage 6 pre-merge verification, human reserved-path (`merge.require_human_paths`) and `require-human-merge` label gate, automated PR merge (`merge.strategy` / `merge.delete_branch`), linked issue close confirmation, locked Backlog completion and prerequisite unblocking, and Stage 7 read-only `followup` discovery (`0..5` `needs-triage` proposals including `conventions`), validation-failure recovery, `issue.completed` lifecycle telemetry, and worktree/branch cleanup.
 * `local_check`: Deterministic pre-push `checks.local_command` runner using POSIX process-group (`setsid`) timeouts and graceful shutdown teardown with credential-scrubbed child environments.
 * `runtime`: Production `AgentRuntimePort` implementation providing UTC clock, randomized claim verification jitter, and shutdown-interruptible sleeps.

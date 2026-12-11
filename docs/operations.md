@@ -1,0 +1,111 @@
+---
+title: Operations and Multi-Agent Pool Runbook
+description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
+author: Tim Park
+ms.date: 2026-12-11
+ms.topic: how-to
+keywords:
+  - operations
+  - runbook
+  - multi-agent pool
+  - docker compose
+  - github app
+  - sandboxing
+  - bootstrap verification
+estimated_reading_time: 8
+---
+
+## Overview
+
+This runbook documents how to onboard a repository onto Fabrica, deploy a decoupled multi-agent Issue Agent pool across Stages 1–7 ([ADR 0002](./adrs/0002-issue-agent-lifecycle.md), [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md), [ADR 0004](./adrs/0004-backlog-schema-parser-and-lock-protocol.md), and [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md)), and run end-to-end two-agent verification.
+
+## 1. Repository onboarding (`fabrica init`)
+
+Provision ADR 0002 coordination labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and a starter `.fabrica/config.yml` idempotently:
+
+```bash
+# Preview GitHub and local starter-file actions without making changes
+fabrica init --repo <owner>/<repo> --dry-run
+
+# Apply provisioning (preserves any existing labels, Backlog Issue, or local files)
+fabrica init --repo <owner>/<repo>
+```
+
+Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on `main` alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
+
+## 2. Pool sizing and CONWIP tuning
+
+Because GitHub forbids pull request self-approval, autonomous peer code review (Stage 4) requires distinct `GH_TOKEN` actor identities:
+
+* **Minimum pool size:** `review.required_approvals + 1` distinct GitHub actor identities (at least **2** agents when `review.required_approvals: 1`, or **3** when `review.required_approvals: 2`).
+* **Recommended starter pool:** **3–5** distinct agent identities (for example `adam`, `betty`, `charlie`) paired with `limits.max_active_backlog_items: 3` in `.fabrica/config.yml`.
+* **Why CONWIP matters:** Capping active backlog items at `3` keeps agents waiting on CI or peer reviews free to service Stage 1 Tier 2 peer reviews without causing merge-conflict storms, CI queue congestion, or GitHub API rate-limit pressure.
+
+## 3. Decoupled identity and cross-model diversity
+
+Fabrica enforces a hard credential boundary between the outer runner and Copilot CLI child processes ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)):
+
+* **Per-agent repository identity (`GH_TOKEN`):** Each agent container or host process holds its own `GH_TOKEN` with `Contents: write`, `Issues: write`, `Pull requests: write`, and `Actions: write` (for workflow reruns). The runner scrubs `GH_TOKEN` before spawning `copilot`.
+* **Decoupled Copilot CLI authentication:** Provide `COPILOT_GITHUB_TOKEN` (distinct from every agent's `GH_TOKEN`) or an isolated `COPILOT_HOME` directory whose `settings.json` disables sandbox token forwarding (`"sandbox": { "auth": { "gh": false, "git": false } }`).
+* **Cross-model family diversity:** Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: claude-opus-5.5`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
+
+## 4. Optional shared read-only GitHub App provisioning
+
+To enable live read-only `gh` CLI queries inside Copilot stages without exposing write tokens ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md) and [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md)):
+
+1. Register one shared organization GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json). It declares strictly read-only repository scopes (`metadata: read`, `contents: read`, `issues: read`, `pull_requests: read`, `actions: read`, `checks: read`), zero write/admin permissions, and webhooks disabled.
+2. Install the App on participating repositories and generate a private key (`.pem`).
+3. Supply `FABRICA_GITHUB_READ_APP_ID` and mount the private key read-only (mode `0400`) at `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
+4. For small setups, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
+
+## 5. Multi-agent container deployment and egress sandboxing
+
+[deploy/compose.example.yml](../deploy/compose.example.yml) provides a reference 1:1 container-per-identity pool template built on [deploy/Dockerfile](../deploy/Dockerfile):
+
+* **Strict 1:1 container isolation:** Every agent runs in its own container as non-root user `fabrica` with a dedicated `/work` volume (`adam_work`, `betty_work`, `charlie_work`). Never share mutable worktrees, `GH_CONFIG_DIR`, or writable `HOME` directories across agents.
+* **Layering project toolchains:** Repositories whose `checks.local_command` requires language SDKs (Rust, Node.js, Python, Go, .NET, Java) should either extend `FROM ghcr.io/<owner>/fabrica-agent:vX.Y.Z` or embed `/usr/local/bin/fabrica` via `COPY --from=ghcr.io/<owner>/fabrica-agent:vX.Y.Z /usr/local/bin/fabrica /usr/local/bin/fabrica` into an existing project container alongside `git`, `gh`, and `copilot`.
+* **Container egress and sandboxing controls:**
+  * Run with `security_opt: [no-new-privileges:true]`, `cap_drop: [ALL]`, and explicit memory/CPU/PID limits (`mem_limit`, `cpus`, `pids_limit`).
+  * Enforce egress controls (host firewall, egress proxy, or Kubernetes `NetworkPolicy`) permitting outbound HTTPS only to `github.com`, `api.github.com`, `api.githubcopilot.com`, and approved package registries while denying cloud instance metadata (`169.254.169.254`) and internal corporate networks.
+  * When a container runtime does not permit nested `copilot --sandbox`, set `FABRICA_COPILOT_SANDBOX=false` explicitly and rely on the container's non-root filesystem, capability drop, and egress network isolation per [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md).
+* **Graceful shutdown:** Configure `stop_grace_period: 30s`. On `SIGTERM`/`SIGINT`, `fabrica run` stops polling, terminates active `copilot` process groups cleanly, releases `refs/fabrica/locks/backlog` if held, and exits. Restarted containers resume cleanly from GitHub state in Stage 1 Tier 1.
+
+## 6. Stage 6 human merge gate and human recovery
+
+* **Reserved-path human merge gate:** Stage 6 evaluates changed files against `merge.require_human_paths` (default `.fabrica/**` and `.github/workflows/**`) and checks both PR and linked issue for the `require-human-merge` label. When triggered, the runner stops before merge, posts a merge-readiness summary listing matched paths and verification results, applies `needs-human` on both PR and issue, assigns the resolved human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the local worktree.
+* **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
+* **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
+
+## 7. Two-agent bootstrap verification
+
+### Automated full Stages 1–7 verification suite
+
+Fabrica includes an automated end-to-end two-agent verification suite in [peer_review_convergence.rs](../crates/fabrica-runner/tests/peer_review_convergence.rs) exercising two decoupled `IssueAgentRunner` instances (`agent-author` and `agent-peer`) over a real bare Git `origin`, isolated clones, real worktrees, deterministic `checks.local_command`, `refs/fabrica/locks/backlog`, and NDJSON redacting telemetry:
+
+```bash
+cargo test -p fabrica-runner --test peer_review_convergence -- --nocapture
+```
+
+This verifies:
+
+1. **Full Stages 1–7 happy path:** Backlog claim -> readiness -> implementation + local gate -> PR open -> peer Stage 4 review (`REQUEST_CHANGES` -> Stage 5a feedback -> `APPROVE`) -> Stage 5c `main` sync -> Stage 6 merge, linked issue close, Backlog row removal, dependent `Prerequisite` unblocking (preserving malformed rows) -> Stage 7 read-only `followup` discovery filing `needs-triage` issues -> worktree and local branch cleanup.
+2. **Stage 6 human reserved-path & label merge gate:** PRs touching `.fabrica/**` or `.github/workflows/**` (or carrying `require-human-merge`) halt before merge, label both PR and issue `needs-human`, set Backlog `Outcome` to `Ready for human merge: PR #<pr>`, emit `pr.handoff_human_merge`, and leave zero orphaned worktrees.
+3. **Stage 7 validation-failure recovery:** Terminal malformed Stage 7 output logs an error, posts a brief note on the closed issue, skips creating follow-up issues, emits `issue.completed`, and unconditionally cleans up local worktrees and branches.
+
+### Live two-agent smoke test against a GitHub repository
+
+To verify two live Issue Agents against a real GitHub repository:
+
+1. Provision the repository with `fabrica init --repo <owner>/<repo>` and commit `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and `AGENTS.md` on `main`.
+2. Verify both identities independently using separate clones (`clone-adam` and `clone-betty`) and distinct `GH_TOKEN` values:
+
+   ```bash
+   GH_TOKEN="$ADAM_GH_TOKEN" fabrica doctor --log-format pretty
+   GH_TOKEN="$BETTY_GH_TOKEN" fabrica doctor --log-format pretty
+   ```
+
+3. Queue two test issues in the central Backlog Issue: issue `#A` (`Prerequisite: None`) and dependent issue `#B` (`Prerequisite: #A`).
+4. Run `adam` (`fabrica run --once`) to claim `#A`, pass readiness, implement, pass `checks.local_command`, and open PR `#P` with `needs-review`.
+5. Wait for PR `#P` CI checks to turn green, then run `betty` (`fabrica run --once`) to claim PR `#P` in Stage 1 Tier 2 and submit a `commit_id`-pinned Stage 4 peer review.
+6. Run `adam` (`fabrica run --once`) to complete Stage 5 convergence, Stage 6 merge + Backlog completion (confirming `#A` is removed and `#B`'s `Prerequisite` is updated to `None`), and Stage 7 follow-up discovery + worktree/branch cleanup.
+7. Optionally queue a second issue touching `.fabrica/config.yml` or labeled `require-human-merge` to observe the Stage 6 human merge gate stopping cleanly before `gh pr merge`.

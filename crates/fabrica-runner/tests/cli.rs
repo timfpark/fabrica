@@ -54,3 +54,101 @@ fn doctor_fails_fast_on_unsupported_config_version_and_redacts_secrets() {
             .any(|c| c["name"] == "config" && c["status"] == "fail")
     );
 }
+
+#[test]
+fn init_skip_github_dry_run_and_idempotent_scaffolding_work_without_clobbering() {
+    let dir = tempdir().unwrap();
+
+    // 1. Dry-run plans all starter files without writing any of them.
+    let dry_out = fabrica_bin()
+        .args([
+            "init",
+            "--repo",
+            "acme/demo",
+            "--dir",
+            &dir.path().display().to_string(),
+            "--skip-github",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica init --dry-run");
+    assert!(dry_out.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("valid init JSON");
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(!dir.path().join(".fabrica/config.yml").exists());
+    assert!(
+        !dir.path()
+            .join(".github/ISSUE_TEMPLATE/work-item.yml")
+            .exists()
+    );
+
+    // 2. Live run creates starter `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/*`.
+    let live_out = fabrica_bin()
+        .args([
+            "init",
+            "--repo",
+            "acme/demo",
+            "--dir",
+            &dir.path().display().to_string(),
+            "--skip-github",
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica init");
+    assert!(live_out.status.success());
+    let live_json: Value = serde_json::from_slice(&live_out.stdout).expect("valid init JSON");
+    assert_eq!(live_json["ok"], true);
+    assert!(dir.path().join(".fabrica/config.yml").exists());
+    assert!(
+        dir.path()
+            .join(".github/ISSUE_TEMPLATE/config.yml")
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(".github/ISSUE_TEMPLATE/work-item.yml")
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(".github/ISSUE_TEMPLATE/bug-report.yml")
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(".github/ISSUE_TEMPLATE/adr-proposal.yml")
+            .exists()
+    );
+
+    // 3. Customize `.fabrica/config.yml` and re-run: must preserve existing file idempotently.
+    let custom_marker = "# custom team comment\nversion: 1\n";
+    std::fs::write(dir.path().join(".fabrica/config.yml"), custom_marker).unwrap();
+
+    let rerun_out = fabrica_bin()
+        .args([
+            "init",
+            "--repo",
+            "acme/demo",
+            "--dir",
+            &dir.path().display().to_string(),
+            "--skip-github",
+            "--json",
+        ])
+        .output()
+        .expect("re-run fabrica init");
+    assert!(rerun_out.status.success());
+    let rerun_json: Value = serde_json::from_slice(&rerun_out.stdout).expect("valid init JSON");
+    assert!(
+        rerun_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] == "already_exists")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".fabrica/config.yml")).unwrap(),
+        custom_marker
+    );
+}

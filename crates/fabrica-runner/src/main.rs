@@ -1,6 +1,7 @@
 mod cli;
 mod config_loader;
 mod doctor;
+mod init;
 
 use chrono::Utc;
 use clap::Parser;
@@ -54,7 +55,7 @@ async fn main() -> ExitCode {
         Command::Doctor(args) => handle_doctor(&args).await,
         Command::RenderPrompt(args) => handle_render_prompt(&args),
         Command::Run(args) => handle_run(&args).await,
-        Command::Init(args) => handle_init(&args),
+        Command::Init(args) => handle_init(&args).await,
     }
 }
 
@@ -512,11 +513,18 @@ fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) {
     });
 }
 
-fn handle_init(args: &InitArgs) -> ExitCode {
-    let repo_hint = args.repo.as_deref().unwrap_or("<origin>");
-    let mode = if args.dry_run { " (dry-run)" } else { "" };
-    eprintln!(
-        "fabrica init{mode} for {repo_hint} is not yet implemented; use './tools/setup' to provision ADR 0002 labels and the central Backlog Issue"
-    );
-    ExitCode::SUCCESS
+async fn handle_init(args: &InitArgs) -> ExitCode {
+    let outcome = init::run_init(args).await;
+    let rendered = if args.json {
+        outcome.report.render_json(&outcome.redactor)
+    } else {
+        outcome.report.render_pretty(&outcome.redactor)
+    };
+    println!("{rendered}");
+
+    if outcome.report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

@@ -32,5 +32,6 @@ estimated_reading_time: 1
 * `secret`: `SecretString` (redacted `Debug`, zeroized on drop) and `SecretRedactor`.
 * `routing`: Deterministic ADR 0002 human-owner fallback resolver.
 * `diagnostics`: Tool version parsing, `copilot --help` capability probing, `settings.json` sandbox checks, read-only token/App permission validation, and Backlog Issue discovery rules.
+* `init`: ADR 0002 coordination label specs, Backlog Issue starter body, `fabrica init` report formatting, and embedded downstream starter repository templates loaded from `templates/` (`config.yml` and `issue-templates/`).
 * `http`: `gh api --include` response parsing (`ETag`, `Date`, `X-RateLimit-*`, `Retry-After`) and adaptive jittered backoff math.
 * `worktree`: Canonical `issue/<n>-<slug>` branch naming and ADR 0003 untrusted-folder path validation.

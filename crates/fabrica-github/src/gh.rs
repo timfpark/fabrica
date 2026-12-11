@@ -1,8 +1,11 @@
 use chrono::{DateTime, Utc};
-use fabrica_core::agent::{AssignmentEventType, IssueAssignmentEvent};
+use fabrica_core::agent::{
+    AssignmentEventType, CreatedIssue, IssueAssignmentEvent, MergePullRequestResult,
+};
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
+use fabrica_core::config::MergeStrategy;
 use fabrica_core::convergence::{
     CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
     ReviewSubmissionRequest,
@@ -419,6 +422,49 @@ struct RawTimelineEvent {
 #[derive(Debug, Deserialize)]
 struct RepoInfoResponse {
     default_branch: String,
+    #[serde(default)]
+    has_issues: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergePrResponse {
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatedIssueResponse {
+    number: u64,
+    #[serde(default)]
+    html_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlIssuePinResponse {
+    #[serde(default)]
+    data: Option<GraphqlIssuePinData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlIssuePinData {
+    #[serde(default)]
+    repository: Option<GraphqlIssuePinRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlIssuePinRepo {
+    #[serde(default)]
+    issue: Option<GraphqlIssuePinNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlIssuePinNode {
+    #[serde(rename = "isPinned", default)]
+    is_pinned: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1528,6 +1574,203 @@ mutation($threadId: ID!, $body: String!) {
         }
         Ok(())
     }
+
+    /// Merges a pull request via `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` pinned to
+    /// `expected_head_sha` and honoring `merge.strategy` and `merge.delete_branch` (ADR 0002).
+    pub async fn merge_pull_request(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        strategy: MergeStrategy,
+        expected_head_sha: &str,
+        head_branch: &str,
+        delete_branch: bool,
+    ) -> Result<MergePullRequestResult, GhError> {
+        let merge_method = match strategy {
+            MergeStrategy::Squash => "squash",
+            MergeStrategy::Merge => "merge",
+            MergeStrategy::Rebase => "rebase",
+        };
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/merge");
+        let payload = serde_json::json!({
+            "merge_method": merge_method,
+            "sha": expected_head_sha,
+        });
+        let resp = self
+            .api_request("PUT", &endpoint, Some(&payload), false)
+            .await?;
+        let parsed: MergePrResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        if !parsed.merged || parsed.sha.trim().is_empty() {
+            return Err(GhError::ApiStatus {
+                status_code: resp.status_code,
+                message: self.redact(&format!(
+                    "pull request merge did not complete: {}",
+                    parsed.message
+                )),
+            });
+        }
+
+        let mut branch_deleted = false;
+        if delete_branch && !head_branch.trim().is_empty() {
+            let ref_path = format!("heads/{head_branch}");
+            // 404/422 is benign (e.g., GitHub repo auto-delete already removed the head branch).
+            let _ = self.delete_git_ref(repo, &ref_path).await?;
+            branch_deleted = true;
+        }
+
+        Ok(MergePullRequestResult {
+            merge_commit_sha: parsed.sha,
+            merged_at: resp.server_date,
+            branch_deleted,
+        })
+    }
+
+    /// Explicitly closes a GitHub issue as `completed` via `PATCH /repos/{owner}/{repo}/issues/{n}`.
+    pub async fn close_issue(&self, repo: &str, issue_number: u64) -> Result<(), GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}");
+        let payload = serde_json::json!({
+            "state": "closed",
+            "state_reason": "completed",
+        });
+        let _ = self
+            .api_request("PATCH", &endpoint, Some(&payload), false)
+            .await?;
+        Ok(())
+    }
+
+    /// Creates a new GitHub issue via `POST /repos/{owner}/{repo}/issues` with redacted content.
+    pub async fn create_issue(
+        &self,
+        repo: &str,
+        title: &str,
+        body_markdown: &str,
+        labels: &[String],
+        assignees: &[String],
+    ) -> Result<CreatedIssue, GhError> {
+        let endpoint = format!("/repos/{repo}/issues");
+        let mut obj = serde_json::Map::new();
+        obj.insert("title".to_string(), serde_json::json!(self.redact(title)));
+        obj.insert(
+            "body".to_string(),
+            serde_json::json!(self.redact(body_markdown)),
+        );
+        if !labels.is_empty() {
+            obj.insert("labels".to_string(), serde_json::json!(labels));
+        }
+        if !assignees.is_empty() {
+            obj.insert("assignees".to_string(), serde_json::json!(assignees));
+        }
+        let payload = serde_json::Value::Object(obj);
+        let resp = self
+            .api_request("POST", &endpoint, Some(&payload), false)
+            .await?;
+        let parsed: CreatedIssueResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(CreatedIssue {
+            number: parsed.number,
+            url: parsed.html_url,
+        })
+    }
+
+    /// Checks whether GitHub Issues is enabled on `repo` (`GET /repos/{owner}/{repo}`).
+    pub async fn verify_repo_issues_enabled(&self, repo: &str) -> Result<bool, GhError> {
+        let endpoint = format!("/repos/{repo}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let parsed: RepoInfoResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(parsed.has_issues.unwrap_or(true))
+    }
+
+    /// Lists label names defined on `repo` (paginating up to 10 pages of 100 labels).
+    pub async fn list_labels(&self, repo: &str) -> Result<Vec<String>, GhError> {
+        let mut names = Vec::new();
+        for page in 1..=10u32 {
+            let endpoint = format!("/repos/{repo}/labels?per_page=100&page={page}");
+            let resp = self.api_request("GET", &endpoint, None, false).await?;
+            let batch: Vec<GhLabel> = serde_json::from_str(&resp.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+            let count = batch.len();
+            names.extend(batch.into_iter().map(|l| l.name));
+            if count < 100 {
+                break;
+            }
+        }
+        Ok(names)
+    }
+
+    /// Creates a repository label via `POST /repos/{owner}/{repo}/labels`.
+    pub async fn create_label(
+        &self,
+        repo: &str,
+        name: &str,
+        color: &str,
+        description: &str,
+    ) -> Result<(), GhError> {
+        let endpoint = format!("/repos/{repo}/labels");
+        let payload = serde_json::json!({
+            "name": name,
+            "color": color,
+            "description": description,
+        });
+        let _ = self
+            .api_request("POST", &endpoint, Some(&payload), false)
+            .await?;
+        Ok(())
+    }
+
+    /// Checks whether `issue_number` is currently pinned on `repo` via GraphQL.
+    pub async fn is_issue_pinned(&self, repo: &str, issue_number: u64) -> Result<bool, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+        let query = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      isPinned
+    }
+  }
+}
+";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": {
+                "owner": owner,
+                "name": name,
+                "number": issue_number,
+            }
+        });
+        let resp = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        let parsed: GraphqlIssuePinResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(parsed
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.issue)
+            .is_some_and(|i| i.is_pinned))
+    }
+
+    /// Pins an issue in `repo` via `gh issue pin <number> --repo <repo>`.
+    pub async fn pin_issue(&self, repo: &str, issue_number: u64) -> Result<(), GhError> {
+        let args = vec![
+            "issue".to_string(),
+            "pin".to_string(),
+            issue_number.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+        ];
+        let output = self.run_raw(&args, None).await?;
+        if !output.success() {
+            return Err(GhError::CommandFailed {
+                exit_code: output.status_code,
+                message: self.redact(output.stderr.trim()),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn diff_side_str(side: DiffSide) -> &'static str {
@@ -1876,5 +2119,92 @@ X-RateLimit-Remaining: 4990\r\n\
         let calls = client.executor.calls.lock().unwrap();
         assert!(calls[1].args.contains(&"--log-failed".to_string()));
         assert!(calls[2].args.contains(&"--failed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn merge_pr_close_issue_and_create_issue_use_expected_endpoints() {
+        let merge_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:30:00 GMT\r\n\r\n\
+{\"sha\":\"9999999999999999999999999999999999999999\",\"merged\":true,\"message\":\"Pull Request successfully merged\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let delete_ref_404 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 404 Not Found\r\nDate: Thu, 10 Dec 2026 21:30:01 GMT\r\n\r\n{\"message\":\"Reference does not exist\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let close_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:30:02 GMT\r\n\r\n{\"number\":13,\"state\":\"closed\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let create_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 201 Created\r\nDate: Thu, 10 Dec 2026 21:30:03 GMT\r\n\r\n\
+{\"number\":99,\"html_url\":\"https://github.com/example-org/example-repo/issues/99\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+
+        let mock = MockGhExecutor::new(vec![merge_resp, delete_ref_404, close_resp, create_resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let merged = client
+            .merge_pull_request(
+                "example-org/example-repo",
+                42,
+                MergeStrategy::Squash,
+                &"a".repeat(40),
+                "issue/13-test",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.merge_commit_sha, "9".repeat(40));
+        assert!(merged.branch_deleted);
+        assert!(merged.merged_at.is_some());
+
+        client
+            .close_issue("example-org/example-repo", 13)
+            .await
+            .unwrap();
+
+        let created = client
+            .create_issue(
+                "example-org/example-repo",
+                "Follow-up convention update",
+                "Update AGENTS.md",
+                &["needs-triage".to_string()],
+                &["alice".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.number, 99);
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(
+            calls[0]
+                .args
+                .contains(&"/repos/example-org/example-repo/pulls/42/merge".to_string())
+        );
+        assert!(
+            calls[1].args.contains(
+                &"/repos/example-org/example-repo/git/refs/heads/issue/13-test".to_string()
+            )
+        );
+        assert!(
+            calls[2]
+                .args
+                .contains(&"/repos/example-org/example-repo/issues/13".to_string())
+        );
+        assert!(
+            calls[3]
+                .args
+                .contains(&"/repos/example-org/example-repo/issues".to_string())
+        );
     }
 }

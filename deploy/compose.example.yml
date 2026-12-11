@@ -1,0 +1,109 @@
+# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005).
+#
+# Pool sizing guidance:
+# - Minimum distinct GH_TOKEN identities: review.required_approvals + 1 (2 when required_approvals=1).
+# - Recommended starter pool: 3-5 identities paired with limits.max_active_backlog_items: 3.
+# - NEVER share mutable /work volumes or GH_TOKEN credentials across sibling containers.
+#
+# Usage:
+#   1. Copy to deploy/compose.yml (untracked) or provide a local .env file with:
+#        FABRICA_REPO=owner/repo
+#        FABRICA_COPILOT_GITHUB_TOKEN=<copilot-token-distinct-from-gh-tokens>
+#        FABRICA_ADAM_GH_TOKEN=<adam-actor-token>
+#        FABRICA_BETTY_GH_TOKEN=<betty-actor-token>
+#        FABRICA_CHARLIE_GH_TOKEN=<charlie-actor-token>
+#        # Optional read-only GitHub App for live `gh` reads inside Copilot stages:
+#        FABRICA_GITHUB_READ_APP_ID=<app-id>
+#        FABRICA_RO_APP_KEY_PATH=./secrets/fabrica-ro-app.pem
+#   2. Prepare a clean repo clone inside each agent's /work/repo or mount/entrypoint-clone
+#      your target repository (HTTPS origin remote) before running `fabrica run`.
+#   3. Start the pool:
+#        docker compose -f deploy/compose.example.yml up -d
+#
+# Language toolchains:
+#   For repositories whose `checks.local_command` requires project SDKs (Rust, .NET, Python,
+#   Node.js, Go, etc.), extend `ghcr.io/timfpark/fabrica-agent` via `FROM` or copy
+#   `/usr/local/bin/fabrica` via `COPY --from` into your project image and set FABRICA_IMAGE.
+
+x-fabrica-agent: &fabrica-agent
+  image: ${FABRICA_IMAGE:-ghcr.io/timfpark/fabrica-agent:v0.1.0}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  mem_limit: 4g
+  cpus: "2.0"
+  pids_limit: 512
+  environment: &fabrica-common-env
+    FABRICA_REPO: ${FABRICA_REPO:?Set FABRICA_REPO=owner/repo}
+    COPILOT_GITHUB_TOKEN: ${FABRICA_COPILOT_GITHUB_TOKEN:?Set decoupled COPILOT_GITHUB_TOKEN}
+    # Optional cross-model diversity overrides (defaults come from .fabrica/config.yml):
+    # FABRICA_MODEL_IMPLEMENTATION: gemini-4-neon
+    # FABRICA_MODEL_REVIEW: claude-opus-5.5
+    # Optional read-only GitHub App credentials (ADR 0003 & ADR 0005):
+    FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
+    FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
+    # When nested Copilot --sandbox is unsupported by the container runtime, set
+    # FABRICA_COPILOT_SANDBOX=false explicitly and enforce egress firewall / NetworkPolicy
+    # restricting outbound traffic to GitHub APIs, Copilot APIs, and approved package feeds
+    # while blocking cloud metadata endpoints (169.254.169.254) and internal services.
+    FABRICA_COPILOT_SANDBOX: ${FABRICA_COPILOT_SANDBOX:-false}
+    FABRICA_LOG_FORMAT: json
+  # Mount the read-only GitHub App private key (mode 0400) when FABRICA_GITHUB_READ_APP_ID is set:
+  # secrets:
+  #   - source: fabrica_ro_app_key
+  #     target: /run/secrets/fabrica-ro-app.pem
+  #     mode: 0400
+  command:
+    - run
+    - --workdir
+    - /work/worktrees
+  networks:
+    - fabrica_egress
+
+services:
+  agent-adam:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-adam
+    environment:
+      <<: *fabrica-common-env
+      GH_TOKEN: ${FABRICA_ADAM_GH_TOKEN:?Set FABRICA_ADAM_GH_TOKEN}
+    volumes:
+      - adam_work:/work
+
+  agent-betty:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-betty
+    environment:
+      <<: *fabrica-common-env
+      GH_TOKEN: ${FABRICA_BETTY_GH_TOKEN:?Set FABRICA_BETTY_GH_TOKEN}
+    volumes:
+      - betty_work:/work
+
+  agent-charlie:
+    <<: *fabrica-agent
+    container_name: fabrica-agent-charlie
+    environment:
+      <<: *fabrica-common-env
+      GH_TOKEN: ${FABRICA_CHARLIE_GH_TOKEN:?Set FABRICA_CHARLIE_GH_TOKEN}
+    volumes:
+      - charlie_work:/work
+
+volumes:
+  adam_work:
+  betty_work:
+  charlie_work:
+
+# Uncomment to mount the shared read-only GitHub App private key (mode 0400, read-only):
+# secrets:
+#   fabrica_ro_app_key:
+#     file: ${FABRICA_RO_APP_KEY_PATH:-./secrets/fabrica-ro-app.pem}
+
+networks:
+  fabrica_egress:
+    driver: bridge
+    # For production pools, pair this network with an egress proxy or host firewall
+    # allowing only github.com, api.github.com, api.githubcopilot.com, and approved
+    # package registries while denying 169.254.169.254 and internal RFC1918 ranges.
