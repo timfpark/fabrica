@@ -6,7 +6,7 @@ use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ConflictPrecondition,
     RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition, patch_backlog_body,
-    verify_backlog_mutation,
+    verify_backlog_mutation_with_unblocked,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::telemetry::{
@@ -297,6 +297,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             }
 
             // Submit the surgical patch.
+            let mut unblocked_issues = patched.unblocked_dependent_issues;
             self.gh
                 .update_issue_body(&self.repo, self.backlog_issue_number, &patched.body)
                 .await?;
@@ -312,7 +313,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     .await?;
                 let fresh_body = fresh_issue.body.unwrap_or_default();
 
-                match verify_backlog_mutation(&fresh_body, Some(&self.repo), mutation) {
+                match verify_backlog_mutation_with_unblocked(
+                    &fresh_body,
+                    Some(&self.repo),
+                    mutation,
+                    &unblocked_issues,
+                ) {
                     VerificationOutcome::Verified => {
                         self.emit_backlog_updated(mutation, verify_attempt);
                         return Ok(BacklogMutationOutcome::Updated {
@@ -426,6 +432,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 
                                 let repatched =
                                     patch_backlog_body(&fresh_body, Some(&self.repo), mutation)?;
+                                unblocked_issues = repatched.unblocked_dependent_issues;
                                 verify_attempt += 1;
                                 self.emit_conflict_retrying(mutation, verify_attempt);
                                 self.gh
