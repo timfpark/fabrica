@@ -524,37 +524,12 @@ pub fn are_required_approvals_met(
     false
 }
 
-const BOT_SUFFIX: &[u8; 5] = b"[bot]";
-
-fn has_bot_suffix(login: &str) -> bool {
-    login
-        .trim()
-        .as_bytes()
-        .last_chunk::<5>()
-        .is_some_and(|tail| tail.eq_ignore_ascii_case(BOT_SUFFIX))
-}
-
-fn strip_bot_suffix(login: &str) -> &str {
-    let trimmed = login.trim();
-    if has_bot_suffix(trimmed) {
-        &trimmed[..trimmed.len() - BOT_SUFFIX.len()]
-    } else {
-        trimmed
-    }
-}
-
 fn author_matches_pr_author(comment_author: &str, pr_author: &str) -> bool {
     let comment_trimmed = comment_author.trim();
     let pr_trimmed = pr_author.trim();
-    if comment_trimmed.is_empty() || pr_trimmed.is_empty() {
-        return false;
-    }
-    if comment_trimmed.eq_ignore_ascii_case(pr_trimmed) {
-        return true;
-    }
-    // GitHub GraphQL returns `Bot.login` without the `[bot]` suffix that REST includes.
-    (has_bot_suffix(comment_trimmed) || has_bot_suffix(pr_trimmed))
-        && strip_bot_suffix(comment_trimmed).eq_ignore_ascii_case(strip_bot_suffix(pr_trimmed))
+    !comment_trimmed.is_empty()
+        && !pr_trimmed.is_empty()
+        && comment_trimmed.eq_ignore_ascii_case(pr_trimmed)
 }
 
 /// Returns `true` when `thread` is unresolved and its latest comment is not already from `pr_author`.
@@ -1636,7 +1611,7 @@ index 1111111..2222222 100644
                     make_comment("c4", "fabrica-beatriz[bot]"),
                 ],
             },
-            // Unresolved thread where PR author replied last (exact [bot] login) -> excluded
+            // Unresolved thread where PR author replied last (exact [bot] login, case-insensitive) -> excluded
             PrReviewThread {
                 id: "PRRT_author_bot_last".to_string(),
                 is_resolved: false,
@@ -1645,18 +1620,18 @@ index 1111111..2222222 100644
                 line: Some(3),
                 comments: vec![
                     make_comment("c5", "fabrica-beatriz[bot]"),
-                    make_comment("c6", "fabrica-alejandro[bot]"),
+                    make_comment("c6", "Fabrica-Alejandro[BOT]"),
                 ],
             },
-            // Unresolved thread where PR author replied last via GraphQL bare Bot login -> excluded
+            // Unresolved thread where a human user shares the bot's bare slug -> distinct account, remains actionable
             PrReviewThread {
-                id: "PRRT_author_graphql_bare_last".to_string(),
+                id: "PRRT_human_same_slug_last".to_string(),
                 is_resolved: false,
                 is_outdated: false,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(4),
                 comments: vec![
-                    make_comment("c7", "fabrica-beatriz"),
+                    make_comment("c7", "fabrica-beatriz[bot]"),
                     make_comment("c8", "fabrica-alejandro"),
                 ],
             },
@@ -1673,6 +1648,13 @@ index 1111111..2222222 100644
 
         let actionable = actionable_unresolved_review_threads("fabrica-alejandro[bot]", &threads);
         let ids: Vec<&str> = actionable.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["PRRT_reviewer_last", "PRRT_empty"]);
+        assert_eq!(
+            ids,
+            vec![
+                "PRRT_reviewer_last",
+                "PRRT_human_same_slug_last",
+                "PRRT_empty"
+            ]
+        );
     }
 }

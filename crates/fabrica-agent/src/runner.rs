@@ -5273,7 +5273,7 @@ mod tests {
         );
 
         // Simulate peer approving sha_after and removing `needs-review`, while PRRT_1 remains
-        // `is_resolved: false` on GitHub (and even with GraphQL bare bot login `fabrica-alejandro`).
+        // `is_resolved: false` on GitHub with the PR author's normalized `[bot]` reply last.
         {
             let mut guard = github.0.lock().unwrap();
             let pr71 = guard.open_prs.iter_mut().find(|p| p.number == 71).unwrap();
@@ -5292,11 +5292,6 @@ mod tests {
                 sha_after.clone(),
                 vec![make_check(1, "CI", "completed", Some("success"), Some(100))],
             );
-            guard.pr_review_threads.get_mut(&71).unwrap()[0]
-                .comments
-                .last_mut()
-                .unwrap()
-                .author = "fabrica-alejandro".to_string();
         }
         *git.head_shas.lock().unwrap() =
             VecDeque::from([sha_after.clone(), sha_after.clone(), sha_after.clone()]);
