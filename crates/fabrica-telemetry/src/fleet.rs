@@ -1,0 +1,374 @@
+use chrono::{DateTime, Utc};
+use fabrica_core::telemetry::{
+    HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, events,
+    truncate_error_for_heartbeat,
+};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, TelemetryStore,
+    TelemetryStoreError, compute_fleet_liveness,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Classifies effective fleet liveness deterministically from `agent_fleet_state` and
+/// server time `now` per ADR 0007 Section 2.
+pub fn classify_fleet_liveness(
+    state: &AgentFleetStateRecord,
+    now: DateTime<Utc>,
+) -> FleetAgentStatus {
+    compute_fleet_liveness(state, now)
+}
+
+/// Projects a single [`LogRecord`] (`runner.heartbeat` or `runner.stopped`) onto an optional
+/// existing [`AgentFleetStateRecord`] for the same `(repo, agent)` key.
+///
+/// Returns `Some(updated)` when the event advances or replaces the agent's live snapshot, or
+/// `None` when the event is unrelated, malformed, or strictly older than `existing.last_seen_at`.
+pub fn project_fleet_event(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
+        return None;
+    }
+
+    match record.event.as_str() {
+        events::RUNNER_HEARTBEAT => project_heartbeat(existing, record),
+        events::RUNNER_STOPPED => project_stopped(existing, record),
+        _ => None,
+    }
+}
+
+fn project_heartbeat(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if let Some(prev) = existing
+        && record.ts < prev.last_seen_at
+    {
+        return None;
+    }
+
+    let hb: RunnerHeartbeatFields =
+        serde_json::from_value(Value::Object(record.fields.clone())).ok()?;
+
+    let stage_started_at = if hb.state == RunnerState::Active {
+        hb.stage_started_at
+    } else {
+        None
+    };
+
+    Some(AgentFleetStateRecord {
+        repo: record.repo.clone(),
+        agent: record.agent.clone(),
+        run_id: record.run_id.clone(),
+        runner_version: hb.runner_version,
+        host_profile: hb.host_profile,
+        reported_state: hb.state,
+        stage: record.stage,
+        stage_started_at,
+        issue_number: record.issue_number,
+        issue_trace_id: record.issue_trace_id.clone(),
+        pr_number: record.pr_number,
+        model: hb.model,
+        active_issue_count: hb.active_issue_count,
+        polling_interval_seconds: hb.polling_interval_seconds,
+        heartbeat_interval_seconds: hb.heartbeat_interval_seconds,
+        last_error: hb.last_error.map(|e| truncate_error_for_heartbeat(&e)),
+        last_seen_at: record.ts,
+        stopped_at: None,
+    })
+}
+
+fn project_stopped(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if let Some(prev) = existing {
+        if record.ts < prev.last_seen_at {
+            return None;
+        }
+        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run.
+        if prev.run_id != record.run_id
+            && prev.stopped_at.is_none()
+            && record.ts == prev.last_seen_at
+        {
+            return None;
+        }
+        let mut next = prev.clone();
+        next.run_id.clone_from(&record.run_id);
+        next.reported_state = RunnerState::Idle;
+        next.stage = None;
+        next.stage_started_at = None;
+        next.last_seen_at = record.ts;
+        next.stopped_at = Some(record.ts);
+        return Some(next);
+    }
+
+    Some(AgentFleetStateRecord {
+        repo: record.repo.clone(),
+        agent: record.agent.clone(),
+        run_id: record.run_id.clone(),
+        runner_version: String::new(),
+        host_profile: HostProfile {
+            os: "unknown".to_string(),
+            arch: "unknown".to_string(),
+            cpu_count: 0,
+            containerized: false,
+        },
+        reported_state: RunnerState::Idle,
+        stage: None,
+        stage_started_at: None,
+        issue_number: record.issue_number,
+        issue_trace_id: record.issue_trace_id.clone(),
+        pr_number: record.pr_number,
+        model: None,
+        active_issue_count: 0,
+        polling_interval_seconds: 0,
+        heartbeat_interval_seconds: 0,
+        last_error: None,
+        last_seen_at: record.ts,
+        stopped_at: Some(record.ts),
+    })
+}
+
+/// Projects a stream of [`LogRecord`] events into deterministic sorted `(repo, agent)`
+/// [`AgentFleetStateRecord`] snapshots.
+pub fn project_fleet_states(records: &[LogRecord]) -> Vec<AgentFleetStateRecord> {
+    let mut by_key: BTreeMap<(String, String), AgentFleetStateRecord> = BTreeMap::new();
+
+    for record in records {
+        let key = (record.repo.clone(), record.agent.clone());
+        let existing = by_key.get(&key);
+        if let Some(updated) = project_fleet_event(existing, record) {
+            by_key.insert(key, updated);
+        }
+    }
+
+    by_key.into_values().collect()
+}
+
+/// Query-time fleet liveness service backed by [`TelemetryStore`].
+#[derive(Clone)]
+pub struct FleetLivenessService<S: TelemetryStore + ?Sized> {
+    store: Arc<S>,
+}
+
+impl<S: TelemetryStore + ?Sized> FleetLivenessService<S> {
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store }
+    }
+
+    /// Reads persisted `agent_fleet_state` rows and classifies effective liveness at `now`,
+    /// returning views sorted deterministically by `(repo, agent)`.
+    pub async fn list_fleet_agents(
+        &self,
+        repo: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<FleetAgentsResponse, TelemetryStoreError> {
+        let mut states = self.store.list_fleet_agents(repo).await?;
+        states.sort_by(|a, b| (&a.repo, &a.agent).cmp(&(&b.repo, &b.agent)));
+        let agents = states
+            .iter()
+            .map(|state| FleetAgentView::from_state(state, now))
+            .collect();
+        Ok(FleetAgentsResponse { agents })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingestion::TelemetryIngestionService;
+    use crate::test_support::{
+        InMemoryTelemetryStore, dt, sample_heartbeat_event, sample_stopped_event,
+    };
+    use chrono::Duration as ChronoDuration;
+    use fabrica_core::stage::Stage;
+    use fabrica_core::telemetry_api::IngestEventsRequest;
+
+    #[tokio::test]
+    async fn projects_all_five_fleet_liveness_states_and_transitions() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let fleet = FleetLivenessService::new(store);
+
+        let now = dt("2026-12-11T12:10:00Z");
+
+        // 1. Active agent within stale_threshold (30s interval -> 90s stale threshold)
+        let active_ev = sample_heartbeat_event(
+            "hb-active",
+            "octo/demo",
+            "agent-active[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now - ChronoDuration::seconds(45)),
+            30,
+            now - ChronoDuration::seconds(30),
+        );
+
+        // 2. Idle/Draining agent within stale_threshold
+        let idle_ev = sample_heartbeat_event(
+            "hb-idle",
+            "octo/demo",
+            "agent-idle[bot]",
+            "run-2",
+            RunnerState::Draining,
+            None,
+            None,
+            30,
+            now - ChronoDuration::seconds(20),
+        );
+
+        // 3. Stale agent (past 90s stale_threshold, within 300s offline_threshold)
+        let stale_ev = sample_heartbeat_event(
+            "hb-stale",
+            "octo/demo",
+            "agent-stale[bot]",
+            "run-3",
+            RunnerState::Active,
+            Some(Stage::Review),
+            Some(now - ChronoDuration::seconds(180)),
+            30,
+            now - ChronoDuration::seconds(120),
+        );
+
+        // 4. Offline agent via explicit runner.stopped
+        let offline_hb = sample_heartbeat_event(
+            "hb-off",
+            "octo/demo",
+            "agent-offline-stopped[bot]",
+            "run-4",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            now - ChronoDuration::seconds(15),
+        );
+        let offline_stop = sample_stopped_event(
+            "stop-off",
+            "octo/demo",
+            "agent-offline-stopped[bot]",
+            "run-4",
+            now - ChronoDuration::seconds(5),
+        );
+
+        // 5. Offline agent via timeout (> 300s)
+        let offline_timeout = sample_heartbeat_event(
+            "hb-timeout",
+            "octo/demo",
+            "agent-offline-timeout[bot]",
+            "run-5",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now - ChronoDuration::seconds(500)),
+            30,
+            now - ChronoDuration::seconds(301),
+        );
+
+        // 6. Unmonitored defensive fallback (heartbeat_interval_seconds == 0)
+        let unmonitored_ev = sample_heartbeat_event(
+            "hb-unmon",
+            "octo/demo",
+            "agent-unmonitored[bot]",
+            "run-6",
+            RunnerState::Idle,
+            None,
+            None,
+            0,
+            now - ChronoDuration::seconds(3600),
+        );
+
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    active_ev,
+                    idle_ev,
+                    stale_ev,
+                    offline_hb,
+                    offline_stop,
+                    offline_timeout,
+                    unmonitored_ev,
+                ],
+            })
+            .await
+            .unwrap();
+
+        let resp = fleet
+            .list_fleet_agents(Some("octo/demo"), now)
+            .await
+            .unwrap();
+        let statuses: BTreeMap<String, FleetAgentStatus> = resp
+            .agents
+            .iter()
+            .map(|a| (a.agent.clone(), a.status))
+            .collect();
+
+        assert_eq!(statuses["agent-active[bot]"], FleetAgentStatus::Active);
+        assert_eq!(statuses["agent-idle[bot]"], FleetAgentStatus::Idle);
+        assert_eq!(statuses["agent-stale[bot]"], FleetAgentStatus::Stale);
+        assert_eq!(
+            statuses["agent-offline-stopped[bot]"],
+            FleetAgentStatus::Offline
+        );
+        assert_eq!(
+            statuses["agent-offline-timeout[bot]"],
+            FleetAgentStatus::Offline
+        );
+        assert_eq!(
+            statuses["agent-unmonitored[bot]"],
+            FleetAgentStatus::Unmonitored
+        );
+
+        let active_view = resp
+            .agents
+            .iter()
+            .find(|a| a.agent == "agent-active[bot]")
+            .unwrap();
+        assert_eq!(active_view.elapsed_stage_ms, Some(45_000));
+    }
+
+    #[test]
+    fn restarted_run_clears_stopped_state_and_ignores_out_of_order_events() {
+        let t1 = dt("2026-12-11T12:00:00Z");
+        let t2 = dt("2026-12-11T12:01:00Z");
+        let t3 = dt("2026-12-11T12:02:00Z");
+
+        let hb1 = sample_heartbeat_event(
+            "hb-1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(t1),
+            30,
+            t1,
+        );
+        let stop1 = sample_stopped_event("stop-1", "octo/demo", "agent-a[bot]", "run-1", t2);
+        let hb2 = sample_heartbeat_event(
+            "hb-2",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-2",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t3,
+        );
+        // Late out-of-order stop from run-1 must not clobber run-2
+        let late_stop = sample_stopped_event("stop-late", "octo/demo", "agent-a[bot]", "run-1", t2);
+
+        let states = project_fleet_states(&[hb1, stop1, hb2, late_stop]);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].run_id, "run-2");
+        assert_eq!(states[0].stopped_at, None);
+        assert_eq!(
+            classify_fleet_liveness(&states[0], t3 + ChronoDuration::seconds(10)),
+            FleetAgentStatus::Idle
+        );
+    }
+}

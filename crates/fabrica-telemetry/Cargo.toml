@@ -1,0 +1,19 @@
+[package]
+name = "fabrica-telemetry"
+description = "Idempotent telemetry ingestion pipeline, live fleet liveness projector, and execution baseline projector for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+fabrica-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

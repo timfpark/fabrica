@@ -1,0 +1,501 @@
+use crate::baselines::project_execution_baseline;
+use crate::fleet::project_fleet_event;
+use chrono::{DateTime, Utc};
+use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::config::LogLevel;
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{
+    CorrelationContext, HostProfile, LogRecord, MetricKind, MetricRecord, RunnerHeartbeatFields,
+    RunnerState, RunnerStopReason, RunnerStoppedFields, event_fields, events,
+    fields_from_serialize,
+};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, BoxFuture, ExecutionBaselineRecord, IngestResponse,
+    IssueLifecycleSummary, IssuesListResponse, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+};
+use serde_json::{Map, json};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct StoreState {
+    next_seq: i64,
+    event_ids: HashSet<String>,
+    events: Vec<StoredTelemetryEvent>,
+    metric_ids: HashSet<String>,
+    metrics: Vec<MetricRecord>,
+    fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
+    baselines: Vec<ExecutionBaselineRecord>,
+    github_events: Vec<StoredGitHubTimelineEvent>,
+    lifecycles: BTreeMap<(String, u64), IssueLifecycleSummary>,
+}
+
+/// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
+/// without any database driver dependencies.
+#[derive(Default)]
+pub(crate) struct InMemoryTelemetryStore {
+    inner: Mutex<StoreState>,
+}
+
+impl InMemoryTelemetryStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn stored_events(&self) -> Vec<StoredTelemetryEvent> {
+        self.inner.lock().unwrap().events.clone()
+    }
+
+    pub(crate) fn stored_metrics(&self) -> Vec<MetricRecord> {
+        self.inner.lock().unwrap().metrics.clone()
+    }
+}
+
+impl TelemetryStore for InMemoryTelemetryStore {
+    fn backend_name(&self) -> &'static str {
+        "in-memory"
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut accepted = 0usize;
+            let mut duplicates = 0usize;
+
+            for record in events {
+                if !state.event_ids.insert(record.event_id.clone()) {
+                    duplicates += 1;
+                    continue;
+                }
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.events.push(StoredTelemetryEvent {
+                    seq,
+                    record: record.clone(),
+                });
+
+                let key = (record.repo.clone(), record.agent.clone());
+                let existing = state.fleet_state.get(&key);
+                if let Some(updated) = project_fleet_event(existing, record) {
+                    state.fleet_state.insert(key, updated);
+                }
+
+                if let Some(baseline) = project_execution_baseline(record) {
+                    state.baselines.push(baseline);
+                }
+
+                accepted += 1;
+            }
+
+            Ok(IngestResponse {
+                accepted,
+                duplicates,
+                rejected: 0,
+            })
+        })
+    }
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut accepted = 0usize;
+            let mut duplicates = 0usize;
+
+            for metric in metrics {
+                if !state.metric_ids.insert(metric.event_id.clone()) {
+                    duplicates += 1;
+                    continue;
+                }
+                state.metrics.push(metric.clone());
+                accepted += 1;
+            }
+
+            Ok(IngestResponse {
+                accepted,
+                duplicates,
+                rejected: 0,
+            })
+        })
+    }
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut inserted = 0usize;
+            for ev in events {
+                let exists = state.github_events.iter().any(|existing| {
+                    existing.repo == ev.repo
+                        && existing.entity_type == ev.entity_type
+                        && existing.entity_number == ev.entity_number
+                        && existing.github_event_id == ev.github_event_id
+                });
+                if !exists {
+                    state.github_events.push(ev.clone());
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
+    }
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .fleet_state
+                .values()
+                .filter(|r| repo.is_none_or(|target| r.repo == target))
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .events
+                .iter()
+                .filter(|e| e.seq > after_seq)
+                .filter(|e| repo.is_none_or(|target| e.record.repo == target))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+
+    fn get_issue_events<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .events
+                .iter()
+                .filter(|e| {
+                    e.record.repo == repo
+                        && e.record.issue_trace_id.as_deref() == Some(issue_trace_id)
+                })
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .github_events
+                .iter()
+                .filter(|e| e.repo == repo && e.entity_number == issue_number)
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let limit = pagination.limit.unwrap_or(50);
+            let issues = state
+                .lifecycles
+                .values()
+                .filter(|item| query.repo.as_deref().is_none_or(|r| item.repo == r))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(IssuesListResponse {
+                issues,
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            state.lifecycles.insert(
+                (summary.repo.clone(), summary.issue_number),
+                summary.clone(),
+            );
+            Ok(())
+        })
+    }
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<&'a str>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .baselines
+                .iter()
+                .filter(|b| source.is_none_or(|s| b.source == s))
+                .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
+                .filter(|b| query.from.is_none_or(|from| b.ts >= from))
+                .filter(|b| query.to.is_none_or(|to| b.ts <= to))
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+}
+
+pub(crate) fn dt(rfc3339: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+pub(crate) fn sample_log_record(event_id: &str, event: &str, ts: DateTime<Utc>) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: "octo-agent-alejandro[bot]".to_string(),
+        repo: "octo/demo".to_string(),
+        run_id: "run-1".to_string(),
+        stage: Some(Stage::Implementation),
+        issue_number: Some(44),
+        ..Default::default()
+    };
+    let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, Map::new());
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+pub(crate) fn sample_metric(
+    event_id: &str,
+    value: f64,
+    labels: BTreeMap<String, String>,
+    ts: DateTime<Utc>,
+) -> MetricRecord {
+    MetricRecord {
+        telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+        event_id: event_id.to_string(),
+        ts,
+        name: "fabrica.stage.duration_ms".to_string(),
+        kind: MetricKind::Histogram,
+        value,
+        labels,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_heartbeat_event(
+    event_id: &str,
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    runner_state: RunnerState,
+    stage: Option<Stage>,
+    stage_started_at: Option<DateTime<Utc>>,
+    heartbeat_interval_seconds: u64,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: run_id.to_string(),
+        stage,
+        issue_number: Some(44),
+        ..Default::default()
+    };
+    let payload = RunnerHeartbeatFields {
+        state: runner_state,
+        runner_version: "0.1.0".to_string(),
+        host_profile: HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        },
+        stage_started_at,
+        model: Some("gemini-4-neon".to_string()),
+        active_issue_count: u32::from(runner_state == RunnerState::Active),
+        polling_interval_seconds: 60,
+        heartbeat_interval_seconds,
+        last_error: None,
+    };
+    let mut rec = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_HEARTBEAT,
+        &corr,
+        ts,
+        fields_from_serialize(&payload),
+    );
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+pub(crate) fn sample_stopped_event(
+    event_id: &str,
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: run_id.to_string(),
+        ..Default::default()
+    };
+    let payload = RunnerStoppedFields {
+        reason: RunnerStopReason::Signal,
+        exit_code: 0,
+        uptime_ms: 120_000,
+    };
+    let mut rec = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_STOPPED,
+        &corr,
+        ts,
+        fields_from_serialize(&payload),
+    );
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_command_event(
+    event_id: &str,
+    repo: &str,
+    command_fingerprint: &str,
+    cache_state: &str,
+    host_profile: &HostProfile,
+    branch_context: &str,
+    duration_ms: u64,
+    exit_code: i32,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: "octo-agent-alejandro[bot]".to_string(),
+        repo: repo.to_string(),
+        run_id: "run-1".to_string(),
+        stage: Some(Stage::Implementation),
+        pr_number: Some(10),
+        head_sha: Some("abc123".to_string()),
+        ..Default::default()
+    };
+    let mut fields = Map::new();
+    fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+    fields.insert("category".to_string(), json!("test"));
+    fields.insert(
+        "command_fingerprint".to_string(),
+        json!(command_fingerprint),
+    );
+    fields.insert("cache_state".to_string(), json!(cache_state));
+    fields.insert("host_profile".to_string(), json!(host_profile));
+    fields.insert("branch_context".to_string(), json!(branch_context));
+    fields.insert("exit_code".to_string(), json!(exit_code));
+    fields.insert("passed".to_string(), json!(exit_code == 0));
+    fields.insert(event_fields::DURATION_MS.to_string(), json!(duration_ms));
+
+    let mut rec = LogRecord::new(LogLevel::Info, events::COMMAND_COMPLETED, &corr, ts, fields);
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_ci_check_event(
+    event_id: &str,
+    repo: &str,
+    check_name: &str,
+    runner_label: &str,
+    branch_context: &str,
+    conclusion: &str,
+    duration_ms: u64,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: "octo-agent-alejandro[bot]".to_string(),
+        repo: repo.to_string(),
+        run_id: "run-1".to_string(),
+        stage: Some(Stage::CiFix),
+        pr_number: Some(10),
+        head_sha: Some("abc123".to_string()),
+        ..Default::default()
+    };
+    let mut fields = Map::new();
+    fields.insert("check_name".to_string(), json!(check_name));
+    fields.insert("runner_label".to_string(), json!(runner_label));
+    fields.insert("branch_context".to_string(), json!(branch_context));
+    fields.insert("conclusion".to_string(), json!(conclusion));
+    fields.insert(event_fields::DURATION_MS.to_string(), json!(duration_ms));
+
+    let mut rec = LogRecord::new(
+        LogLevel::Info,
+        events::CI_CHECK_COMPLETED,
+        &corr,
+        ts,
+        fields,
+    );
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+pub(crate) fn sample_ci_run_event(
+    event_id: &str,
+    repo: &str,
+    branch_context: &str,
+    outcome: &str,
+    wait_ms: u64,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: "octo-agent-alejandro[bot]".to_string(),
+        repo: repo.to_string(),
+        run_id: "run-1".to_string(),
+        stage: Some(Stage::CiFix),
+        pr_number: Some(10),
+        head_sha: Some("abc123".to_string()),
+        ..Default::default()
+    };
+    let mut fields = Map::new();
+    fields.insert("branch_context".to_string(), json!(branch_context));
+    fields.insert("outcome".to_string(), json!(outcome));
+    fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
+
+    let mut rec = LogRecord::new(LogLevel::Info, events::CI_RUN_COMPLETED, &corr, ts, fields);
+    rec.event_id = event_id.to_string();
+    rec
+}
