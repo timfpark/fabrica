@@ -7,12 +7,15 @@ use chrono::Utc;
 use clap::Parser;
 use cli::{Cli, Command, DoctorArgs, InitArgs, RenderPromptArgs, RunArgs, VersionArgs};
 use config_loader::load_config;
-use doctor::{DoctorOptions, effective_log_format, run_doctor};
+use doctor::{
+    AgentAppEnvConfig, DoctorOptions, effective_log_format, resolve_agent_app_env, run_doctor,
+};
 use fabrica_agent::local_check::SystemLocalCheckRunner;
 use fabrica_agent::runner::{IssueAgentRunner, RunnerContext, RunnerPorts};
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
+use fabrica_copilot::settings::resolve_copilot_home;
 use fabrica_core::config::{EnvOverrides, LogFormat, LogLevel};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
@@ -24,14 +27,13 @@ use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
 use fabrica_git::worktree::{self, read_file_from_origin_main};
 use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
-use fabrica_github::app::GitHubReadOnlyCredentialProvider;
+use fabrica_github::app::{AgentAppTokenProvider, GitHubReadOnlyCredentialProvider};
 use fabrica_github::gh::GhClient;
 use fabrica_observability::host::detect_host_profile;
 use fabrica_observability::logger::StructuredLogger;
 use fabrica_observability::metrics::build_metrics_sink;
 use serde::Serialize;
 use serde_json::{Map, json};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
@@ -378,26 +380,36 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         Arc::new(GitWorktreeVerifier),
     ));
 
-    let gh_token = std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(SecretString::new);
-    let gh_client = Arc::new(GhClient::new(gh_token.clone(), outcome.redactor.clone()));
+    let (gh_token, gh_client) = match resolve_agent_app_env() {
+        AgentAppEnvConfig::Configured { app_id, key_file } => {
+            let provider = Arc::new(AgentAppTokenProvider::new(
+                app_id,
+                key_file,
+                target_repo.clone(),
+                shared_redactor.clone(),
+            ));
+            let client = Arc::new(GhClient::with_agent_app(provider, outcome.redactor.clone()));
+            (None, client)
+        }
+        AgentAppEnvConfig::Partial(msg) => {
+            eprintln!("fatal_config_error: {msg}");
+            return ExitCode::FAILURE;
+        }
+        AgentAppEnvConfig::Unset => {
+            let token = std::env::var("GH_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(SecretString::new);
+            let client = Arc::new(GhClient::new(token.clone(), outcome.redactor.clone()));
+            (token, client)
+        }
+    };
     let default_branch = gh_client
         .get_repo_default_branch(&target_repo)
         .await
         .unwrap_or_else(|_| "main".to_string());
 
-    let copilot_home = std::env::var("COPILOT_HOME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|h| PathBuf::from(h).join(".copilot"))
-        });
+    let copilot_home = resolve_copilot_home();
 
     let run_id = Uuid::new_v4().to_string();
     let host_profile = detect_host_profile();

@@ -1,3 +1,4 @@
+use crate::app::AgentAppTokenProvider;
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, IssueAssignmentEvent, MergePullRequestResult,
@@ -532,12 +533,17 @@ pub enum CreateGitRefResult {
     },
 }
 
-/// Deterministic `gh` CLI client enforcing per-agent `GH_TOKEN` identity,
-/// conditional `ETag`/`If-None-Match` requests, adaptive jittered rate-limit backoff,
+enum GhAuth {
+    StaticToken(Option<SecretString>),
+    AgentApp(Arc<AgentAppTokenProvider>),
+}
+
+/// Deterministic `gh` CLI client enforcing per-agent `GH_TOKEN` or auto-refreshing GitHub App
+/// identity, conditional `ETag`/`If-None-Match` requests, adaptive jittered rate-limit backoff,
 /// and exposure of HTTP `Date` headers for ADR 0004 server-clock lock expiry.
 pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     executor: E,
-    gh_token: Option<SecretString>,
+    auth: GhAuth,
     redactor: SecretRedactor,
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
     sleep_enabled: bool,
@@ -546,6 +552,10 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
 impl GhClient<SystemGhExecutor> {
     pub fn new(gh_token: Option<SecretString>, redactor: SecretRedactor) -> Self {
         Self::with_executor(SystemGhExecutor, gh_token, redactor)
+    }
+
+    pub fn with_agent_app(provider: Arc<AgentAppTokenProvider>, redactor: SecretRedactor) -> Self {
+        Self::with_executor_and_agent_app(SystemGhExecutor, provider, redactor)
     }
 }
 
@@ -560,10 +570,36 @@ impl<E: GhExecutor> GhClient<E> {
         }
         Self {
             executor,
-            gh_token,
+            auth: GhAuth::StaticToken(gh_token),
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
             sleep_enabled: true,
+        }
+    }
+
+    pub fn with_executor_and_agent_app(
+        executor: E,
+        provider: Arc<AgentAppTokenProvider>,
+        redactor: SecretRedactor,
+    ) -> Self {
+        Self {
+            executor,
+            auth: GhAuth::AgentApp(provider),
+            redactor,
+            etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            sleep_enabled: true,
+        }
+    }
+
+    /// Resolves the active `GH_TOKEN` (minting/refreshing when backed by an Agent GitHub App).
+    pub async fn current_token(&self) -> Result<Option<SecretString>, GhError> {
+        match &self.auth {
+            GhAuth::StaticToken(tok) => Ok(tok.clone()),
+            GhAuth::AgentApp(provider) => provider
+                .current_token()
+                .await
+                .map(Some)
+                .map_err(|e| GhError::SpawnFailed(self.redact(&e.to_string()))),
         }
     }
 
@@ -588,8 +624,9 @@ impl<E: GhExecutor> GhClient<E> {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<GhCommandOutput, GhError> {
+        let token = self.current_token().await?;
         let env_keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-        let (overrides, removals) = build_gh_subprocess_env(self.gh_token.as_ref(), &env_keys);
+        let (overrides, removals) = build_gh_subprocess_env(token.as_ref(), &env_keys);
         self.executor
             .exec(args, cwd, &overrides, &removals)
             .await
@@ -782,6 +819,13 @@ impl<E: GhExecutor> GhClient<E> {
 
     /// Resolves `@me` via `GET /user`.
     pub async fn whoami(&self) -> Result<(Actor, Option<DateTime<Utc>>), GhError> {
+        if let GhAuth::AgentApp(provider) = &self.auth {
+            let actor = provider
+                .resolve_actor()
+                .await
+                .map_err(|e| GhError::SpawnFailed(self.redact(&e.to_string())))?;
+            return Ok((actor, None));
+        }
         let resp = self.api_request("GET", "/user", None, false).await?;
         let user: GhUser = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;

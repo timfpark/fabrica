@@ -1,18 +1,58 @@
 use crate::config_loader::load_config;
 use fabrica_core::config::{CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning};
 use fabrica_core::diagnostics::{
-    MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, min_version,
-    parse_copilot_sandbox_settings, parse_tool_version, probe_copilot_help,
+    MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_default_personal_copilot_home,
+    min_version, parse_copilot_sandbox_settings, parse_tool_version, probe_copilot_help,
     validate_read_only_token,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree::resolve_repo_root;
-use fabrica_github::app::{build_app_jwt, verify_read_only_app_installation};
+use fabrica_github::app::{
+    AgentAppTokenProvider, build_app_jwt, fetch_authenticated_app_info,
+    verify_agent_app_installation, verify_read_only_app_installation,
+};
 use fabrica_github::gh::GhClient;
 use semver::Version;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use tokio::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentAppEnvConfig {
+    Unset,
+    Configured { app_id: String, key_file: PathBuf },
+    Partial(String),
+}
+
+/// Resolves per-agent GitHub App credentials from `FABRICA_AGENT_APP_ID` and
+/// `FABRICA_AGENT_APP_KEY_FILE` (ADR 0006).
+pub fn resolve_agent_app_env() -> AgentAppEnvConfig {
+    resolve_agent_app_env_from_lookup(|k| std::env::var(k).ok())
+}
+
+fn resolve_agent_app_env_from_lookup<F>(mut lookup: F) -> AgentAppEnvConfig
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let app_id = lookup("FABRICA_AGENT_APP_ID")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key_file = lookup("FABRICA_AGENT_APP_KEY_FILE")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (app_id, key_file) {
+        (Some(app_id), Some(key_file)) => AgentAppEnvConfig::Configured {
+            app_id,
+            key_file: PathBuf::from(key_file),
+        },
+        (Some(_), None) | (None, Some(_)) => AgentAppEnvConfig::Partial(
+            "both FABRICA_AGENT_APP_ID and FABRICA_AGENT_APP_KEY_FILE must be set together"
+                .to_string(),
+        ),
+        (None, None) => AgentAppEnvConfig::Unset,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,7 +246,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
     // 3. Empirical `copilot --help` capability probe
     checks.push(check_copilot_help_flags(sandbox_enabled).await);
 
-    // 4. GH_TOKEN identity and Copilot credential decoupling
+    // 4. Target repository resolution (resolved early so Agent GitHub App installation can be verified)
     let gh_token_env = std::env::var("GH_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -215,46 +255,12 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(SecretString::new);
+    let agent_app_env = resolve_agent_app_env();
 
-    let gh_client = GhClient::new(gh_token_env.clone(), redactor.clone());
-    let mut actor_login: Option<String> = None;
-
-    if gh_token_env.is_none() {
-        checks.push(CheckResult {
-            name: "gh_token_identity".to_string(),
-            status: CheckStatus::Fail,
-            detail: "GH_TOKEN environment variable is unset; set a per-agent GH_TOKEN decoupled from Copilot CLI credentials".to_string(),
-        });
-    } else {
-        match gh_client.whoami().await {
-            Ok((actor, _)) => {
-                actor_login = Some(actor.login.clone());
-                checks.push(CheckResult {
-                    name: "gh_token_identity".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: format!("GH_TOKEN authenticated as @{}", actor.login),
-                });
-            }
-            Err(e) => {
-                checks.push(CheckResult {
-                    name: "gh_token_identity".to_string(),
-                    status: CheckStatus::Fail,
-                    detail: redactor.redact(&format!("GH_TOKEN validation failed: {e}")),
-                });
-            }
-        }
-    }
-
-    checks.push(check_copilot_auth_decoupling(
-        gh_token_env.as_ref(),
-        copilot_token_env.as_ref(),
-        sandbox_enabled,
-    ));
-
-    // 5. Target repository resolution
+    let bootstrap_gh = GhClient::new(gh_token_env.clone(), redactor.clone());
     let target_repo = resolve_target_repo(
         loaded_config.as_ref().and_then(|c| c.repo.as_deref()),
-        &gh_client,
+        &bootstrap_gh,
         repo_root.as_deref().unwrap_or(&opts.repo_dir),
     )
     .await;
@@ -278,10 +284,121 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         }
     };
 
+    // 5. Agent GitHub identity (FABRICA_AGENT_APP_* per ADR 0006 or GH_TOKEN) and Copilot decoupling
+    let mut actor_login: Option<String> = None;
+    let mut gh_client = bootstrap_gh;
+
+    match &agent_app_env {
+        AgentAppEnvConfig::Partial(msg) => {
+            checks.push(CheckResult {
+                name: "gh_token_identity".to_string(),
+                status: CheckStatus::Fail,
+                detail: msg.clone(),
+            });
+        }
+        AgentAppEnvConfig::Configured { app_id, key_file } => {
+            match fetch_authenticated_app_info(app_id, key_file, &redactor).await {
+                Ok(app_info) => {
+                    let bot_login = app_info.bot_login();
+                    if let Some(repo) = resolved_repo.as_deref() {
+                        match verify_agent_app_installation(app_id, key_file, repo, &redactor).await
+                        {
+                            Ok((install_id, _)) => {
+                                actor_login = Some(bot_login.clone());
+                                let provider = Arc::new(AgentAppTokenProvider::new(
+                                    app_id.clone(),
+                                    key_file.clone(),
+                                    repo.to_string(),
+                                    Arc::new(RwLock::new(redactor.clone())),
+                                ));
+                                gh_client = GhClient::with_agent_app(provider, redactor.clone());
+                                checks.push(CheckResult {
+                                    name: "gh_token_identity".to_string(),
+                                    status: CheckStatus::Pass,
+                                    detail: format!(
+                                        "GitHub App authenticated as @{bot_login} (installation {install_id}, write permissions verified)"
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                checks.push(CheckResult {
+                                    name: "gh_token_identity".to_string(),
+                                    status: CheckStatus::Fail,
+                                    detail: redactor.redact(&format!(
+                                        "GitHub App @{bot_login} installation verification failed on '{repo}': {e}"
+                                    )),
+                                });
+                            }
+                        }
+                    } else {
+                        actor_login = Some(bot_login.clone());
+                        checks.push(CheckResult {
+                            name: "gh_token_identity".to_string(),
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "GitHub App authenticated as @{bot_login}, but skipped installation permission check because target repo is unresolved"
+                            ),
+                        });
+                    }
+                }
+                Err(e) => {
+                    checks.push(CheckResult {
+                        name: "gh_token_identity".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: redactor.redact(&format!(
+                            "GitHub App identity validation failed (FABRICA_AGENT_APP_ID={app_id}): {e}"
+                        )),
+                    });
+                }
+            }
+        }
+        AgentAppEnvConfig::Unset => {
+            if gh_token_env.is_none() {
+                checks.push(CheckResult {
+                    name: "gh_token_identity".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: "no agent GitHub identity configured; set FABRICA_AGENT_APP_ID + FABRICA_AGENT_APP_KEY_FILE (recommended: run './tools/agent-pool provision') or set a per-agent GH_TOKEN".to_string(),
+                });
+            } else {
+                match gh_client.whoami().await {
+                    Ok((actor, _)) => {
+                        actor_login = Some(actor.login.clone());
+                        checks.push(CheckResult {
+                            name: "gh_token_identity".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!("GH_TOKEN authenticated as @{}", actor.login),
+                        });
+                    }
+                    Err(e) => {
+                        checks.push(CheckResult {
+                            name: "gh_token_identity".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: redactor.redact(&format!("GH_TOKEN validation failed: {e}")),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    checks.push(check_copilot_auth_decoupling(
+        if matches!(agent_app_env, AgentAppEnvConfig::Configured { .. }) {
+            None
+        } else {
+            gh_token_env.as_ref()
+        },
+        copilot_token_env.as_ref(),
+        sandbox_enabled,
+    ));
+
     // 6. Optional read-only GitHub credential validation
     checks.push(
         check_read_only_github_credential(
-            gh_token_env.as_ref(),
+            if matches!(agent_app_env, AgentAppEnvConfig::Configured { .. }) {
+                None
+            } else {
+                gh_token_env.as_ref()
+            },
             resolved_repo.as_deref(),
             &redactor,
         )
@@ -450,6 +567,55 @@ fn check_copilot_auth_decoupling(
     copilot_token: Option<&SecretString>,
     sandbox_enabled: bool,
 ) -> CheckResult {
+    let explicit_copilot_home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    evaluate_copilot_auth_decoupling(
+        gh_token,
+        copilot_token,
+        explicit_copilot_home.as_deref(),
+        home_dir.as_deref(),
+        sandbox_enabled,
+    )
+}
+
+fn points_to_personal_copilot_home(copilot_home: &Path, home_dir: Option<&Path>) -> bool {
+    let resolved_candidate = if copilot_home.is_relative() {
+        std::env::current_dir()
+            .map_or_else(|_| copilot_home.to_path_buf(), |cwd| cwd.join(copilot_home))
+    } else {
+        copilot_home.to_path_buf()
+    };
+
+    if is_default_personal_copilot_home(&resolved_candidate, home_dir) {
+        return true;
+    }
+
+    if let Some(home) = home_dir
+        && let (Ok(canon_candidate), Ok(canon_default)) = (
+            std::fs::canonicalize(&resolved_candidate),
+            std::fs::canonicalize(home.join(".copilot")),
+        )
+    {
+        return canon_candidate == canon_default;
+    }
+
+    false
+}
+
+fn evaluate_copilot_auth_decoupling(
+    gh_token: Option<&SecretString>,
+    copilot_token: Option<&SecretString>,
+    explicit_copilot_home: Option<&Path>,
+    home_dir: Option<&Path>,
+    sandbox_enabled: bool,
+) -> CheckResult {
     let name = "copilot_auth_decoupling".to_string();
 
     if let (Some(gh), Some(cp)) = (gh_token, copilot_token)
@@ -462,31 +628,39 @@ fn check_copilot_auth_decoupling(
         };
     }
 
-    let explicit_copilot_home = std::env::var("COPILOT_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let copilot_home = explicit_copilot_home.clone().or_else(|| {
-        std::env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".copilot"))
-    });
+    if let Some(home) = explicit_copilot_home {
+        if points_to_personal_copilot_home(home, home_dir) {
+            return CheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: "COPILOT_HOME must not point to your personal ~/.copilot directory; use a dedicated directory such as $HOME/.copilot-fabrica".to_string(),
+            };
+        }
 
-    let has_copilot_auth =
-        copilot_token.is_some() || copilot_home.as_ref().is_some_and(|dir| dir.exists());
+        if copilot_token.is_none() && !home.is_dir() {
+            return CheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "COPILOT_HOME is set to '{}', but that directory does not exist; create it and run 'copilot login' (or set COPILOT_GITHUB_TOKEN)",
+                    home.display()
+                ),
+            };
+        }
 
-    if !has_copilot_auth {
-        return CheckResult {
-            name,
-            status: CheckStatus::Fail,
-            detail: "no Copilot CLI authentication detected (set COPILOT_GITHUB_TOKEN or authenticate COPILOT_HOME via 'copilot login')".to_string(),
-        };
-    }
+        if sandbox_enabled {
+            let settings_path = home.join("settings.json");
+            if !settings_path.is_file() {
+                return CheckResult {
+                    name,
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "COPILOT_HOME is set and copilot.sandbox=true, but {} is missing (must set sandbox.auth.gh=false and sandbox.auth.git=false)",
+                        settings_path.display()
+                    ),
+                };
+            }
 
-    // Check COPILOT_HOME/settings.json sandbox.auth.gh and sandbox.auth.git flags when applicable.
-    if let Some(home) = &copilot_home {
-        let settings_path = home.join("settings.json");
-        if settings_path.is_file() {
             match std::fs::read_to_string(&settings_path)
                 .map_err(|e| e.to_string())
                 .and_then(|raw| parse_copilot_sandbox_settings(&raw).map_err(|e| e.to_string()))
@@ -501,22 +675,16 @@ fn check_copilot_auth_decoupling(
                         ),
                     };
                 }
-                Ok(_) if sandbox_enabled => {
-                    let severity = if explicit_copilot_home.is_some() {
-                        CheckStatus::Fail
-                    } else {
-                        CheckStatus::Warn
-                    };
+                Ok(_) => {
                     return CheckResult {
                         name,
-                        status: severity,
+                        status: CheckStatus::Fail,
                         detail: format!(
                             "{} does not set sandbox.auth.gh=false and sandbox.auth.git=false (required for unattended --sandbox runs per ADR 0003)",
                             settings_path.display()
                         ),
                     };
                 }
-                Ok(_) => {}
                 Err(e) => {
                     return CheckResult {
                         name,
@@ -525,31 +693,30 @@ fn check_copilot_auth_decoupling(
                     };
                 }
             }
-        } else if sandbox_enabled && explicit_copilot_home.is_some() {
-            return CheckResult {
-                name,
-                status: CheckStatus::Fail,
-                detail: format!(
-                    "COPILOT_HOME is set and copilot.sandbox=true, but {} is missing (must set sandbox.auth.gh=false and sandbox.auth.git=false)",
-                    settings_path.display()
-                ),
-            };
-        } else if sandbox_enabled {
-            return CheckResult {
-                name,
-                status: CheckStatus::Warn,
-                detail: format!(
-                    "Copilot auth decoupled, but {} not found; configure sandbox.auth.gh=false and sandbox.auth.git=false before unattended --sandbox runs",
-                    settings_path.display()
-                ),
-            };
         }
+
+        return CheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "Copilot CLI authentication is present in isolated COPILOT_HOME ({}) and decoupled from GH_TOKEN",
+                home.display()
+            ),
+        };
+    }
+
+    if copilot_token.is_some() {
+        return CheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: "Copilot CLI authentication configured via COPILOT_GITHUB_TOKEN (decoupled from GH_TOKEN; stages use an isolated ephemeral COPILOT_HOME)".to_string(),
+        };
     }
 
     CheckResult {
         name,
-        status: CheckStatus::Pass,
-        detail: "Copilot CLI authentication is present and decoupled from GH_TOKEN".to_string(),
+        status: CheckStatus::Fail,
+        detail: "no isolated Copilot CLI authentication configured; export a dedicated COPILOT_HOME (for example COPILOT_HOME=\"$HOME/.copilot-fabrica\") and run 'copilot login', or set COPILOT_GITHUB_TOKEN distinct from GH_TOKEN (sharing ~/.copilot is not supported)".to_string(),
     }
 }
 
@@ -636,7 +803,7 @@ async fn check_read_only_github_credential(
     CheckResult {
         name,
         status: CheckStatus::Pass,
-        detail: "not configured (Copilot stages will run without live read-only gh access)"
+        detail: "not configured (Copilot stages will run without live read-only gh access; run './tools/agent-pool provision --readonly-only' to enable)"
             .to_string(),
     }
 }
@@ -653,11 +820,50 @@ async fn resolve_target_repo(
         ));
     }
 
+    if let Some(repo) = parse_origin_remote_repo(repo_dir).await {
+        return Ok((repo, "resolved via git remote origin"));
+    }
+
     gh_client
         .resolve_repo_from_cwd(repo_dir)
         .await
         .map(|repo| (repo, "resolved via gh repo view"))
         .map_err(|e| format!("unable to resolve target repository: {e}"))
+}
+
+async fn parse_origin_remote_repo(repo_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    parse_github_owner_repo_from_url(&url)
+}
+
+fn parse_github_owner_repo_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let path_part = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest.split_once('/')?.1
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest.split_once('/')?.1
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        rest.split_once('/')?.1
+    } else if let Some((_, rest)) = trimmed.split_once(':') {
+        rest
+    } else {
+        return None;
+    };
+    let (owner, repo) = path_part.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
 }
 
 /// Helper to pick output format from CLI/config preferences.
@@ -674,5 +880,164 @@ pub fn effective_log_format(
         cfg.observability.log_format
     } else {
         LogFormat::Pretty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fails_when_neither_copilot_home_nor_token_is_set_even_if_personal_dir_exists() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let personal = fake_home.path().join(".copilot");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(
+            personal.join("settings.json"),
+            r#"{"sandbox":{"auth":{"gh":false,"git":false}}}"#,
+        )
+        .unwrap();
+
+        let res = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("ghp_agent")),
+            None,
+            None,
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(res.status, CheckStatus::Fail);
+        assert!(res.detail.contains("COPILOT_HOME"));
+    }
+
+    #[test]
+    fn fails_when_copilot_home_points_to_personal_dot_copilot() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let personal = fake_home.path().join(".copilot");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::write(
+            personal.join("settings.json"),
+            r#"{"sandbox":{"auth":{"gh":false,"git":false}}}"#,
+        )
+        .unwrap();
+
+        let res = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("ghp_agent")),
+            None,
+            Some(&personal),
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(res.status, CheckStatus::Fail);
+        assert!(res.detail.contains("~/.copilot"));
+    }
+
+    #[test]
+    fn passes_with_dedicated_copilot_home_and_compliant_settings() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let isolated = fake_home.path().join(".copilot-fabrica");
+        std::fs::create_dir_all(&isolated).unwrap();
+        std::fs::write(
+            isolated.join("settings.json"),
+            r#"{"sandbox":{"auth":{"gh":false,"git":false}}}"#,
+        )
+        .unwrap();
+
+        let res = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("ghp_agent")),
+            None,
+            Some(&isolated),
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(res.status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn fails_with_dedicated_copilot_home_when_sandbox_settings_missing_or_non_compliant() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let isolated = fake_home.path().join(".copilot-fabrica");
+        std::fs::create_dir_all(&isolated).unwrap();
+
+        let missing = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("ghp_agent")),
+            None,
+            Some(&isolated),
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(missing.status, CheckStatus::Fail);
+
+        std::fs::write(
+            isolated.join("settings.json"),
+            r#"{"sandbox":{"auth":{"gh":true,"git":false}}}"#,
+        )
+        .unwrap();
+        let non_compliant = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("ghp_agent")),
+            None,
+            Some(&isolated),
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(non_compliant.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn passes_in_headless_token_mode_without_copilot_home_and_rejects_matching_tokens() {
+        let fake_home = tempfile::tempdir().unwrap();
+
+        let pass = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("github_pat_agent")),
+            Some(&SecretString::new("github_pat_copilot")),
+            None,
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(pass.status, CheckStatus::Pass);
+        assert!(pass.detail.contains("ephemeral COPILOT_HOME"));
+
+        let same = evaluate_copilot_auth_decoupling(
+            Some(&SecretString::new("github_pat_same")),
+            Some(&SecretString::new("github_pat_same")),
+            None,
+            Some(fake_home.path()),
+            true,
+        );
+        assert_eq!(same.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn parses_agent_app_env_and_github_remote_urls() {
+        assert_eq!(
+            resolve_agent_app_env_from_lookup(|_| None),
+            AgentAppEnvConfig::Unset
+        );
+        assert!(matches!(
+            resolve_agent_app_env_from_lookup(
+                |k| (k == "FABRICA_AGENT_APP_ID").then(|| "123".to_string())
+            ),
+            AgentAppEnvConfig::Partial(_)
+        ));
+        assert_eq!(
+            resolve_agent_app_env_from_lookup(|k| match k {
+                "FABRICA_AGENT_APP_ID" => Some("12345".to_string()),
+                "FABRICA_AGENT_APP_KEY_FILE" => Some("/run/secrets/alejandro.pem".to_string()),
+                _ => None,
+            }),
+            AgentAppEnvConfig::Configured {
+                app_id: "12345".to_string(),
+                key_file: PathBuf::from("/run/secrets/alejandro.pem"),
+            }
+        );
+
+        assert_eq!(
+            parse_github_owner_repo_from_url("https://github.com/timfpark/fabrica.git"),
+            Some("timfpark/fabrica".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo_from_url("git@github.com:timfpark/fabrica.git"),
+            Some("timfpark/fabrica".to_string())
+        );
+        assert_eq!(parse_github_owner_repo_from_url("/tmp/bare-repo.git"), None);
     }
 }

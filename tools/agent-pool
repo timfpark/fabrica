@@ -1,0 +1,1248 @@
+#!/usr/bin/env node
+"use strict";
+
+// Fabrica GitHub App agent identity pool tool (ADR 0006).
+// Zero external npm dependencies; uses Node.js standard library.
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { execFileSync, spawn } = require("node:child_process");
+
+const REQUIRED_WRITE_PERMISSIONS = ["contents", "issues", "pull_requests", "actions"];
+const ALLOWED_READ_ONLY_PERMISSIONS = [
+  "metadata",
+  "contents",
+  "issues",
+  "pull_requests",
+  "actions",
+  "checks",
+];
+const READ_ONLY_APP_SLUG_KEY = "readonly";
+const MAX_GITHUB_APP_NAME_LEN = 34;
+
+// Spanish alternating male/female A-Z roster (ADR 0006).
+const SPANISH_ROSTER = [
+  { letter: "A", name: "Alejandro", slug: "alejandro", gender: "M" },
+  { letter: "B", name: "Beatriz", slug: "beatriz", gender: "F" },
+  { letter: "C", name: "Carlos", slug: "carlos", gender: "M" },
+  { letter: "D", name: "Daniela", slug: "daniela", gender: "F" },
+  { letter: "E", name: "Eduardo", slug: "eduardo", gender: "M" },
+  { letter: "F", name: "Fernanda", slug: "fernanda", gender: "F" },
+  { letter: "G", name: "Gabriel", slug: "gabriel", gender: "M" },
+  { letter: "H", name: "Helena", slug: "helena", gender: "F" },
+  { letter: "I", name: "Ignacio", slug: "ignacio", gender: "M" },
+  { letter: "J", name: "Julia", slug: "julia", gender: "F" },
+  { letter: "K", name: "Kiko", slug: "kiko", gender: "M" },
+  { letter: "L", name: "Lucia", slug: "lucia", gender: "F" },
+  { letter: "M", name: "Mateo", slug: "mateo", gender: "M" },
+  { letter: "N", name: "Natalia", slug: "natalia", gender: "F" },
+  { letter: "O", name: "Oscar", slug: "oscar", gender: "M" },
+  { letter: "P", name: "Paula", slug: "paula", gender: "F" },
+  { letter: "Q", name: "Quique", slug: "quique", gender: "M" },
+  { letter: "R", name: "Rosa", slug: "rosa", gender: "F" },
+  { letter: "S", name: "Santiago", slug: "santiago", gender: "M" },
+  { letter: "T", name: "Teresa", slug: "teresa", gender: "F" },
+  { letter: "U", name: "Ulises", slug: "ulises", gender: "M" },
+  { letter: "V", name: "Valeria", slug: "valeria", gender: "F" },
+  { letter: "W", name: "Walter", slug: "walter", gender: "M" },
+  { letter: "X", name: "Ximena", slug: "ximena", gender: "F" },
+  { letter: "Y", name: "Yago", slug: "yago", gender: "M" },
+  { letter: "Z", name: "Zoe", slug: "zoe", gender: "F" },
+];
+
+function usage() {
+  process.stdout.write(`Usage: tools/agent-pool <command> [options]
+
+Provision and manage per-agent GitHub App identities for a Fabrica pool (ADR 0006).
+Uses Spanish alternating male/female A-Z names (Alejandro, Beatriz, Carlos, Daniela, ...).
+
+Commands:
+  roster      List the Spanish A-Z agent roster and derived GitHub App names
+  provision   Provision a pool (--count, default 3) or single agent (--name) plus the shared read-only context App
+  status      Verify installed GitHub Apps (write agents + shared read-only App) on the target repository
+  mint        Mint a short-lived repository-scoped installation token (GH_TOKEN) for one agent or 'readonly'
+  env         Emit shell or .env exports for agent and shared read-only GitHub App credentials
+
+Common options:
+  --repo <owner/repo>   Target repository (default: resolved from git remote 'origin')
+  --org <org>           Register GitHub Apps under an organization instead of your personal account
+  --per-repo            Use a dedicated per-repository pool (~/.config/fabrica/pools/<owner>-<repo>,
+                        prefix <owner>-<repo>) instead of the default centralized shared pool
+  --prefix <prefix>     GitHub App name prefix (default: <org-or-owner>-agent, or <owner>-<repo> with --per-repo)
+  --pool-dir <dir>      Directory storing pool.json and mode-0400 *.pem keys
+                        (default: ~/.config/fabrica/pools/shared, or ~/.config/fabrica/pools/<owner>-<repo> with --per-repo)
+  --count <n>           Number of agents to display or provision from the A-Z roster (1-26, default: 3)
+  --name <name>         Target a single agent name (for example: alejandro, beatriz, or readonly for 'mint')
+  --readonly-only       Provision or install only the shared read-only context App (upgrades an existing pool)
+  --skip-readonly       Skip provisioning the shared read-only context App for live read-only gh in Copilot stages
+  --format <fmt>        Output format for 'env': shell (default) or dotenv
+  --dry-run             Preview manifest registration and file paths without mutating GitHub or disk
+  --open-browser        Automatically launch printed URLs in your default system browser
+  --no-browser          Do not launch a browser automatically (default; accepted for compatibility)
+  --skip-install-wait   Do not poll waiting for repository installation during 'provision'
+  --json                Emit machine-readable JSON (for 'roster' and 'status')
+  -h, --help            Show this help message and exit
+
+Examples:
+  ./tools/agent-pool roster --count 4
+  ./tools/agent-pool provision --count 4 --dry-run
+  ./tools/agent-pool provision --count 4
+  ./tools/agent-pool provision --readonly-only
+  ./tools/agent-pool provision --repo owner/other-repo --count 4
+  ./tools/agent-pool provision --per-repo --count 3
+  ./tools/agent-pool provision --name eduardo
+  ./tools/agent-pool status
+  eval "$(./tools/agent-pool env --name alejandro)"
+  ./tools/agent-pool env --format dotenv > deploy/.env
+  GH_TOKEN="$(./tools/agent-pool mint --name alejandro)" gh api repos/:owner/:repo
+  GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
+`);
+}
+
+function fail(msg) {
+  process.stderr.write(`error: ${msg}\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+    usage();
+    process.exit(0);
+  }
+
+  const command = args[0];
+  const opts = {
+    repo: null,
+    org: null,
+    perRepo: false,
+    prefix: null,
+    poolDir: null,
+    count: null,
+    name: null,
+    readonlyOnly: false,
+    skipReadonly: false,
+    format: "shell",
+    dryRun: false,
+    openBrowser: false,
+    skipInstallWait: false,
+    json: false,
+  };
+
+  for (let i = 1; i < args.length; i += 1) {
+    const a = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) {
+        fail(`missing value for ${a}`);
+      }
+      i += 1;
+      return args[i];
+    };
+    switch (a) {
+      case "--repo":
+        opts.repo = next();
+        break;
+      case "--org":
+        opts.org = next();
+        break;
+      case "--per-repo":
+        opts.perRepo = true;
+        break;
+      case "--prefix":
+        opts.prefix = next();
+        break;
+      case "--pool-dir":
+        opts.poolDir = next();
+        break;
+      case "--count": {
+        const raw = next();
+        const parsed = Number.parseInt(raw, 10);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > SPANISH_ROSTER.length) {
+          fail(`--count must be an integer between 1 and ${SPANISH_ROSTER.length} (got '${raw}')`);
+        }
+        opts.count = parsed;
+        break;
+      }
+      case "--name":
+        opts.name = next();
+        break;
+      case "--readonly-only":
+        opts.readonlyOnly = true;
+        break;
+      case "--skip-readonly":
+        opts.skipReadonly = true;
+        break;
+      case "--format":
+        opts.format = next();
+        if (opts.format !== "shell" && opts.format !== "dotenv") {
+          fail(`--format must be 'shell' or 'dotenv' (got '${opts.format}')`);
+        }
+        break;
+      case "--dry-run":
+        opts.dryRun = true;
+        break;
+      case "--open-browser":
+        opts.openBrowser = true;
+        break;
+      case "--no-browser":
+        opts.openBrowser = false;
+        break;
+      case "--skip-install-wait":
+        opts.skipInstallWait = true;
+        break;
+      case "--json":
+        opts.json = true;
+        break;
+      case "-h":
+      case "--help":
+        usage();
+        process.exit(0);
+        break;
+      default:
+        fail(`unknown option '${a}' (run 'tools/agent-pool --help' for usage)`);
+    }
+  }
+
+  if (opts.readonlyOnly && opts.skipReadonly) {
+    fail("cannot combine --readonly-only and --skip-readonly");
+  }
+  if (opts.readonlyOnly && opts.name) {
+    fail("cannot combine --readonly-only and --name");
+  }
+
+  return { command, opts };
+}
+
+function parseOwnerRepoFromGitUrl(url) {
+  const trimmed = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
+  let rest = null;
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://") || trimmed.startsWith("ssh://")) {
+    const idx = trimmed.indexOf("/", trimmed.indexOf("://") + 3);
+    if (idx !== -1) rest = trimmed.slice(idx + 1);
+  } else if (trimmed.includes(":")) {
+    rest = trimmed.slice(trimmed.indexOf(":") + 1);
+  }
+  if (!rest) return null;
+  const parts = rest.split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  return `${parts[0]}/${parts[1]}`;
+}
+
+function resolveRepo(explicitRepo) {
+  if (explicitRepo) {
+    if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(explicitRepo)) {
+      fail(`invalid --repo '${explicitRepo}' (expected <owner>/<repo>)`);
+    }
+    return explicitRepo;
+  }
+  try {
+    const url = execFileSync("git", ["remote", "get-url", "origin"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const parsed = parseOwnerRepoFromGitUrl(url);
+    if (parsed) return parsed;
+  } catch {
+    // Fall through to gh repo view
+  }
+  try {
+    const out = execFileSync("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (out) return out;
+  } catch {
+    // Handled below
+  }
+  fail("could not determine target repository; pass --repo <owner>/<repo>");
+}
+
+function sanitizeSlugSegment(raw) {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function derivePrefix(repo, opts) {
+  if (opts.prefix) {
+    const cleaned = sanitizeSlugSegment(opts.prefix);
+    if (!cleaned) {
+      fail("prefix must contain at least one ASCII letter or digit");
+    }
+    return cleaned;
+  }
+  const [owner] = repo.split("/");
+  const base = opts.perRepo
+    ? repo.replace("/", "-")
+    : `${opts.org || owner}-agent`;
+  const cleaned = sanitizeSlugSegment(base);
+  if (!cleaned) {
+    fail("prefix must contain at least one ASCII letter or digit");
+  }
+  return cleaned;
+}
+
+function buildAppName(prefix, agentSlug) {
+  // GitHub Apps enforce a 34-character name limit.
+  const suffix = `-${agentSlug}`;
+  const maxPrefixLen = Math.max(1, MAX_GITHUB_APP_NAME_LEN - suffix.length);
+  const clippedPrefix = prefix.slice(0, maxPrefixLen).replace(/-+$/, "");
+  return `${clippedPrefix}${suffix}`;
+}
+
+function defaultPoolDir(repo, opts) {
+  const xdg = process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim();
+  const base = xdg || path.join(os.homedir(), ".config");
+  if (opts.perRepo) {
+    const dirKey = sanitizeSlugSegment(repo.replace("/", "-"));
+    return path.join(base, "fabrica", "pools", dirKey);
+  }
+  return path.join(base, "fabrica", "pools", "shared");
+}
+
+function poolJsonPath(poolDir) {
+  return path.join(poolDir, "pool.json");
+}
+
+function loadPool(poolDir, repo) {
+  const filePath = poolJsonPath(poolDir);
+  if (!fs.existsSync(filePath)) {
+    return { version: 1, repo, read_only_app: null, agents: {} };
+  }
+  const raw = fs.readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || !parsed.agents) {
+    fail(`invalid pool file at ${filePath}`);
+  }
+  return parsed;
+}
+
+function savePool(poolDir, pool) {
+  fs.mkdirSync(poolDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(poolDir, 0o700);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
+  const filePath = poolJsonPath(poolDir);
+  fs.writeFileSync(filePath, `${JSON.stringify(pool, null, 2)}\n`, { mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
+}
+
+function resolveRequestedAgents(opts) {
+  if (opts.name) {
+    const want = sanitizeSlugSegment(opts.name);
+    const match = SPANISH_ROSTER.find(
+      (r) => r.slug === want || r.name.toLowerCase() === want,
+    );
+    if (match) {
+      return [match];
+    }
+    return [
+      {
+        letter: want.slice(0, 1).toUpperCase(),
+        name: opts.name.trim(),
+        slug: want,
+        gender: "custom",
+      },
+    ];
+  }
+  const count = opts.count ?? 3;
+  return SPANISH_ROSTER.slice(0, count);
+}
+
+function base64Url(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function signAppJwt(appId, pemPath) {
+  const pem = fs.readFileSync(pemPath, "utf8");
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const payload = base64Url(
+    JSON.stringify({
+      iat: now - 60,
+      exp: now + 300,
+      iss: String(appId),
+    }),
+  );
+  const signingInput = `${header}.${payload}`;
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(signingInput);
+  signer.end();
+  const signature = signer
+    .sign(pem)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  return `${signingInput}.${signature}`;
+}
+
+async function githubApiWithJwt(method, apiPath, jwt, bodyObj = null) {
+  const url = `https://api.github.com${apiPath}`;
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${jwt}`,
+    "User-Agent": "fabrica-agent-pool/1",
+  };
+  let body;
+  if (bodyObj !== null) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(bodyObj);
+  }
+  const resp = await fetch(url, { method, headers, body });
+  const text = await resp.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { ok: resp.ok, status: resp.status, json, text };
+}
+
+function openBrowser(url) {
+  const platform = process.platform;
+  const cmd = platform === "darwin" ? "open" : platform === "win32" ? "cmd" : "xdg-open";
+  const args = platform === "win32" ? ["/c", "start", "", url] : [url];
+  try {
+    const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtmlAttr(str) {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function buildManifest(appName, repo, callbackUrl) {
+  return {
+    name: appName,
+    url: `https://github.com/${repo}`,
+    hook_attributes: {
+      url: "https://example.invalid/fabrica-webhook",
+      active: false,
+    },
+    redirect_url: callbackUrl,
+    public: false,
+    default_permissions: {
+      metadata: "read",
+      contents: "write",
+      issues: "write",
+      pull_requests: "write",
+      actions: "write",
+    },
+    default_events: [],
+  };
+}
+
+function buildReadOnlyManifest(appName, repo, callbackUrl) {
+  return {
+    name: appName,
+    url: `https://github.com/${repo}`,
+    hook_attributes: {
+      url: "https://example.invalid/fabrica-webhook",
+      active: false,
+    },
+    redirect_url: callbackUrl,
+    public: false,
+    default_permissions: {
+      metadata: "read",
+      contents: "read",
+      issues: "read",
+      pull_requests: "read",
+      actions: "read",
+      checks: "read",
+    },
+    default_events: [],
+  };
+}
+
+function manifestCreationActionUrl(org, state) {
+  const encodedState = encodeURIComponent(state);
+  if (org) {
+    return `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${encodedState}`;
+  }
+  return `https://github.com/settings/apps/new?state=${encodedState}`;
+}
+
+function describeBrowserIdentity(repo, org) {
+  const [owner] = repo.split("/");
+  if (org) {
+    return `GitHub account that owns org '${org}' and has admin access to ${repo} (NOT a separate Copilot-only login)`;
+  }
+  return `GitHub account with admin access to ${repo} (e.g., '${owner}', who will own these Apps — NOT a separate Copilot-only login)`;
+}
+
+async function runManifestBrowserFlow(
+  appName,
+  repo,
+  org,
+  shouldOpenBrowser,
+  manifestBuilder = buildManifest,
+) {
+  const state = crypto.randomBytes(16).toString("hex");
+  const actionUrl = manifestCreationActionUrl(org, state);
+  const identityHint = describeBrowserIdentity(repo, org);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let handlingCallback = false;
+    let manifestJson = "";
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, "http://127.0.0.1");
+      if (reqUrl.pathname === "/start") {
+        const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Create Fabrica Agent App: ${escapeHtmlAttr(appName)}</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 2rem;">
+  <h2>Creating GitHub App <code>${escapeHtmlAttr(appName)}</code>…</h2>
+  <p>Redirecting to GitHub's App confirmation page.</p>
+  <form id="manifest-form" method="post" action="${escapeHtmlAttr(actionUrl)}">
+    <input type="hidden" name="manifest" value="${escapeHtmlAttr(manifestJson)}" />
+    <noscript><button type="submit">Continue to GitHub</button></noscript>
+  </form>
+  <script>document.getElementById("manifest-form").submit();</script>
+</body>
+</html>`;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+        res.end(html);
+        return;
+      }
+
+      if (reqUrl.pathname === "/callback") {
+        const code = reqUrl.searchParams.get("code");
+        const gotState = reqUrl.searchParams.get("state");
+        if (!code || gotState !== state) {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+          res.end("Invalid or mismatched GitHub App manifest callback.");
+          return;
+        }
+        if (handlingCallback || settled) {
+          res.writeHead(409, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+          res.end("GitHub App manifest callback already processed.");
+          return;
+        }
+        handlingCallback = true;
+
+        (async () => {
+          try {
+            const converted = await exchangeManifestCode(code);
+            if (!converted || !converted.id || !converted.slug || !converted.pem) {
+              throw new Error(`unexpected manifest conversion response for '${appName}'`);
+            }
+            const installUrl = `https://github.com/apps/${encodeURIComponent(converted.slug)}/installations/new`;
+            // Redirect the same browser tab directly to GitHub's install page so
+            // it stays in the browser profile already signed into the repo account.
+            res.writeHead(302, { Location: installUrl, Connection: "close" });
+            res.end();
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              server.close();
+              resolve({ converted, installUrl });
+            }
+          } catch (err) {
+            const message = err && err.message ? err.message : String(err);
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+            res.end(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fabrica Agent Registration Failed</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 2rem;">
+  <h2>Failed to register <code>${escapeHtmlAttr(appName)}</code></h2>
+  <p><code>${escapeHtmlAttr(message)}</code></p>
+  <p>Return to your terminal for details.</p>
+</body>
+</html>`);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              server.close();
+              reject(err);
+            }
+          }
+        })();
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+      res.end("Not found");
+    });
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        server.close();
+        reject(new Error(`timed out waiting for GitHub App creation callback for '${appName}'`));
+      }
+    }, 5 * 60 * 1000);
+
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      const callbackUrl = `http://127.0.0.1:${port}/callback`;
+      const startUrl = `http://127.0.0.1:${port}/start`;
+      manifestJson = JSON.stringify(manifestBuilder(appName, repo, callbackUrl));
+
+      process.stdout.write(`  1. Open this URL in a browser signed in as your ${identityHint}:\n`);
+      process.stdout.write(`     ${startUrl}\n`);
+      process.stdout.write(`  2. Confirm creating '${appName}' — the same tab will redirect to the installation page.\n`);
+      process.stdout.write(`  3. Select ${repo} (or All repositories) and click Install.\n`);
+      if (shouldOpenBrowser) {
+        openBrowser(startUrl);
+      }
+    });
+
+    server.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+async function exchangeManifestCode(code) {
+  // POST /app-manifests/{code}/conversions is unauthenticated (the temporary
+  // single-use code authorizes the exchange) and rejects fine-grained PATs and
+  // GitHub App tokens with HTTP 404 when an Authorization header is sent.
+  const url = `https://api.github.com/app-manifests/${encodeURIComponent(code)}/conversions`;
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "fabrica-agent-pool/1",
+    },
+  });
+  const text = await resp.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!resp.ok) {
+    const detail = (json && json.message) || text.trim() || `HTTP ${resp.status}`;
+    throw new Error(`GitHub App manifest conversion failed (HTTP ${resp.status}): ${detail}`);
+  }
+  return json;
+}
+
+async function waitForInstallation(appId, pemPath, repo, timeoutMs = 5 * 60 * 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const jwt = signAppJwt(appId, pemPath);
+    const resp = await githubApiWithJwt("GET", `/repos/${repo}/installation`, jwt);
+    if (resp.ok && resp.json && resp.json.id) {
+      return resp.json;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return null;
+}
+
+function validateAgentPermissions(permissions) {
+  const perms = permissions || {};
+  const missing = [];
+  for (const key of REQUIRED_WRITE_PERMISSIONS) {
+    const lvl = perms[key];
+    if (lvl !== "write" && lvl !== "admin") {
+      missing.push(`${key} (got: ${lvl || "missing"})`);
+    }
+  }
+  return missing;
+}
+
+function validateReadOnlyPermissions(permissions) {
+  const perms = permissions || {};
+  const keys = Object.keys(perms);
+  if (keys.length === 0) {
+    return ["no repository permissions granted"];
+  }
+  const violations = [];
+  for (const key of keys) {
+    const lvl = perms[key];
+    if (lvl !== "read") {
+      violations.push(`${key}=${lvl} (must be read)`);
+    } else if (!ALLOWED_READ_ONLY_PERMISSIONS.includes(key)) {
+      violations.push(`${key} (unexpected permission)`);
+    }
+  }
+  return violations;
+}
+
+function writePrivateKeyFile(poolDir, slugKey, pem) {
+  fs.mkdirSync(poolDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(poolDir, 0o700);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
+  const keyPath = path.join(poolDir, `${slugKey}.pem`);
+  if (fs.existsSync(keyPath)) {
+    fs.chmodSync(keyPath, 0o600);
+  }
+  fs.writeFileSync(keyPath, pem, { mode: 0o400 });
+  try {
+    fs.chmodSync(keyPath, 0o400);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
+  return keyPath;
+}
+
+async function ensureAppInstalledOnRepo({
+  record,
+  repo,
+  justRegistered,
+  identityHint,
+  opts,
+  validatePermissions,
+  permissionErrorPrefix,
+  verifiedLabel,
+}) {
+  const jwt = signAppJwt(record.app_id, record.key_file);
+  const existingInstall = await githubApiWithJwt("GET", `/repos/${repo}/installation`, jwt);
+  if (existingInstall.ok && existingInstall.json && existingInstall.json.id) {
+    const issues = validatePermissions(existingInstall.json.permissions);
+    if (issues.length === 0) {
+      process.stdout.write(
+        `  Installed on ${repo} (installation ${existingInstall.json.id}, ${verifiedLabel}).\n\n`,
+      );
+    } else {
+      process.stdout.write(
+        `  Installed on ${repo} (installation ${existingInstall.json.id}), but ${permissionErrorPrefix}: ${issues.join(", ")}\n\n`,
+      );
+    }
+    return;
+  }
+
+  const installUrl = `https://github.com/apps/${encodeURIComponent(record.app_slug)}/installations/new`;
+  if (justRegistered) {
+    process.stdout.write(
+      `  Install URL (your browser tab was redirected here; open manually if needed):\n    ${installUrl}\n`,
+    );
+  } else {
+    process.stdout.write(
+      `  Open this URL in a browser signed in as your ${identityHint}:\n    ${installUrl}\n`,
+    );
+    process.stdout.write(`  Select ${repo} (or All repositories) and click Install.\n`);
+    if (opts.openBrowser) {
+      openBrowser(installUrl);
+    }
+  }
+
+  if (opts.skipInstallWait) {
+    process.stdout.write("  Skipped waiting for installation (--skip-install-wait).\n\n");
+    return;
+  }
+
+  process.stdout.write(`  Waiting for installation on ${repo}…\n`);
+  const installed = await waitForInstallation(record.app_id, record.key_file, repo);
+  if (!installed) {
+    fail(`timed out waiting for '${record.app_name}' to be installed on ${repo}`);
+  }
+  const issues = validatePermissions(installed.permissions);
+  if (issues.length > 0) {
+    fail(`installed App '${record.app_name}' ${permissionErrorPrefix}: ${issues.join(", ")}`);
+  }
+  process.stdout.write(
+    `  Verified installation ${installed.id} on ${repo} for @${record.bot_login} (${verifiedLabel}).\n\n`,
+  );
+}
+
+async function checkAppStatus(record, repo, validatePermissions, okDetailSuffix, badDetailPrefix) {
+  if (!fs.existsSync(record.key_file)) {
+    return {
+      name: record.display_name,
+      slug: record.slug_key,
+      app_id: record.app_id,
+      bot_login: record.bot_login,
+      ok: false,
+      detail: `private key missing at ${record.key_file}`,
+    };
+  }
+
+  const jwt = signAppJwt(record.app_id, record.key_file);
+  const appResp = await githubApiWithJwt("GET", "/app", jwt);
+  if (!appResp.ok) {
+    return {
+      name: record.display_name,
+      slug: record.slug_key,
+      app_id: record.app_id,
+      bot_login: record.bot_login,
+      ok: false,
+      detail: `GET /app failed (HTTP ${appResp.status})`,
+    };
+  }
+
+  const installResp = await githubApiWithJwt("GET", `/repos/${repo}/installation`, jwt);
+  if (!installResp.ok || !installResp.json) {
+    return {
+      name: record.display_name,
+      slug: record.slug_key,
+      app_id: record.app_id,
+      bot_login: `${appResp.json.slug}[bot]`,
+      ok: false,
+      detail: `not installed on ${repo} (open https://github.com/apps/${appResp.json.slug}/installations/new)`,
+    };
+  }
+
+  const issues = validatePermissions(installResp.json.permissions);
+  const ok = issues.length === 0;
+  return {
+    name: record.display_name,
+    slug: record.slug_key,
+    app_id: record.app_id,
+    bot_login: `${appResp.json.slug}[bot]`,
+    installation_id: installResp.json.id,
+    ok,
+    detail: ok
+      ? `installed on ${repo} (installation ${installResp.json.id}, ${okDetailSuffix})`
+      : `${badDetailPrefix}: ${issues.join(", ")}`,
+  };
+}
+
+function cmdRoster(opts) {
+  const repo = resolveRepo(opts.repo);
+  const prefix = derivePrefix(repo, opts);
+  const agents = resolveRequestedAgents(opts).map((entry) => {
+    const appName = buildAppName(prefix, entry.slug);
+    return {
+      letter: entry.letter,
+      name: entry.name,
+      slug: entry.slug,
+      gender: entry.gender,
+      app_name: appName,
+      expected_bot_login: `${appName}[bot]`,
+    };
+  });
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ repo, prefix, agents }, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`Target repository: ${repo}\nApp name prefix:   ${prefix}\n\n`);
+  process.stdout.write("  #  Name        Sex  GitHub App Name                    Bot Login\n");
+  process.stdout.write("  -  ----------  ---  ---------------------------------  --------------------------------------\n");
+  for (const a of agents) {
+    process.stdout.write(
+      `  ${a.letter}  ${a.name.padEnd(10)}  ${a.gender.padEnd(3)}  ${a.app_name.padEnd(33)}  @${a.expected_bot_login}\n`,
+    );
+  }
+}
+
+async function cmdProvision(opts) {
+  const repo = resolveRepo(opts.repo);
+  const prefix = derivePrefix(repo, opts);
+  const poolDir = opts.poolDir || defaultPoolDir(repo, opts);
+  const includeReadOnly = !opts.skipReadonly;
+  const requested = opts.readonlyOnly ? [] : resolveRequestedAgents(opts);
+  const readOnlyAppName = buildAppName(prefix, READ_ONLY_APP_SLUG_KEY);
+  const pool = loadPool(poolDir, repo);
+
+  const identityHint = describeBrowserIdentity(repo, opts.org);
+
+  if (opts.dryRun) {
+    process.stdout.write(`[dry-run] Target repository: ${repo}\n`);
+    process.stdout.write(`[dry-run] Pool directory:    ${poolDir}\n`);
+    process.stdout.write(
+      `[dry-run] Registration host: ${opts.org ? `org '${opts.org}'` : "personal account"}\n`,
+    );
+    process.stdout.write(`[dry-run] Browser identity:  ${identityHint}\n\n`);
+    for (const entry of requested) {
+      const appName = buildAppName(prefix, entry.slug);
+      const existing = pool.agents[entry.slug];
+      const status = existing ? `already provisioned (app_id=${existing.app_id})` : "would register via GitHub App Manifest flow";
+      process.stdout.write(
+        `  - ${entry.name} (${entry.gender}): app='${appName}' key='${path.join(poolDir, `${entry.slug}.pem`)}' -> ${status}\n`,
+      );
+    }
+    if (includeReadOnly) {
+      const existingRo = pool.read_only_app;
+      const roStatus = existingRo
+        ? `already provisioned (app_id=${existingRo.app_id})`
+        : "would register via GitHub App Manifest flow";
+      process.stdout.write(
+        `  - Read-only (shared): app='${readOnlyAppName}' key='${path.join(poolDir, `${READ_ONLY_APP_SLUG_KEY}.pem`)}' -> ${roStatus}\n`,
+      );
+    }
+    if (requested.length > 0) {
+      process.stdout.write(
+        "\n[dry-run] Agent write permissions:     contents=write, issues=write, pull_requests=write, actions=write, metadata=read\n",
+      );
+    }
+    if (includeReadOnly) {
+      process.stdout.write(
+        `${requested.length === 0 ? "\n" : ""}[dry-run] Read-only App permissions:   metadata=read, contents=read, issues=read, pull_requests=read, actions=read, checks=read\n`,
+      );
+    }
+    return;
+  }
+
+  const summaryParts = [];
+  if (requested.length > 0) {
+    summaryParts.push(`${requested.length} Fabrica agent App(s)`);
+  }
+  if (includeReadOnly) {
+    summaryParts.push("1 shared read-only context App");
+  }
+  process.stdout.write(`Provisioning ${summaryParts.join(" + ")} for ${repo}\n`);
+  process.stdout.write(`Pool directory:   ${poolDir}\n`);
+  process.stdout.write(`Browser identity: ${identityHint}\n`);
+  process.stdout.write(
+    "                  (GitHub Copilot CLI uses a separate COPILOT_GITHUB_TOKEN / COPILOT_HOME login.)\n\n",
+  );
+
+  for (const entry of requested) {
+    const appName = buildAppName(prefix, entry.slug);
+    let record = pool.agents[entry.slug];
+    let justRegistered = false;
+
+    if (record && fs.existsSync(record.key_file)) {
+      process.stdout.write(`[${entry.name}] Already registered: @${record.bot_login} (app_id=${record.app_id})\n`);
+    } else {
+      process.stdout.write(`[${entry.name}] Registering GitHub App '${appName}'…\n`);
+      const { converted } = await runManifestBrowserFlow(
+        appName,
+        repo,
+        opts.org,
+        opts.openBrowser,
+        buildManifest,
+      );
+      const keyPath = writePrivateKeyFile(poolDir, entry.slug, converted.pem);
+
+      record = {
+        letter: entry.letter,
+        display_name: entry.name,
+        slug_key: entry.slug,
+        gender: entry.gender,
+        app_id: String(converted.id),
+        app_slug: converted.slug,
+        app_name: converted.name || appName,
+        bot_login: `${converted.slug}[bot]`,
+        key_file: keyPath,
+        html_url: converted.html_url || `https://github.com/apps/${converted.slug}`,
+        created_at: new Date().toISOString(),
+      };
+      pool.repo = repo;
+      pool.agents[entry.slug] = record;
+      savePool(poolDir, pool);
+      justRegistered = true;
+
+      process.stdout.write(
+        `  Registered @${record.bot_login} (app_id=${record.app_id}); saved private key (0400) to ${keyPath}\n`,
+      );
+    }
+
+    await ensureAppInstalledOnRepo({
+      record,
+      repo,
+      justRegistered,
+      identityHint,
+      opts,
+      validatePermissions: validateAgentPermissions,
+      permissionErrorPrefix: "missing required write permissions",
+      verifiedLabel: "write permissions verified",
+    });
+  }
+
+  if (includeReadOnly) {
+    let roRecord = pool.read_only_app;
+    let justRegistered = false;
+
+    if (roRecord && fs.existsSync(roRecord.key_file)) {
+      process.stdout.write(
+        `[Read-only] Already registered: @${roRecord.bot_login} (app_id=${roRecord.app_id})\n`,
+      );
+    } else {
+      process.stdout.write(
+        `[Read-only] Registering shared read-only GitHub App '${readOnlyAppName}' (live read-only gh inside Copilot stages)…\n`,
+      );
+      const { converted } = await runManifestBrowserFlow(
+        readOnlyAppName,
+        repo,
+        opts.org,
+        opts.openBrowser,
+        buildReadOnlyManifest,
+      );
+      const keyPath = writePrivateKeyFile(poolDir, READ_ONLY_APP_SLUG_KEY, converted.pem);
+
+      roRecord = {
+        display_name: "Read-only",
+        slug_key: READ_ONLY_APP_SLUG_KEY,
+        app_id: String(converted.id),
+        app_slug: converted.slug,
+        app_name: converted.name || readOnlyAppName,
+        bot_login: `${converted.slug}[bot]`,
+        key_file: keyPath,
+        html_url: converted.html_url || `https://github.com/apps/${converted.slug}`,
+        created_at: new Date().toISOString(),
+      };
+      pool.repo = repo;
+      pool.read_only_app = roRecord;
+      savePool(poolDir, pool);
+      justRegistered = true;
+
+      process.stdout.write(
+        `  Registered @${roRecord.bot_login} (app_id=${roRecord.app_id}); saved private key (0400) to ${keyPath}\n`,
+      );
+    }
+
+    await ensureAppInstalledOnRepo({
+      record: roRecord,
+      repo,
+      justRegistered,
+      identityHint,
+      opts,
+      validatePermissions: validateReadOnlyPermissions,
+      permissionErrorPrefix: "has invalid non-read-only permissions",
+      verifiedLabel: "strictly read-only permissions verified",
+    });
+  }
+
+  const exampleSlug =
+    (requested[0] && requested[0].slug) ||
+    Object.keys(pool.agents)[0] ||
+    SPANISH_ROSTER[0].slug;
+  process.stdout.write("Pool provisioning complete. Next steps:\n");
+  process.stdout.write(`  ./tools/agent-pool status --repo ${repo}\n`);
+  process.stdout.write(`  eval "$(./tools/agent-pool env --name ${exampleSlug} --repo ${repo})"\n`);
+  process.stdout.write("  ./tools/cli doctor\n");
+}
+
+async function cmdStatus(opts) {
+  const repo = resolveRepo(opts.repo);
+  const poolDir = opts.poolDir || defaultPoolDir(repo, opts);
+  const pool = loadPool(poolDir, repo);
+  const entries = Object.values(pool.agents);
+  const roRecord = pool.read_only_app || null;
+
+  if (entries.length === 0 && !roRecord) {
+    if (opts.json) {
+      process.stdout.write(
+        `${JSON.stringify({ repo, pool_dir: poolDir, ok: false, read_only_app: null, agents: [] }, null, 2)}\n`,
+      );
+    } else {
+      process.stdout.write(`No provisioned agents found in ${poolDir}.\n`);
+      process.stdout.write(`Run './tools/agent-pool provision --count 3 --repo ${repo}' to create a pool.\n`);
+    }
+    process.exit(1);
+  }
+
+  const results = [];
+  let allOk = true;
+
+  for (const record of entries) {
+    const result = await checkAppStatus(
+      record,
+      repo,
+      validateAgentPermissions,
+      "write permissions verified",
+      "missing write permissions",
+    );
+    if (!result.ok) allOk = false;
+    results.push(result);
+  }
+
+  let readOnlyResult = null;
+  if (roRecord) {
+    readOnlyResult = await checkAppStatus(
+      roRecord,
+      repo,
+      validateReadOnlyPermissions,
+      "strictly read-only permissions verified",
+      "invalid non-read-only permissions",
+    );
+    if (!readOnlyResult.ok) allOk = false;
+  }
+
+  if (opts.json) {
+    process.stdout.write(
+      `${JSON.stringify({ repo, pool_dir: poolDir, ok: allOk, read_only_app: readOnlyResult, agents: results }, null, 2)}\n`,
+    );
+  } else {
+    process.stdout.write(`Agent pool status for ${repo} (${poolDir}):\n\n`);
+    for (const r of results) {
+      const mark = r.ok ? "PASS" : "FAIL";
+      process.stdout.write(`  [${mark}] ${r.name} (@${r.bot_login}, app_id=${r.app_id}): ${r.detail}\n`);
+    }
+    if (readOnlyResult) {
+      const mark = readOnlyResult.ok ? "PASS" : "FAIL";
+      process.stdout.write(
+        `  [${mark}] ${readOnlyResult.name} (@${readOnlyResult.bot_login}, app_id=${readOnlyResult.app_id}): ${readOnlyResult.detail}\n`,
+      );
+    } else {
+      process.stdout.write(
+        "  [INFO] Read-only context App: not configured (run './tools/agent-pool provision --readonly-only' to enable live read-only gh inside Copilot stages)\n",
+      );
+    }
+  }
+
+  if (!allOk) {
+    process.exit(1);
+  }
+}
+
+async function cmdMint(opts) {
+  if (!opts.name) {
+    fail("'mint' requires --name <agent-name|readonly> (for example: --name alejandro or --name readonly)");
+  }
+  const repo = resolveRepo(opts.repo);
+  const poolDir = opts.poolDir || defaultPoolDir(repo, opts);
+  const pool = loadPool(poolDir, repo);
+  const slugKey = sanitizeSlugSegment(opts.name);
+  const isReadOnly = slugKey === READ_ONLY_APP_SLUG_KEY;
+  const record = isReadOnly ? pool.read_only_app : pool.agents[slugKey];
+  if (!record) {
+    fail(
+      isReadOnly
+        ? `shared read-only App is not configured in ${poolJsonPath(poolDir)} (run './tools/agent-pool provision --readonly-only')`
+        : `agent '${opts.name}' is not in ${poolJsonPath(poolDir)}`,
+    );
+  }
+  if (!fs.existsSync(record.key_file)) {
+    fail(`private key missing at ${record.key_file}`);
+  }
+
+  const [, repoName] = repo.split("/");
+  const jwt = signAppJwt(record.app_id, record.key_file);
+  const installResp = await githubApiWithJwt("GET", `/repos/${repo}/installation`, jwt);
+  if (!installResp.ok || !installResp.json || !installResp.json.id) {
+    fail(`App @${record.bot_login} is not installed on ${repo} (HTTP ${installResp.status})`);
+  }
+
+  if (isReadOnly) {
+    const violations = validateReadOnlyPermissions(installResp.json.permissions);
+    if (violations.length > 0) {
+      fail(`shared read-only App @${record.bot_login} has invalid non-read-only permissions: ${violations.join(", ")}`);
+    }
+  }
+
+  const body = isReadOnly
+    ? { repositories: [repoName], permissions: installResp.json.permissions }
+    : { repositories: [repoName] };
+  const tokenResp = await githubApiWithJwt(
+    "POST",
+    `/app/installations/${installResp.json.id}/access_tokens`,
+    jwt,
+    body,
+  );
+  if (!tokenResp.ok || !tokenResp.json || !tokenResp.json.token) {
+    fail(`failed to mint installation token for @${record.bot_login} (HTTP ${tokenResp.status})`);
+  }
+  process.stdout.write(`${tokenResp.json.token}\n`);
+}
+
+function cmdEnv(opts) {
+  const repo = resolveRepo(opts.repo);
+  const poolDir = opts.poolDir || defaultPoolDir(repo, opts);
+  const pool = loadPool(poolDir, repo);
+  const roRecord =
+    pool.read_only_app && fs.existsSync(pool.read_only_app.key_file) ? pool.read_only_app : null;
+
+  if (opts.name) {
+    const slugKey = sanitizeSlugSegment(opts.name);
+    const record = pool.agents[slugKey];
+    if (!record) {
+      fail(`agent '${opts.name}' is not in ${poolJsonPath(poolDir)}`);
+    }
+    if (opts.format === "dotenv") {
+      process.stdout.write(`FABRICA_REPO=${repo}\n`);
+      process.stdout.write(`FABRICA_AGENT_APP_ID=${record.app_id}\n`);
+      process.stdout.write(`FABRICA_AGENT_APP_KEY_FILE=${record.key_file}\n`);
+      if (roRecord) {
+        process.stdout.write(`FABRICA_GITHUB_READ_APP_ID=${roRecord.app_id}\n`);
+        process.stdout.write(`FABRICA_GITHUB_READ_APP_KEY_FILE=${roRecord.key_file}\n`);
+      }
+    } else {
+      process.stdout.write(`export FABRICA_REPO=${JSON.stringify(repo)}\n`);
+      process.stdout.write(`export FABRICA_AGENT_APP_ID=${JSON.stringify(record.app_id)}\n`);
+      process.stdout.write(`export FABRICA_AGENT_APP_KEY_FILE=${JSON.stringify(record.key_file)}\n`);
+      if (roRecord) {
+        process.stdout.write(`export FABRICA_GITHUB_READ_APP_ID=${JSON.stringify(roRecord.app_id)}\n`);
+        process.stdout.write(`export FABRICA_GITHUB_READ_APP_KEY_FILE=${JSON.stringify(roRecord.key_file)}\n`);
+      }
+      process.stdout.write("unset GH_TOKEN\n");
+    }
+    return;
+  }
+
+  const entries = Object.values(pool.agents);
+  if (entries.length === 0) {
+    fail(`no provisioned agents found in ${poolJsonPath(poolDir)}`);
+  }
+
+  if (opts.format === "dotenv") {
+    process.stdout.write(`FABRICA_REPO=${repo}\n`);
+    if (roRecord) {
+      process.stdout.write(`FABRICA_GITHUB_READ_APP_ID=${roRecord.app_id}\n`);
+      process.stdout.write(`FABRICA_RO_APP_KEY_PATH=${roRecord.key_file}\n`);
+    }
+    for (const record of entries) {
+      const upper = record.slug_key.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+      process.stdout.write(`FABRICA_${upper}_APP_ID=${record.app_id}\n`);
+      process.stdout.write(`FABRICA_${upper}_APP_KEY_PATH=${record.key_file}\n`);
+    }
+  } else {
+    const roPrefix = roRecord
+      ? `FABRICA_GITHUB_READ_APP_ID=${JSON.stringify(roRecord.app_id)} FABRICA_GITHUB_READ_APP_KEY_FILE=${JSON.stringify(roRecord.key_file)} `
+      : "";
+    for (const record of entries) {
+      process.stdout.write(
+        `${roPrefix}FABRICA_AGENT_APP_ID=${JSON.stringify(record.app_id)} FABRICA_AGENT_APP_KEY_FILE=${JSON.stringify(record.key_file)} ./tools/cli doctor\n`,
+      );
+    }
+  }
+}
+
+async function main() {
+  const { command, opts } = parseArgs(process.argv);
+  switch (command) {
+    case "roster":
+      cmdRoster(opts);
+      break;
+    case "provision":
+      await cmdProvision(opts);
+      break;
+    case "status":
+      await cmdStatus(opts);
+      break;
+    case "mint":
+      await cmdMint(opts);
+      break;
+    case "env":
+      cmdEnv(opts);
+      break;
+    default:
+      fail(`unknown command '${command}' (expected: roster, provision, status, mint, env)`);
+  }
+}
+
+main().catch((err) => {
+  fail(err && err.message ? err.message : String(err));
+});

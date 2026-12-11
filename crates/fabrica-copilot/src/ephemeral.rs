@@ -31,7 +31,7 @@ pub enum EphemeralDirError {
 }
 
 /// RAII per-invocation mode-`0700` ephemeral directory holding `prompt.md` (`0600`),
-/// isolated `gh-config/` (`0700`), `copilot-logs/` (`0700`), and `usage.json`.
+/// isolated `gh-config/` (`0700`), `copilot-home/` (`0700`), `copilot-logs/` (`0700`), and `usage.json`.
 ///
 /// Dropping this struct unconditionally purges `gh-config/` and removes the entire directory.
 #[derive(Debug)]
@@ -39,6 +39,7 @@ pub struct EphemeralStageDir {
     dir: TempDir,
     prompt_path: PathBuf,
     gh_config_dir: PathBuf,
+    copilot_home_dir: PathBuf,
     copilot_logs_dir: PathBuf,
     usage_file: PathBuf,
 }
@@ -56,6 +57,10 @@ impl EphemeralStageDir {
         fs::create_dir_all(&gh_config_dir).map_err(EphemeralDirError::CreateDir)?;
         set_mode_0700(&gh_config_dir)?;
 
+        let copilot_home_dir = dir.path().join("copilot-home");
+        fs::create_dir_all(&copilot_home_dir).map_err(EphemeralDirError::CreateDir)?;
+        set_mode_0700(&copilot_home_dir)?;
+
         let copilot_logs_dir = dir.path().join("copilot-logs");
         fs::create_dir_all(&copilot_logs_dir).map_err(EphemeralDirError::CreateDir)?;
         set_mode_0700(&copilot_logs_dir)?;
@@ -67,6 +72,7 @@ impl EphemeralStageDir {
             dir,
             prompt_path,
             gh_config_dir,
+            copilot_home_dir,
             copilot_logs_dir,
             usage_file,
         })
@@ -82,6 +88,10 @@ impl EphemeralStageDir {
 
     pub fn gh_config_dir(&self) -> &Path {
         &self.gh_config_dir
+    }
+
+    pub fn copilot_home_dir(&self) -> &Path {
+        &self.copilot_home_dir
     }
 
     pub fn copilot_logs_dir(&self) -> &Path {

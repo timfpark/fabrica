@@ -217,14 +217,7 @@ impl IssueAgentRunner {
 
         let review_output: ReviewOutput = match stage_attempt {
             StageAttemptOutcome::Cancelled => {
-                let _ = self
-                    .ports
-                    .github
-                    .remove_issue_assignees(
-                        &self.ctx.repo,
-                        pr.number,
-                        std::slice::from_ref(&self.ctx.agent_login),
-                    )
+                self.release_peer_review_claim(pr.number, &reviewed_head_sha)
                     .await;
                 return Ok(CycleOutcome::Shutdown);
             }
@@ -287,14 +280,8 @@ impl IssueAgentRunner {
                 .head_sha
                 .eq_ignore_ascii_case(&reviewed_head_sha)
         {
-            self.ports
-                .github
-                .remove_issue_assignees(
-                    &self.ctx.repo,
-                    pr.number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await?;
+            self.release_peer_review_claim(pr.number, &reviewed_head_sha)
+                .await;
             return Ok(CycleOutcome::PeerReviewDiscardedStale {
                 pr_number: pr.number,
                 reviewed_head_sha,
@@ -337,15 +324,9 @@ impl IssueAgentRunner {
             }
         }
 
-        // 6. Unassign `@me` from the PR immediately after submitting.
-        self.ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                pr.number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        // 6. Release `@me`'s temporary peer-review claim immediately after submitting.
+        self.release_peer_review_claim(pr.number, &reviewed_head_sha)
+            .await;
 
         // 7. Update `needs-review` per ADR 0002 & ADR 0003.
         let required_approvals = self.config.review.required_approvals;
@@ -492,16 +473,8 @@ impl IssueAgentRunner {
             .comment_issue(&self.ctx.repo, pr.number, &failure_comment)
             .await?;
 
-        // Always release our temporary PR review assignment.
-        let _ = self
-            .ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                pr.number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await;
+        // Always release our temporary PR review claim.
+        self.release_peer_review_claim(pr.number, head_sha).await;
 
         let exceeded = next_failures >= limit;
         self.emit_retry_checked(&corr, "review_failures", next_failures, limit, exceeded);

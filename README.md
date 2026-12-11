@@ -81,7 +81,9 @@ To queue work for agents, triage an issue (remove `needs-triage`) and add a row 
 
 Fabrica strictly separates GitHub Copilot CLI authentication from per-agent repository actor identities (`GH_TOKEN`):
 
-1. **Use a dedicated `COPILOT_HOME` and authenticate GitHub Copilot CLI** (strongly recommended over sharing your personal `~/.copilot` directory so unattended agent runs stay isolated from your interactive sessions, trusted folders, and sandbox auth preferences). When running with `copilot.sandbox: true` (the default in the [starter config](./crates/fabrica-core/templates/config.yml) and this repository's [.fabrica/config.yml](./.fabrica/config.yml)), disable sandbox token forwarding in `$COPILOT_HOME/settings.json` per [ADR 0003](./docs/adrs/0003-stage-prompts-contracts-observability.md):
+1. **Authenticate GitHub Copilot CLI in a dedicated `COPILOT_HOME` (or via `COPILOT_GITHUB_TOKEN`):** Fabrica never reads or modifies your personal `~/.copilot` directory so unattended agent runs stay isolated from your interactive sessions, trusted folders, and sandbox auth preferences.
+
+   **Interactive host setup (one-time per dedicated directory):** Create an isolated `COPILOT_HOME`, disable sandbox token forwarding in `$COPILOT_HOME/settings.json` per [ADR 0003](./docs/adrs/0003-stage-prompts-contracts-observability.md) (required when `copilot.sandbox: true`, the default in the [starter config](./crates/fabrica-core/templates/config.yml) and this repository's [.fabrica/config.yml](./.fabrica/config.yml)), and authenticate it:
 
    ```bash
    export COPILOT_HOME="$HOME/.copilot-fabrica"
@@ -97,21 +99,54 @@ Fabrica strictly separates GitHub Copilot CLI authentication from per-agent repo
    }
    EOF
    chmod 600 "$COPILOT_HOME/settings.json"
+   env -u COPILOT_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN copilot
    ```
 
-   Then authenticate that isolated `COPILOT_HOME` with the account holding Copilot access (`copilot /login` with `COPILOT_HOME` exported, or set `COPILOT_GITHUB_TOKEN` to a token distinct from `GH_TOKEN`). *(If you choose to reuse `~/.copilot` instead, add the `"sandbox"` block above to `~/.copilot/settings.json` alongside your existing keys; note that this also disables `gh`/`git` auth forwarding in your own interactive `copilot --sandbox` sessions.)*
+   Inside the Copilot session, run `/login` to choose and authenticate the GitHub account holding Copilot access, then exit (`/exit`). Keep `export COPILOT_HOME="$HOME/.copilot-fabrica"` set in your shell profile or service environment whenever you run `fabrica doctor` or `fabrica run`.
 
-2. **Size your pool and provide per-agent `GH_TOKEN` identities:** Run a minimum of `review.required_approvals + 1` distinct `GH_TOKEN` actor identities (at least **2** when `review.required_approvals: 1`; recommended starter pool of **3–5** identities paired with `limits.max_active_backlog_items: 3`) so peers can review each other's PRs without self-approval conflicts. Each `GH_TOKEN` needs repository permissions for Contents, Issues, Pull Requests, and Actions (never exposed to `copilot` subprocesses):
+   **Headless / container alternative:** Skip `COPILOT_HOME` and export a fine-grained PAT with **Copilot Requests** permission (distinct from `GH_TOKEN`):
+
+   ```bash
+   export COPILOT_GITHUB_TOKEN="<copilot-requests-token>"
+   ```
+
+   In token mode without `COPILOT_HOME`, Fabrica automatically provisions an ephemeral per-stage `COPILOT_HOME` with sandbox auth forwarding disabled.
+
+2. **Provision and size your agent identity pool:** Run a minimum of `review.required_approvals + 1` distinct actor identities (at least **2** when `review.required_approvals: 1`; recommended starter pool of **3–5** identities paired with `limits.max_active_backlog_items: 3`) so peers can review each other's PRs without self-approval conflicts.
+
+   **Automated centralized GitHub App pool (recommended per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md)):** By default, [tools/agent-pool](./tools/agent-pool) creates one reusable, repo-agnostic pool (`~/.config/fabrica/pools/shared/`, App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent identities (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, ...) **plus one shared strictly read-only context App** (`<owner>-agent-readonly`, for live read-only `gh` queries inside Copilot stages) via GitHub's App Manifest flow, stores mode-`0400` private keys outside Git, verifies write and read-only installation permissions, and auto-refreshes single-repository-scoped 1-hour tokens at runtime.
+
+   Preview the pool first (optional), then provision 4 agents (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`) plus the shared read-only context App and install them on your target repository. Open each printed URL in a browser signed into the GitHub account that has **admin access to your target repository** (not a separate GitHub Copilot-only login):
+
+   ```bash
+   ./tools/agent-pool provision --count 4 --dry-run
+   ./tools/agent-pool provision --count 4
+   ```
+
+   Verify the pool and load an agent's environment (including `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) for `fabrica doctor` / `fabrica run`:
+
+   ```bash
+   ./tools/agent-pool status
+   eval "$(./tools/agent-pool env --name alejandro)"
+   ```
+
+   To reuse the same centralized pool on another repository later (skipping App creation and simply adding the new repository to each existing App's installation):
+
+   ```bash
+   ./tools/agent-pool provision --repo <owner>/<other-repo> --count 4
+   ```
+
+   *(If you already provisioned an agent pool before read-only provisioning became default, add the shared read-only App anytime without touching existing agents via `./tools/agent-pool provision --readonly-only`. Pass `--skip-readonly` if you prefer Copilot stages without live read-only `gh` access, or pass `--per-repo`—or custom `--prefix` and `--pool-dir` flags—for strict key and App isolation per repository in `~/.config/fabrica/pools/<owner>-<repo>/`. You can also preview names or add one agent anytime with `./tools/agent-pool roster --count 6` or `./tools/agent-pool provision --name eduardo`.)*
+
+   **Manual machine-user / read-only token alternative:** If you prefer dedicated GitHub user accounts instead of GitHub Apps, export a per-agent fine-grained PAT (`GH_TOKEN`, never exposed to `copilot` subprocesses) with repository write permissions for Contents, Issues, Pull Requests, and Actions, and optionally supply a separate strictly read-only GitHub App ([deploy/github-app-manifest.readonly.json](./deploy/github-app-manifest.readonly.json)) or read-only fine-grained PAT (`FABRICA_GITHUB_READ_TOKEN`, `github_pat_`; classic `ghp_` and OAuth `gho_` tokens are rejected by `fabrica doctor`):
 
    ```bash
    export GH_TOKEN="<agent-role-token>"
    ```
 
-   Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly via `GH_TOKEN`.
+   Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
 
-3. *(Optional)* **Enable live read-only `gh` access inside Copilot stages** by registering one shared read-only GitHub App from [deploy/github-app-manifest.readonly.json](./deploy/github-app-manifest.readonly.json) and supplying `FABRICA_GITHUB_READ_APP_ID` + read-only `FABRICA_GITHUB_READ_APP_KEY_FILE` (mode `0400`), or a strictly read-only fine-grained PAT (`FABRICA_GITHUB_READ_TOKEN`, `github_pat_`). Classic (`ghp_`) and OAuth (`gho_`) tokens are rejected by `fabrica doctor`.
-
-4. **Multi-agent container pools & egress sandboxing:** For unattended multi-agent deployments, run 1:1 container-per-identity pools using [deploy/compose.example.yml](./deploy/compose.example.yml) and [deploy/Dockerfile](./deploy/Dockerfile) with isolated `/work` volumes, non-root user `fabrica`, dropped capabilities, and egress firewall rules restricting outbound traffic to GitHub/Copilot/approved package registries while blocking `169.254.169.254`. See the [Operations and Multi-Agent Pool Runbook](./docs/operations.md) for complete deployment, toolchain layering (`FROM` / `COPY --from`), and two-agent bootstrap verification instructions.
+3. **Multi-agent container pools & egress sandboxing:** For unattended multi-agent deployments, run 1:1 container-per-identity pools using [deploy/compose.example.yml](./deploy/compose.example.yml) and [deploy/Dockerfile](./deploy/Dockerfile) with isolated `/work` volumes, non-root user `fabrica`, dropped capabilities, and egress firewall rules restricting outbound traffic to GitHub/Copilot/approved package registries while blocking `169.254.169.254`. See the [Operations and Multi-Agent Pool Runbook](./docs/operations.md) for complete deployment, toolchain layering (`FROM` / `COPY --from`), and two-agent bootstrap verification instructions.
 
 ## Running an Issue Agent
 

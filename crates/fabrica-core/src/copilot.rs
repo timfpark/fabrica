@@ -239,8 +239,10 @@ pub struct CopilotChildEnv {
 }
 
 /// Computes scrubbed environment removals and explicit overrides for a `copilot` subprocess.
+#[allow(clippy::too_many_arguments)]
 pub fn build_copilot_child_env(
     gh_config_dir: &Path,
+    copilot_home: &Path,
     repo: Option<&str>,
     has_read_only_gh_credential: bool,
     otel_enabled: bool,
@@ -257,6 +259,10 @@ pub fn build_copilot_child_env(
     overrides.insert(
         "GH_CONFIG_DIR".to_string(),
         gh_config_dir.display().to_string(),
+    );
+    overrides.insert(
+        "COPILOT_HOME".to_string(),
+        copilot_home.display().to_string(),
     );
     overrides.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
     overrides.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
@@ -983,12 +989,18 @@ mod tests {
         };
         let env = build_copilot_child_env(
             &PathBuf::from("/tmp/eph/gh-config"),
+            &PathBuf::from("/tmp/eph/copilot-home"),
             Some("octo/demo"),
             true,
             true,
             Some("service.name=fabrica"),
             Some(&otel_ctx),
             Some("0123456789abcdef"),
+        );
+
+        assert_eq!(
+            env.overrides.get("COPILOT_HOME").map(String::as_str),
+            Some("/tmp/eph/copilot-home")
         );
 
         assert_eq!(

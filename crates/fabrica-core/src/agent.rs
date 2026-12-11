@@ -330,10 +330,18 @@ pub fn is_issue_resumable_in_tier1(
     backlog_issue_number: u64,
     open_prs: &[AgentPullRequest],
 ) -> bool {
+    let ownership_ok = if crate::diagnostics::is_bot_login(agent_login) {
+        // `[bot]` actors own issues via the central Backlog Issue Owner column (ADR 0006)
+        // rather than GitHub issue assignees; ensure no human has claimed the issue.
+        issue.assignees.is_empty()
+    } else {
+        issue.has_assignee(agent_login)
+    };
+
     if !issue.is_open()
         || issue.is_pull_request
         || issue.number == backlog_issue_number
-        || !issue.has_assignee(agent_login)
+        || !ownership_ok
         || issue.has_any_label(TIER1_EXCLUDED_LABELS)
     {
         return false;
@@ -986,6 +994,14 @@ pub trait GitHubAgentPort: Send + Sync {
         labels: &'a [String],
         assignees: &'a [String],
     ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
+
+    /// Returns the live Git push token (for example an auto-refreshed GitHub App installation
+    /// token), or `Ok(None)` when the runner should fall back to static `RunnerContext::gh_token`.
+    fn current_git_push_token(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, AgentPortError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Outbound port for ADR 0004 backlog scanning and locked mutations (implemented by `fabrica-github`).
@@ -1005,6 +1021,17 @@ pub trait BacklogPort: Send + Sync {
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
+
+    /// Lists open backlog rows currently owned by `owner_login` (used by `[bot]` agents
+    /// in Stage 1 Tier 1 since GitHub rejects assigning regular GitHub App bots to issues).
+    fn list_owned_backlog_issues<'a>(
+        &'a self,
+        _repo: &'a str,
+        _backlog_issue_number: u64,
+        _owner_login: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Outbound port for `origin/main` reads, worktrees, and branch push (implemented by `fabrica-git`).

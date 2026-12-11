@@ -3,6 +3,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 pub const MIN_GIT_VERSION: (u64, u64, u64) = (2, 38, 0);
@@ -32,6 +33,15 @@ pub const ALLOWED_READ_ONLY_APP_PERMISSIONS: &[&str] = &[
     "actions",
     "checks",
 ];
+
+/// Required write permissions for a per-agent GitHub App installation per ADR 0006.
+pub const REQUIRED_AGENT_APP_WRITE_PERMISSIONS: &[&str] =
+    &["contents", "issues", "pull_requests", "actions"];
+
+/// Returns `true` if `login` is a GitHub App bot identity (`<slug>[bot]`).
+pub fn is_bot_login(login: &str) -> bool {
+    login.trim().to_ascii_lowercase().ends_with("[bot]")
+}
 
 static SEMVER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+)\.(\d+)(?:\.(\d+))?").expect("valid regex"));
@@ -154,6 +164,34 @@ pub enum SandboxSettingsError {
     InvalidJson(#[from] serde_json::Error),
 }
 
+/// Returns `true` when `copilot_home` lexically points at `<home_dir>/.copilot`,
+/// the user's personal default GitHub Copilot CLI directory.
+pub fn is_default_personal_copilot_home(copilot_home: &Path, home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else {
+        return false;
+    };
+    if home.as_os_str().is_empty() {
+        return false;
+    }
+    normalize_path_lexically(copilot_home) == normalize_path_lexically(&home.join(".copilot"))
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Checks `COPILOT_HOME/settings.json` for `sandbox.auth.gh: false` and `sandbox.auth.git: false`.
 pub fn parse_copilot_sandbox_settings(
     json_str: &str,
@@ -262,6 +300,43 @@ pub fn validate_read_only_app_permissions(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentAppPermissionError {
+    #[error(
+        "agent GitHub App installation is missing required write permission(s): {}",
+        missing.join(", ")
+    )]
+    MissingWritePermissions { missing: Vec<String> },
+}
+
+/// Validates that a per-agent GitHub App installation grants `write` (or `admin`)
+/// for every permission in [`REQUIRED_AGENT_APP_WRITE_PERMISSIONS`] per ADR 0006.
+pub fn validate_agent_app_permissions(
+    permissions: &BTreeMap<String, String>,
+) -> Result<(), AgentAppPermissionError> {
+    let mut missing = Vec::new();
+    for &required in REQUIRED_AGENT_APP_WRITE_PERMISSIONS {
+        let granted = permissions
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(required))
+            .map(|(_, v)| v.as_str());
+        let has_write = granted.is_some_and(|lvl| {
+            lvl.eq_ignore_ascii_case("write") || lvl.eq_ignore_ascii_case("admin")
+        });
+        if !has_write {
+            missing.push(format!(
+                "{required} (got: {})",
+                granted.unwrap_or("missing")
+            ));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(AgentAppPermissionError::MissingWritePermissions { missing })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -375,6 +450,31 @@ mod tests {
     }
 
     #[test]
+    fn detects_default_personal_copilot_home_paths() {
+        let home = Path::new("/home/alice");
+        assert!(is_default_personal_copilot_home(
+            Path::new("/home/alice/.copilot"),
+            Some(home)
+        ));
+        assert!(is_default_personal_copilot_home(
+            Path::new("/home/alice/.copilot/"),
+            Some(home)
+        ));
+        assert!(is_default_personal_copilot_home(
+            Path::new("/home/alice/subdir/../.copilot/."),
+            Some(home)
+        ));
+        assert!(!is_default_personal_copilot_home(
+            Path::new("/home/alice/.copilot-fabrica"),
+            Some(home)
+        ));
+        assert!(!is_default_personal_copilot_home(
+            Path::new("/home/alice/.copilot"),
+            None
+        ));
+    }
+
+    #[test]
     fn validates_read_only_tokens_and_app_permissions() {
         assert_eq!(
             validate_read_only_token("ghs_validtoken123", Some("ghp_agent")).unwrap(),
@@ -408,6 +508,28 @@ mod tests {
             validate_read_only_app_permissions(&perms),
             Err(ReadOnlyCredentialError::NonReadPermission { .. })
         ));
+    }
+
+    #[test]
+    fn validates_agent_app_write_permissions_and_bot_logins() {
+        let mut perms = BTreeMap::new();
+        perms.insert("metadata".to_string(), "read".to_string());
+        perms.insert("contents".to_string(), "write".to_string());
+        perms.insert("issues".to_string(), "write".to_string());
+        perms.insert("pull_requests".to_string(), "write".to_string());
+        perms.insert("actions".to_string(), "write".to_string());
+        assert!(validate_agent_app_permissions(&perms).is_ok());
+
+        perms.insert("actions".to_string(), "read".to_string());
+        assert!(matches!(
+            validate_agent_app_permissions(&perms),
+            Err(AgentAppPermissionError::MissingWritePermissions { missing })
+                if missing.iter().any(|m| m.starts_with("actions"))
+        ));
+
+        assert!(is_bot_login("fabrica-alejandro[bot]"));
+        assert!(is_bot_login("Fabrica-Beatriz[BOT]"));
+        assert!(!is_bot_login("alejandro"));
     }
 
     #[test]

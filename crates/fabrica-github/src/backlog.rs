@@ -452,9 +452,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 issue_number,
                 agent,
             } => {
-                self.gh
-                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
-                    .await?;
+                if !fabrica_core::diagnostics::is_bot_login(agent) {
+                    self.gh
+                        .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                        .await?;
+                }
                 Ok(BacklogMutationOutcome::AcquireExhaustedClaimRolledBack)
             }
             BacklogMutation::UpdateOutcome { .. } => {
@@ -493,9 +495,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 issue_number,
                 agent,
             } => {
-                self.gh
-                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
-                    .await?;
+                if !fabrica_core::diagnostics::is_bot_login(agent) {
+                    self.gh
+                        .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                        .await?;
+                }
                 Ok(BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
                     details,
                     claim_rolled_back: true,
@@ -518,9 +522,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 issue_number,
                 agent,
             } => {
-                self.gh
-                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
-                    .await?;
+                if !fabrica_core::diagnostics::is_bot_login(agent) {
+                    self.gh
+                        .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                        .await?;
+                }
                 Ok(BacklogMutationOutcome::VerificationFailedClaimRolledBack { retries_attempted })
             }
             BacklogMutation::UpdateOutcome { issue_number, .. }
