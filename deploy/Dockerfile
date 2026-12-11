@@ -44,7 +44,7 @@ FROM ubuntu:24.04 AS runtime
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/fabrica \
-    COPILOT_HOME=/home/fabrica/.copilot
+    COPILOT_HOME=/home/fabrica/.copilot-fabrica
 
 # Install minimal runtime dependencies: git, official GitHub CLI (`gh`),
 # GitHub Copilot CLI (`copilot`), ca-certificates, and core shell utilities.
@@ -78,11 +78,11 @@ COPY --from=builder /src/target/release/fabrica /usr/local/bin/fabrica
 # Copilot sandbox settings disabling token forwarding into `gh` and `git`.
 RUN groupadd --system --gid 10001 fabrica \
     && useradd --system --uid 10001 --gid fabrica --create-home --home-dir /home/fabrica --shell /bin/bash fabrica \
-    && mkdir -p /work /home/fabrica/.copilot \
+    && mkdir -p /work /home/fabrica/.copilot-fabrica \
     && printf '{\n  "sandbox": {\n    "auth": {\n      "gh": false,\n      "git": false\n    }\n  }\n}\n' \
-        > /home/fabrica/.copilot/settings.json \
-    && chmod 0700 /home/fabrica/.copilot \
-    && chmod 0600 /home/fabrica/.copilot/settings.json \
+        > /home/fabrica/.copilot-fabrica/settings.json \
+    && chmod 0700 /home/fabrica/.copilot-fabrica \
+    && chmod 0600 /home/fabrica/.copilot-fabrica/settings.json \
     && chown -R fabrica:fabrica /work /home/fabrica
 
 USER fabrica

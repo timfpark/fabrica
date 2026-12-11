@@ -22,17 +22,13 @@ pub enum SandboxSettingsSetupError {
     InvalidJson(#[from] serde_json::Error),
 }
 
-/// Resolves `COPILOT_HOME` from environment or `$HOME/.copilot`.
+/// Resolves an explicit `COPILOT_HOME` from the environment without falling back
+/// to the user's personal `$HOME/.copilot` directory.
 pub fn resolve_copilot_home() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("COPILOT_HOME")
-        && !home.trim().is_empty()
-    {
-        return Some(PathBuf::from(home));
-    }
-    std::env::var("HOME")
+    std::env::var("COPILOT_HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".copilot"))
+        .map(PathBuf::from)
 }
 
 /// Verifies or configures `COPILOT_HOME/settings.json` so `sandbox.auth.gh: false`

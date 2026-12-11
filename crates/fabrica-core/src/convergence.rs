@@ -2,7 +2,9 @@ use crate::agent::{
     AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN,
     LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
-use crate::attempt::AuthorAssociation;
+use crate::attempt::{
+    AuthorAssociation, PrConversationComment, is_valid_sha40, strip_fenced_code_blocks,
+};
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
     FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
@@ -17,6 +19,11 @@ use std::time::Duration;
 
 static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid diff hunk regex")
+});
+
+static REVIEW_CLAIM_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<!--\s*fabrica:review-claim\s+([^>]*?)-->")
+        .expect("valid review claim marker regex")
 });
 
 const INFRA_FLAKE_LOG_MARKERS: &[&str] = &[
@@ -558,6 +565,164 @@ pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) 
     !author.eq_ignore_ascii_case(agent_login)
         && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
         && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+}
+
+// ---------- Bot-safe PR review claim markers (ADR 0006) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewClaimState {
+    Claimed,
+    Released,
+}
+
+impl ReviewClaimState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Released => "released",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewClaimMarker {
+    pub agent: String,
+    pub sha: String,
+    pub state: ReviewClaimState,
+}
+
+impl ReviewClaimMarker {
+    pub fn format_comment_line(&self) -> String {
+        format!(
+            "<!-- fabrica:review-claim v=1 agent={} sha={} state={} -->",
+            self.agent.trim(),
+            self.sha.trim().to_ascii_lowercase(),
+            self.state.as_str()
+        )
+    }
+}
+
+/// Active (unreleased and non-expired) bot review claim for a PR head SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveReviewClaim {
+    pub agent: String,
+    pub sha: String,
+    pub claimed_at: DateTime<Utc>,
+    pub comment_id: String,
+}
+
+/// Parses canonical `<!-- fabrica:review-claim v=1 ... -->` markers from a PR comment body,
+/// stripping fenced code blocks first so quoted examples cannot spoof claims.
+pub fn parse_review_claim_markers(body: &str) -> Vec<ReviewClaimMarker> {
+    let stripped = strip_fenced_code_blocks(body);
+    let mut out = Vec::new();
+    for caps in REVIEW_CLAIM_MARKER_RE.captures_iter(&stripped) {
+        let inner = &caps[1];
+        let mut version_ok = false;
+        let mut agent: Option<String> = None;
+        let mut sha: Option<String> = None;
+        let mut state: Option<ReviewClaimState> = None;
+
+        for token in inner.split_whitespace() {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            match k {
+                "v" if v == "1" => version_ok = true,
+                "agent" if !v.is_empty() => agent = Some(v.to_string()),
+                "sha" if is_valid_sha40(v) => sha = Some(v.to_ascii_lowercase()),
+                "state" => {
+                    state = match v {
+                        "claimed" => Some(ReviewClaimState::Claimed),
+                        "released" => Some(ReviewClaimState::Released),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        if version_ok && let (Some(agent), Some(sha), Some(state)) = (agent, sha, state) {
+            out.push(ReviewClaimMarker { agent, sha, state });
+        }
+    }
+    out
+}
+
+/// Computes currently active (unreleased, non-expired) bot review claims for `head_sha`,
+/// ordered deterministically by earliest `claimed_at` (tie-broken by lowest `comment_id`).
+///
+/// Only markers posted by the claiming agent itself (`comment.author == marker.agent`) are honored.
+pub fn active_review_claims(
+    comments: &[PrConversationComment],
+    head_sha: &str,
+    now: DateTime<Utc>,
+    timeout: Duration,
+) -> Vec<ActiveReviewClaim> {
+    let target_sha = head_sha.trim().to_ascii_lowercase();
+    let timeout_chrono = chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::MAX);
+
+    let mut ordered: Vec<&PrConversationComment> = comments.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut by_agent: BTreeMap<String, Option<ActiveReviewClaim>> = BTreeMap::new();
+
+    for comment in ordered {
+        for marker in parse_review_claim_markers(&comment.body) {
+            if marker.sha != target_sha {
+                continue;
+            }
+            if !comment.author_login.eq_ignore_ascii_case(&marker.agent) {
+                continue;
+            }
+            let key = marker.agent.to_ascii_lowercase();
+            match marker.state {
+                ReviewClaimState::Claimed => {
+                    let ts = comment.created_at;
+                    if now.signed_duration_since(ts) < timeout_chrono {
+                        by_agent.insert(
+                            key,
+                            Some(ActiveReviewClaim {
+                                agent: marker.agent,
+                                sha: marker.sha,
+                                claimed_at: ts,
+                                comment_id: comment.id.clone(),
+                            }),
+                        );
+                    }
+                }
+                ReviewClaimState::Released => {
+                    by_agent.insert(key, None);
+                }
+            }
+        }
+    }
+
+    let mut active: Vec<ActiveReviewClaim> = by_agent.into_values().flatten().collect();
+    active.sort_by(|a, b| {
+        a.claimed_at
+            .cmp(&b.claimed_at)
+            .then_with(|| a.comment_id.cmp(&b.comment_id))
+    });
+    active
+}
+
+/// Returns `true` if `agent_login` holds the earliest active bot review claim for `head_sha`.
+pub fn verify_bot_review_claim_winner(
+    agent_login: &str,
+    comments: &[PrConversationComment],
+    head_sha: &str,
+    now: DateTime<Utc>,
+    timeout: Duration,
+) -> bool {
+    active_review_claims(comments, head_sha, now, timeout)
+        .first()
+        .is_some_and(|winner| winner.agent.eq_ignore_ascii_case(agent_login))
 }
 
 /// Evaluates whether a Tier 2 candidate PR is unassigned or all existing assignees have
@@ -1271,6 +1436,112 @@ index 1111111..2222222 100644
                 timeout
             ),
             None
+        );
+    }
+
+    #[test]
+    fn bot_review_claim_markers_resolve_races_releases_timeouts_and_spoofing() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 11, 10, 1, 0).unwrap();
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 11, 10, 5, 0).unwrap();
+        let timeout = Duration::from_mins(15);
+
+        let claim_beatriz = ReviewClaimMarker {
+            agent: "fabrica-beatriz[bot]".to_string(),
+            sha: SHA_1.to_string(),
+            state: ReviewClaimState::Claimed,
+        }
+        .format_comment_line();
+        let claim_carlos = ReviewClaimMarker {
+            agent: "fabrica-carlos[bot]".to_string(),
+            sha: SHA_1.to_string(),
+            state: ReviewClaimState::Claimed,
+        }
+        .format_comment_line();
+        let release_beatriz = ReviewClaimMarker {
+            agent: "fabrica-beatriz[bot]".to_string(),
+            sha: SHA_1.to_string(),
+            state: ReviewClaimState::Released,
+        }
+        .format_comment_line();
+
+        let comments = vec![
+            // Spoofed in a code fence — ignored
+            PrConversationComment {
+                id: "1".to_string(),
+                author_login: "fabrica-carlos[bot]".to_string(),
+                author_association: AuthorAssociation::None,
+                body: format!("```html\n{claim_carlos}\n```"),
+                created_at: t0 - chrono::Duration::minutes(2),
+            },
+            // Spoofed by another author — ignored
+            PrConversationComment {
+                id: "2".to_string(),
+                author_login: "random-user".to_string(),
+                author_association: AuthorAssociation::None,
+                body: claim_carlos.clone(),
+                created_at: t0 - chrono::Duration::minutes(1),
+            },
+            // Beatriz claims first
+            PrConversationComment {
+                id: "3".to_string(),
+                author_login: "fabrica-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::None,
+                body: claim_beatriz,
+                created_at: t0,
+            },
+            // Carlos claims second
+            PrConversationComment {
+                id: "4".to_string(),
+                author_login: "fabrica-carlos[bot]".to_string(),
+                author_association: AuthorAssociation::None,
+                body: claim_carlos,
+                created_at: t1,
+            },
+        ];
+
+        assert!(verify_bot_review_claim_winner(
+            "fabrica-beatriz[bot]",
+            &comments,
+            SHA_1,
+            t_now,
+            timeout
+        ));
+        assert!(!verify_bot_review_claim_winner(
+            "fabrica-carlos[bot]",
+            &comments,
+            SHA_1,
+            t_now,
+            timeout
+        ));
+        // Head SHA change invalidates prior claim
+        assert_eq!(
+            active_review_claims(&comments, SHA_2, t_now, timeout),
+            Vec::new()
+        );
+
+        // After Beatriz releases, Carlos becomes winner
+        let mut with_release = comments.clone();
+        with_release.push(PrConversationComment {
+            id: "5".to_string(),
+            author_login: "fabrica-beatriz[bot]".to_string(),
+            author_association: AuthorAssociation::None,
+            body: release_beatriz,
+            created_at: t1 + chrono::Duration::seconds(10),
+        });
+        assert!(verify_bot_review_claim_winner(
+            "fabrica-carlos[bot]",
+            &with_release,
+            SHA_1,
+            t_now,
+            timeout
+        ));
+
+        // After timeout passes, claim expires
+        let t_expired = Utc.with_ymd_and_hms(2026, 12, 11, 10, 30, 0).unwrap();
+        assert_eq!(
+            active_review_claims(&with_release, SHA_1, t_expired, timeout),
+            Vec::new()
         );
     }
 }

@@ -3,16 +3,20 @@ use fabrica_core::copilot::{
     BoxFuture, CredentialLeaseError, ReadOnlyCredentialProvider, ReadOnlyTokenLease,
 };
 use fabrica_core::diagnostics::{
-    ALLOWED_READ_ONLY_APP_PERMISSIONS, ReadOnlyCredentialError, validate_read_only_app_permissions,
-    validate_read_only_token,
+    ALLOWED_READ_ONLY_APP_PERMISSIONS, AgentAppPermissionError, ReadOnlyCredentialError,
+    validate_agent_app_permissions, validate_read_only_app_permissions, validate_read_only_token,
 };
+use fabrica_core::routing::Actor;
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use tokio::sync::Mutex as AsyncMutex;
 
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
+const AGENT_TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 
 #[derive(Debug, Serialize)]
 struct AppJwtClaims {
@@ -71,6 +75,46 @@ pub enum GitHubAppError {
 
     #[error("{0}")]
     InvalidPermissions(#[from] ReadOnlyCredentialError),
+
+    #[error("{0}")]
+    MissingAgentPermissions(#[from] AgentAppPermissionError),
+}
+
+/// Authenticated GitHub App metadata returned by `GET /app`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentAppInfo {
+    pub id: u64,
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl AgentAppInfo {
+    /// Returns the canonical GitHub bot actor login (`<slug>[bot]`).
+    pub fn bot_login(&self) -> String {
+        format!("{}[bot]", self.slug.trim())
+    }
+
+    pub fn to_actor(&self) -> Actor {
+        Actor {
+            login: self.bot_login(),
+            is_bot: true,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AgentAccessTokenRequest {
+    repositories: Vec<String>,
+}
+
+/// A short-lived repository-scoped GitHub App installation token minted for an agent actor.
+#[derive(Debug, Clone)]
+pub struct MintedAgentToken {
+    pub token: SecretString,
+    pub installation_id: u64,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub permissions: BTreeMap<String, String>,
 }
 
 /// Validates a GitHub App PEM private key and generates a short-lived RS256 App JWT.
@@ -294,6 +338,298 @@ pub async fn revoke_installation_token_with_base_url(
     )))
 }
 
+/// Resolves the authenticated GitHub App's slug and ID via `GET /app` using an RS256 App JWT.
+pub async fn fetch_authenticated_app_info(
+    app_id: &str,
+    key_file: &Path,
+    redactor: &SecretRedactor,
+) -> Result<AgentAppInfo, GitHubAppError> {
+    fetch_authenticated_app_info_with_base_url(
+        DEFAULT_GITHUB_API_BASE_URL,
+        app_id,
+        key_file,
+        redactor,
+    )
+    .await
+}
+
+pub async fn fetch_authenticated_app_info_with_base_url(
+    api_base_url: &str,
+    app_id: &str,
+    key_file: &Path,
+    redactor: &SecretRedactor,
+) -> Result<AgentAppInfo, GitHubAppError> {
+    let jwt = build_app_jwt(app_id, key_file)?;
+    let client = build_http_client(redactor)?;
+    let url = format!("{}/app", api_base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    if !status.is_success() {
+        return Err(GitHubAppError::Http(format!(
+            "GET {url} returned HTTP {status}: {}",
+            redactor.redact(text.trim())
+        )));
+    }
+
+    serde_json::from_str(&text).map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))
+}
+
+/// Verifies a per-agent GitHub App installation on `repo` holds all required write permissions
+/// (`contents: write`, `issues: write`, `pull_requests: write`, `actions: write`) per ADR 0006.
+pub async fn verify_agent_app_installation(
+    app_id: &str,
+    key_file: &Path,
+    repo: &str,
+    redactor: &SecretRedactor,
+) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
+    verify_agent_app_installation_with_base_url(
+        DEFAULT_GITHUB_API_BASE_URL,
+        app_id,
+        key_file,
+        repo,
+        redactor,
+    )
+    .await
+}
+
+pub async fn verify_agent_app_installation_with_base_url(
+    api_base_url: &str,
+    app_id: &str,
+    key_file: &Path,
+    repo: &str,
+    redactor: &SecretRedactor,
+) -> Result<(u64, BTreeMap<String, String>), GitHubAppError> {
+    let jwt = build_app_jwt(app_id, key_file)?;
+    let client = build_http_client(redactor)?;
+    let url = format!(
+        "{}/repos/{repo}/installation",
+        api_base_url.trim_end_matches('/')
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    if !status.is_success() {
+        return Err(GitHubAppError::Http(format!(
+            "GET {url} returned HTTP {status}: {}",
+            redactor.redact(text.trim())
+        )));
+    }
+
+    let installation: InstallationResponse = serde_json::from_str(&text)
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    validate_agent_app_permissions(&installation.permissions)?;
+    Ok((installation.id, installation.permissions))
+}
+
+/// Mints a repository-scoped installation access token for a per-agent GitHub App (ADR 0006).
+pub async fn mint_agent_installation_token(
+    app_id: &str,
+    key_file: &Path,
+    repo: &str,
+    redactor: &SecretRedactor,
+) -> Result<MintedAgentToken, GitHubAppError> {
+    mint_agent_installation_token_with_base_url(
+        DEFAULT_GITHUB_API_BASE_URL,
+        app_id,
+        key_file,
+        repo,
+        redactor,
+    )
+    .await
+}
+
+pub async fn mint_agent_installation_token_with_base_url(
+    api_base_url: &str,
+    app_id: &str,
+    key_file: &Path,
+    repo: &str,
+    redactor: &SecretRedactor,
+) -> Result<MintedAgentToken, GitHubAppError> {
+    let (_, repo_name) = repo
+        .split_once('/')
+        .filter(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'))
+        .ok_or_else(|| GitHubAppError::InvalidRepo(repo.to_string()))?;
+
+    let (installation_id, _) =
+        verify_agent_app_installation_with_base_url(api_base_url, app_id, key_file, repo, redactor)
+            .await?;
+
+    let jwt = build_app_jwt(app_id, key_file)?;
+    let client = build_http_client(redactor)?;
+    let url = format!(
+        "{}/app/installations/{installation_id}/access_tokens",
+        api_base_url.trim_end_matches('/')
+    );
+    let body = AgentAccessTokenRequest {
+        repositories: vec![repo_name.to_string()],
+    };
+
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    if !status.is_success() {
+        return Err(GitHubAppError::Http(format!(
+            "POST {url} returned HTTP {status}: {}",
+            redactor.redact(text.trim())
+        )));
+    }
+
+    let minted: AccessTokenResponse = serde_json::from_str(&text)
+        .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))?;
+
+    validate_agent_app_permissions(&minted.permissions)?;
+
+    Ok(MintedAgentToken {
+        token: SecretString::new(minted.token),
+        installation_id,
+        expires_at: minted.expires_at,
+        permissions: minted.permissions,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct CachedAgentToken {
+    token: SecretString,
+    expires_at: DateTime<Utc>,
+}
+
+/// Auto-refreshing per-agent GitHub App installation token provider (ADR 0006).
+///
+/// Caches the minted installation token and refreshes it proactively five minutes before
+/// GitHub's one-hour expiry, registering each new token into the shared [`SecretRedactor`].
+#[derive(Debug)]
+pub struct AgentAppTokenProvider {
+    app_id: String,
+    key_file: PathBuf,
+    repo: String,
+    api_base_url: String,
+    redactor: Arc<RwLock<SecretRedactor>>,
+    cached_token: AsyncMutex<Option<CachedAgentToken>>,
+    cached_actor: AsyncMutex<Option<Actor>>,
+}
+
+impl AgentAppTokenProvider {
+    pub fn new(
+        app_id: impl Into<String>,
+        key_file: impl Into<PathBuf>,
+        repo: impl Into<String>,
+        redactor: Arc<RwLock<SecretRedactor>>,
+    ) -> Self {
+        Self {
+            app_id: app_id.into(),
+            key_file: key_file.into(),
+            repo: repo.into(),
+            api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            redactor,
+            cached_token: AsyncMutex::new(None),
+            cached_actor: AsyncMutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into();
+        self
+    }
+
+    fn redactor_snapshot(&self) -> SecretRedactor {
+        self.redactor
+            .read()
+            .map_or_else(|e| e.into_inner().clone(), |r| r.clone())
+    }
+
+    /// Resolves and caches the `<slug>[bot]` actor identity via `GET /app`.
+    pub async fn resolve_actor(&self) -> Result<Actor, GitHubAppError> {
+        let mut guard = self.cached_actor.lock().await;
+        if let Some(actor) = guard.as_ref() {
+            return Ok(actor.clone());
+        }
+        let redactor = self.redactor_snapshot();
+        let info = fetch_authenticated_app_info_with_base_url(
+            &self.api_base_url,
+            &self.app_id,
+            &self.key_file,
+            &redactor,
+        )
+        .await?;
+        let actor = info.to_actor();
+        *guard = Some(actor.clone());
+        Ok(actor)
+    }
+
+    /// Returns a valid installation token, minting or refreshing proactively before expiry.
+    pub async fn current_token(&self) -> Result<SecretString, GitHubAppError> {
+        let mut guard = self.cached_token.lock().await;
+        let now = Utc::now();
+        let margin = chrono::Duration::seconds(AGENT_TOKEN_REFRESH_MARGIN_SECS);
+        if let Some(cached) = guard.as_ref()
+            && cached.expires_at > now + margin
+        {
+            return Ok(cached.token.clone());
+        }
+
+        let redactor = self.redactor_snapshot();
+        let minted = mint_agent_installation_token_with_base_url(
+            &self.api_base_url,
+            &self.app_id,
+            &self.key_file,
+            &self.repo,
+            &redactor,
+        )
+        .await?;
+
+        if let Ok(mut w) = self.redactor.write() {
+            w.register(&minted.token);
+        }
+
+        let expires_at = minted
+            .expires_at
+            .unwrap_or_else(|| now + chrono::Duration::minutes(55));
+        let token = minted.token.clone();
+        *guard = Some(CachedAgentToken {
+            token: minted.token,
+            expires_at,
+        });
+        Ok(token)
+    }
+}
+
 /// Configured source for read-only GitHub credentials inside Copilot CLI stages (ADR 0003).
 #[derive(Debug, Clone)]
 pub enum ReadOnlyCredentialSource {
@@ -490,6 +826,88 @@ mod tests {
         )
         .await
         .unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_app_provider_resolves_bot_actor_caches_token_and_refreshes_near_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("test-app.pem");
+        let keygen = std::process::Command::new("openssl")
+            .args(["genrsa", "-out", &key_path.display().to_string(), "2048"])
+            .output()
+            .expect("openssl genrsa should run");
+        assert!(keygen.status.success(), "openssl genrsa failed");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut mint_count = 0u32;
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+
+                let body = if first_line.starts_with("GET /app ") {
+                    r#"{"id":12345,"slug":"fabrica-alejandro","name":"Fabrica Alejandro"}"#
+                        .to_string()
+                } else if first_line.starts_with("GET /repos/octo/demo/installation ") {
+                    r#"{"id":777,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#
+                        .to_string()
+                } else if first_line.starts_with("POST /app/installations/777/access_tokens ") {
+                    mint_count += 1;
+                    // First mint expires in 60s (< 300s refresh margin) -> second call must refresh.
+                    // Second mint expires in 3600s -> third call reuses cached token.
+                    let exp = if mint_count == 1 {
+                        Utc::now() + chrono::Duration::seconds(60)
+                    } else {
+                        Utc::now() + chrono::Duration::hours(1)
+                    };
+                    format!(
+                        r#"{{"token":"ghs_agent_mint_{mint_count}","expires_at":"{}","permissions":{{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}}}"#,
+                        exp.to_rfc3339()
+                    )
+                } else {
+                    panic!("unexpected request: {first_line}");
+                };
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let redactor = Arc::new(RwLock::new(SecretRedactor::new()));
+        let provider =
+            AgentAppTokenProvider::new("12345", &key_path, "octo/demo", redactor.clone())
+                .with_api_base_url(format!("http://{addr}"));
+
+        let actor = provider.resolve_actor().await.unwrap();
+        assert_eq!(actor.login, "fabrica-alejandro[bot]");
+        assert!(actor.is_bot);
+
+        let tok1 = provider.current_token().await.unwrap();
+        assert_eq!(tok1.expose(), "ghs_agent_mint_1");
+
+        // Near-expiry token triggers proactive refresh
+        let tok2 = provider.current_token().await.unwrap();
+        assert_eq!(tok2.expose(), "ghs_agent_mint_2");
+
+        // Fresh 1-hour token is served from cache (no extra HTTP requests)
+        let tok3 = provider.current_token().await.unwrap();
+        assert_eq!(tok3.expose(), "ghs_agent_mint_2");
+
+        // Minted tokens are registered in shared redactor
+        assert_eq!(
+            redactor.read().unwrap().redact("token=ghs_agent_mint_2"),
+            "token=[REDACTED]"
+        );
 
         server.await.unwrap();
     }

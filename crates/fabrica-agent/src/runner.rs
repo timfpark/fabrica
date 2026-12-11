@@ -14,11 +14,13 @@ use fabrica_core::agent::{
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, find_timed_out_pr_assignees, has_peer_active_approval,
-    is_authored_pr_actionable, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    summarize_check_runs,
+    CiCheckStatus, ReviewClaimMarker, ReviewClaimState, active_review_claims,
+    find_timed_out_pr_assignees, has_peer_active_approval, is_authored_pr_actionable,
+    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2, summarize_check_runs,
+    verify_bot_review_claim_winner,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
+use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::output::{
     CiFixStatus, ImplementationOutput, ImplementationStatus, OutputValidationContext,
     ReadinessVerdict, ReviewVerdict, StageOutput,
@@ -235,16 +237,77 @@ impl IssueAgentRunner {
             return Ok(CycleOutcome::Shutdown);
         }
 
-        // Stage 1: fetch assigned open issues and open PRs once for Tiers 1, 2, and 3.
-        let assigned_issues = self
-            .ports
-            .github
-            .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
-            .await?;
+        let is_bot = self.is_bot_actor();
+
+        // Stage 1: fetch owned open issues and open PRs once for Tiers 1, 2, and 3.
+        let mut owned_issues = if is_bot {
+            let owned_rows = self
+                .ports
+                .backlog
+                .list_owned_backlog_issues(
+                    &self.ctx.repo,
+                    self.ctx.backlog_issue_number,
+                    &self.ctx.agent_login,
+                )
+                .await?;
+            let mut fetched = Vec::with_capacity(owned_rows.len());
+            for item in owned_rows {
+                if let Ok(issue) = self
+                    .ports
+                    .github
+                    .get_issue_uncached(&self.ctx.repo, item.issue_number)
+                    .await
+                {
+                    fetched.push(issue);
+                }
+            }
+            fetched
+        } else {
+            self.ports
+                .github
+                .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
+                .await?
+        };
         let open_prs = self.ports.github.list_open_prs(&self.ctx.repo).await?;
+        let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
         // ---------- Stage 1 Tier 1a: Resume interrupted peer review ----------
-        if let Some(interrupted_pr) = open_prs
+        if is_bot {
+            let now = self.ports.runtime.now_utc();
+            let bot_candidates: Vec<(u64, String)> = open_prs
+                .iter()
+                .filter(|pr| is_peer_pr_candidate_for_tier2(pr, &self.ctx.agent_login))
+                .map(|pr| (pr.number, pr.head_sha.clone()))
+                .collect();
+            for (pr_number, pr_head_sha) in bot_candidates {
+                let comments = self
+                    .ports
+                    .github
+                    .get_pr_conversation_comments(&self.ctx.repo, pr_number)
+                    .await?;
+                if verify_bot_review_claim_winner(
+                    &self.ctx.agent_login,
+                    &comments,
+                    &pr_head_sha,
+                    now,
+                    claim_timeout,
+                ) {
+                    self.refresh_config_from_origin_main()?;
+                    let live_detail = self
+                        .ports
+                        .github
+                        .get_pr_uncached(&self.ctx.repo, pr_number)
+                        .await?;
+                    if is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
+                        let issue_num = Self::resolve_pr_issue_number(&live_detail.pr);
+                        let corr =
+                            self.pr_corr(issue_num, live_detail.pr.number, Some(Stage::Review));
+                        self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
+                        return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
+                    }
+                }
+            }
+        } else if let Some(interrupted_pr) = open_prs
             .iter()
             .find(|pr| is_interrupted_peer_review(pr, &self.ctx.agent_login))
             .cloned()
@@ -264,7 +327,7 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 1b: Resume owned open issue without an open PR ----------
-        if let Some(resumable) = assigned_issues.iter().find(|issue| {
+        if let Some(resumable) = owned_issues.iter().find(|issue| {
             is_issue_resumable_in_tier1(
                 issue,
                 &self.ctx.agent_login,
@@ -294,7 +357,7 @@ impl IssueAgentRunner {
 
         // ---------- Stage 1 Tier 1c: Advance actionable authored PR (Stage 5) ----------
         let backlog_issue_number = self.ctx.backlog_issue_number;
-        let authored_candidates: Vec<u64> = assigned_issues
+        let mut authored_candidates: Vec<u64> = owned_issues
             .iter()
             .filter(|issue| {
                 issue.is_open()
@@ -304,6 +367,23 @@ impl IssueAgentRunner {
             })
             .map(|i| i.number)
             .collect();
+        if is_bot {
+            // Also discover authored open PRs directly by `pr.author` in case the PR was opened
+            // before a Backlog row update or resumed after restart.
+            for pr in &open_prs {
+                if pr
+                    .author
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
+                    && let Some(issue_num) = Self::resolve_pr_issue_number(pr)
+                    && !authored_candidates.contains(&issue_num)
+                {
+                    authored_candidates.push(issue_num);
+                }
+            }
+        }
+        // Keep owned_issues immutable below for active issue count.
+        let _ = &mut owned_issues;
         for issue_number in authored_candidates {
             let Some(linked_pr) = open_prs.iter().find(|pr| {
                 pr.state.eq_ignore_ascii_case("open")
@@ -353,7 +433,6 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 2: Claim an open peer PR for Stage 4 code review ----------
-        let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
         for candidate_pr in open_prs
             .iter()
             .filter(|pr| is_peer_pr_candidate_for_tier2(pr, &self.ctx.agent_login))
@@ -363,7 +442,40 @@ impl IssueAgentRunner {
             }
 
             // Skip PRs actively claimed by another peer unless timed out beyond `review_claim_timeout_seconds`.
-            let stale_assignees = if candidate_pr.assignees.is_empty() {
+            let stale_assignees = if is_bot {
+                let comments = self
+                    .ports
+                    .github
+                    .get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                let now = self.ports.runtime.now_utc();
+                let active_bot_claims =
+                    active_review_claims(&comments, &candidate_pr.head_sha, now, claim_timeout);
+                if active_bot_claims
+                    .iter()
+                    .any(|c| !c.agent.eq_ignore_ascii_case(&self.ctx.agent_login))
+                {
+                    continue;
+                }
+                if !candidate_pr.assignees.is_empty() {
+                    let timeline = self
+                        .ports
+                        .github
+                        .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
+                        .await?;
+                    if find_timed_out_pr_assignees(
+                        &candidate_pr.assignees,
+                        &timeline,
+                        now,
+                        claim_timeout,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                }
+                Vec::new()
+            } else if candidate_pr.assignees.is_empty() {
                 Vec::new()
             } else {
                 let timeline = self
@@ -417,80 +529,123 @@ impl IssueAgentRunner {
                 }
             }
 
-            // Claim via PR assignee + jitter + timeline verification (preserving issue assignee for author).
-            if !stale_assignees.is_empty() {
+            let verified_detail = if is_bot {
+                // Bot-safe claim via canonical `fabrica:review-claim` comment + jitter + race verification (ADR 0006).
+                let claim_marker = ReviewClaimMarker {
+                    agent: self.ctx.agent_login.clone(),
+                    sha: candidate_pr.head_sha.clone(),
+                    state: ReviewClaimState::Claimed,
+                }
+                .format_comment_line();
                 self.ports
                     .github
-                    .remove_issue_assignees(&self.ctx.repo, candidate_pr.number, &stale_assignees)
+                    .comment_issue(&self.ctx.repo, candidate_pr.number, &claim_marker)
                     .await?;
-            }
 
-            self.ports
-                .github
-                .add_issue_assignees(
-                    &self.ctx.repo,
-                    candidate_pr.number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await?;
+                let jitter = self.ports.runtime.claim_jitter_duration();
+                if self.ports.runtime.sleep_or_shutdown(jitter).await {
+                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
+                        .await;
+                    return Ok(CycleOutcome::Shutdown);
+                }
 
-            let jitter = self.ports.runtime.claim_jitter_duration();
-            if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                let _ = self
+                let detail = self
                     .ports
                     .github
-                    .remove_issue_assignees(
-                        &self.ctx.repo,
-                        candidate_pr.number,
-                        std::slice::from_ref(&self.ctx.agent_login),
-                    )
-                    .await;
-                return Ok(CycleOutcome::Shutdown);
-            }
-
-            let verified_detail = self
-                .ports
-                .github
-                .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
-                .await?;
-            let timeline = self
-                .ports
-                .github
-                .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
-                .await?;
-
-            match verify_sole_ownership(
-                &self.ctx.agent_login,
-                &verified_detail.pr.assignees,
-                &timeline,
-            ) {
-                OwnershipVerification::SoleOwner => {}
-                OwnershipVerification::LostRace { .. } => {
+                    .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                if !is_peer_pr_candidate_for_tier2(&detail.pr, &self.ctx.agent_login)
+                    || !detail
+                        .pr
+                        .head_sha
+                        .eq_ignore_ascii_case(&candidate_pr.head_sha)
+                {
+                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
+                        .await;
+                    continue;
+                }
+                let comments = self
+                    .ports
+                    .github
+                    .get_pr_conversation_comments(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                let now = self.ports.runtime.now_utc();
+                if !verify_bot_review_claim_winner(
+                    &self.ctx.agent_login,
+                    &comments,
+                    &candidate_pr.head_sha,
+                    now,
+                    claim_timeout,
+                ) {
+                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
+                        .await;
+                    continue;
+                }
+                detail
+            } else {
+                // Claim via PR assignee + jitter + timeline verification (preserving issue assignee for author).
+                if !stale_assignees.is_empty() {
                     self.ports
                         .github
                         .remove_issue_assignees(
                             &self.ctx.repo,
                             candidate_pr.number,
-                            std::slice::from_ref(&self.ctx.agent_login),
+                            &stale_assignees,
                         )
                         .await?;
-                    continue;
                 }
-                OwnershipVerification::NotAssigned => continue,
-            }
 
-            if !is_interrupted_peer_review(&verified_detail.pr, &self.ctx.agent_login) {
-                let _ = self
-                    .ports
+                self.ports
                     .github
-                    .remove_issue_assignees(
+                    .add_issue_assignees(
                         &self.ctx.repo,
                         candidate_pr.number,
                         std::slice::from_ref(&self.ctx.agent_login),
                     )
-                    .await;
-                continue;
-            }
+                    .await?;
+
+                let jitter = self.ports.runtime.claim_jitter_duration();
+                if self.ports.runtime.sleep_or_shutdown(jitter).await {
+                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
+                        .await;
+                    return Ok(CycleOutcome::Shutdown);
+                }
+
+                let detail = self
+                    .ports
+                    .github
+                    .get_pr_uncached(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+                let timeline = self
+                    .ports
+                    .github
+                    .get_issue_assignment_timeline(&self.ctx.repo, candidate_pr.number)
+                    .await?;
+
+                match verify_sole_ownership(&self.ctx.agent_login, &detail.pr.assignees, &timeline)
+                {
+                    OwnershipVerification::SoleOwner => {}
+                    OwnershipVerification::LostRace { .. } => {
+                        self.ports
+                            .github
+                            .remove_issue_assignees(
+                                &self.ctx.repo,
+                                candidate_pr.number,
+                                std::slice::from_ref(&self.ctx.agent_login),
+                            )
+                            .await?;
+                        continue;
+                    }
+                    OwnershipVerification::NotAssigned => continue,
+                }
+
+                if !is_interrupted_peer_review(&detail.pr, &self.ctx.agent_login) {
+                    self.release_peer_review_claim(candidate_pr.number, &candidate_pr.head_sha)
+                        .await;
+                    continue;
+                }
+                detail
+            };
 
             let now = self.ports.runtime.now_utc();
             let ready_at = pr_checks
@@ -510,7 +665,7 @@ impl IssueAgentRunner {
 
         // ---------- Stage 1 Tier 3: Claim next eligible Backlog Issue row ----------
         // Enforce per-agent active issue cap (`limits.max_active_issues_per_agent`).
-        let owned_active_count = assigned_issues
+        let owned_active_count = owned_issues
             .iter()
             .filter(|issue| {
                 issue.is_open()
@@ -554,60 +709,58 @@ impl IssueAgentRunner {
                 continue;
             }
 
-            // Two-step claim protocol step 1: assign `@me` to the individual issue.
-            self.ports
-                .github
-                .add_issue_assignees(
-                    &self.ctx.repo,
-                    candidate.issue_number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await?;
-
-            // Two-step claim protocol step 2: randomized jitter pause, then verify sole ownership.
-            let jitter = self.ports.runtime.claim_jitter_duration();
-            if self.ports.runtime.sleep_or_shutdown(jitter).await {
-                let _ = self
-                    .ports
+            let verified_issue = if is_bot {
+                // Bot actors cannot be assigned via `/issues/{n}/assignees` (ADR 0006);
+                // atomic `refs/fabrica/locks/backlog` serialization establishes sole ownership.
+                live_issue
+            } else {
+                // Two-step claim protocol step 1: assign `@me` to the individual issue.
+                self.ports
                     .github
-                    .remove_issue_assignees(
+                    .add_issue_assignees(
                         &self.ctx.repo,
                         candidate.issue_number,
                         std::slice::from_ref(&self.ctx.agent_login),
                     )
-                    .await;
-                return Ok(CycleOutcome::Shutdown);
-            }
+                    .await?;
 
-            let verified_issue = self
-                .ports
-                .github
-                .get_issue_uncached(&self.ctx.repo, candidate.issue_number)
-                .await?;
-            let timeline = self
-                .ports
-                .github
-                .get_issue_assignment_timeline(&self.ctx.repo, candidate.issue_number)
-                .await?;
+                // Two-step claim protocol step 2: randomized jitter pause, then verify sole ownership.
+                let jitter = self.ports.runtime.claim_jitter_duration();
+                if self.ports.runtime.sleep_or_shutdown(jitter).await {
+                    self.unassign_self_from_issue_if_user(candidate.issue_number)
+                        .await;
+                    return Ok(CycleOutcome::Shutdown);
+                }
 
-            match verify_sole_ownership(&self.ctx.agent_login, &verified_issue.assignees, &timeline)
-            {
-                OwnershipVerification::SoleOwner => {}
-                OwnershipVerification::LostRace { .. } => {
-                    self.ports
-                        .github
-                        .remove_issue_assignees(
-                            &self.ctx.repo,
-                            candidate.issue_number,
-                            std::slice::from_ref(&self.ctx.agent_login),
-                        )
-                        .await?;
-                    continue;
+                let verified = self
+                    .ports
+                    .github
+                    .get_issue_uncached(&self.ctx.repo, candidate.issue_number)
+                    .await?;
+                let timeline = self
+                    .ports
+                    .github
+                    .get_issue_assignment_timeline(&self.ctx.repo, candidate.issue_number)
+                    .await?;
+
+                match verify_sole_ownership(&self.ctx.agent_login, &verified.assignees, &timeline) {
+                    OwnershipVerification::SoleOwner => verified,
+                    OwnershipVerification::LostRace { .. } => {
+                        self.ports
+                            .github
+                            .remove_issue_assignees(
+                                &self.ctx.repo,
+                                candidate.issue_number,
+                                std::slice::from_ref(&self.ctx.agent_login),
+                            )
+                            .await?;
+                        continue;
+                    }
+                    OwnershipVerification::NotAssigned => {
+                        continue;
+                    }
                 }
-                OwnershipVerification::NotAssigned => {
-                    continue;
-                }
-            }
+            };
 
             // Two-step claim protocol step 3: acquire `refs/fabrica/locks/backlog` and record claim.
             let claim_corr = self.issue_corr(candidate.issue_number, None);
@@ -666,14 +819,7 @@ impl IssueAgentRunner {
                 }
                 // Any other abort during Stage 1 claim rolls back individual assignment without escalating.
                 _ => {
-                    let _ = self
-                        .ports
-                        .github
-                        .remove_issue_assignees(
-                            &self.ctx.repo,
-                            candidate.issue_number,
-                            std::slice::from_ref(&self.ctx.agent_login),
-                        )
+                    self.unassign_self_from_issue_if_user(candidate.issue_number)
                         .await;
                     return Ok(CycleOutcome::Idle);
                 }
@@ -681,6 +827,57 @@ impl IssueAgentRunner {
         }
 
         Ok(CycleOutcome::Idle)
+    }
+
+    pub(crate) fn is_bot_actor(&self) -> bool {
+        is_bot_login(&self.ctx.agent_login)
+    }
+
+    pub(crate) async fn resolve_git_push_token(&self) -> Result<Option<SecretString>, AgentError> {
+        if let Some(live) = self.ports.github.current_git_push_token().await? {
+            return Ok(Some(live));
+        }
+        Ok(self.ctx.gh_token.clone())
+    }
+
+    pub(crate) async fn release_peer_review_claim(&self, pr_number: u64, head_sha: &str) {
+        if self.is_bot_actor() {
+            let release_marker = ReviewClaimMarker {
+                agent: self.ctx.agent_login.clone(),
+                sha: head_sha.to_string(),
+                state: ReviewClaimState::Released,
+            }
+            .format_comment_line();
+            let _ = self
+                .ports
+                .github
+                .comment_issue(&self.ctx.repo, pr_number, &release_marker)
+                .await;
+        } else {
+            let _ = self
+                .ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    pr_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await;
+        }
+    }
+
+    pub(crate) async fn unassign_self_from_issue_if_user(&self, issue_number: u64) {
+        if !self.is_bot_actor() {
+            let _ = self
+                .ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await;
+        }
     }
 
     fn refresh_config_from_origin_main(&mut self) -> Result<(), AgentError> {
@@ -1103,10 +1300,11 @@ impl IssueAgentRunner {
 
         // ---------- Push branch, open PR, apply `needs-review`, update Backlog ----------
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
+        let push_token = self.resolve_git_push_token().await?;
         if let Err(err) =
             self.ports
                 .git
-                .push_branch(feature_wt.path(), &branch, self.ctx.gh_token.as_ref())
+                .push_branch(feature_wt.path(), &branch, push_token.as_ref())
         {
             let _ = feature_wt.cleanup();
             return self
@@ -1528,14 +1726,16 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        self.ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                issue_number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        if !self.is_bot_actor() {
+            self.ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+        }
         if let Some(assignee) = &human.assignee {
             self.ports
                 .github
@@ -1602,14 +1802,16 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        self.ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                issue_number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        if !self.is_bot_actor() {
+            self.ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+        }
         if let Some(assignee) = &human.assignee {
             self.ports
                 .github
@@ -2107,6 +2309,7 @@ mod tests {
         removed_labels: Vec<(u64, String)>,
         created_prs: Vec<(String, String, String, String, u64)>,
         posted_comments: Vec<(u64, String)>,
+        comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
         human_owner: Option<String>,
         closed_issues: Vec<u64>,
@@ -2334,10 +2537,15 @@ mod tests {
                     .get(&issue_number)
                     .map_or(1, |v| v.len() + 1);
                 let author = guard
-                    .open_prs
-                    .iter()
-                    .find(|p| p.number == issue_number)
-                    .and_then(|p| p.author.clone())
+                    .comment_author
+                    .clone()
+                    .or_else(|| {
+                        guard
+                            .open_prs
+                            .iter()
+                            .find(|p| p.number == issue_number)
+                            .and_then(|p| p.author.clone())
+                    })
                     .unwrap_or_else(|| "agent-alpha".to_string());
                 guard
                     .pr_conversation_comments
@@ -5951,6 +6159,229 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::ISSUE_COMPLETED
                     && e.fields.get("outcome") == Some(&json!("completed_followup_skipped")))
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_agents_claim_issues_via_backlog_and_peer_prs_via_review_claim_markers_without_bot_assignees()
+     {
+        // Part 1: Bot author `fabrica-alejandro[bot]` claims issue #36 directly via Backlog lock
+        // without calling `add_issue_assignees`.
+        let mut gh_state_author = FakeGitHubState::default();
+        gh_state_author.issues.insert(36, base_issue(36, &[], &[]));
+        let gh_author = FakeGitHub::new(gh_state_author);
+        let backlog_author = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 0,
+                active_owner_issues: BTreeSet::new(),
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 36,
+                    subsystems: vec!["agent".to_string()],
+                }],
+                malformed_row_count: 0,
+            },
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let git_author = FakeGitWorkspace::new();
+        let stages_author = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.2,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented bot auth".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: Some("feat: bot auth".to_string()),
+                        pr_title: Some("feat: bot auth".to_string()),
+                        pr_summary_bullets: vec!["Added App auth".to_string()],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.8,
+                ))
+            }),
+        ]);
+
+        let ctx_author = RunnerContext {
+            repo: "example-org/example-repo".to_string(),
+            default_branch: "main".to_string(),
+            backlog_issue_number: 1,
+            agent_login: "fabrica-alejandro[bot]".to_string(),
+            run_id: "run-alejandro".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            copilot_home: None,
+            gh_token: None,
+            explicit_config_path: None,
+            cli_overrides: CliOverrides::default(),
+            env_overrides: EnvOverrides::default(),
+        };
+        let mut runner_author = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx_author,
+            RunnerPorts {
+                github: gh_author.clone(),
+                backlog: backlog_author.clone(),
+                git: git_author,
+                stage_runner: stages_author,
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let author_outcome = runner_author.run_once().await.unwrap();
+        assert!(matches!(
+            author_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 36,
+                ..
+            }
+        ));
+        assert!(
+            gh_author.0.lock().unwrap().issues[&36].assignees.is_empty(),
+            "bot author must never assign itself to GitHub issues"
+        );
+        assert_eq!(
+            backlog_author.recorded_mutations.lock().unwrap()[0],
+            BacklogMutation::claim(36, "fabrica-alejandro[bot]")
+        );
+
+        // Part 2: Bot peer `fabrica-beatriz[bot]` claims and releases PR #55 via
+        // `fabrica:review-claim` comments without calling `add_issue_assignees`.
+        let sha_pr = "5".repeat(40);
+        let mut gh_state_peer = FakeGitHubState {
+            comment_author: Some("fabrica-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state_peer.issues.insert(36, base_issue(36, &[], &[]));
+        gh_state_peer.open_prs.push(make_pr(
+            55,
+            36,
+            "fabrica-alejandro[bot]",
+            &sha_pr,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        ));
+        gh_state_peer.check_runs.insert(
+            sha_pr.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        let gh_peer = FakeGitHub::new(gh_state_peer);
+        let stages_peer = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Approved".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM".to_string(),
+                    findings: vec![],
+                }),
+                0.4,
+            ))
+        })]);
+        let ctx_peer = RunnerContext {
+            repo: "example-org/example-repo".to_string(),
+            default_branch: "main".to_string(),
+            backlog_issue_number: 1,
+            agent_login: "fabrica-beatriz[bot]".to_string(),
+            run_id: "run-beatriz".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            copilot_home: None,
+            gh_token: None,
+            explicit_config_path: None,
+            cli_overrides: CliOverrides::default(),
+            env_overrides: EnvOverrides::default(),
+        };
+        let mut runner_peer = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx_peer,
+            RunnerPorts {
+                github: gh_peer.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([36]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: FakeGitWorkspace::new(),
+                stage_runner: stages_peer,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let peer_outcome = runner_peer.run_once().await.unwrap();
+        assert_eq!(
+            peer_outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 55,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+
+        let g = gh_peer.0.lock().unwrap();
+        assert!(
+            g.open_prs[0].assignees.is_empty(),
+            "bot reviewer must never assign itself to PRs"
+        );
+        assert!(
+            g.posted_comments.iter().any(|(n, b)| *n == 55
+                && b.contains("fabrica:review-claim")
+                && b.contains("state=claimed")),
+            "bot reviewer must post claimed review-claim marker"
+        );
+        assert!(
+            g.posted_comments.iter().any(|(n, b)| *n == 55
+                && b.contains("fabrica:review-claim")
+                && b.contains("state=released")),
+            "bot reviewer must post released review-claim marker after review"
         );
     }
 }

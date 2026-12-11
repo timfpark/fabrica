@@ -179,15 +179,8 @@ impl IssueAgentRunner {
                 )
                 .await?;
 
-            // Unassign `@me` and assign the resolved human owner on the linked issue.
-            let _ = self
-                .ports
-                .github
-                .remove_issue_assignees(
-                    &self.ctx.repo,
-                    live_issue.number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
+            // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
+            self.unassign_self_from_issue_if_user(live_issue.number)
                 .await;
             if let Some(assignee) = &human.assignee {
                 self.ports

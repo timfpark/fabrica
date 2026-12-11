@@ -531,6 +531,17 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })
     }
+
+    fn current_git_push_token(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<fabrica_core::secret::SecretString>, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .current_token()
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
 }
 
 /// Concrete [`BacklogPort`] adapter wrapping [`PrerequisiteResolver`] and [`BacklogCoordinator`].
@@ -692,6 +703,49 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
             Ok(map_mutation_outcome(outcome))
+        })
+    }
+
+    fn list_owned_backlog_issues<'a>(
+        &'a self,
+        repo: &'a str,
+        backlog_issue_number: u64,
+        owner_login: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
+        Box::pin(async move {
+            let issue = self
+                .gh
+                .get_issue(repo, backlog_issue_number)
+                .await
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+            let body = issue.body.unwrap_or_default();
+            let Ok(doc) = parse_backlog_document(&body, Some(repo)) else {
+                return Ok(Vec::new());
+            };
+            let normalized_owner = owner_login.trim().trim_start_matches('@');
+            let mut owned = Vec::new();
+            for row in &doc.rows {
+                let Some(conwip_owner) = row.conwip_owner.as_deref() else {
+                    continue;
+                };
+                if !conwip_owner
+                    .trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(normalized_owner)
+                {
+                    continue;
+                }
+                if let Some(issue_number) = row.parsed_issue_number() {
+                    let subsystems = doc
+                        .find_valid_row(issue_number)
+                        .map_or_default(|(_, _, v)| v.subsystems.clone());
+                    owned.push(EligibleBacklogItem {
+                        issue_number,
+                        subsystems,
+                    });
+                }
+            }
+            Ok(owned)
         })
     }
 }

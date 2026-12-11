@@ -38,31 +38,30 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 Because GitHub forbids pull request self-approval, autonomous peer code review (Stage 4) requires distinct `GH_TOKEN` actor identities:
 
 * **Minimum pool size:** `review.required_approvals + 1` distinct GitHub actor identities (at least **2** agents when `review.required_approvals: 1`, or **3** when `review.required_approvals: 2`).
-* **Recommended starter pool:** **3–5** distinct agent identities (for example `adam`, `betty`, `charlie`) paired with `limits.max_active_backlog_items: 3` in `.fabrica/config.yml`.
+* **Recommended starter pool:** **3–5** distinct agent identities provisioned via `./tools/agent-pool provision --count 3` (for example `alejandro`, `beatriz`, `carlos`, `daniela`, `eduardo` per [ADR 0006](./adrs/0006-github-app-agent-identities.md)) paired with `limits.max_active_backlog_items: 3` in `.fabrica/config.yml`.
 * **Why CONWIP matters:** Capping active backlog items at `3` keeps agents waiting on CI or peer reviews free to service Stage 1 Tier 2 peer reviews without causing merge-conflict storms, CI queue congestion, or GitHub API rate-limit pressure.
 
 ## 3. Decoupled identity and cross-model diversity
 
-Fabrica enforces a hard credential boundary between the outer runner and Copilot CLI child processes ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)):
+Fabrica enforces a hard credential boundary between the outer runner and Copilot CLI child processes ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md) and [ADR 0006](./adrs/0006-github-app-agent-identities.md)):
 
-* **Per-agent repository identity (`GH_TOKEN`):** Each agent container or host process holds its own `GH_TOKEN` with `Contents: write`, `Issues: write`, `Pull requests: write`, and `Actions: write` (for workflow reruns). The runner scrubs `GH_TOKEN` before spawning `copilot`.
+* **Per-agent repository identity (`FABRICA_AGENT_APP_ID` + `FABRICA_AGENT_APP_KEY_FILE`, or `GH_TOKEN`):** Provision one private GitHub App per agent via `./tools/agent-pool provision --count 3` (recommended; Fabrica auto-refreshes 1-hour repo-scoped installation tokens and resolves `<slug>[bot]`) or supply a dedicated `GH_TOKEN` machine-user PAT with `Contents: write`, `Issues: write`, `Pull requests: write`, and `Actions: write`. The runner scrubs repository credentials before spawning `copilot`.
 * **Decoupled Copilot CLI authentication:** Provide `COPILOT_GITHUB_TOKEN` (distinct from every agent's `GH_TOKEN`) or an isolated `COPILOT_HOME` directory whose `settings.json` disables sandbox token forwarding (`"sandbox": { "auth": { "gh": false, "git": false } }`).
 * **Cross-model family diversity:** Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: claude-opus-5.5`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
 
-## 4. Optional shared read-only GitHub App provisioning
+## 4. Shared read-only GitHub App provisioning
 
 To enable live read-only `gh` CLI queries inside Copilot stages without exposing write tokens ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md) and [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md)):
 
-1. Register one shared organization GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json). It declares strictly read-only repository scopes (`metadata: read`, `contents: read`, `issues: read`, `pull_requests: read`, `actions: read`, `checks: read`), zero write/admin permissions, and webhooks disabled.
-2. Install the App on participating repositories and generate a private key (`.pem`).
-3. Supply `FABRICA_GITHUB_READ_APP_ID` and mount the private key read-only (mode `0400`) at `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
-4. For small setups, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
+1. **Automated default (recommended):** `./tools/agent-pool provision --count 3` provisions one shared strictly read-only GitHub App (`<prefix>-readonly`, private key at `readonly.pem`, mode `0400`) alongside the write agent Apps, verifies strictly read-only scopes (`metadata: read`, `contents: read`, `issues: read`, `pull_requests: read`, `actions: read`, `checks: read`), and emits `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE` (or `FABRICA_RO_APP_KEY_PATH` in `--format dotenv`) automatically via `./tools/agent-pool env`. Existing pools can add the read-only App non-destructively via `./tools/agent-pool provision --readonly-only` (or opt out with `--skip-readonly`).
+2. **Manual alternative:** Register one shared GitHub App using the reference manifest in [deploy/github-app-manifest.readonly.json](../deploy/github-app-manifest.readonly.json), install it on participating repositories, and supply `FABRICA_GITHUB_READ_APP_ID` + mode-`0400` `FABRICA_GITHUB_READ_APP_KEY_FILE=/run/secrets/fabrica-ro-app.pem` in each agent container. Never commit keys into `.fabrica/config.yml` or bake them into container images.
+3. For small setups without a read-only GitHub App, a strictly read-only fine-grained PAT (`github_pat_...`) may be provided via `FABRICA_GITHUB_READ_TOKEN`; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected at startup.
 
 ## 5. Multi-agent container deployment and egress sandboxing
 
 [deploy/compose.example.yml](../deploy/compose.example.yml) provides a reference 1:1 container-per-identity pool template built on [deploy/Dockerfile](../deploy/Dockerfile):
 
-* **Strict 1:1 container isolation:** Every agent runs in its own container as non-root user `fabrica` with a dedicated `/work` volume (`adam_work`, `betty_work`, `charlie_work`). Never share mutable worktrees, `GH_CONFIG_DIR`, or writable `HOME` directories across agents.
+* **Strict 1:1 container isolation:** Every agent runs in its own container as non-root user `fabrica` with a dedicated `/work` volume (`alejandro_work`, `beatriz_work`, `carlos_work`). Never share mutable worktrees, `GH_CONFIG_DIR`, or writable `HOME` directories across agents.
 * **Layering project toolchains:** Repositories whose `checks.local_command` requires language SDKs (Rust, Node.js, Python, Go, .NET, Java) should either extend `FROM ghcr.io/<owner>/fabrica-agent:vX.Y.Z` or embed `/usr/local/bin/fabrica` via `COPY --from=ghcr.io/<owner>/fabrica-agent:vX.Y.Z /usr/local/bin/fabrica /usr/local/bin/fabrica` into an existing project container alongside `git`, `gh`, and `copilot`.
 * **Container egress and sandboxing controls:**
   * Run with `security_opt: [no-new-privileges:true]`, `cap_drop: [ALL]`, and explicit memory/CPU/PID limits (`mem_limit`, `cpus`, `pids_limit`).

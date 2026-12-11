@@ -1,24 +1,24 @@
-# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005).
+# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006).
 #
 # Pool sizing guidance:
-# - Minimum distinct GH_TOKEN identities: review.required_approvals + 1 (2 when required_approvals=1).
-# - Recommended starter pool: 3-5 identities paired with limits.max_active_backlog_items: 3.
-# - NEVER share mutable /work volumes or GH_TOKEN credentials across sibling containers.
+# - Minimum distinct actor identities: review.required_approvals + 1 (2 when required_approvals=1).
+# - Recommended starter pool: 3-5 identities (Alejandro, Beatriz, Carlos, ...) paired with
+#   limits.max_active_backlog_items: 3.
+# - NEVER share mutable /work volumes or agent private keys/tokens across sibling containers.
 #
 # Usage:
-#   1. Copy to deploy/compose.yml (untracked) or provide a local .env file with:
-#        FABRICA_REPO=owner/repo
-#        FABRICA_COPILOT_GITHUB_TOKEN=<copilot-token-distinct-from-gh-tokens>
-#        FABRICA_ADAM_GH_TOKEN=<adam-actor-token>
-#        FABRICA_BETTY_GH_TOKEN=<betty-actor-token>
-#        FABRICA_CHARLIE_GH_TOKEN=<charlie-actor-token>
-#        # Optional read-only GitHub App for live `gh` reads inside Copilot stages:
-#        FABRICA_GITHUB_READ_APP_ID=<app-id>
-#        FABRICA_RO_APP_KEY_PATH=./secrets/fabrica-ro-app.pem
+#   1. Provision a 3-agent GitHub App pool (plus the shared read-only context App) and
+#      generate a local untracked .env file:
+#        ./tools/agent-pool provision --count 3
+#        ./tools/agent-pool env --format dotenv > deploy/.env
+#      Then append your decoupled Copilot token to deploy/.env:
+#        FABRICA_COPILOT_GITHUB_TOKEN=<copilot-requests-token>
+#      (Alternatively, replace FABRICA_AGENT_APP_* with per-agent GH_TOKEN env vars for machine users,
+#      or comment out fabrica_ro_app_key below if you ran provision with --skip-readonly.)
 #   2. Prepare a clean repo clone inside each agent's /work/repo or mount/entrypoint-clone
 #      your target repository (HTTPS origin remote) before running `fabrica run`.
 #   3. Start the pool:
-#        docker compose -f deploy/compose.example.yml up -d
+#        docker compose --env-file deploy/.env -f deploy/compose.example.yml up -d
 #
 # Language toolchains:
 #   For repositories whose `checks.local_command` requires project SDKs (Rust, .NET, Python,
@@ -39,6 +39,7 @@ x-fabrica-agent: &fabrica-agent
   environment: &fabrica-common-env
     FABRICA_REPO: ${FABRICA_REPO:?Set FABRICA_REPO=owner/repo}
     COPILOT_GITHUB_TOKEN: ${FABRICA_COPILOT_GITHUB_TOKEN:?Set decoupled COPILOT_GITHUB_TOKEN}
+    FABRICA_AGENT_APP_KEY_FILE: /run/secrets/agent-app.pem
     # Optional cross-model diversity overrides (defaults come from .fabrica/config.yml):
     # FABRICA_MODEL_IMPLEMENTATION: gemini-4-neon
     # FABRICA_MODEL_REVIEW: claude-opus-5.5
@@ -51,11 +52,6 @@ x-fabrica-agent: &fabrica-agent
     # while blocking cloud metadata endpoints (169.254.169.254) and internal services.
     FABRICA_COPILOT_SANDBOX: ${FABRICA_COPILOT_SANDBOX:-false}
     FABRICA_LOG_FORMAT: json
-  # Mount the read-only GitHub App private key (mode 0400) when FABRICA_GITHUB_READ_APP_ID is set:
-  # secrets:
-  #   - source: fabrica_ro_app_key
-  #     target: /run/secrets/fabrica-ro-app.pem
-  #     mode: 0400
   command:
     - run
     - --workdir
@@ -64,42 +60,69 @@ x-fabrica-agent: &fabrica-agent
     - fabrica_egress
 
 services:
-  agent-adam:
+  agent-alejandro:
     <<: *fabrica-agent
-    container_name: fabrica-agent-adam
+    container_name: fabrica-agent-alejandro
     environment:
       <<: *fabrica-common-env
-      GH_TOKEN: ${FABRICA_ADAM_GH_TOKEN:?Set FABRICA_ADAM_GH_TOKEN}
+      FABRICA_AGENT_APP_ID: ${FABRICA_ALEJANDRO_APP_ID:?Set FABRICA_ALEJANDRO_APP_ID}
+    secrets:
+      - source: alejandro_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
     volumes:
-      - adam_work:/work
+      - alejandro_work:/work
 
-  agent-betty:
+  agent-beatriz:
     <<: *fabrica-agent
-    container_name: fabrica-agent-betty
+    container_name: fabrica-agent-beatriz
     environment:
       <<: *fabrica-common-env
-      GH_TOKEN: ${FABRICA_BETTY_GH_TOKEN:?Set FABRICA_BETTY_GH_TOKEN}
+      FABRICA_AGENT_APP_ID: ${FABRICA_BEATRIZ_APP_ID:?Set FABRICA_BEATRIZ_APP_ID}
+    secrets:
+      - source: beatriz_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
     volumes:
-      - betty_work:/work
+      - beatriz_work:/work
 
-  agent-charlie:
+  agent-carlos:
     <<: *fabrica-agent
-    container_name: fabrica-agent-charlie
+    container_name: fabrica-agent-carlos
     environment:
       <<: *fabrica-common-env
-      GH_TOKEN: ${FABRICA_CHARLIE_GH_TOKEN:?Set FABRICA_CHARLIE_GH_TOKEN}
+      FABRICA_AGENT_APP_ID: ${FABRICA_CARLOS_APP_ID:?Set FABRICA_CARLOS_APP_ID}
+    secrets:
+      - source: carlos_app_key
+        target: /run/secrets/agent-app.pem
+        mode: 0400
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
     volumes:
-      - charlie_work:/work
+      - carlos_work:/work
 
 volumes:
-  adam_work:
-  betty_work:
-  charlie_work:
+  alejandro_work:
+  beatriz_work:
+  carlos_work:
 
-# Uncomment to mount the shared read-only GitHub App private key (mode 0400, read-only):
-# secrets:
-#   fabrica_ro_app_key:
-#     file: ${FABRICA_RO_APP_KEY_PATH:-./secrets/fabrica-ro-app.pem}
+secrets:
+  alejandro_app_key:
+    file: ${FABRICA_ALEJANDRO_APP_KEY_PATH:?Set FABRICA_ALEJANDRO_APP_KEY_PATH}
+  beatriz_app_key:
+    file: ${FABRICA_BEATRIZ_APP_KEY_PATH:?Set FABRICA_BEATRIZ_APP_KEY_PATH}
+  carlos_app_key:
+    file: ${FABRICA_CARLOS_APP_KEY_PATH:?Set FABRICA_CARLOS_APP_KEY_PATH}
+  # Shared read-only GitHub App private key (mode 0400, provisioned by default via tools/agent-pool):
+  fabrica_ro_app_key:
+    file: ${FABRICA_RO_APP_KEY_PATH:?Set FABRICA_RO_APP_KEY_PATH}
 
 networks:
   fabrica_egress:

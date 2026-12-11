@@ -426,11 +426,12 @@ impl IssueAgentRunner {
                         }
                     }
 
-                    if let Err(err) = self.ports.git.push_branch(
-                        worktree.path(),
-                        &pr_branch,
-                        self.ctx.gh_token.as_ref(),
-                    ) {
+                    let push_token = self.resolve_git_push_token().await?;
+                    if let Err(err) =
+                        self.ports
+                            .git
+                            .push_branch(worktree.path(), &pr_branch, push_token.as_ref())
+                    {
                         let _ = worktree.cleanup();
                         return self
                             .escalate_pr_to_human(
@@ -851,10 +852,11 @@ impl IssueAgentRunner {
 
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+                        let push_token = self.resolve_git_push_token().await?;
                         if let Err(err) = self.ports.git.push_branch(
                             worktree.path(),
                             &pr_branch,
-                            self.ctx.gh_token.as_ref(),
+                            push_token.as_ref(),
                         ) {
                             let _ = worktree.cleanup();
                             return self
@@ -1396,10 +1398,11 @@ impl IssueAgentRunner {
             }
 
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+            let push_token = self.resolve_git_push_token().await?;
             if let Err(err) =
                 self.ports
                     .git
-                    .push_branch(worktree.path(), &pr_branch, self.ctx.gh_token.as_ref())
+                    .push_branch(worktree.path(), &pr_branch, push_token.as_ref())
             {
                 let _ = worktree.cleanup();
                 return self
@@ -1726,23 +1729,25 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        self.ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                issue_number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
-        let _ = self
-            .ports
-            .github
-            .remove_issue_assignees(
-                &self.ctx.repo,
-                pr_number,
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await;
+        if !self.is_bot_actor() {
+            self.ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+            let _ = self
+                .ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    pr_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await;
+        }
         if let Some(assignee) = &human.assignee {
             self.ports
                 .github

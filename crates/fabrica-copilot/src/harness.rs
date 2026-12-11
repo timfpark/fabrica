@@ -195,14 +195,17 @@ impl CopilotStageHarness {
             });
         }
 
-        if config.copilot.sandbox
-            && let Some(copilot_home) = &req.copilot_home
-        {
-            ensure_copilot_sandbox_settings(copilot_home)?;
-        }
-
         let ephemeral = EphemeralStageDir::create()?;
         ephemeral.write_prompt(&req.rendered_prompt)?;
+
+        let effective_copilot_home = req
+            .copilot_home
+            .as_deref()
+            .unwrap_or_else(|| ephemeral.copilot_home_dir());
+
+        if config.copilot.sandbox {
+            ensure_copilot_sandbox_settings(effective_copilot_home)?;
+        }
 
         // Acquire optional read-only GitHub credential, register it with the redactor,
         // and provision per-invocation GH_CONFIG_DIR.
@@ -257,6 +260,7 @@ impl CopilotStageHarness {
                 config,
                 &spec,
                 &ephemeral,
+                effective_copilot_home,
                 &corr,
                 &req.host_profile,
                 timeout,
@@ -480,6 +484,14 @@ impl CopilotStageHarness {
         let repair_prompt = render_repair_prompt(req.stage, malformed_response, validation_errors);
         repair_ephemeral.write_prompt(&repair_prompt)?;
 
+        let effective_copilot_home = req
+            .copilot_home
+            .as_deref()
+            .unwrap_or_else(|| repair_ephemeral.copilot_home_dir());
+        if config.copilot.sandbox {
+            ensure_copilot_sandbox_settings(effective_copilot_home)?;
+        }
+
         let repair_session_id = Uuid::new_v4().to_string();
         let mut repair_corr = corr.clone();
         repair_corr.copilot_session_id = Some(repair_session_id.clone());
@@ -499,6 +511,7 @@ impl CopilotStageHarness {
                 config,
                 &repair_spec,
                 &repair_ephemeral,
+                effective_copilot_home,
                 &repair_corr,
                 &req.host_profile,
                 timeout,
@@ -540,6 +553,7 @@ impl CopilotStageHarness {
         config: &FabricaConfig,
         spec: &CopilotInvocationSpec,
         ephemeral: &EphemeralStageDir,
+        copilot_home: &std::path::Path,
         corr: &CorrelationContext,
         host_profile: &HostProfile,
         timeout: Duration,
@@ -562,6 +576,7 @@ impl CopilotStageHarness {
         let span_id = new_span_id_hex();
         let child_env = build_copilot_child_env(
             ephemeral.gh_config_dir(),
+            copilot_home,
             (!corr.repo.is_empty()).then_some(corr.repo.as_str()),
             spec.has_read_only_gh_credential,
             otel_enabled,
@@ -1537,6 +1552,73 @@ sleep 30
         assert!(
             res.duration_ms < 5_000,
             "SIGKILL must reap trapped process promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_uses_ephemeral_copilot_home_when_unset_and_configures_sandbox_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dump = tmp.path().join("copilot-home-path.txt");
+        let settings_dump = tmp.path().join("copilot-home-settings.json");
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-ephemeral-home",
+            &format!(
+                r#"#!/bin/sh
+printf '%s' "${{COPILOT_HOME:-}}" > "{}"
+cp "${{COPILOT_HOME}}/settings.json" "{}"
+printf '{{"type":"assistant.message","data":{{"content":"<!-- fabrica:output:start -->\\n```json\\n{{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Ready\\",\\"verdict\\":\\"ready\\"}}\\n```\\n<!-- fabrica:output:end -->"}}}}\n'
+exit 0
+"#,
+                home_dump.display(),
+                settings_dump.display()
+            ),
+        );
+
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CapturingTelemetry::default()),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+
+        let cfg = FabricaConfig::default();
+        let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("unused"));
+        req.copilot_home = None;
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Success);
+
+        let seen_home = std::fs::read_to_string(&home_dump).unwrap();
+        assert!(
+            seen_home.ends_with("copilot-home"),
+            "expected ephemeral copilot-home dir, got: {seen_home}"
+        );
+        assert!(
+            !Path::new(&seen_home).exists(),
+            "ephemeral copilot-home must be removed after stage exit"
+        );
+
+        let settings = std::fs::read_to_string(&settings_dump).unwrap();
+        assert!(
+            fabrica_core::diagnostics::parse_copilot_sandbox_settings(&settings)
+                .unwrap()
+                .is_compliant()
         );
     }
 }

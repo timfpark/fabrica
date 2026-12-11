@@ -24,6 +24,7 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 | Tool                           | Purpose                                                                           |
 |--------------------------------|-----------------------------------------------------------------------------------|
 | [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   |
+| [agent-pool](./agent-pool)     | Provisions and manages per-agent GitHub App identities with Spanish A–Z names     |
 | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
 | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
 | [check](./check)               | Runs deterministic validation checks across the repository                        |
@@ -68,6 +69,38 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 # Provision a different Git remote or explicit owner/repo
 ./tools/setup --remote upstream
 ./tools/setup --repo owner/name
+```
+
+## `tools/agent-pool`
+
+`tools/agent-pool` provisions and manages per-agent GitHub App identities per [ADR 0006](../docs/adrs/0006-github-app-agent-identities.md) using GitHub's official App Manifest flow and a deterministic Spanish alternating male/female A–Z roster (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, `Fernanda`, ...):
+
+* `roster`: lists the Spanish A–Z agent identities and derived GitHub App names for the target repository.
+* `provision`: registers a pool (`--count <n>`, default `3`) or single identity (`--name <name>`) **plus one shared strictly read-only context App** (`<prefix>-readonly`, stored as `readonly.pem`; opt out with `--skip-readonly` or upgrade an existing pool with `--readonly-only`) via a temporary `127.0.0.1` loopback manifest callback and an unauthenticated `POST https://api.github.com/app-manifests/{code}/conversions` request, writes mode-`0400` private keys and `pool.json` (`0600`) outside Git (centralized shared pool at `~/.config/fabrica/pools/shared/` with prefix `<org-or-owner>-agent` by default, or pass `--per-repo` for a dedicated `~/.config/fabrica/pools/<owner>-<repo>/` pool), prints each URL in the terminal with repository-admin identity guidance (pass `--open-browser` to auto-launch), redirects the callback tab directly to the repository installation page, and verifies required write permissions (`contents`, `issues`, `pull_requests`, `actions`) and strictly read-only permissions (`metadata`, `contents`, `issues`, `pull_requests`, `actions`, `checks`).
+* `status`: verifies every provisioned write App and the shared read-only App in `pool.json` via `GET /app` and `GET /repos/{owner}/{repo}/installation`.
+* `mint`: mints a fresh short-lived repository-scoped installation access token (`ghs_...`) for one agent or `--name readonly`.
+* `env`: emits shell exports (`FABRICA_AGENT_APP_ID`, `FABRICA_AGENT_APP_KEY_FILE`, and—when configured—`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) for one agent or `.env` variables (including `FABRICA_RO_APP_KEY_PATH`) for Compose pools.
+
+### Agent pool prerequisites
+
+* `node` (standard library only, zero npm dependencies)
+* `git` (for default remote discovery; or pass `--repo <owner/repo>`)
+
+### Agent pool usage
+
+```bash
+./tools/agent-pool roster --count 4
+./tools/agent-pool provision --count 4 --dry-run
+./tools/agent-pool provision --count 4
+./tools/agent-pool provision --readonly-only
+./tools/agent-pool provision --repo owner/other-repo --count 4
+./tools/agent-pool provision --per-repo --count 3
+./tools/agent-pool provision --name eduardo
+./tools/agent-pool status
+eval "$(./tools/agent-pool env --name alejandro)"
+./tools/agent-pool env --format dotenv > deploy/.env
+GH_TOKEN="$(./tools/agent-pool mint --name alejandro)" gh api repos/:owner/:repo
+GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
 ```
 
 ## `tools/backlog-lock`
