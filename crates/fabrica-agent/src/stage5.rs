@@ -11,8 +11,9 @@ use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
-    are_required_approvals_met, check_run_duration_ms, classify_ci_failure, count_review_rounds,
-    format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    actionable_unresolved_review_threads, are_required_approvals_met, check_run_duration_ms,
+    classify_ci_failure, count_review_rounds, format_ci_fix_comment,
+    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_active_changes_requested,
     is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
     summarize_check_runs,
@@ -175,8 +176,7 @@ impl IssueAgentRunner {
             let review_rounds = count_review_rounds(&pr_author, &reviews, counts.reset_at);
 
             let has_needs_review = has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
-            let unresolved_threads: Vec<_> =
-                threads.iter().filter(|t| !t.is_resolved).cloned().collect();
+            let unresolved_threads = actionable_unresolved_review_threads(&pr_author, &threads);
             let changes_requested = has_active_changes_requested(&pr_author, &reviews);
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
@@ -185,9 +185,9 @@ impl IssueAgentRunner {
                     self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
                 fb_corr.head_sha = Some(current_head_sha.clone());
 
-                if changes_requested {
-                    let max_rounds = self.config.limits.max_review_rounds;
-                    let exceeded = review_rounds > max_rounds;
+                let max_rounds = self.config.limits.max_review_rounds;
+                let exceeded = review_rounds > max_rounds;
+                if changes_requested || exceeded {
                     self.emit_retry_checked(
                         &fb_corr,
                         "review_rounds",
@@ -446,7 +446,8 @@ impl IssueAgentRunner {
                     }
                 }
 
-                // Post itemized replies on inline review threads and a summary comment for non-thread items.
+                // Post itemized replies on inline review threads, resolve them on GitHub, and post a
+                // summary comment for non-thread items.
                 let mut non_thread_dispositions = Vec::new();
                 for disp in &fb_output.dispositions {
                     if real_thread_ids.contains(&disp.thread_id) {
@@ -460,6 +461,24 @@ impl IssueAgentRunner {
                                 &reply,
                             )
                             .await?;
+                        if let Err(err) = self
+                            .ports
+                            .github
+                            .resolve_review_thread(&self.ctx.repo, pr_number, &disp.thread_id)
+                            .await
+                        {
+                            let mut warn_fields = Map::new();
+                            warn_fields.insert("thread_id".to_string(), json!(disp.thread_id));
+                            warn_fields
+                                .insert("error".to_string(), json!(self.redact(&err.to_string())));
+                            self.ports.telemetry.emit(LogRecord::new(
+                                LogLevel::Warn,
+                                "feedback.thread_resolve_failed",
+                                &fb_corr,
+                                self.ports.runtime.now_utc(),
+                                warn_fields,
+                            ));
+                        }
                     } else {
                         non_thread_dispositions.push(disp);
                     }

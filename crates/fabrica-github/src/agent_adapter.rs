@@ -414,6 +414,20 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn resolve_review_thread<'a>(
+        &'a self,
+        _repo: &'a str,
+        _pr_number: u64,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .resolve_review_thread(thread_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn get_pr_conversation_comments<'a>(
         &'a self,
         repo: &'a str,

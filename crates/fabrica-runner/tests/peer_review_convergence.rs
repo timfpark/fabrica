@@ -207,6 +207,7 @@ struct SharedGitHubState {
     reviews: HashMap<u64, Vec<Value>>,
     threads: HashMap<u64, Vec<Value>>,
     thread_replies: Vec<(String, String)>,
+    resolved_threads: Vec<String>,
     comments: HashMap<u64, Vec<Value>>,
     check_runs_by_sha: HashMap<String, Vec<Value>>,
     submitted_review_payloads: Vec<(String, Value)>,
@@ -328,7 +329,35 @@ impl GhExecutor for MultiAgentMockGh {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                st.thread_replies.push((tid.clone(), body));
+                st.thread_replies.push((tid.clone(), body.clone()));
+                for threads in st.threads.values_mut() {
+                    for t in threads {
+                        if t["id"].as_str() == Some(tid.as_str())
+                            && let Some(nodes) = t["comments"]["nodes"].as_array_mut()
+                        {
+                            nodes.push(json!({
+                                "id": format!("PRRC_reply_{}", nodes.len() + 1),
+                                "databaseId": 900 + nodes.len(),
+                                "author": { "login": self.actor_login },
+                                "authorAssociation": "MEMBER",
+                                "body": body,
+                                "createdAt": "2026-12-10T21:00:30Z"
+                            }));
+                        }
+                    }
+                }
+                return Ok(http_ok(json!({
+                    "data": {
+                        "addPullRequestReviewThreadReply": { "comment": { "id": "PRRC_reply" } }
+                    }
+                })));
+            }
+            if query.contains("resolveReviewThread") {
+                let tid = payload["variables"]["threadId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                st.resolved_threads.push(tid.clone());
                 for threads in st.threads.values_mut() {
                     for t in threads {
                         if t["id"].as_str() == Some(tid.as_str()) {
@@ -338,7 +367,9 @@ impl GhExecutor for MultiAgentMockGh {
                 }
                 return Ok(http_ok(json!({
                     "data": {
-                        "addPullRequestReviewThreadReply": { "comment": { "id": "PRRC_reply" } }
+                        "resolveReviewThread": {
+                            "thread": { "id": tid, "isResolved": true }
+                        }
                     }
                 })));
             }
@@ -1114,6 +1145,7 @@ fi
         reviews: HashMap::new(),
         threads: HashMap::new(),
         thread_replies: vec![],
+        resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
@@ -1227,6 +1259,11 @@ fi
         gh_state.lock().unwrap().thread_replies.len(),
         1,
         "Stage 5a must post itemized review thread reply"
+    );
+    assert_eq!(
+        gh_state.lock().unwrap().resolved_threads,
+        vec!["PRRT_1_0".to_string()],
+        "Stage 5a must resolve addressed review threads via GraphQL resolveReviewThread"
     );
 
     // 5. Mark CI green on sha_v2 -> Peer claims PR #100 again and submits APPROVE pinned to sha_v2
@@ -1442,6 +1479,7 @@ fi
         reviews: HashMap::new(),
         threads: HashMap::new(),
         thread_replies: vec![],
+        resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],
@@ -1629,6 +1667,7 @@ fi
         reviews: HashMap::new(),
         threads: HashMap::new(),
         thread_replies: vec![],
+        resolved_threads: vec![],
         comments: HashMap::new(),
         check_runs_by_sha: HashMap::new(),
         submitted_review_payloads: vec![],

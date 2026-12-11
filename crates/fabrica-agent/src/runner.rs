@@ -2306,6 +2306,8 @@ mod tests {
         submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
         thread_replies: Vec<(u64, String, String)>,
+        resolved_threads: Vec<(u64, String)>,
+        resolve_thread_error: Option<String>,
         removed_labels: Vec<(u64, String)>,
         created_prs: Vec<(String, String, String, String, u64)>,
         posted_comments: Vec<(u64, String)>,
@@ -2704,9 +2706,44 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                let author = guard
+                    .comment_author
+                    .clone()
+                    .unwrap_or_else(|| "agent-alpha".to_string());
                 guard
                     .thread_replies
                     .push((pr_number, thread_id.to_string(), body.to_string()));
+                if let Some(threads) = guard.pr_review_threads.get_mut(&pr_number)
+                    && let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
+                {
+                    t.comments
+                        .push(fabrica_core::convergence::PrReviewThreadComment {
+                            id: format!("PRRC_reply_{}", t.comments.len() + 1),
+                            database_id: None,
+                            author,
+                            author_association: AuthorAssociation::Member,
+                            body: body.to_string(),
+                            created_at: Some(Utc::now()),
+                        });
+                }
+                Ok(())
+            })
+        }
+
+        fn resolve_review_thread<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            thread_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                if let Some(err) = guard.resolve_thread_error.clone() {
+                    return Err(AgentPortError::GitHub(err));
+                }
+                guard
+                    .resolved_threads
+                    .push((pr_number, thread_id.to_string()));
                 if let Some(threads) = guard.pr_review_threads.get_mut(&pr_number)
                     && let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
                 {
@@ -4077,6 +4114,14 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             self.inner.reply_to_review_thread(r, n, tid, body)
         }
+        fn resolve_review_thread<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+            tid: &'a str,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.resolve_review_thread(r, n, tid)
+        }
         fn get_pr_conversation_comments<'a>(
             &'a self,
             r: &'a str,
@@ -5051,6 +5096,18 @@ mod tests {
         let guard = github.0.lock().unwrap();
         assert_eq!(guard.thread_replies.len(), 2);
         assert!(guard.thread_replies[1].2.contains("Stage 7 follow-up"));
+        assert_eq!(
+            guard.resolved_threads,
+            vec![(70, "PRRT_1".to_string()), (70, "PRRT_2".to_string())]
+        );
+        assert!(
+            guard
+                .pr_review_threads
+                .get(&70)
+                .unwrap()
+                .iter()
+                .all(|t| t.is_resolved)
+        );
         let pr70 = guard.open_prs.iter().find(|p| p.number == 70).unwrap();
         assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(
@@ -5059,6 +5116,197 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::FEEDBACK_COMPLETED)
         );
+    }
+
+    #[tokio::test]
+    async fn stage5a_handles_resolve_failure_gracefully_and_skips_author_replied_threads_on_approved_pr()
+     {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("fabrica-alejandro[bot]".to_string()),
+            resolve_thread_error: Some(
+                "GitHub API returned HTTP 403: Viewer not authorized to resolve thread".to_string(),
+            ),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["fabrica-alejandro[bot]"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            71,
+            12,
+            "fabrica-alejandro[bot]",
+            &sha_before,
+            &[],
+            &[],
+        )];
+        gh_state.pr_reviews.insert(
+            71,
+            vec![PrReview {
+                id: 1,
+                author: "fabrica-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_before.clone()),
+                body: "Please address inline finding".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            71,
+            vec![PrReviewThread {
+                id: "PRRT_1".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "PRRC_1".to_string(),
+                    database_id: Some(1),
+                    author: "fabrica-beatriz[bot]".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    body: "Please handle empty input".to_string(),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+                }],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![
+            // First cycle: Stage 5a addresses PRRT_1
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Feedback);
+                Ok(ok_stage_result(
+                    StageOutput::Feedback(FeedbackOutput {
+                        schema_version: 1,
+                        stage: Stage::Feedback,
+                        summary: "Handled empty input.".to_string(),
+                        status: FeedbackStatus::Addressed,
+                        dispositions: vec![FeedbackDisposition {
+                            thread_id: "PRRT_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Added empty check.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        }],
+                        commits_created: true,
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+            // Second cycle after peer approval: Stage 5a must NOT be entered; goes straight to Stage 7 follow-up after merge
+            Box::new(|_, req, _| {
+                assert_eq!(
+                    req.stage,
+                    Stage::Followup,
+                    "approved PR with only author-replied unresolved threads must not re-enter Stage 5a"
+                );
+                Ok(ok_stage_result(
+                    StageOutput::Followup(FollowupOutput {
+                        schema_version: 1,
+                        stage: Stage::Followup,
+                        summary: "No follow-ups.".to_string(),
+                        proposals: vec![],
+                    }),
+                    0.1,
+                ))
+            }),
+        ]);
+        let local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            local_checks,
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        runner.ctx.agent_login = "fabrica-alejandro[bot]".to_string();
+
+        // Cycle 1: Stage 5a replies, fails to resolve (403) gracefully, re-applies needs-review.
+        let outcome1 = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome1,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 71,
+                head_sha: sha_after.clone(),
+            }
+        );
+        {
+            let guard = github.0.lock().unwrap();
+            assert_eq!(guard.thread_replies.len(), 1);
+            assert_eq!(guard.resolved_threads, Vec::<(u64, String)>::new());
+            let thread = &guard.pr_review_threads.get(&71).unwrap()[0];
+            assert!(!thread.is_resolved);
+            assert_eq!(
+                thread.comments.last().unwrap().author,
+                "fabrica-alejandro[bot]"
+            );
+        }
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "feedback.thread_resolve_failed")
+        );
+
+        // Simulate peer approving sha_after and removing `needs-review`, while PRRT_1 remains
+        // `is_resolved: false` on GitHub with the PR author's normalized `[bot]` reply last.
+        {
+            let mut guard = github.0.lock().unwrap();
+            let pr71 = guard.open_prs.iter_mut().find(|p| p.number == 71).unwrap();
+            pr71.head_sha = sha_after.clone();
+            pr71.labels.clear();
+            guard.pr_reviews.get_mut(&71).unwrap().push(PrReview {
+                id: 2,
+                author: "fabrica-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_after.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap()),
+            });
+            guard.check_runs.insert(
+                sha_after.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(100))],
+            );
+        }
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_after.clone(), sha_after.clone(), sha_after.clone()]);
+
+        // Cycle 2: Must skip Stage 5a completely and merge the approved PR.
+        let outcome2 = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome2,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 12,
+                pr_number: 71,
+                ..
+            }
+        ));
+        assert_eq!(github.0.lock().unwrap().thread_replies.len(), 1);
     }
 
     #[tokio::test]
