@@ -48,6 +48,14 @@ impl InMemoryTelemetryStore {
     pub(crate) fn stored_metrics(&self) -> Vec<MetricRecord> {
         self.inner.lock().unwrap().metrics.clone()
     }
+
+    pub(crate) fn overwrite_fleet_state_unchecked(&self, record: &AgentFleetStateRecord) {
+        self.inner
+            .lock()
+            .unwrap()
+            .fleet_state
+            .insert((record.repo.clone(), record.agent.clone()), record.clone());
+    }
 }
 
 impl TelemetryStore for InMemoryTelemetryStore {
@@ -164,9 +172,13 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            state
-                .fleet_state
-                .insert((record.repo.clone(), record.agent.clone()), record.clone());
+            let key = (record.repo.clone(), record.agent.clone());
+            if let Some(existing) = state.fleet_state.get(&key)
+                && record.last_seen_at < existing.last_seen_at
+            {
+                return Ok(());
+            }
+            state.fleet_state.insert(key, record.clone());
             Ok(())
         })
     }

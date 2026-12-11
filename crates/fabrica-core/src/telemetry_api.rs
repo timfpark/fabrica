@@ -1148,12 +1148,19 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
-/// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in `fabrica-telemetry`.
+/// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
+/// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 pub trait TelemetryStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>>;
 
+    /// Persists validated [`LogRecord`] events idempotently by `event_id`
+    /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
+    ///
+    /// Adapters may persist raw events and their projections atomically within a single
+    /// storage transaction; otherwise callers rely on [`TelemetryStore`] projection methods
+    /// and re-projection on retry or recovery.
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
@@ -1175,6 +1182,13 @@ pub trait TelemetryStore: Send + Sync {
         agent: &'a str,
     ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>>;
 
+    /// Upserts the latest [`AgentFleetStateRecord`] snapshot keyed by `(repo, agent)`.
+    ///
+    /// Adapters MUST enforce monotonic `last_seen_at` semantics when updating an existing
+    /// row—only overwriting when the incoming `last_seen_at` is greater than or equal to
+    /// the stored `last_seen_at` (for example,
+    /// `ON CONFLICT (repo, agent) DO UPDATE SET ... WHERE excluded.last_seen_at >= agent_fleet_state.last_seen_at`)
+    /// so concurrent writers cannot regress a newer snapshot to an older one.
     fn upsert_fleet_state<'a>(
         &'a self,
         state: &'a AgentFleetStateRecord,
