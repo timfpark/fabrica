@@ -403,7 +403,23 @@ struct GraphqlThreadComment {
 
 #[derive(Debug, Deserialize)]
 struct GraphqlActor {
+    #[serde(rename = "__typename", default)]
+    typename: Option<String>,
     login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlErrorItem {
+    #[serde(rename = "type", default)]
+    error_type: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlErrorEnvelope {
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1382,7 +1398,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             nodes {
               id
               databaseId
-              author { login }
+              author { __typename login }
               authorAssociation
               body
               createdAt
@@ -1431,7 +1447,18 @@ query($owner: String!, $name: String!, $number: Int!) {
                     .map(|c| PrReviewThreadComment {
                         id: c.id,
                         database_id: c.database_id,
-                        author: c.author.map_or_else(|| "unknown".to_string(), |a| a.login),
+                        author: c.author.map_or_else(
+                            || "unknown".to_string(),
+                            |a| {
+                                if a.typename.as_deref() == Some("Bot")
+                                    && !a.login.to_ascii_lowercase().ends_with("[bot]")
+                                {
+                                    format!("{}[bot]", a.login)
+                                } else {
+                                    a.login
+                                }
+                            },
+                        ),
                         author_association: parse_author_association(
                             c.author_association.as_deref(),
                         ),
@@ -1466,6 +1493,50 @@ mutation($threadId: ID!, $body: String!) {
         let _ = self
             .api_request("POST", "/graphql", Some(&payload), false)
             .await?;
+        Ok(())
+    }
+
+    /// Resolves a pull request review thread via GraphQL `resolveReviewThread`.
+    pub async fn resolve_review_thread(&self, thread_id: &str) -> Result<(), GhError> {
+        let mutation = "
+mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
+  }
+}
+";
+        let payload = serde_json::json!({
+            "query": mutation,
+            "variables": {
+                "threadId": thread_id,
+            }
+        });
+        let resp = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        if let Ok(envelope) = serde_json::from_str::<GraphqlErrorEnvelope>(&resp.body)
+            && !envelope.errors.is_empty()
+        {
+            let is_forbidden = envelope
+                .errors
+                .iter()
+                .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+            let messages: Vec<&str> = envelope
+                .errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .filter(|m| !m.is_empty())
+                .collect();
+            let combined = if messages.is_empty() {
+                "GraphQL resolveReviewThread returned errors".to_string()
+            } else {
+                messages.join("; ")
+            };
+            return Err(GhError::ApiStatus {
+                status_code: if is_forbidden { 403 } else { 422 },
+                message: self.redact(&combined),
+            });
+        }
         Ok(())
     }
 
@@ -2250,5 +2321,66 @@ X-RateLimit-Remaining: 4990\r\n\
                 .args
                 .contains(&"/repos/example-org/example-repo/issues".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_review_thread_sends_graphql_mutation_and_surfaces_graphql_errors() {
+        let ok_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:40:00 GMT\r\n\r\n\
+{\"data\":{\"resolveReviewThread\":{\"thread\":{\"id\":\"PRRT_1\",\"isResolved\":true}}}}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let forbidden_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:40:01 GMT\r\n\r\n\
+{\"data\":{\"resolveReviewThread\":null},\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Viewer not authorized to resolve thread\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+
+        let mock = MockGhExecutor::new(vec![ok_resp, forbidden_resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        client.resolve_review_thread("PRRT_1").await.unwrap();
+
+        let err = client.resolve_review_thread("PRRT_2").await.unwrap_err();
+        match err {
+            GhError::ApiStatus {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("Viewer not authorized"));
+            }
+            other => panic!("expected ApiStatus 403, got {other:?}"),
+        }
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].args.contains(&"/graphql".to_string()));
+        assert!(calls[1].args.contains(&"/graphql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn get_pr_review_threads_normalizes_graphql_bot_actor_logins() {
+        let resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:45:00 GMT\r\n\r\n\
+{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"id\":\"PRRT_1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"src/lib.rs\",\"line\":10,\"comments\":{\"nodes\":[{\"id\":\"PRRC_1\",\"databaseId\":1,\"author\":{\"__typename\":\"Bot\",\"login\":\"fabrica-alejandro\"},\"authorAssociation\":\"NONE\",\"body\":\"Addressed\",\"createdAt\":\"2026-12-10T21:44:00Z\"},{\"id\":\"PRRC_2\",\"databaseId\":2,\"author\":{\"__typename\":\"User\",\"login\":\"alice\"},\"authorAssociation\":\"MEMBER\",\"body\":\"Thanks\",\"createdAt\":\"2026-12-10T21:44:30Z\"}]}}]}}}}}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let mock = MockGhExecutor::new(vec![resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let threads = client
+            .get_pr_review_threads("example-org/example-repo", 40)
+            .await
+            .unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].comments[0].author, "fabrica-alejandro[bot]");
+        assert_eq!(threads[0].comments[1].author, "alice");
     }
 }

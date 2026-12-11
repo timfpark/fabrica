@@ -524,6 +524,58 @@ pub fn are_required_approvals_met(
     false
 }
 
+fn strip_bot_suffix(login: &str) -> &str {
+    let trimmed = login.trim();
+    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("[bot]") {
+        &trimmed[..trimmed.len() - 5]
+    } else {
+        trimmed
+    }
+}
+
+fn author_matches_pr_author(comment_author: &str, pr_author: &str) -> bool {
+    let comment_trimmed = comment_author.trim();
+    let pr_trimmed = pr_author.trim();
+    if comment_trimmed.is_empty() || pr_trimmed.is_empty() {
+        return false;
+    }
+    if comment_trimmed.eq_ignore_ascii_case(pr_trimmed) {
+        return true;
+    }
+    // GitHub GraphQL returns `Bot.login` without the `[bot]` suffix that REST includes.
+    let comment_is_bot = comment_trimmed.len() >= 5
+        && comment_trimmed[comment_trimmed.len() - 5..].eq_ignore_ascii_case("[bot]");
+    let pr_is_bot =
+        pr_trimmed.len() >= 5 && pr_trimmed[pr_trimmed.len() - 5..].eq_ignore_ascii_case("[bot]");
+    (comment_is_bot || pr_is_bot)
+        && strip_bot_suffix(comment_trimmed).eq_ignore_ascii_case(strip_bot_suffix(pr_trimmed))
+}
+
+/// Returns `true` when `thread` is unresolved and its latest comment is not already from `pr_author`.
+///
+/// Threads with no comments remain actionable as a fallback for minimal fixtures.
+pub fn is_review_thread_actionable(pr_author: &str, thread: &PrReviewThread) -> bool {
+    if thread.is_resolved {
+        return false;
+    }
+    !thread
+        .comments
+        .last()
+        .is_some_and(|c| author_matches_pr_author(&c.author, pr_author))
+}
+
+/// Filters `threads` to unresolved threads that still require a response from `pr_author`.
+pub fn actionable_unresolved_review_threads(
+    pr_author: &str,
+    threads: &[PrReviewThread],
+) -> Vec<PrReviewThread> {
+    threads
+        .iter()
+        .filter(|t| is_review_thread_actionable(pr_author, t))
+        .cloned()
+        .collect()
+}
+
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
 
 /// Tier 1 priority 1: Interrupted peer review (`needs-review`, not `needs-human`,
@@ -1543,5 +1595,78 @@ index 1111111..2222222 100644
             active_review_claims(&with_release, SHA_1, t_expired, timeout),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn actionable_unresolved_threads_exclude_resolved_and_author_replied() {
+        let make_comment = |id: &str, author: &str| PrReviewThreadComment {
+            id: id.to_string(),
+            database_id: None,
+            author: author.to_string(),
+            author_association: AuthorAssociation::Member,
+            body: "comment".to_string(),
+            created_at: None,
+        };
+        let threads = vec![
+            // Resolved thread -> excluded
+            PrReviewThread {
+                id: "PRRT_resolved".to_string(),
+                is_resolved: true,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(1),
+                comments: vec![make_comment("c1", "fabrica-beatriz[bot]")],
+            },
+            // Unresolved thread where reviewer spoke last -> actionable
+            PrReviewThread {
+                id: "PRRT_reviewer_last".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(2),
+                comments: vec![
+                    make_comment("c2", "fabrica-beatriz[bot]"),
+                    make_comment("c3", "fabrica-alejandro[bot]"),
+                    make_comment("c4", "fabrica-beatriz[bot]"),
+                ],
+            },
+            // Unresolved thread where PR author replied last (exact [bot] login) -> excluded
+            PrReviewThread {
+                id: "PRRT_author_bot_last".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(3),
+                comments: vec![
+                    make_comment("c5", "fabrica-beatriz[bot]"),
+                    make_comment("c6", "fabrica-alejandro[bot]"),
+                ],
+            },
+            // Unresolved thread where PR author replied last via GraphQL bare Bot login -> excluded
+            PrReviewThread {
+                id: "PRRT_author_graphql_bare_last".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(4),
+                comments: vec![
+                    make_comment("c7", "fabrica-beatriz"),
+                    make_comment("c8", "fabrica-alejandro"),
+                ],
+            },
+            // Unresolved thread with no comments -> actionable fallback
+            PrReviewThread {
+                id: "PRRT_empty".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(5),
+                comments: vec![],
+            },
+        ];
+
+        let actionable = actionable_unresolved_review_threads("fabrica-alejandro[bot]", &threads);
+        let ids: Vec<&str> = actionable.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["PRRT_reviewer_last", "PRRT_empty"]);
     }
 }

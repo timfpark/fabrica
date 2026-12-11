@@ -940,6 +940,13 @@ pub trait GitHubAgentPort: Send + Sync {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
+    fn resolve_review_thread<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
     fn get_pr_conversation_comments<'a>(
         &'a self,
         repo: &'a str,
