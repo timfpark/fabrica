@@ -1973,9 +1973,11 @@ fn is_blocked_on_prerequisites(outcome: &str) -> bool {
 }
 
 fn should_unblock_on_complete(valid: &ValidBacklogRow, completed_issue: u64) -> bool {
+    // Keep the non-empty guard so this predicate is self-contained and does not vacuously
+    // match rows with empty prerequisites (e.g. when evaluated from `verify_patch_invariants`).
     valid.owner.is_none()
         && is_blocked_on_prerequisites(&valid.outcome)
-        && valid.prerequisites.contains(&completed_issue)
+        && !valid.prerequisites.is_empty()
         && valid.prerequisites.iter().all(|&p| p == completed_issue)
 }
 
@@ -2100,14 +2102,9 @@ pub fn verify_patch_invariants(
                 })
                 .map(|valid| valid.issue_number)
                 .collect();
-            verify_backlog_mutation_with_unblocked(
-                candidate_body,
-                repo,
-                mutation,
-                &expected_unblocked,
-            )
+            verify_backlog_mutation(candidate_body, repo, mutation, &expected_unblocked)
         }
-        _ => verify_backlog_mutation(candidate_body, repo, mutation),
+        _ => verify_backlog_mutation(candidate_body, repo, mutation, &[]),
     };
     match verification {
         VerificationOutcome::Verified => Ok(()),
@@ -2131,23 +2128,13 @@ pub enum VerificationOutcome {
 
 /// Evaluates ADR 0004 Section 5 semantic post-write verification predicates.
 ///
-/// For `BacklogMutation::Complete`, this helper verifies row removal and prerequisite stripping
-/// while skipping the `Outcome` unblocked-row check (so pre-existing stale rows do not cause
-/// false failures when no unblocked row list is supplied). Callers that have a [`PatchedBacklog`]
-/// from [`patch_backlog_body`] should call [`verify_backlog_mutation_with_unblocked`] with
-/// `patched.unblocked_dependent_issues` to also verify the `Outcome` transition on rows unblocked
-/// by this mutation.
+/// For `BacklogMutation::Complete`, `expected_unblocked_issues` scopes the unblocked `Outcome`
+/// check to the specific dependent rows unblocked by the patch (typically
+/// `patched.unblocked_dependent_issues` from [`patch_backlog_body`]), so unrelated pre-existing
+/// stale rows do not cause false failures while callers must explicitly supply the unblocked list.
+/// For non-`Complete` mutations, pass `&[]`.
+#[must_use]
 pub fn verify_backlog_mutation(
-    body: &str,
-    repo: Option<&str>,
-    mutation: &BacklogMutation,
-) -> VerificationOutcome {
-    verify_backlog_mutation_with_unblocked(body, repo, mutation, &[])
-}
-
-/// Evaluates ADR 0004 Section 5 semantic post-write verification predicates while scoping the
-/// `Complete` unblocked-outcome check to the specific dependent rows unblocked by the patch.
-pub fn verify_backlog_mutation_with_unblocked(
     body: &str,
     repo: Option<&str>,
     mutation: &BacklogMutation,
@@ -2918,7 +2905,7 @@ Footer line.
 ";
         // Benign human edit adding row #5 still passes semantic verification for claim on #4!
         assert_eq!(
-            verify_backlog_mutation(base, None, &BacklogMutation::claim(4, "Agent-Alpha")),
+            verify_backlog_mutation(base, None, &BacklogMutation::claim(4, "Agent-Alpha"), &[]),
             VerificationOutcome::Verified
         );
 
@@ -2929,7 +2916,12 @@ Footer line.
 | 4 | #4 Story | `a` | | | None |
 ";
         assert!(matches!(
-            verify_backlog_mutation(overwritten, None, &BacklogMutation::claim(4, "agent-alpha")),
+            verify_backlog_mutation(
+                overwritten,
+                None,
+                &BacklogMutation::claim(4, "agent-alpha"),
+                &[],
+            ),
             VerificationOutcome::Failed { .. }
         ));
         assert_eq!(
@@ -3060,19 +3052,14 @@ Footer line.
 |---|-----------|------------|-------|---------|--------------|
 | 22 | #22 Dependent | `agent` | | Blocked on prerequisites | None |
 ";
-        // Without an unblocked-row list, verify_backlog_mutation skips the Outcome check to avoid
-        // false failures on unrelated pre-existing stale rows.
+        // Passing an empty unblocked-row list skips the Outcome check so unrelated pre-existing
+        // stale rows do not cause false failures.
         assert_eq!(
-            verify_backlog_mutation(stale_unblocked, None, &BacklogMutation::complete(19)),
+            verify_backlog_mutation(stale_unblocked, None, &BacklogMutation::complete(19), &[]),
             VerificationOutcome::Verified
         );
         assert!(matches!(
-            verify_backlog_mutation_with_unblocked(
-                stale_unblocked,
-                None,
-                &BacklogMutation::complete(19),
-                &[22],
-            ),
+            verify_backlog_mutation(stale_unblocked, None, &BacklogMutation::complete(19), &[22],),
             VerificationOutcome::Failed { .. }
         ));
 
@@ -3082,7 +3069,7 @@ Footer line.
 | 22 | #22 Dependent | `agent` | |   blocked ON prerequisites   | None |
 ";
         assert!(matches!(
-            verify_backlog_mutation_with_unblocked(
+            verify_backlog_mutation(
                 stale_mixed_case,
                 None,
                 &BacklogMutation::complete(19),
@@ -3100,7 +3087,7 @@ Footer line.
 | 26 | #26 Human | `agent` | | Needs human | None |
 ";
         assert_eq!(
-            verify_backlog_mutation_with_unblocked(
+            verify_backlog_mutation(
                 verified_body,
                 None,
                 &BacklogMutation::complete(19),
@@ -3117,7 +3104,7 @@ Footer line.
 | 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |
 ";
         assert_eq!(
-            verify_backlog_mutation_with_unblocked(
+            verify_backlog_mutation(
                 with_unrelated_stale,
                 None,
                 &BacklogMutation::complete(19),
@@ -3126,7 +3113,7 @@ Footer line.
             VerificationOutcome::Verified
         );
         assert!(matches!(
-            verify_backlog_mutation_with_unblocked(
+            verify_backlog_mutation(
                 with_unrelated_stale,
                 None,
                 &BacklogMutation::complete(19),
