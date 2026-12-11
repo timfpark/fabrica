@@ -6,7 +6,7 @@ use fabrica_agent::runner::{CycleOutcome, IssueAgentRunner, RunnerContext, Runne
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
-use fabrica_core::agent::LABEL_NEEDS_REVIEW;
+use fabrica_core::agent::{LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE};
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogFormat, LogLevel};
 use fabrica_core::copilot::NoReadOnlyCredentialProvider;
 use fabrica_core::output::ReviewVerdict;
@@ -22,7 +22,7 @@ use fabrica_observability::host::detect_host_profile;
 use fabrica_observability::logger::StructuredLogger;
 use fabrica_observability::metrics::NoopMetricsSink;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -189,14 +189,21 @@ struct MockPrRecord {
     review_decision: Option<String>,
 }
 
+type CreatedIssueTuple = (u64, String, String, Vec<String>, Vec<String>);
+
 struct SharedGitHubState {
     origin_dir: PathBuf,
     backlog_body: String,
     lock_ref_sha: Option<String>,
     lock_commits: HashMap<String, (String, String)>,
     issues: HashMap<u64, (String, String, Vec<String>, Vec<String>)>,
+    closed_issues: HashSet<u64>,
     timelines: HashMap<u64, Vec<Value>>,
     prs: Vec<MockPrRecord>,
+    merged_prs: Vec<(u64, String, String)>,
+    deleted_remote_branches: Vec<String>,
+    created_issues: Vec<CreatedIssueTuple>,
+    next_issue_number: u64,
     reviews: HashMap<u64, Vec<Value>>,
     threads: HashMap<u64, Vec<Value>>,
     thread_replies: Vec<(String, String)>,
@@ -342,6 +349,7 @@ impl GhExecutor for MultiAgentMockGh {
             let list: Vec<Value> = st
                 .prs
                 .iter()
+                .filter(|pr| !st.merged_prs.iter().any(|(n, ..)| *n == pr.number))
                 .map(|pr| {
                     let head_sha = st.resolve_branch_sha(&pr.head_ref);
                     json!({
@@ -362,6 +370,62 @@ impl GhExecutor for MultiAgentMockGh {
                 })
                 .collect();
             return Ok(http_ok(Value::Array(list)));
+        }
+
+        // Merge pull request (Stage 6)
+        if method == "PUT" && endpoint.contains("/pulls/") && endpoint.ends_with("/merge") {
+            let pr_num: u64 = endpoint
+                .split("/pulls/")
+                .nth(1)
+                .unwrap()
+                .split('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let payload = input.unwrap();
+            let merge_method = payload["merge_method"]
+                .as_str()
+                .unwrap_or("squash")
+                .to_string();
+            let expected_sha = payload["sha"].as_str().unwrap_or("");
+            let pr = st
+                .prs
+                .iter()
+                .find(|p| p.number == pr_num)
+                .expect("PR exists")
+                .clone();
+            let live_sha = st.resolve_branch_sha(&pr.head_ref);
+            assert_eq!(
+                expected_sha, live_sha,
+                "Stage 6 merge must pin expected head SHA"
+            );
+            run_git_bare(
+                &st.origin_dir,
+                &["update-ref", "refs/heads/main", &live_sha],
+            );
+            st.merged_prs.push((pr_num, merge_method, live_sha.clone()));
+            return Ok(http_ok(json!({
+                "sha": live_sha,
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })));
+        }
+
+        // Delete remote feature branch ref after merge (Stage 6)
+        if method == "DELETE" && endpoint.contains("/git/refs/heads/") {
+            let branch = endpoint
+                .split("/git/refs/heads/")
+                .nth(1)
+                .unwrap()
+                .to_string();
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(&st.origin_dir)
+                .args(["update-ref", "-d", &format!("refs/heads/{branch}")])
+                .output();
+            st.deleted_remote_branches.push(branch);
+            return Ok(http_status(204, "No Content", json!({})));
         }
 
         // Create PR
@@ -616,6 +680,38 @@ impl GhExecutor for MultiAgentMockGh {
             return Ok(http_status(204, "No Content", json!({})));
         }
 
+        // Create follow-up issue (Stage 7)
+        if method == "POST" && endpoint == "/repos/example-org/example-repo/issues" {
+            let payload = input.unwrap();
+            let title = payload["title"].as_str().unwrap_or("").to_string();
+            let body = payload["body"].as_str().unwrap_or("").to_string();
+            let labels: Vec<String> = payload["labels"].as_array().map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            });
+            let assignees: Vec<String> = payload["assignees"].as_array().map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            });
+            if st.next_issue_number == 0 {
+                st.next_issue_number = 200;
+            }
+            let num = st.next_issue_number;
+            st.next_issue_number += 1;
+            st.created_issues
+                .push((num, title, body, labels, assignees));
+            return Ok(http_status(
+                201,
+                "Created",
+                json!({
+                    "number": num,
+                    "html_url": format!("https://github.com/example-org/example-repo/issues/{num}")
+                }),
+            ));
+        }
+
         // Issue/PR comments, timeline, labels, assignees, and issue body
         if endpoint.contains("/issues/") {
             let after = endpoint.split("/issues/").nth(1).unwrap();
@@ -737,6 +833,16 @@ impl GhExecutor for MultiAgentMockGh {
                 st.backlog_body = input.unwrap()["body"].as_str().unwrap().to_string();
                 return Ok(http_ok(json!({ "number": 1 })));
             }
+            if method == "PATCH" && num != 1 {
+                if input
+                    .as_ref()
+                    .and_then(|v| v["state"].as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+                {
+                    st.closed_issues.insert(num);
+                }
+                return Ok(http_ok(json!({ "number": num, "state": "closed" })));
+            }
             if method == "GET" && num == 1 {
                 return Ok(http_ok(json!({
                     "number": 1,
@@ -751,11 +857,16 @@ impl GhExecutor for MultiAgentMockGh {
             if method == "GET"
                 && let Some((title, body, labels, assignees)) = st.issues.get(&num)
             {
+                let state_str = if st.closed_issues.contains(&num) {
+                    "closed"
+                } else {
+                    "open"
+                };
                 return Ok(http_ok(json!({
                     "number": num,
                     "title": title,
                     "body": body,
-                    "state": "open",
+                    "state": state_str,
                     "created_at": "2026-12-10T10:00:00Z",
                     "user": { "login": "maintainer-alice", "type": "User" },
                     "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
@@ -874,7 +985,7 @@ async fn two_decoupled_agents_author_peer_review_address_feedback_sync_main_and_
     let copilot_script = write_exec_script(
         bin_tmp.path(),
         "fake-copilot",
-        &r#"#!/bin/sh
+        &r###"#!/bin/sh
 set -e
 WORKDIR=""
 USAGE_FILE=""
@@ -932,10 +1043,14 @@ elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
   cat <<'EOF'
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated return value to 42\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated feature() to return 42.\",\"commit_sha\":\"fixed\"}],\"commits_created\":true,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
+elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"Identified one conventions update from peer review.\",\"proposals\":[{\"category\":\"conventions\",\"title\":\"Document feature return-value invariant in src/AGENTS.md\",\"rationale\":\"Peer review flagged undocumented return-value convention.\",\"subsystems\":[\"agent\",\"docs\"],\"body_markdown\":\"## Context\\n\\nDocument the feature() invariant in src/AGENTS.md.\",\"source_refs\":[\"PR #100 review thread PRRT_1_0\"]}]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
 else
   exit 1
 fi
-"#
+"###
         .replace("__COUNTER__", &review_counter_file.display().to_string()),
     );
 
@@ -949,15 +1064,53 @@ fi
             vec![],
         ),
     );
+    issues.insert(
+        13,
+        (
+            "Dependent story".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    issues.insert(
+        14,
+        (
+            "Multi-prereq story".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    issues.insert(
+        99,
+        (
+            "Other open prerequisite".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
 
     let gh_state = Arc::new(Mutex::new(SharedGitHubState {
         origin_dir: origin.clone(),
-        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 12 | #12 Implement feature | `agent` | | Ready | None |\n".to_string(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n\
+|---|---|---|---|---|---|\n\
+| 12 | #12 Implement feature | `agent` | | Ready | None |\n\
+| 13 | #13 Dependent story | `agent` | | Blocked | #12 |\n\
+| 14 | #14 Multi-prereq story | `agent` | | Blocked | #12, #99 |\n\
+| bad | malformed row preserved untouched | `agent` | | Notes | TBD |\n"
+            .to_string(),
         lock_ref_sha: None,
         lock_commits: HashMap::new(),
         issues,
+        closed_issues: HashSet::new(),
         timelines: HashMap::new(),
         prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 200,
         reviews: HashMap::new(),
         threads: HashMap::new(),
         thread_replies: vec![],
@@ -1115,19 +1268,25 @@ fi
     run_git(&advancer, &["push", "origin", "main"]);
 
     // 7. Author resumes PR #100 -> Stage 5c merges origin/main cleanly, passes ./check.sh, pushes merge commit,
-    // posts sync attempt marker, re-checks CI (0 checks on new merge commit treated as passing -> ReadyForMerge!)
+    // posts sync attempt marker, re-checks CI, enters Stage 6 (merges PR #100, deletes remote branch, confirms #12
+    // closed, acquires refs/fabrica/locks/backlog, removes #12, unblocks #13 -> None and #14 -> #99 while preserving
+    // malformed row), enters Stage 7 (fresh read-only followup session filing `conventions` needs-triage issue),
+    // and cleans up all worktrees and local feature branches!
     let converged = author.run_once().await.unwrap();
-    let sha_v3 = match converged {
-        CycleOutcome::ReadyForMerge {
+    let merge_commit_sha = match converged {
+        CycleOutcome::PrMergedAndCompleted {
             issue_number: 12,
             pr_number: 100,
-            head_sha,
-        } => head_sha,
-        other => panic!("expected ReadyForMerge after Stage 5c sync, got {other:?}"),
+            merge_commit_sha,
+            backlog_updated: true,
+            followup_issues_filed: 1,
+        } => merge_commit_sha,
+        other => panic!("expected PrMergedAndCompleted after Stages 5c-7, got {other:?}"),
     };
-    assert_ne!(sha_v3, sha_v2);
+    assert_ne!(merge_commit_sha, sha_v2);
 
-    // Verify sync attempt marker comment was posted and origin/main is an ancestor of sha_v3
+    // Verify sync attempt marker, PR merge, issue closure, Backlog unblocking + malformed row preservation,
+    // and Stage 7 needs-triage follow-up creation without inserting into Backlog!
     {
         let st = gh_state.lock().unwrap();
         let pr_comments = st.comments.get(&100).unwrap();
@@ -1135,8 +1294,44 @@ fi
             c["body"]
                 .as_str()
                 .unwrap_or("")
-                .contains(&format!("type=sync count=1 head={sha_v3}"))
+                .contains(&format!("type=sync count=1 head={merge_commit_sha}"))
         }));
+        assert_eq!(st.merged_prs.len(), 1);
+        assert_eq!(st.merged_prs[0].0, 100);
+        assert_eq!(st.merged_prs[0].1, "squash");
+        assert_eq!(st.deleted_remote_branches, vec![pr_branch.clone()]);
+        assert!(st.closed_issues.contains(&12));
+
+        // Backlog row #12 removed, #13 unblocked to None, #14 stripped to #99, malformed row preserved verbatim!
+        assert!(!st.backlog_body.contains("| 12 |"));
+        assert!(
+            st.backlog_body
+                .contains("| 13 | #13 Dependent story | `agent` | | Blocked | None |")
+        );
+        assert!(
+            st.backlog_body
+                .contains("| 14 | #14 Multi-prereq story | `agent` | | Blocked | #99 |")
+        );
+        assert!(
+            st.backlog_body
+                .contains("| bad | malformed row preserved untouched | `agent` | | Notes | TBD |")
+        );
+        assert!(
+            !st.backlog_body.contains("#200"),
+            "Stage 7 follow-up issues must never be inserted into Backlog Issue #1"
+        );
+        assert!(st.lock_ref_sha.is_none(), "Backlog lock must be released");
+
+        // Stage 7 filed 1 `needs-triage` `conventions` follow-up issue assigned to maintainer-alice
+        assert_eq!(st.created_issues.len(), 1);
+        let (f_num, f_title, f_body, f_labels, f_assignees) = &st.created_issues[0];
+        assert_eq!(*f_num, 200);
+        assert!(f_title.contains("src/AGENTS.md"));
+        assert!(f_body.contains("`conventions`"));
+        assert!(f_body.contains("#12"));
+        assert!(f_body.contains("PR #100"));
+        assert_eq!(f_labels, &vec![LABEL_NEEDS_TRIAGE.to_string()]);
+        assert_eq!(f_assignees, &vec!["maintainer-alice".to_string()]);
     }
 
     // Verify cross-agent deterministic issue_trace_id correlation and zero token leakage in NDJSON logs
@@ -1147,10 +1342,13 @@ fi
     assert!(peer_log_str.contains(&expected_trace));
     assert!(peer_log_str.contains("\"event\":\"review.submitted\""));
     assert!(author_log_str.contains("\"event\":\"feedback.completed\""));
+    assert!(author_log_str.contains("\"event\":\"pr.merged\""));
+    assert!(author_log_str.contains("\"event\":\"backlog.updated\""));
+    assert!(author_log_str.contains("\"event\":\"issue.completed\""));
     assert!(!author_log_str.contains("gho_synthetic_author_token_11111"));
     assert!(!peer_log_str.contains("gho_synthetic_peer_token_22222"));
 
-    // Zero leftover worktrees for either agent
+    // Zero leftover worktrees AND zero leftover local feature branches for either agent
     assert_eq!(
         std::fs::read_dir(wt_tmp.path().join("wt-author"))
             .unwrap()
@@ -1162,5 +1360,368 @@ fi
             .unwrap()
             .count(),
         0
+    );
+    let author_branches = run_git(&clone_author, &["branch", "--list", "issue/*"]);
+    assert!(
+        author_branches.is_empty(),
+        "local feature branch must be deleted after Stage 7, found: {author_branches}"
+    );
+}
+
+#[tokio::test]
+async fn two_agents_stop_at_stage6_human_merge_gate_for_reserved_paths() {
+    let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    // Author implements a change touching `.fabrica/config.yml` (reserved path in merge.require_human_paths).
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot-reserved",
+        r#"#!/bin/sh
+set -e
+WORKDIR=""
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Config\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  printf '\n# tuned comment\n' >> "$WORKDIR/.fabrica/config.yml"
+  git -C "$WORKDIR" add src/lib.rs .fabrica/config.yml
+  git -C "$WORKDIR" commit -q -m "chore(config): touch fabrica config"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Updated config\",\"status\":\"completed\",\"commit_summary\":\"chore(config): touch fabrica config\",\"pr_title\":\"chore(config): touch fabrica config\",\"pr_summary_bullets\":[\"Update .fabrica/config.yml\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"Looks good for human merge gate.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  exit 1
+fi
+"#,
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        20,
+        (
+            "Update fabrica config".to_string(),
+            "## Subsystems\n\n`config`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 20 | #20 Update fabrica config | `config` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 300,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let peer_logs = SharedBuffer::default();
+    let mut author = build_agent_runner(
+        "agent-adam",
+        "gho_synthetic_author_token_33333",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+    );
+    let mut peer = build_agent_runner(
+        "agent-betty",
+        "gho_synthetic_peer_token_44444",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        peer_logs,
+        rx,
+    );
+
+    // 1. Author opens PR #100 touching `.fabrica/config.yml`
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened {
+            issue_number: 20,
+            pr_number: 100,
+            branch,
+            ..
+        } => branch,
+        other => panic!("expected PrOpened, got {other:?}"),
+    };
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    gh_state.lock().unwrap().check_runs_by_sha.insert(
+        head_sha,
+        vec![json!({
+            "id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-10T21:00:00Z",
+            "completed_at": "2026-12-10T21:01:00Z"
+        })],
+    );
+
+    // 2. Peer approves PR #100
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // 3. Author resumes PR #100 -> Stage 6 human reserved-path gate halts BEFORE merge!
+    let handoff = author.run_once().await.unwrap();
+    assert_eq!(
+        handoff,
+        CycleOutcome::HandedOffForHumanMerge {
+            issue_number: 20,
+            pr_number: 100,
+            matched_paths: vec![".fabrica/config.yml".to_string()],
+            has_label: false,
+            assigned_to: Some("maintainer-alice".to_string()),
+        }
+    );
+
+    {
+        let st = gh_state.lock().unwrap();
+        assert!(st.merged_prs.is_empty(), "reserved-path PR must NOT merge");
+        assert!(!st.closed_issues.contains(&20));
+        let (_, _, issue_labels, issue_assignees) = &st.issues[&20];
+        assert!(issue_labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert_eq!(issue_assignees, &vec!["maintainer-alice".to_string()]);
+        let pr = st.prs.iter().find(|p| p.number == 100).unwrap();
+        assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            st.backlog_body
+                .contains("| 20 | #20 Update fabrica config | `config` | | Ready for human merge: PR #100 | None |")
+        );
+        assert!(st.comments.get(&100).unwrap().iter().any(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains(".fabrica/config.yml")
+        }));
+    }
+
+    let author_log_str = String::from_utf8(author_logs.0.lock().unwrap().clone()).unwrap();
+    assert!(author_log_str.contains("\"event\":\"pr.handoff_human_merge\""));
+    assert_eq!(
+        std::fs::read_dir(wt_tmp.path().join("wt-author"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(
+        run_git(&clone_author, &["branch", "--list", "issue/*"]).is_empty(),
+        "local feature branch must be deleted on human merge handoff"
+    );
+}
+
+#[tokio::test]
+async fn stage7_output_validation_failure_recovers_gracefully_and_cleans_up() {
+    let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    // Fake copilot where Stage 7 (`followup`) returns unparseable output even on repair pass.
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot-bad-stage7",
+        r#"#!/bin/sh
+set -e
+WORKDIR=""
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Feature\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "feat: implement story 30"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Done\",\"status\":\"completed\",\"commit_summary\":\"feat: implement story 30\",\"pr_title\":\"feat: implement story 30\",\"pr_summary_bullets\":[\"Add feature\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"Approved.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  # Both Stage 7 followup and its repair pass return malformed prose with no valid JSON!
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"I forgot to emit structured JSON."}}
+EOF
+fi
+"#,
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        30,
+        (
+            "Story with broken Stage 7 output".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 30 | #30 Story with broken Stage 7 output | `agent` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 400,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let mut author = build_agent_runner(
+        "agent-adam",
+        "gho_synthetic_author_token_55555",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+    );
+    let mut peer = build_agent_runner(
+        "agent-betty",
+        "gho_synthetic_peer_token_66666",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        SharedBuffer::default(),
+        rx,
+    );
+
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened { branch, .. } => branch,
+        other => panic!("expected PrOpened, got {other:?}"),
+    };
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    gh_state.lock().unwrap().check_runs_by_sha.insert(
+        head_sha,
+        vec![json!({
+            "id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-10T21:00:00Z",
+            "completed_at": "2026-12-10T21:01:00Z"
+        })],
+    );
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // Author merges PR #100, updates backlog, hits terminal Stage 7 validation failure after repair,
+    // logs error, posts brief note on closed issue #30, creates 0 follow-up issues, and cleans up!
+    let outcome = author.run_once().await.unwrap();
+    assert!(matches!(
+        outcome,
+        CycleOutcome::PrMergedAndCompleted {
+            issue_number: 30,
+            pr_number: 100,
+            backlog_updated: true,
+            followup_issues_filed: 0,
+            ..
+        }
+    ));
+
+    {
+        let st = gh_state.lock().unwrap();
+        assert_eq!(st.merged_prs.len(), 1);
+        assert!(st.closed_issues.contains(&30));
+        assert_eq!(st.created_issues.len(), 0);
+        assert!(!st.backlog_body.contains("| 30 |"));
+        assert!(st.comments.get(&30).unwrap().iter().any(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Stage 7 follow-up discovery")
+        }));
+    }
+
+    let author_log_str = String::from_utf8(author_logs.0.lock().unwrap().clone()).unwrap();
+    assert!(author_log_str.contains("\"event\":\"followup.failed\""));
+    assert!(author_log_str.contains("\"event\":\"issue.completed\""));
+    assert_eq!(
+        std::fs::read_dir(wt_tmp.path().join("wt-author"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(
+        run_git(&clone_author, &["branch", "--list", "issue/*"]).is_empty(),
+        "local feature branch must be deleted even on Stage 7 failure"
     );
 }

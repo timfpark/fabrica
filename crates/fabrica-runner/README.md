@@ -2,7 +2,7 @@
 title: fabrica-runner
 description: Binary crate providing the fabrica CLI entrypoint, configuration composition, and startup diagnostics
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-11
 ms.topic: reference
 keywords:
   - rust
@@ -21,6 +21,6 @@ estimated_reading_time: 1
 
 * `fabrica doctor`: Validates tool versions (`git`, `gh`, `copilot`), `copilot --help` flags, decoupled auth and `settings.json`, read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository, and central Backlog Issue discovery without exposing secrets.
 * `fabrica render-prompt`: Dry-run renders and validates stage prompt templates with `origin/main` `.fabrica/prompts/` overrides and Stage 4 `scoped_guides`.
-* `fabrica run`: Runs startup preflight checks, validates worktree placement, wires `SIGTERM`/`SIGINT` shutdown, composes Git/GitHub/observability/Copilot/agent adapters, emits `runner.started`, and executes the deterministic Stage 1–3 Issue Agent loop (`--once` or continuous polling).
-* `fabrica init`: Placeholder CLI entrypoint aligned with `tools/setup`.
+* `fabrica run`: Runs startup preflight checks, validates worktree placement, wires `SIGTERM`/`SIGINT` shutdown, composes Git/GitHub/observability/Copilot/agent adapters, emits `runner.started`, and executes the deterministic Stages 1–7 Issue Agent loop (`--once` or continuous polling).
+* `fabrica init`: Idempotently provisions ADR 0002 labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml` (supporting `--dry-run`, `--repo`, `--dir`, `--skip-github`, and `--json`).
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.

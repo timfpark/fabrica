@@ -118,10 +118,19 @@ pub enum CycleOutcome {
         pr_number: u64,
         head_sha: String,
     },
-    ReadyForMerge {
+    HandedOffForHumanMerge {
         issue_number: u64,
         pr_number: u64,
-        head_sha: String,
+        matched_paths: Vec<String>,
+        has_label: bool,
+        assigned_to: Option<String>,
+    },
+    PrMergedAndCompleted {
+        issue_number: u64,
+        pr_number: u64,
+        merge_commit_sha: String,
+        backlog_updated: bool,
+        followup_issues_filed: usize,
     },
     Escalated {
         issue_number: u64,
@@ -156,7 +165,7 @@ pub(crate) enum LocalGateOutcome {
     },
 }
 
-/// Deterministic outer Issue Agent runner implementing Stages 1–5
+/// Deterministic outer Issue Agent runner implementing Stages 1–7
 /// per ADRs 0002, 0003, 0004, and 0005.
 pub struct IssueAgentRunner {
     pub(crate) config: FabricaConfig,
@@ -1963,9 +1972,11 @@ mod tests {
     use chrono::TimeZone;
     use fabrica_core::agent::{
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
-        CreatedPullRequest, EligibleBacklogItem, IssueAssignmentEvent, WorktreeLease,
+        CreatedIssue, CreatedPullRequest, EligibleBacklogItem, IssueAssignmentEvent,
+        LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE, MergePullRequestResult, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
+    use fabrica_core::config::MergeStrategy;
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
         PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
@@ -1974,8 +1985,9 @@ mod tests {
     use fabrica_core::output::{
         CiFixOutput, ConflictResolutionOutput, ConflictResolutionStatus, DiffSide,
         DispositionAction, ExtractionSource, FeedbackDisposition, FeedbackOutput, FeedbackStatus,
-        FindingSeverity, ParsedStageOutput, ReadinessOutput, ReadinessQuestion, ResolutionEvidence,
-        ResolvedFile, ReviewFinding, ReviewOutput, TestRunRecord,
+        FindingSeverity, FollowupCategory, FollowupOutput, FollowupProposal, ParsedStageOutput,
+        ReadinessOutput, ReadinessQuestion, ResolutionEvidence, ResolvedFile, ReviewFinding,
+        ReviewOutput, TestRunRecord,
     };
     use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
     use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
@@ -2072,6 +2084,7 @@ mod tests {
     }
 
     type PrMergeableMeta = (Option<bool>, Option<String>, Option<String>);
+    type CreatedIssueRecord = (u64, String, String, Vec<String>, Vec<String>);
 
     #[derive(Default)]
     struct FakeGitHubState {
@@ -2097,6 +2110,9 @@ mod tests {
         added_labels: Vec<(u64, Vec<String>)>,
         human_owner: Option<String>,
         closed_issues: Vec<u64>,
+        merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
+        created_issues: Vec<CreatedIssueRecord>,
+        next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
     }
@@ -2567,6 +2583,79 @@ mod tests {
             Box::pin(async move {
                 self.0.lock().unwrap().rerun_workflows.push(run_id);
                 Ok(())
+            })
+        }
+
+        fn merge_pull_request<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            strategy: MergeStrategy,
+            expected_head_sha: &'a str,
+            head_branch: &'a str,
+            delete_branch: bool,
+        ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.merged_prs.push((
+                    pr_number,
+                    strategy,
+                    expected_head_sha.to_string(),
+                    head_branch.to_string(),
+                    delete_branch,
+                ));
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == pr_number) {
+                    pr.state = "closed".to_string();
+                }
+                Ok(MergePullRequestResult {
+                    merge_commit_sha: "9".repeat(40),
+                    merged_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 15, 30, 0).unwrap()),
+                    branch_deleted: delete_branch,
+                })
+            })
+        }
+
+        fn close_issue<'a>(
+            &'a self,
+            _repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.closed_issues.push(issue_number);
+                if let Some(issue) = guard.issues.get_mut(&issue_number) {
+                    issue.state = "closed".to_string();
+                }
+                Ok(())
+            })
+        }
+
+        fn create_issue<'a>(
+            &'a self,
+            repo: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+            assignees: &'a [String],
+        ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                if guard.next_issue_number == 0 {
+                    guard.next_issue_number = 500;
+                }
+                let num = guard.next_issue_number;
+                guard.next_issue_number += 1;
+                guard.created_issues.push((
+                    num,
+                    title.to_string(),
+                    body.to_string(),
+                    labels.to_vec(),
+                    assignees.to_vec(),
+                ));
+                Ok(CreatedIssue {
+                    number: num,
+                    url: format!("https://github.com/{repo}/issues/{num}"),
+                })
             })
         }
     }
@@ -3814,6 +3903,41 @@ mod tests {
             id: u64,
         ) -> BoxFuture<'a, Result<(), AgentPortError>> {
             self.inner.rerun_failed_workflow(r, id)
+        }
+        fn merge_pull_request<'a>(
+            &'a self,
+            r: &'a str,
+            pr_number: u64,
+            strategy: MergeStrategy,
+            expected_head_sha: &'a str,
+            head_branch: &'a str,
+            delete_branch: bool,
+        ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
+            self.inner.merge_pull_request(
+                r,
+                pr_number,
+                strategy,
+                expected_head_sha,
+                head_branch,
+                delete_branch,
+            )
+        }
+        fn close_issue<'a>(
+            &'a self,
+            r: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.close_issue(r, issue_number)
+        }
+        fn create_issue<'a>(
+            &'a self,
+            r: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+            assignees: &'a [String],
+        ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+            self.inner.create_issue(r, title, body, labels, assignees)
         }
     }
 
@@ -5105,37 +5229,51 @@ mod tests {
 
             let gh_for_cb = github.clone();
             let sha_2_cb = sha_2.clone();
-            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
-                assert_eq!(req.stage, Stage::ConflictResolution);
-                // Simulate remote PR updating to sha_2 and becoming clean after conflict resolution
-                let mut g = gh_for_cb.0.lock().unwrap();
-                if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
-                    p.head_sha = sha_2_cb.clone();
-                }
-                g.pr_mergeable.insert(
-                    90,
-                    (
-                        Some(true),
-                        Some("clean".to_string()),
-                        Some("APPROVED".to_string()),
-                    ),
-                );
-                Ok(ok_stage_result(
-                    StageOutput::ConflictResolution(ConflictResolutionOutput {
-                        schema_version: 1,
-                        stage: Stage::ConflictResolution,
-                        summary: "Resolved ADR table conflict.".to_string(),
-                        status: ConflictResolutionStatus::Resolved,
-                        resolved_files: vec![ResolvedFile {
-                            path: "docs/adrs/README.md".to_string(),
-                            resolution_summary: "Preserved both ADR entries.".to_string(),
-                        }],
-                        tests_run: vec![],
-                        blocking_reason: None,
-                    }),
-                    0.7,
-                ))
-            })]);
+            let stages = FakeStageRunner::new(vec![
+                Box::new(move |_, req, _| {
+                    assert_eq!(req.stage, Stage::ConflictResolution);
+                    // Simulate remote PR updating to sha_2 and becoming clean after conflict resolution
+                    let mut g = gh_for_cb.0.lock().unwrap();
+                    if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 90) {
+                        p.head_sha = sha_2_cb.clone();
+                    }
+                    g.pr_mergeable.insert(
+                        90,
+                        (
+                            Some(true),
+                            Some("clean".to_string()),
+                            Some("APPROVED".to_string()),
+                        ),
+                    );
+                    Ok(ok_stage_result(
+                        StageOutput::ConflictResolution(ConflictResolutionOutput {
+                            schema_version: 1,
+                            stage: Stage::ConflictResolution,
+                            summary: "Resolved ADR table conflict.".to_string(),
+                            status: ConflictResolutionStatus::Resolved,
+                            resolved_files: vec![ResolvedFile {
+                                path: "docs/adrs/README.md".to_string(),
+                                resolution_summary: "Preserved both ADR entries.".to_string(),
+                            }],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.7,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::Followup);
+                    Ok(ok_stage_result(
+                        StageOutput::Followup(FollowupOutput {
+                            schema_version: 1,
+                            stage: Stage::Followup,
+                            summary: "No follow-ups needed.".to_string(),
+                            proposals: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+            ]);
 
             let mut runner = make_runner(
                 FabricaConfig::default(),
@@ -5159,10 +5297,12 @@ mod tests {
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
                 outcome,
-                CycleOutcome::ReadyForMerge {
+                CycleOutcome::PrMergedAndCompleted {
                     issue_number: 12,
                     pr_number: 90,
-                    head_sha: sha_2.clone(),
+                    merge_commit_sha: "9".repeat(40),
+                    backlog_updated: true,
+                    followup_issues_filed: 0,
                 }
             );
             assert_eq!(git.live_worktree_count(), 0);
@@ -5378,6 +5518,439 @@ mod tests {
                 .events()
                 .iter()
                 .any(|e| e.event == events::BUDGET_EXCEEDED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6_and_stage7_merge_close_issue_complete_backlog_and_file_triage_followups() {
+        let sha_1 = "1".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(101, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            101,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            101,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.3);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "Identified one conventions update and one deferred story."
+                        .to_string(),
+                    proposals: vec![
+                        FollowupProposal {
+                            category: FollowupCategory::Conventions,
+                            title: "Document Stage 6 merge gate in AGENTS.md".to_string(),
+                            rationale: "Review caught undocumented reserved-path expectation."
+                                .to_string(),
+                            subsystems: vec!["docs".to_string(), "agent".to_string()],
+                            body_markdown: "## Context\n\nAdd reserved-path notes.".to_string(),
+                            source_refs: vec!["PR #101 review".to_string()],
+                        },
+                        FollowupProposal {
+                            category: FollowupCategory::Feature,
+                            title: "Add OTLP batch retry backoff".to_string(),
+                            rationale: "Deferred out of scope.".to_string(),
+                            subsystems: vec!["observability".to_string()],
+                            body_markdown: "## Context\n\nAdd retry backoff.".to_string(),
+                            source_refs: vec![],
+                        },
+                    ],
+                }),
+                0.3,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 101,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 2,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].0, 101);
+        assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
+        assert!(g.merged_prs[0].4);
+        assert_eq!(g.closed_issues, vec![13]);
+        assert_eq!(g.created_issues.len(), 2);
+        assert_eq!(g.created_issues[0].3, vec![LABEL_NEEDS_TRIAGE]);
+        assert_eq!(g.created_issues[0].4, vec!["maintainer-alice"]);
+        assert!(g.created_issues[0].2.contains("`conventions`"));
+        assert!(g.created_issues[0].2.contains("#13"));
+        assert!(g.created_issues[0].2.contains("PR #101"));
+
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::complete(13)]
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| e.event == events::PR_MERGED));
+        assert!(evs.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage6_human_merge_gate_stops_before_merge_for_reserved_paths_and_label() {
+        let sha_1 = "2".repeat(40);
+
+        // Case A: PR touches `.github/workflows/ci.yml`
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(102, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                102,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                102,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let backlog = FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([13]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            );
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![
+                    "src/lib.rs".to_string(),
+                    ".github/workflows/ci.yml".to_string(),
+                ],
+            };
+
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                backlog.clone(),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 102,
+                    matched_paths: vec![".github/workflows/ci.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            assert_eq!(git.live_worktree_count(), 0);
+
+            let g = github.0.lock().unwrap();
+            assert!(g.merged_prs.is_empty(), "must NOT merge reserved-path PR");
+            assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(
+                g.open_prs
+                    .iter()
+                    .find(|p| p.number == 102)
+                    .unwrap()
+                    .labels
+                    .iter()
+                    .any(|l| l == LABEL_NEEDS_HUMAN)
+            );
+            assert!(!g.issues[&13].has_assignee("agent-alpha"));
+            assert!(g.issues[&13].has_assignee("maintainer-alice"));
+            assert_eq!(
+                *backlog.recorded_mutations.lock().unwrap(),
+                vec![BacklogMutation::handoff_human_merge(13, "agent-alpha", 102)]
+            );
+            assert!(
+                telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE)
+            );
+        }
+
+        // Case B: Non-reserved files, but linked issue carries `require-human-merge` label
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state.issues.insert(
+                13,
+                base_issue(13, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]),
+            );
+            gh_state.open_prs = vec![make_pr(103, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                103,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                103,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1,
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 103,
+                    matched_paths: vec![],
+                    has_label: true,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
+            assert_eq!(git.live_worktree_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage7_validation_failure_and_stage6_lock_exhaustion_proceed_unconditionally_to_cleanup()
+     {
+        let sha_1 = "3".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(104, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            104,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            104,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1,
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        // Simulate Stage 6 Backlog lock exhaustion fallback (already noted on issue by coordinator).
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![BacklogMutationStatus::AcquireExhaustedNotedOnIssue],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+
+        // Stage 7 returns terminal SchemaError after repair.
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(StageRunResult {
+                session_id: "s7-bad".to_string(),
+                outcome: StageOutcome::SchemaError,
+                exit_code: Some(0),
+                parsed_output: None,
+                repaired: true,
+                duration_ms: 40,
+                timing_totals: LocalTimingTotals::default(),
+                usage: None,
+                thrashing_alert: None,
+                retained_log_dir: None,
+                detail: Some("proposals exceeded max length 5".to_string()),
+                issue_budget_exceeded: false,
+                cancelled: false,
+                observed_commands: vec![],
+            })
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 104,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: false,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            g.created_issues.is_empty(),
+            "must skip creating follow-up issues"
+        );
+        assert!(
+            g.posted_comments
+                .iter()
+                .any(|(n, body)| *n == 13 && body.contains("Stage 7 follow-up discovery")),
+            "must post brief note on closed issue"
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::ISSUE_COMPLETED
+                    && e.fields.get("outcome") == Some(&json!("completed_followup_skipped")))
         );
     }
 }

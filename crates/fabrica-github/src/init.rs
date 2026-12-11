@@ -1,0 +1,387 @@
+use crate::gh::{GhClient, GhExecutor};
+use fabrica_core::init::{
+    ADR_0002_LABELS, BACKLOG_ISSUE_LABEL, BACKLOG_ISSUE_TITLE, InitActionStatus, InitItemReport,
+    STARTER_BACKLOG_ISSUE_BODY,
+};
+
+/// Idempotently provisions ADR 0002 coordination labels and the pinned central Backlog Issue
+/// on `repo` via [`GhClient`] (ADR 0005 `fabrica init`).
+///
+/// Returns `(ok, items)` so the caller can combine GitHub provisioning results with local
+/// starter file scaffolding into a unified [`fabrica_core::init::InitReport`].
+pub async fn provision_github_repository<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    dry_run: bool,
+) -> (bool, Vec<InitItemReport>) {
+    let mut items = Vec::new();
+
+    match gh.verify_repo_issues_enabled(repo).await {
+        Ok(true) => {}
+        Ok(false) => {
+            items.push(InitItemReport {
+                category: "repository".to_string(),
+                target: repo.to_string(),
+                status: InitActionStatus::Failed,
+                message: "GitHub Issues is disabled on this repository; enable Issues in repository settings and re-run.".to_string(),
+            });
+            return (false, items);
+        }
+        Err(err) => {
+            items.push(InitItemReport {
+                category: "repository".to_string(),
+                target: repo.to_string(),
+                status: InitActionStatus::Failed,
+                message: format!("unable to access GitHub repository: {err}"),
+            });
+            return (false, items);
+        }
+    }
+
+    let existing_labels = match gh.list_labels(repo).await {
+        Ok(labels) => labels,
+        Err(err) => {
+            items.push(InitItemReport {
+                category: "label".to_string(),
+                target: repo.to_string(),
+                status: InitActionStatus::Failed,
+                message: format!("failed to list repository labels: {err}"),
+            });
+            return (false, items);
+        }
+    };
+
+    let mut ok = true;
+    for spec in ADR_0002_LABELS {
+        let exists = existing_labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(spec.name));
+        if exists {
+            items.push(InitItemReport {
+                category: "label".to_string(),
+                target: spec.name.to_string(),
+                status: InitActionStatus::AlreadyExists,
+                message: "already exists".to_string(),
+            });
+        } else if dry_run {
+            items.push(InitItemReport {
+                category: "label".to_string(),
+                target: spec.name.to_string(),
+                status: InitActionStatus::WouldCreate,
+                message: format!("would create (#{}, {})", spec.color, spec.description),
+            });
+        } else {
+            match gh
+                .create_label(repo, spec.name, spec.color, spec.description)
+                .await
+            {
+                Ok(()) => items.push(InitItemReport {
+                    category: "label".to_string(),
+                    target: spec.name.to_string(),
+                    status: InitActionStatus::Created,
+                    message: format!("created (#{})", spec.color),
+                }),
+                Err(err) => {
+                    ok = false;
+                    items.push(InitItemReport {
+                        category: "label".to_string(),
+                        target: spec.name.to_string(),
+                        status: InitActionStatus::Failed,
+                        message: format!("failed to create label: {err}"),
+                    });
+                }
+            }
+        }
+    }
+
+    match gh
+        .list_open_issues_by_label(repo, BACKLOG_ISSUE_LABEL)
+        .await
+    {
+        Ok((issues, _)) if issues.len() > 1 => {
+            ok = false;
+            let nums: Vec<String> = issues.iter().map(|i| format!("#{}", i.number)).collect();
+            items.push(InitItemReport {
+                category: "backlog_issue".to_string(),
+                target: BACKLOG_ISSUE_LABEL.to_string(),
+                status: InitActionStatus::Failed,
+                message: format!(
+                    "found {} open issues labeled '{BACKLOG_ISSUE_LABEL}' ({}); expected at most 1",
+                    issues.len(),
+                    nums.join(", ")
+                ),
+            });
+        }
+        Ok((issues, _)) if issues.len() == 1 => {
+            let existing = &issues[0];
+            items.push(InitItemReport {
+                category: "backlog_issue".to_string(),
+                target: format!("#{}", existing.number),
+                status: InitActionStatus::AlreadyExists,
+                message: format!("central Backlog Issue #{} already exists", existing.number),
+            });
+            match gh.is_issue_pinned(repo, existing.number).await {
+                Ok(true) => {}
+                Ok(false) if dry_run => {
+                    items.push(InitItemReport {
+                        category: "backlog_pin".to_string(),
+                        target: format!("#{}", existing.number),
+                        status: InitActionStatus::WouldUpdate,
+                        message: format!("would pin Backlog Issue #{}", existing.number),
+                    });
+                }
+                Ok(false) => match gh.pin_issue(repo, existing.number).await {
+                    Ok(()) => items.push(InitItemReport {
+                        category: "backlog_pin".to_string(),
+                        target: format!("#{}", existing.number),
+                        status: InitActionStatus::Updated,
+                        message: format!("pinned Backlog Issue #{}", existing.number),
+                    }),
+                    Err(err) => {
+                        ok = false;
+                        items.push(InitItemReport {
+                            category: "backlog_pin".to_string(),
+                            target: format!("#{}", existing.number),
+                            status: InitActionStatus::Failed,
+                            message: format!("failed to pin Backlog Issue: {err}"),
+                        });
+                    }
+                },
+                Err(err) => {
+                    ok = false;
+                    items.push(InitItemReport {
+                        category: "backlog_pin".to_string(),
+                        target: format!("#{}", existing.number),
+                        status: InitActionStatus::Failed,
+                        message: format!("failed to check Backlog Issue pin status: {err}"),
+                    });
+                }
+            }
+        }
+        Ok(_) => {
+            if dry_run {
+                items.push(InitItemReport {
+                    category: "backlog_issue".to_string(),
+                    target: BACKLOG_ISSUE_TITLE.to_string(),
+                    status: InitActionStatus::WouldCreate,
+                    message: format!(
+                        "would create and pin '{BACKLOG_ISSUE_TITLE}' with label '{BACKLOG_ISSUE_LABEL}'"
+                    ),
+                });
+            } else {
+                match gh
+                    .create_issue(
+                        repo,
+                        BACKLOG_ISSUE_TITLE,
+                        STARTER_BACKLOG_ISSUE_BODY,
+                        &[BACKLOG_ISSUE_LABEL.to_string()],
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(created) => {
+                        items.push(InitItemReport {
+                            category: "backlog_issue".to_string(),
+                            target: format!("#{}", created.number),
+                            status: InitActionStatus::Created,
+                            message: format!(
+                                "created Backlog Issue #{} ({})",
+                                created.number, created.url
+                            ),
+                        });
+                        match gh.pin_issue(repo, created.number).await {
+                            Ok(()) => items.push(InitItemReport {
+                                category: "backlog_pin".to_string(),
+                                target: format!("#{}", created.number),
+                                status: InitActionStatus::Updated,
+                                message: format!("pinned Backlog Issue #{}", created.number),
+                            }),
+                            Err(err) => {
+                                ok = false;
+                                items.push(InitItemReport {
+                                    category: "backlog_pin".to_string(),
+                                    target: format!("#{}", created.number),
+                                    status: InitActionStatus::Failed,
+                                    message: format!("failed to pin Backlog Issue: {err}"),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ok = false;
+                        items.push(InitItemReport {
+                            category: "backlog_issue".to_string(),
+                            target: BACKLOG_ISSUE_TITLE.to_string(),
+                            status: InitActionStatus::Failed,
+                            message: format!("failed to create Backlog Issue: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            ok = false;
+            items.push(InitItemReport {
+                category: "backlog_issue".to_string(),
+                target: BACKLOG_ISSUE_LABEL.to_string(),
+                status: InitActionStatus::Failed,
+                message: format!("failed to query Backlog Issue: {err}"),
+            });
+        }
+    }
+
+    (ok, items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh::{GhCommandOutput, GhError};
+    use fabrica_core::secret::SecretRedactor;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct QueueGhExecutor {
+        responses: Mutex<VecDeque<GhCommandOutput>>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl QueueGhExecutor {
+        fn new(responses: Vec<GhCommandOutput>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl GhExecutor for QueueGhExecutor {
+        fn exec(
+            &self,
+            args: &[String],
+            _cwd: Option<&Path>,
+            _env_overrides: &[(String, String)],
+            _env_removals: &[String],
+        ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("queued response");
+            std::future::ready(Ok(next))
+        }
+    }
+
+    fn http_ok(body: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 0,
+            stdout: format!("HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n{body}"),
+            stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_plans_missing_labels_and_backlog_without_mutating() {
+        let mock = QueueGhExecutor::new(vec![
+            http_ok(r#"{"default_branch":"main","has_issues":true}"#),
+            http_ok(r#"[{"name":"fabrica:backlog"},{"name":"needs-triage"}]"#),
+            http_ok("[]"),
+        ]);
+        let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let (ok, items) = provision_github_repository(&gh, "acme/demo", true).await;
+        assert!(ok);
+        assert_eq!(gh.executor_calls_len_for_test(&items), 8);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.category == "label" && i.status == InitActionStatus::AlreadyExists)
+                .count(),
+            2
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.category == "label" && i.status == InitActionStatus::WouldCreate)
+                .count(),
+            5
+        );
+        assert!(items.iter().any(|i| {
+            i.category == "backlog_issue" && i.status == InitActionStatus::WouldCreate
+        }));
+    }
+
+    trait TestLenExt {
+        fn executor_calls_len_for_test(&self, items: &[InitItemReport]) -> usize;
+    }
+
+    impl TestLenExt for GhClient<QueueGhExecutor> {
+        fn executor_calls_len_for_test(&self, items: &[InitItemReport]) -> usize {
+            items.len()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_init_creates_missing_labels_and_creates_and_pins_backlog_idempotently() {
+        let mock = QueueGhExecutor::new(vec![
+            // verify_repo_issues_enabled
+            http_ok(r#"{"default_branch":"main","has_issues":true}"#),
+            // list_labels (6 already exist; only `blocked` missing)
+            http_ok(
+                r#"[{"name":"fabrica:backlog"},{"name":"needs-review"},{"name":"needs-clarification"},{"name":"needs-human"},{"name":"needs-triage"},{"name":"require-human-merge"}]"#,
+            ),
+            // create_label("blocked")
+            http_ok(r#"{"name":"blocked"}"#),
+            // list_open_issues_by_label("fabrica:backlog") -> empty
+            http_ok("[]"),
+            // create_issue("Backlog")
+            http_ok(r#"{"number":1,"html_url":"https://github.com/acme/demo/issues/1"}"#),
+            // pin_issue(1)
+            GhCommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ]);
+        let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let (ok, items) = provision_github_repository(&gh, "acme/demo", false).await;
+        assert!(ok);
+        assert!(items.iter().any(|i| {
+            i.category == "label" && i.target == "blocked" && i.status == InitActionStatus::Created
+        }));
+        assert!(items.iter().any(|i| {
+            i.category == "backlog_issue"
+                && i.target == "#1"
+                && i.status == InitActionStatus::Created
+        }));
+        assert!(items.iter().any(|i| {
+            i.category == "backlog_pin" && i.target == "#1" && i.status == InitActionStatus::Updated
+        }));
+    }
+
+    #[tokio::test]
+    async fn fails_fast_on_duplicate_open_backlog_issues() {
+        let mock = QueueGhExecutor::new(vec![
+            http_ok(r#"{"default_branch":"main","has_issues":true}"#),
+            http_ok(
+                r#"[{"name":"fabrica:backlog"},{"name":"needs-review"},{"name":"needs-clarification"},{"name":"needs-human"},{"name":"needs-triage"},{"name":"require-human-merge"},{"name":"blocked"}]"#,
+            ),
+            http_ok(
+                r#"[{"number":1,"title":"Backlog","state":"open","labels":[],"assignees":[]},{"number":2,"title":"Backlog 2","state":"open","labels":[],"assignees":[]}]"#,
+            ),
+        ]);
+        let gh = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let (ok, items) = provision_github_repository(&gh, "acme/demo", true).await;
+        assert!(!ok);
+        assert!(items.iter().any(|i| {
+            i.category == "backlog_issue"
+                && i.status == InitActionStatus::Failed
+                && i.message.contains("found 2 open issues")
+        }));
+    }
+}

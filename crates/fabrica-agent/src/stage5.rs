@@ -1,6 +1,7 @@
 use crate::runner::{
     AgentError, CycleOutcome, IssueAgentRunner, LocalGateOutcome, StageAttemptOutcome,
 };
+use crate::stage6_7::Stage6Context;
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
@@ -1138,12 +1139,22 @@ impl IssueAgentRunner {
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
             if !is_pr_behind_or_conflicted(&merge_detail, origin_main_is_ancestor) {
-                let _ = worktree.cleanup();
-                return Ok(CycleOutcome::ReadyForMerge {
-                    issue_number: issue.number,
-                    pr_number,
-                    head_sha: current_head_sha,
-                });
+                return self
+                    .execute_stage6_and_stage7(Stage6Context {
+                        issue,
+                        merge_detail,
+                        feature_worktree: worktree,
+                        reviews,
+                        threads,
+                        pr_comments,
+                        issue_comment_entries,
+                        review_rounds,
+                        ci_fix_attempts: counts.ci_fix_attempts,
+                        sync_attempts: counts.sync_attempts,
+                        issue_budget,
+                        prev_stage,
+                    })
+                    .await;
             }
 
             let mut sync_corr = self.pr_corr(

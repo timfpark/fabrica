@@ -92,13 +92,25 @@ pub struct RunArgs {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Target GitHub repository in `<owner>/<name>` form.
+    /// Target GitHub repository in `<owner>/<name>` form (overrides `FABRICA_REPO` and git origin).
     #[arg(long)]
     pub repo: Option<String>,
 
-    /// Preview repository mutations without modifying GitHub.
+    /// Target local directory for starter repository files (defaults to git root or cwd).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    /// Preview planned GitHub and local mutations without modifying GitHub or writing files.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Skip GitHub label and Backlog Issue provisioning (scaffold local files only).
+    #[arg(long)]
+    pub skip_github: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

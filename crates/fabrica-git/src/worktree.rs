@@ -90,7 +90,8 @@ pub fn compute_pr_diff(
     let range = format!("{base_ref}...{head_sha}");
     let unified_diff = run_git_raw(workdir, &["diff", "--unified=3", &range])?;
     let diff_stat = run_git(workdir, &["diff", "--stat", &range])?;
-    let names_raw = run_git(workdir, &["diff", "--name-only", &range])?;
+    // Disable rename detection so renaming/deleting a reserved path still reports the source path.
+    let names_raw = run_git(workdir, &["diff", "--name-only", "--no-renames", &range])?;
     let changed_files = names_raw
         .lines()
         .map(str::trim)

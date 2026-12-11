@@ -2,7 +2,7 @@ use crate::attempt::{
     NeedsHumanUnlabelEvent, PrConversationComment, TraceAnchor, parse_trace_anchor,
 };
 use crate::backlog::{BacklogMutation, BacklogSchemaError, RowMalformedReason};
-use crate::config::FabricaConfig;
+use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
     PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
@@ -36,6 +36,7 @@ pub const LABEL_NEEDS_REVIEW: &str = "needs-review";
 pub const LABEL_NEEDS_CLARIFICATION: &str = "needs-clarification";
 pub const LABEL_NEEDS_HUMAN: &str = "needs-human";
 pub const LABEL_NEEDS_TRIAGE: &str = "needs-triage";
+pub const LABEL_REQUIRE_HUMAN_MERGE: &str = "require-human-merge";
 pub const LABEL_BLOCKED: &str = "blocked";
 
 /// Labels that block Stage 1 Tier 3 issue claiming per ADR 0002 Section 4.
@@ -130,6 +131,19 @@ pub struct CreatedPullRequest {
     pub number: u64,
     pub url: String,
     pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePullRequestResult {
+    pub merge_commit_sha: String,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub branch_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedIssue {
+    pub number: u64,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,6 +961,31 @@ pub trait GitHubAgentPort: Send + Sync {
         repo: &'a str,
         run_id: u64,
     ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn merge_pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        strategy: MergeStrategy,
+        expected_head_sha: &'a str,
+        head_branch: &'a str,
+        delete_branch: bool,
+    ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>>;
+
+    fn close_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn create_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>>;
 }
 
 /// Outbound port for ADR 0004 backlog scanning and locked mutations (implemented by `fabrica-github`).

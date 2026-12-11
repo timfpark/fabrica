@@ -6,12 +6,12 @@ use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
-    BacklogPort, BacklogScanResult, BacklogScanSnapshot, CreatedPullRequest, EligibleBacklogItem,
-    GitHubAgentPort, IssueAssignmentEvent,
+    BacklogPort, BacklogScanResult, BacklogScanSnapshot, CreatedIssue, CreatedPullRequest,
+    EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent, MergePullRequestResult,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{BacklogMutation, parse_backlog_document};
-use fabrica_core::config::{FabricaConfig, LogLevel};
+use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, PrReview, PrReviewThread, ReviewSubmissionOutcome,
     ReviewSubmissionRequest,
@@ -474,6 +474,59 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         Box::pin(async move {
             self.gh
                 .rerun_failed_workflow(repo, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn merge_pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        strategy: MergeStrategy,
+        expected_head_sha: &'a str,
+        head_branch: &'a str,
+        delete_branch: bool,
+    ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .merge_pull_request(
+                    repo,
+                    pr_number,
+                    strategy,
+                    expected_head_sha,
+                    head_branch,
+                    delete_branch,
+                )
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn close_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .close_issue(repo, issue_number)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<CreatedIssue, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .create_issue(repo, title, body, labels, assignees)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
         })

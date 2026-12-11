@@ -1,0 +1,815 @@
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use chrono::SecondsFormat;
+use fabrica_core::agent::{
+    AgentIssue, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE,
+    StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
+};
+use fabrica_core::attempt::PrConversationComment;
+use fabrica_core::backlog::BacklogMutation;
+use fabrica_core::completion::{
+    LifecycleTimestamps, compute_lifecycle_durations, evaluate_human_merge_gate,
+    format_followup_issue_body, format_human_merge_handoff_comment,
+    format_stage6_backlog_fallback_note, format_stage7_validation_failure_note,
+    non_negative_duration_ms, resolve_first_claimed_at,
+};
+use fabrica_core::config::LogLevel;
+use fabrica_core::convergence::{
+    AgentPullRequestDetail, CiCheckStatus, PrReview, PrReviewThread, are_required_approvals_met,
+    count_distinct_peer_approvals, summarize_check_runs,
+};
+use fabrica_core::copilot::IssueCreditBudget;
+use fabrica_core::output::{OutputValidationContext, StageOutput};
+use fabrica_core::prompt::{CommentEntry, PromptContext};
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, METRIC_ISSUE_CYCLE_TIME_MS, METRIC_ISSUE_LEAD_TIME_MS,
+    METRIC_PR_MERGED_COUNT, MetricRecord, events,
+};
+use serde_json::{Map, json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+pub(crate) struct Stage6Context {
+    pub issue: AgentIssue,
+    pub merge_detail: AgentPullRequestDetail,
+    pub feature_worktree: Box<dyn WorktreeLease>,
+    pub reviews: Vec<PrReview>,
+    pub threads: Vec<PrReviewThread>,
+    pub pr_comments: Vec<PrConversationComment>,
+    pub issue_comment_entries: Vec<CommentEntry>,
+    pub review_rounds: u32,
+    pub ci_fix_attempts: u32,
+    pub sync_attempts: u32,
+    pub issue_budget: IssueCreditBudget,
+    pub prev_stage: Option<Stage>,
+}
+
+impl IssueAgentRunner {
+    /// Executes Stage 6 (Merge, Human Reserved-Path Gate, and Backlog Completion) followed
+    /// unconditionally by Stage 7 (Follow-up Discovery and Cleanup) per ADRs 0002–0004.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn execute_stage6_and_stage7(
+        &self,
+        mut s6: Stage6Context,
+    ) -> Result<CycleOutcome, AgentError> {
+        let pr_number = s6.merge_detail.pr.number;
+        let head_sha = s6.merge_detail.pr.head_sha.clone();
+        let base_sha = s6.feature_worktree.base_sha().to_string();
+        let head_branch = s6.merge_detail.pr.head_ref.clone();
+        let base_branch = s6.merge_detail.pr.base_ref.clone();
+        let pr_author = s6
+            .merge_detail
+            .pr
+            .author
+            .clone()
+            .unwrap_or_else(|| self.ctx.agent_login.clone());
+
+        // Re-fetch live issue so any human-added `require-human-merge` label is honored.
+        let live_issue = self
+            .ports
+            .github
+            .get_issue_uncached(&self.ctx.repo, s6.issue.number)
+            .await
+            .unwrap_or(s6.issue);
+
+        // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
+        let live_checks = self
+            .ports
+            .github
+            .get_check_runs(&self.ctx.repo, &head_sha)
+            .await?;
+        let live_ci_summary = summarize_check_runs(&live_checks);
+        let approvals_met = are_required_approvals_met(
+            &pr_author,
+            &head_sha,
+            self.config.review.required_approvals,
+            s6.merge_detail.review_decision.as_deref(),
+            &s6.reviews,
+        );
+        if live_ci_summary.status != CiCheckStatus::Passed || !approvals_met {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(CycleOutcome::PrAwaitingReview {
+                issue_number: live_issue.number,
+                pr_number,
+                head_sha,
+            });
+        }
+
+        // Compute PR diff and changed files from the feature worktree before merging/cleaning up.
+        let diff_snapshot =
+            self.ports
+                .git
+                .compute_pr_diff(s6.feature_worktree.path(), &base_branch, &head_sha)?;
+
+        // ---------- Stage 6a: Human Reserved-Path & Label Merge Gate (ADR 0002) ----------
+        let gate_decision = evaluate_human_merge_gate(
+            &diff_snapshot.changed_files,
+            &self.config.merge.require_human_paths,
+            &s6.merge_detail.pr.labels,
+            &live_issue.labels,
+        );
+
+        let issue_timeline = self
+            .ports
+            .github
+            .get_issue_assignment_timeline(&self.ctx.repo, live_issue.number)
+            .await
+            .unwrap_or_default();
+        let first_claimed_at = resolve_first_claimed_at(
+            &issue_timeline,
+            &s6.merge_detail.pr.body,
+            s6.merge_detail.created_at,
+        );
+
+        if gate_decision.requires_human_merge {
+            let mut handoff_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
+            handoff_corr.base_sha = Some(base_sha);
+            handoff_corr.head_sha = Some(head_sha.clone());
+
+            let human = self
+                .ports
+                .github
+                .resolve_human_owner(
+                    &self.ctx.repo,
+                    live_issue.number,
+                    self.ctx.backlog_issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+
+            let approvals_count =
+                count_distinct_peer_approvals(&pr_author, &head_sha, &s6.reviews).len();
+            let handoff_comment = self.redact(&format_human_merge_handoff_comment(
+                live_issue.number,
+                pr_number,
+                &head_sha,
+                &gate_decision,
+                approvals_count,
+                self.config.review.required_approvals,
+                live_ci_summary.total_checks,
+                human.assignee.as_deref(),
+            ));
+
+            self.ports
+                .github
+                .comment_issue(&self.ctx.repo, pr_number, &handoff_comment)
+                .await?;
+            let _ = self
+                .ports
+                .github
+                .comment_issue(&self.ctx.repo, live_issue.number, &handoff_comment)
+                .await;
+
+            // Remove `needs-review` if present and apply `needs-human` on both PR and linked issue.
+            let _ = self
+                .ports
+                .github
+                .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
+                .await;
+            self.ports
+                .github
+                .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
+                .await?;
+            self.ports
+                .github
+                .add_issue_labels(
+                    &self.ctx.repo,
+                    live_issue.number,
+                    &[LABEL_NEEDS_HUMAN.to_string()],
+                )
+                .await?;
+
+            // Unassign `@me` and assign the resolved human owner on the linked issue.
+            let _ = self
+                .ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    live_issue.number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await;
+            if let Some(assignee) = &human.assignee {
+                self.ports
+                    .github
+                    .add_issue_assignees(
+                        &self.ctx.repo,
+                        live_issue.number,
+                        std::slice::from_ref(assignee),
+                    )
+                    .await?;
+            }
+
+            // Update Backlog Issue under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
+            let release_mutation = BacklogMutation::handoff_human_merge(
+                live_issue.number,
+                &self.ctx.agent_login,
+                pr_number,
+            );
+            let _ = self
+                .ports
+                .backlog
+                .apply_mutation(
+                    &self.ctx.repo,
+                    self.ctx.backlog_issue_number,
+                    &self.config,
+                    &release_mutation,
+                    &handoff_corr,
+                )
+                .await?;
+
+            let now = self.ports.runtime.now_utc();
+            let claim_to_handoff_ms = non_negative_duration_ms(first_claimed_at, Some(now));
+
+            let mut fields = Map::new();
+            fields.insert(
+                "matched_paths".to_string(),
+                json!(gate_decision.matched_paths),
+            );
+            fields.insert(
+                "has_label".to_string(),
+                json!(gate_decision.has_require_human_merge_label),
+            );
+            fields.insert("assigned_to".to_string(), json!(human.assignee));
+            fields.insert(
+                "claim_to_handoff_ms".to_string(),
+                json!(claim_to_handoff_ms),
+            );
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Info,
+                events::PR_HANDOFF_HUMAN_MERGE,
+                &handoff_corr,
+                now,
+                fields,
+            ));
+
+            // Clean up local worktree and local feature branch before returning to Stage 1.
+            let _ = s6.feature_worktree.cleanup();
+
+            return Ok(CycleOutcome::HandedOffForHumanMerge {
+                issue_number: live_issue.number,
+                pr_number,
+                matched_paths: gate_decision.matched_paths,
+                has_label: gate_decision.has_require_human_merge_label,
+                assigned_to: human.assignee,
+            });
+        }
+
+        // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
+        let merge_result = match self
+            .ports
+            .github
+            .merge_pull_request(
+                &self.ctx.repo,
+                pr_number,
+                self.config.merge.strategy,
+                &head_sha,
+                &head_branch,
+                self.config.merge.delete_branch,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = s6.feature_worktree.cleanup();
+                return self
+                    .escalate_pr_to_human(
+                        live_issue.number,
+                        pr_number,
+                        Stage::ConflictResolution,
+                        "pr_merge_failed",
+                        &format!("Failed to merge PR #{pr_number}: {err}"),
+                        &s6.issue_budget,
+                    )
+                    .await;
+            }
+        };
+
+        let merge_commit_sha = merge_result.merge_commit_sha.clone();
+        let merged_at = merge_result
+            .merged_at
+            .unwrap_or_else(|| self.ports.runtime.now_utc());
+
+        let mut merge_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
+        merge_corr.base_sha = Some(base_sha.clone());
+        merge_corr.head_sha = Some(head_sha.clone());
+        merge_corr.merge_commit_sha = Some(merge_commit_sha.clone());
+
+        let claim_to_merge_ms = non_negative_duration_ms(first_claimed_at, Some(merged_at));
+        let pr_open_to_merge_ms =
+            non_negative_duration_ms(s6.merge_detail.created_at, Some(merged_at));
+
+        let mut merged_fields = Map::new();
+        merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));
+        merged_fields.insert("base_sha".to_string(), json!(base_sha));
+        merged_fields.insert("head_sha".to_string(), json!(head_sha));
+        merged_fields.insert("merge_commit_sha".to_string(), json!(merge_commit_sha));
+        merged_fields.insert(
+            "branch_deleted".to_string(),
+            json!(merge_result.branch_deleted),
+        );
+        merged_fields.insert("claim_to_merge_ms".to_string(), json!(claim_to_merge_ms));
+        merged_fields.insert(
+            "pr_open_to_merge_ms".to_string(),
+            json!(pr_open_to_merge_ms),
+        );
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::PR_MERGED,
+            &merge_corr,
+            merged_at,
+            merged_fields,
+        ));
+
+        let mut merge_metric_labels = BTreeMap::new();
+        merge_metric_labels.insert("repo".to_string(), self.ctx.repo.clone());
+        merge_metric_labels.insert(
+            "strategy".to_string(),
+            match self.config.merge.strategy {
+                fabrica_core::config::MergeStrategy::Squash => "squash",
+                fabrica_core::config::MergeStrategy::Merge => "merge",
+                fabrica_core::config::MergeStrategy::Rebase => "rebase",
+            }
+            .to_string(),
+        );
+        self.ports.metrics.record(MetricRecord::counter(
+            METRIC_PR_MERGED_COUNT,
+            1.0,
+            merge_metric_labels,
+            merged_at,
+        ));
+
+        // Confirm linked issue closed via `Closes #<n>`; explicitly close if still open.
+        if let Ok(post_merge_issue) = self
+            .ports
+            .github
+            .get_issue_uncached(&self.ctx.repo, live_issue.number)
+            .await
+            && post_merge_issue.is_open()
+        {
+            let _ = self
+                .ports
+                .github
+                .close_issue(&self.ctx.repo, live_issue.number)
+                .await;
+        }
+
+        // Acquire `refs/fabrica/locks/backlog`, remove completed row, unblock dependent prerequisites,
+        // verify persistence (with ADR 0004's 10s final retry + diagnostic fallback), release lock.
+        let complete_mutation = BacklogMutation::complete(live_issue.number);
+        let backlog_updated = match self
+            .ports
+            .backlog
+            .apply_mutation(
+                &self.ctx.repo,
+                self.ctx.backlog_issue_number,
+                &self.config,
+                &complete_mutation,
+                &merge_corr,
+            )
+            .await
+        {
+            Ok(BacklogMutationStatus::Updated { .. }) => true,
+            Ok(
+                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. },
+            ) => {
+                // BacklogCoordinator already posted the diagnostic note on the closed issue.
+                false
+            }
+            Ok(other) => {
+                let note = self.redact(&format_stage6_backlog_fallback_note(
+                    pr_number,
+                    &format!("backlog mutation status: {other:?}"),
+                ));
+                let _ = self
+                    .ports
+                    .github
+                    .comment_issue(&self.ctx.repo, live_issue.number, &note)
+                    .await;
+                false
+            }
+            Err(err) => {
+                let note = self.redact(&format_stage6_backlog_fallback_note(
+                    pr_number,
+                    &err.to_string(),
+                ));
+                let _ = self
+                    .ports
+                    .github
+                    .comment_issue(&self.ctx.repo, live_issue.number, &note)
+                    .await;
+                false
+            }
+        };
+
+        // Remove the local feature worktree (`git worktree remove --force`) and delete the local
+        // feature branch (`git branch -D`) before entering read-only Stage 7.
+        let _ = s6.feature_worktree.cleanup();
+
+        // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
+        let mut s7_corr = merge_corr.clone();
+        s7_corr.stage = Some(Stage::Followup);
+        self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
+
+        let (followup_issue_numbers, stage7_outcome) = self
+            .execute_stage7_followup(
+                &live_issue,
+                pr_number,
+                &s6.merge_detail.pr.title,
+                &merge_commit_sha,
+                &diff_snapshot.unified_diff,
+                &diff_snapshot.diff_stat,
+                &diff_snapshot.changed_files,
+                &s6.issue_comment_entries,
+                &s6.threads,
+                &s6.pr_comments,
+                &mut s6.issue_budget,
+                &s7_corr,
+            )
+            .await;
+
+        let triaged_at = self
+            .ports
+            .github
+            .get_issue_triage_timestamp(&self.ctx.repo, live_issue.number)
+            .await
+            .ok()
+            .flatten();
+        let completed_at = self.ports.runtime.now_utc();
+
+        let timestamps = LifecycleTimestamps {
+            issue_created_at: live_issue.created_at,
+            triaged_at,
+            first_claimed_at,
+            pr_opened_at: s6.merge_detail.created_at,
+            merged_at: Some(merged_at),
+            completed_at: Some(completed_at),
+        };
+        let durations = compute_lifecycle_durations(&timestamps);
+
+        let mut completed_fields = Map::new();
+        completed_fields.insert("outcome".to_string(), json!(stage7_outcome));
+        completed_fields.insert("lead_time_ms".to_string(), json!(durations.lead_time_ms));
+        completed_fields.insert(
+            "triage_to_merge_ms".to_string(),
+            json!(durations.triage_to_merge_ms),
+        );
+        completed_fields.insert("cycle_time_ms".to_string(), json!(durations.cycle_time_ms));
+        completed_fields.insert("end_to_end_ms".to_string(), json!(durations.end_to_end_ms));
+        completed_fields.insert("review_rounds".to_string(), json!(s6.review_rounds));
+        completed_fields.insert("ci_fix_attempts".to_string(), json!(s6.ci_fix_attempts));
+        completed_fields.insert("sync_attempts".to_string(), json!(s6.sync_attempts));
+        completed_fields.insert(
+            "followup_issues_filed".to_string(),
+            json!(followup_issue_numbers.len()),
+        );
+        completed_fields.insert(
+            "followup_issue_numbers".to_string(),
+            json!(followup_issue_numbers),
+        );
+        completed_fields.insert(
+            "total_ai_credits".to_string(),
+            json!(s6.issue_budget.spent()),
+        );
+        completed_fields.insert(
+            "issue_created_at".to_string(),
+            json!(
+                timestamps
+                    .issue_created_at
+                    .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            ),
+        );
+        completed_fields.insert(
+            "triaged_at".to_string(),
+            json!(
+                timestamps
+                    .triaged_at
+                    .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            ),
+        );
+        completed_fields.insert(
+            "first_claimed_at".to_string(),
+            json!(
+                timestamps
+                    .first_claimed_at
+                    .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            ),
+        );
+        completed_fields.insert(
+            "pr_opened_at".to_string(),
+            json!(
+                timestamps
+                    .pr_opened_at
+                    .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            ),
+        );
+        completed_fields.insert(
+            "merged_at".to_string(),
+            json!(merged_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        );
+        completed_fields.insert(
+            "completed_at".to_string(),
+            json!(completed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        );
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::ISSUE_COMPLETED,
+            &s7_corr,
+            completed_at,
+            completed_fields,
+        ));
+
+        if let Some(lead_ms) = durations.lead_time_ms {
+            let mut labels = BTreeMap::new();
+            labels.insert("repo".to_string(), self.ctx.repo.clone());
+            #[allow(clippy::cast_precision_loss)]
+            self.ports.metrics.record(MetricRecord::histogram(
+                METRIC_ISSUE_LEAD_TIME_MS,
+                lead_ms as f64,
+                labels,
+                completed_at,
+            ));
+        }
+        if let Some(cycle_ms) = durations.cycle_time_ms {
+            let mut labels = BTreeMap::new();
+            labels.insert("repo".to_string(), self.ctx.repo.clone());
+            #[allow(clippy::cast_precision_loss)]
+            self.ports.metrics.record(MetricRecord::histogram(
+                METRIC_ISSUE_CYCLE_TIME_MS,
+                cycle_ms as f64,
+                labels,
+                completed_at,
+            ));
+        }
+
+        Ok(CycleOutcome::PrMergedAndCompleted {
+            issue_number: live_issue.number,
+            pr_number,
+            merge_commit_sha,
+            backlog_updated,
+            followup_issues_filed: followup_issue_numbers.len(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_stage7_followup(
+        &self,
+        issue: &AgentIssue,
+        pr_number: u64,
+        pr_title: &str,
+        merge_commit_sha: &str,
+        pr_diff: &str,
+        pr_diff_stat: &str,
+        changed_files: &[String],
+        issue_comment_entries: &[CommentEntry],
+        threads: &[PrReviewThread],
+        pr_comments: &[PrConversationComment],
+        issue_budget: &mut IssueCreditBudget,
+        s7_corr: &CorrelationContext,
+    ) -> (Vec<u64>, &'static str) {
+        if self.ports.runtime.is_shutdown() {
+            return (Vec::new(), "completed_followup_skipped");
+        }
+
+        let followup_wt = match self
+            .ports
+            .git
+            .create_detached_readiness_worktree(&format!("followup-issue-{}", issue.number))
+        {
+            Ok(wt) => wt,
+            Err(err) => {
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    "followup_worktree_failed",
+                    &err.to_string(),
+                    true,
+                )
+                .await;
+                return (Vec::new(), "completed_followup_skipped");
+            }
+        };
+
+        let subsystems = extract_subsystems_from_issue_body(&issue.body);
+        let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
+
+        let mut review_entries: Vec<CommentEntry> = Vec::new();
+        for thread in threads {
+            let loc = match (&thread.path, thread.line) {
+                (Some(p), Some(l)) => format!("{p}:{l}"),
+                (Some(p), None) => p.clone(),
+                _ => "(general)".to_string(),
+            };
+            let mut body = String::new();
+            let _ = writeln!(body, "Review thread `{}` ({loc}):", thread.id);
+            for c in &thread.comments {
+                let _ = writeln!(body, "- @{}: {}", c.author, c.body);
+            }
+            review_entries.push(CommentEntry {
+                id: thread.id.clone(),
+                resolved: thread.is_resolved,
+                body,
+            });
+        }
+        // Include PR conversation comments (including conflict-resolution & CI notes) in Stage 7 context.
+        for c in pr_comments {
+            review_entries.push(CommentEntry {
+                id: format!("pr-comment:{}", c.id),
+                resolved: true,
+                body: format!("PR comment by @{}: {}", c.author_login, c.body),
+            });
+        }
+
+        let prompt_ctx = PromptContext {
+            repo: self.ctx.repo.clone(),
+            issue_number: issue.number,
+            issue_title: issue.title.clone(),
+            issue_body: issue.body.clone(),
+            issue_comments: issue_comment_entries.to_vec(),
+            adr_index,
+            relevant_adrs,
+            agents_guide,
+            pr_number: Some(pr_number),
+            pr_title: Some(pr_title.to_string()),
+            pr_diff: Some(pr_diff.to_string()),
+            pr_diff_stat: Some(pr_diff_stat.to_string()),
+            changed_files: changed_files.to_vec(),
+            merge_commit_sha: Some(merge_commit_sha.to_string()),
+            review_threads: review_entries,
+            ..Default::default()
+        };
+
+        let rendered =
+            match self.render_prompt_with_telemetry(Stage::Followup, &prompt_ctx, s7_corr) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = followup_wt.cleanup();
+                    self.log_stage7_error(
+                        s7_corr,
+                        issue.number,
+                        pr_number,
+                        "prompt_render_failed",
+                        &err.to_string(),
+                        true,
+                    )
+                    .await;
+                    return (Vec::new(), "completed_followup_skipped");
+                }
+            };
+
+        let req = StageRunRequest {
+            stage: Stage::Followup,
+            workdir: followup_wt.path().to_path_buf(),
+            base_sha: followup_wt.base_sha().to_string(),
+            rendered_prompt: rendered,
+            correlation: s7_corr.clone(),
+            validation_ctx: OutputValidationContext::default(),
+            host_profile: self.ctx.host_profile.clone(),
+            copilot_home: self.ctx.copilot_home.clone(),
+            timeout_override: None,
+        };
+
+        let followup_output = match self.run_stage_with_retries(&req, issue_budget).await {
+            StageAttemptOutcome::Completed(res) => {
+                if let Some(StageOutput::Followup(out)) = res.parsed_output.map(|p| p.output) {
+                    out
+                } else {
+                    let _ = followup_wt.cleanup();
+                    self.log_stage7_error(
+                        s7_corr,
+                        issue.number,
+                        pr_number,
+                        "schema_error",
+                        "Stage 7 followup did not return a valid FollowupOutput payload.",
+                        true,
+                    )
+                    .await;
+                    return (Vec::new(), "completed_followup_skipped");
+                }
+            }
+            StageAttemptOutcome::Cancelled => {
+                let _ = followup_wt.cleanup();
+                return (Vec::new(), "completed_followup_skipped");
+            }
+            StageAttemptOutcome::BudgetExceeded { spent, limit } => {
+                let _ = followup_wt.cleanup();
+                self.emit_budget_exceeded(s7_corr, "issue", spent, limit);
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    "budget_exceeded",
+                    &format!("Cumulative issue credit budget reached ({spent:.2} / {limit:.2})."),
+                    true,
+                )
+                .await;
+                return (Vec::new(), "completed_followup_skipped");
+            }
+            StageAttemptOutcome::Failed {
+                reason_code,
+                detail,
+            } => {
+                let _ = followup_wt.cleanup();
+                self.log_stage7_error(
+                    s7_corr,
+                    issue.number,
+                    pr_number,
+                    &reason_code,
+                    &detail,
+                    true,
+                )
+                .await;
+                return (Vec::new(), "completed_followup_skipped");
+            }
+        };
+
+        // Always clean up detached Stage 7 worktree unconditionally.
+        let _ = followup_wt.cleanup();
+
+        let mut filed_numbers = Vec::new();
+        if !followup_output.proposals.is_empty() {
+            let assignees: Vec<String> = match self
+                .ports
+                .github
+                .resolve_human_owner(
+                    &self.ctx.repo,
+                    issue.number,
+                    self.ctx.backlog_issue_number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await
+            {
+                Ok(res) => res.assignee.into_iter().collect(),
+                Err(_) => Vec::new(),
+            };
+            let labels = vec![LABEL_NEEDS_TRIAGE.to_string()];
+
+            for proposal in &followup_output.proposals {
+                let title = self.redact(proposal.title.trim());
+                let body = self.redact(&format_followup_issue_body(
+                    proposal,
+                    issue.number,
+                    pr_number,
+                    merge_commit_sha,
+                ));
+                match self
+                    .ports
+                    .github
+                    .create_issue(&self.ctx.repo, &title, &body, &labels, &assignees)
+                    .await
+                {
+                    Ok(created) => filed_numbers.push(created.number),
+                    Err(err) => {
+                        self.log_stage7_error(
+                            s7_corr,
+                            issue.number,
+                            pr_number,
+                            "followup_issue_create_failed",
+                            &err.to_string(),
+                            false,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        (filed_numbers, "completed")
+    }
+
+    async fn log_stage7_error(
+        &self,
+        corr: &CorrelationContext,
+        issue_number: u64,
+        pr_number: u64,
+        reason_code: &str,
+        detail: &str,
+        post_note_on_issue: bool,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("reason_code".to_string(), json!(reason_code));
+        fields.insert("detail".to_string(), json!(self.redact(detail)));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Error,
+            "followup.failed",
+            corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+
+        if post_note_on_issue {
+            let note = self.redact(&format_stage7_validation_failure_note(
+                pr_number,
+                reason_code,
+                detail,
+            ));
+            let _ = self
+                .ports
+                .github
+                .comment_issue(&self.ctx.repo, issue_number, &note)
+                .await;
+        }
+    }
+}

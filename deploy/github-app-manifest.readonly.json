@@ -1,0 +1,19 @@
+{
+  "name": "Fabrica Read-Only Context",
+  "url": "https://github.com/timfpark/fabrica",
+  "description": "Shared read-only GitHub App providing short-lived installation tokens for live gh CLI reads inside Fabrica Copilot CLI stages (ADRs 0003 and 0005). Holds strictly read-only repository permissions with zero write or admin scopes.",
+  "public": false,
+  "hook_attributes": {
+    "url": "https://example.invalid/fabrica/webhooks-disabled",
+    "active": false
+  },
+  "default_permissions": {
+    "metadata": "read",
+    "contents": "read",
+    "issues": "read",
+    "pull_requests": "read",
+    "actions": "read",
+    "checks": "read"
+  },
+  "default_events": []
+}
