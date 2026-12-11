@@ -1593,7 +1593,7 @@ mod tests {
         assert_eq!(cfg.resolved_model(Stage::Review), "claude-opus-5.5");
         assert!(cfg.check_model_diversity().is_none());
         assert_eq!(cfg.checks.local_command.as_deref(), Some("./tools/check"));
-        assert_eq!(cfg.checks.local_timeout_seconds, 300);
+        assert_eq!(cfg.checks.local_timeout_seconds, 600);
         assert!(cfg.review.wait_for_ci);
         assert_eq!(cfg.review.required_approvals, 1);
         assert_eq!(cfg.limits.max_active_backlog_items, 3);
@@ -1601,6 +1601,32 @@ mod tests {
         assert_eq!(cfg.locks.initial_backoff_ms, 500);
         assert_eq!(cfg.locks.max_verify_retries, 1);
         assert_eq!(cfg.merge.strategy, MergeStrategy::Squash);
+        let gate = crate::completion::evaluate_human_merge_gate(
+            &[
+                "AGENTS.md".to_string(),
+                "docs/AGENTS.md".to_string(),
+                "tools/check".to_string(),
+                "crates/fabrica-core/prompts/review.md".to_string(),
+                "deploy/Dockerfile".to_string(),
+                ".github/instructions/rust.instructions.md".to_string(),
+                "crates/fabrica-agent/src/runner.rs".to_string(),
+            ],
+            &cfg.merge.require_human_paths,
+            &[],
+            &[],
+        );
+        assert!(gate.requires_human_merge);
+        assert_eq!(
+            gate.matched_paths,
+            vec![
+                ".github/instructions/rust.instructions.md",
+                "AGENTS.md",
+                "crates/fabrica-core/prompts/review.md",
+                "deploy/Dockerfile",
+                "docs/AGENTS.md",
+                "tools/check",
+            ]
+        );
         assert!(cfg.copilot.sandbox);
         assert_eq!(cfg.prompts.budgets.scoped_guides_bytes, 32_768);
         assert_eq!(cfg.timeouts.implementation_seconds, 1800);

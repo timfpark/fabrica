@@ -40,7 +40,7 @@ polling:
 
 checks:
   local_command: ./tools/check # Deterministic pre-push local verification gate (null to disable)
-  local_timeout_seconds: 300
+  local_timeout_seconds: 600   # Allow headroom for cold Cargo workspace builds in fresh worktrees
 
 review:
   wait_for_ci: true            # Require PR CI checks to pass on headRefOid before Stage 4 claims the PR
@@ -73,6 +73,11 @@ merge:
   require_human_paths:          # Reserved paths that stop before auto-merge and require human sign-off
     - .fabrica/**
     - .github/workflows/**
+    - .github/instructions/**
+    - "**/AGENTS.md"
+    - tools/check
+    - crates/fabrica-core/prompts/**
+    - deploy/**
 
 copilot:
   max_ai_credits: null                       # Optional per-session soft credit cap (--max-ai-credits)
