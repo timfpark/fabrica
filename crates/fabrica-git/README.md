@@ -24,3 +24,4 @@ estimated_reading_time: 1
 * Detached read-only worktrees at `origin/main` (Stages 2 and 7) and exact PR `headRefOid` (Stage 4).
 * Feature worktree creation (`issue/<n>-<slug>`) recording exact `base_sha`, plus remote PR branch reconstruction after runner restarts.
 * Placement validation outside the main repository root and trusted parent directories, with RAII `WorktreeGuard` forced cleanup.
+* Credential-safe branch pushing (`push_branch_with_token`) via ephemeral `GIT_ASKPASS` and concrete `GitWorkspacePort` / `WorktreeLease` adapters (`agent_adapter`).

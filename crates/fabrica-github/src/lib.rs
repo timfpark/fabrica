@@ -1,3 +1,4 @@
+pub mod agent_adapter;
 pub mod app;
 pub mod backlog;
 pub mod backlog_lock;

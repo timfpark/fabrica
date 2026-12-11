@@ -1,0 +1,1299 @@
+use crate::attempt::{TraceAnchor, parse_trace_anchor};
+use crate::backlog::{BacklogMutation, BacklogSchemaError, RowMalformedReason};
+use crate::config::FabricaConfig;
+use crate::copilot::{
+    BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
+    ThrashingAlert,
+};
+use crate::output::{
+    ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
+};
+use crate::prompt::PromptOverrides;
+use crate::routing::{Actor, HumanOwnerResolution};
+use crate::secret::SecretString;
+use crate::stage::Stage;
+use crate::telemetry::{
+    CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile,
+};
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+// ---------- Standard ADR 0002 label constants ----------
+
+pub const LABEL_NEEDS_REVIEW: &str = "needs-review";
+pub const LABEL_NEEDS_CLARIFICATION: &str = "needs-clarification";
+pub const LABEL_NEEDS_HUMAN: &str = "needs-human";
+pub const LABEL_NEEDS_TRIAGE: &str = "needs-triage";
+pub const LABEL_BLOCKED: &str = "blocked";
+
+/// Labels that block Stage 1 Tier 3 issue claiming per ADR 0002 Section 4.
+pub const TIER3_BLOCKING_LABELS: &[&str] = &[
+    LABEL_NEEDS_TRIAGE,
+    LABEL_NEEDS_CLARIFICATION,
+    LABEL_NEEDS_HUMAN,
+    LABEL_BLOCKED,
+];
+
+/// Labels that exclude an assigned issue from Stage 1 Tier 1 resumption per ADR 0002 Section 4.
+pub const TIER1_EXCLUDED_LABELS: &[&str] = &[LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN];
+
+static ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9][0-9]*)\b")
+        .expect("valid issue-link regex")
+});
+
+static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^issue/([1-9][0-9]*)(?:-|$)").expect("valid branch regex"));
+
+static ADR_MD_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]]+\]\(([^)]+\.md)\)").expect("valid adr link regex"));
+
+// ---------- Core DTOs for Issue Agent orchestration ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub created_at: Option<DateTime<Utc>>,
+    pub author: Option<Actor>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    pub is_pull_request: bool,
+}
+
+impl AgentIssue {
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+
+    pub fn has_assignee(&self, login: &str) -> bool {
+        self.assignees.iter().any(|a| a.eq_ignore_ascii_case(login))
+    }
+
+    pub fn has_any_label(&self, targets: &[&str]) -> bool {
+        has_any_label_ci(&self.labels, targets)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIssueComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentEventType {
+    Assigned,
+    Unassigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueAssignmentEvent {
+    pub event_type: AssignmentEventType,
+    pub assignee: String,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub author: Option<String>,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EligibleBacklogItem {
+    pub issue_number: u64,
+    pub subsystems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogScanSnapshot {
+    pub active_owner_count: usize,
+    pub active_owner_issues: BTreeSet<u64>,
+    pub eligible_items: Vec<EligibleBacklogItem>,
+    pub malformed_row_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacklogScanResult {
+    Ready(BacklogScanSnapshot),
+    SchemaError(BacklogSchemaError),
+}
+
+/// Pure representation of an ADR 0004 locked Backlog Issue mutation outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacklogMutationStatus {
+    Updated {
+        verify_retries: u32,
+        no_op: bool,
+    },
+    AbortedSchemaError(BacklogSchemaError),
+    AbortedMalformedTargetRow {
+        issue_number: u64,
+        reason: RowMalformedReason,
+    },
+    AbortedRowNotFound {
+        issue_number: u64,
+    },
+    ConflictAbortedHumanSuperseded {
+        details: String,
+        claim_rolled_back: bool,
+    },
+    AcquireExhaustedClaimRolledBack,
+    AcquireExhaustedProceeded,
+    AcquireExhaustedNotedOnIssue,
+    VerificationFailedClaimRolledBack {
+        retries_attempted: u32,
+    },
+    VerificationFailedNotedOnIssue {
+        retries_attempted: u32,
+    },
+}
+
+impl BacklogMutationStatus {
+    pub const fn is_updated(&self) -> bool {
+        matches!(self, Self::Updated { .. })
+    }
+}
+
+/// Result of running the deterministic pre-push `checks.local_command` gate (ADR 0002 & 0003).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalGateCommandResult {
+    pub command: String,
+    pub category: CommandCategory,
+    pub command_fingerprint: String,
+    pub cache_state: CacheState,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    pub output_tail: String,
+}
+
+/// Request passed across [`StageRunnerPort`] to invoke a single Copilot CLI stage.
+#[derive(Debug, Clone)]
+pub struct StageRunRequest {
+    pub stage: Stage,
+    pub workdir: PathBuf,
+    pub base_sha: String,
+    pub rendered_prompt: String,
+    pub correlation: CorrelationContext,
+    pub validation_ctx: OutputValidationContext,
+    pub host_profile: HostProfile,
+    pub copilot_home: Option<PathBuf>,
+    pub timeout_override: Option<Duration>,
+}
+
+/// Outcome returned across [`StageRunnerPort`] after a Copilot CLI stage finishes.
+#[derive(Debug, Clone)]
+pub struct StageRunResult {
+    pub session_id: String,
+    pub outcome: StageOutcome,
+    pub exit_code: Option<i32>,
+    pub parsed_output: Option<ParsedStageOutput>,
+    pub repaired: bool,
+    pub duration_ms: u64,
+    pub timing_totals: LocalTimingTotals,
+    pub usage: Option<CopilotUsage>,
+    pub thrashing_alert: Option<ThrashingAlert>,
+    pub retained_log_dir: Option<PathBuf>,
+    pub detail: Option<String>,
+    pub issue_budget_exceeded: bool,
+    pub cancelled: bool,
+    pub observed_commands: Vec<ObservedCommandEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum StageRunError {
+    #[error("cumulative issue credit budget exceeded ({spent:.2} > {limit:.2})")]
+    IssueBudgetExceeded { spent: f64, limit: f64 },
+
+    #[error("stage execution cancelled by shutdown signal")]
+    Cancelled,
+
+    #[error("stage harness failed: {0}")]
+    Harness(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentPortError {
+    #[error("GitHub operation failed: {0}")]
+    GitHub(String),
+
+    #[error("Backlog operation failed: {0}")]
+    Backlog(String),
+
+    #[error("Git workspace operation failed: {0}")]
+    Git(String),
+
+    #[error("local check execution failed: {0}")]
+    LocalCheck(String),
+}
+
+// ---------- Pure lifecycle eligibility, ownership, and CONWIP helpers ----------
+
+pub fn has_any_label_ci(labels: &[String], targets: &[&str]) -> bool {
+    labels
+        .iter()
+        .any(|l| targets.iter().any(|t| l.eq_ignore_ascii_case(t)))
+}
+
+/// Evaluates whether an individual GitHub issue is eligible to be claimed in Stage 1 Tier 3.
+pub fn is_issue_eligible_for_tier3_claim(issue: &AgentIssue) -> bool {
+    issue.is_open()
+        && !issue.is_pull_request
+        && issue.assignees.is_empty()
+        && !issue.has_any_label(TIER3_BLOCKING_LABELS)
+}
+
+/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
+/// or `<!-- fabrica:trace ... issue=<n> ... -->`.
+pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
+    let mut linked = BTreeSet::new();
+
+    if let Some(caps) = ISSUE_BRANCH_PREFIX_RE.captures(pr.head_ref.trim())
+        && let Ok(num) = caps[1].parse::<u64>()
+    {
+        linked.insert(num);
+    }
+
+    if let Some(anchor) = parse_trace_anchor(&pr.body) {
+        linked.insert(anchor.issue);
+    }
+
+    for caps in ISSUE_LINK_RE.captures_iter(&pr.body) {
+        if let Ok(num) = caps[1].parse::<u64>() {
+            linked.insert(num);
+        }
+    }
+
+    linked
+}
+
+pub fn pr_links_issue(pr: &AgentPullRequest, issue_number: u64) -> bool {
+    extract_pr_linked_issues(pr).contains(&issue_number)
+}
+
+/// Checks whether an open issue assigned to `agent_login` should be resumed in Stage 1 Tier 1
+/// (excluding the central Backlog Issue, `needs-clarification`, `needs-human`, and issues that
+/// already have an open linked PR).
+pub fn is_issue_resumable_in_tier1(
+    issue: &AgentIssue,
+    agent_login: &str,
+    backlog_issue_number: u64,
+    open_prs: &[AgentPullRequest],
+) -> bool {
+    if !issue.is_open()
+        || issue.is_pull_request
+        || issue.number == backlog_issue_number
+        || !issue.has_assignee(agent_login)
+        || issue.has_any_label(TIER1_EXCLUDED_LABELS)
+    {
+        return false;
+    }
+
+    !open_prs
+        .iter()
+        .any(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue.number))
+}
+
+/// Computes repo-wide active CONWIP count per ADR 0002 & ADR 0004:
+/// starts from all backlog rows with a parseable non-empty `Owner` (valid or malformed), plus
+/// any open agent-authored `issue/<n>-...` PR whose linked issue is not already counted in the
+/// backlog owner set so the same issue is never double-counted.
+pub fn count_conwip_active_items(
+    scan: &BacklogScanSnapshot,
+    open_prs: &[AgentPullRequest],
+) -> usize {
+    let mut extra_pr_issues: BTreeSet<u64> = BTreeSet::new();
+    for pr in open_prs {
+        if !pr.state.eq_ignore_ascii_case("open") {
+            continue;
+        }
+        if let Some(caps) = ISSUE_BRANCH_PREFIX_RE.captures(pr.head_ref.trim())
+            && let Ok(num) = caps[1].parse::<u64>()
+            && !scan.active_owner_issues.contains(&num)
+        {
+            extra_pr_issues.insert(num);
+        }
+    }
+    scan.active_owner_count
+        .saturating_add(extra_pr_issues.len())
+}
+
+/// Result of Stage 1 Tier 3 sole-ownership verification via assignment timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnershipVerification {
+    SoleOwner,
+    LostRace { winner: String },
+    NotAssigned,
+}
+
+/// Verifies sole ownership of a claimed issue after the post-assign jitter pause (ADR 0002).
+///
+/// If multiple assignees are present due to a concurrent claim race, the earliest active
+/// `assigned` timeline event among current assignees wins (breaking identical timestamps
+/// deterministically by lowercase GitHub login).
+pub fn verify_sole_ownership(
+    agent_login: &str,
+    current_assignees: &[String],
+    timeline: &[IssueAssignmentEvent],
+) -> OwnershipVerification {
+    let me_lower = agent_login.trim().to_ascii_lowercase();
+    let mut current_map: BTreeMap<String, String> = BTreeMap::new();
+    for assignee in current_assignees {
+        let lower = assignee.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            current_map.entry(lower).or_insert_with(|| assignee.clone());
+        }
+    }
+
+    if !current_map.contains_key(&me_lower) {
+        return OwnershipVerification::NotAssigned;
+    }
+
+    if current_map.len() == 1 {
+        return OwnershipVerification::SoleOwner;
+    }
+
+    // Track the latest active assignment event for each login across the timeline.
+    let mut active_since: BTreeMap<String, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
+    for (idx, ev) in timeline.iter().enumerate() {
+        let lower = ev.assignee.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        match ev.event_type {
+            AssignmentEventType::Assigned => {
+                active_since.insert(lower, (ev.created_at, idx));
+            }
+            AssignmentEventType::Unassigned => {
+                active_since.remove(&lower);
+            }
+        }
+    }
+
+    let winner_lower = current_map
+        .keys()
+        .min_by(|a, b| {
+            let ta = active_since.get(*a);
+            let tb = active_since.get(*b);
+            match (ta, tb) {
+                (Some((Some(da), ia)), Some((Some(db), ib))) => {
+                    da.cmp(db).then_with(|| ia.cmp(ib)).then_with(|| a.cmp(b))
+                }
+                (Some((Some(_), _)), _) | (Some(_), None) => std::cmp::Ordering::Less,
+                (_, Some((Some(_), _))) | (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some((None, ia)), Some((None, ib))) => ia.cmp(ib).then_with(|| a.cmp(b)),
+                (None, None) => a.cmp(b),
+            }
+        })
+        .cloned()
+        .unwrap_or_else(|| me_lower.clone());
+
+    if winner_lower == me_lower {
+        OwnershipVerification::SoleOwner
+    } else {
+        let winner = current_map
+            .get(&winner_lower)
+            .cloned()
+            .unwrap_or(winner_lower);
+        OwnershipVerification::LostRace { winner }
+    }
+}
+
+// ---------- ADR context extraction helpers ----------
+
+/// Selects ADR relative file paths (e.g., `docs/adrs/0002-issue-agent-lifecycle.md`) from
+/// `docs/adrs/README.md` matching `subsystems`, falling back to all accepted ADRs if `subsystems`
+/// is empty or matches none.
+pub fn select_relevant_adr_paths(adr_index_md: &str, subsystems: &[String]) -> Vec<String> {
+    let want: BTreeSet<String> = subsystems
+        .iter()
+        .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut matched = Vec::new();
+    let mut all_accepted = Vec::new();
+
+    for line in adr_index_md.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() < 5 {
+            continue;
+        }
+        let Some(caps) = ADR_MD_LINK_RE.captures(cells[0]) else {
+            continue;
+        };
+        let raw_link = caps[1].trim();
+        let rel_path = if let Some(stripped) = raw_link.strip_prefix("./") {
+            format!("docs/adrs/{stripped}")
+        } else if raw_link.starts_with("docs/adrs/") {
+            raw_link.to_string()
+        } else {
+            format!("docs/adrs/{raw_link}")
+        };
+
+        let status = cells.last().copied().unwrap_or("").to_ascii_lowercase();
+        let is_active = !status.contains("superseded") && !status.contains("rejected");
+        if !is_active {
+            continue;
+        }
+
+        all_accepted.push(rel_path.clone());
+
+        if !want.is_empty() {
+            let row_subsystems: BTreeSet<String> = cells[2]
+                .split(',')
+                .map(|s| s.trim().trim_matches('`').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if row_subsystems.intersection(&want).next().is_some() {
+                matched.push(rel_path);
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        all_accepted
+    } else {
+        matched
+    }
+}
+
+/// Extracts the `## Decision summary` section from an ADR Markdown file (falling back to the
+/// leading content if no explicit `## Decision summary` heading exists).
+pub fn extract_decision_summary(adr_markdown: &str) -> String {
+    let mut in_summary = false;
+    let mut lines = Vec::new();
+
+    for line in adr_markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("## Decision summary") {
+            in_summary = true;
+            continue;
+        }
+        if in_summary {
+            if trimmed.starts_with("## ") {
+                break;
+            }
+            lines.push(line);
+        }
+    }
+
+    let extracted = lines.join("\n").trim().to_string();
+    if !extracted.is_empty() {
+        return extracted;
+    }
+
+    adr_markdown
+        .lines()
+        .take(30)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Best-effort extraction of subsystem tags from a `## Subsystems` section in an issue body
+/// (used when resuming an issue via Tier 1 without a fresh backlog scan row).
+pub fn extract_subsystems_from_issue_body(body: &str) -> Vec<String> {
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("## Subsystems") {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            if trimmed.starts_with("## ") {
+                break;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            for token in trimmed.split([',', ';']) {
+                let cleaned = token
+                    .trim()
+                    .trim_start_matches(['-', '*', ' '])
+                    .trim_matches('`')
+                    .trim();
+                if !cleaned.is_empty()
+                    && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(cleaned))
+                {
+                    out.push(cleaned.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- Deterministic GitHub comment and PR body formatters ----------
+
+pub fn format_readiness_clarification_comment(output: &ReadinessOutput) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Readiness Assessment: Clarification Needed\n");
+    let _ = writeln!(out, "{}\n", output.summary.trim());
+    let _ = writeln!(out, "### Questions\n");
+    for q in &output.questions {
+        let _ = writeln!(out, "- **[{}]** {}: {}", q.id, q.topic, q.question);
+        if !q.file_refs.is_empty() {
+            let refs: Vec<String> = q.file_refs.iter().map(|r| format!("`{r}`")).collect();
+            let _ = writeln!(out, "  - References: {}", refs.join(", "));
+        }
+        if let Some(default) = &q.suggested_default
+            && !default.trim().is_empty()
+        {
+            let _ = writeln!(out, "  - Suggested default: {}", default.trim());
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nPlease clarify the questions above, remove the `{LABEL_NEEDS_CLARIFICATION}` label, and unassign yourself when ready for an agent to resume."
+    );
+    out
+}
+
+pub fn format_readiness_already_resolved_comment(output: &ReadinessOutput) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Readiness Assessment: Appears Already Resolved\n");
+    let _ = writeln!(out, "{}\n", output.summary.trim());
+    let _ = writeln!(out, "### Verification Evidence on `main`\n");
+    for ev in &output.resolution_evidence {
+        let _ = writeln!(out, "- **{}**: {}", ev.criterion, ev.evidence);
+        if !ev.refs.is_empty() {
+            let refs: Vec<String> = ev.refs.iter().map(|r| format!("`{r}`")).collect();
+            let _ = writeln!(out, "  - References: {}", refs.join(", "));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nPer ADR 0002, this issue was not closed automatically. Please verify the evidence above and close the issue (or remove `{LABEL_NEEDS_HUMAN}` and clarify remaining work)."
+    );
+    out
+}
+
+pub fn format_readiness_too_complex_comment(output: &ReadinessOutput) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## Readiness Assessment: Too Complex (Needs Decomposition)\n"
+    );
+    let _ = writeln!(out, "{}\n", output.summary.trim());
+    if let Some(rationale) = &output.complexity_rationale
+        && !rationale.trim().is_empty()
+    {
+        let _ = writeln!(out, "### Complexity Rationale\n\n{}\n", rationale.trim());
+    }
+    if !output.suggested_subtasks.is_empty() {
+        let _ = writeln!(out, "### Suggested Subtasks\n");
+        for task in &output.suggested_subtasks {
+            let _ = writeln!(out, "- {task}");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(
+        out,
+        "Please split or scope this issue, remove `{LABEL_NEEDS_CLARIFICATION}`, and unassign yourself when ready for implementation."
+    );
+    out
+}
+
+pub fn format_escalation_comment(
+    reason_code: &str,
+    stage: Stage,
+    detail: &str,
+    local_fix_attempts: u32,
+    credits_spent: f64,
+    credit_limit: Option<f64>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## Human Escalation Required (`{LABEL_NEEDS_HUMAN}`)\n"
+    );
+    let _ = writeln!(out, "- **Stage:** `{}`", stage.as_str());
+    let _ = writeln!(out, "- **Reason:** `{reason_code}`");
+    if local_fix_attempts > 0 {
+        let _ = writeln!(out, "- **Local fix attempts:** {local_fix_attempts}");
+    }
+    if let Some(limit) = credit_limit {
+        let _ = writeln!(
+            out,
+            "- **Issue AI credits:** {credits_spent:.2} / {limit:.2}"
+        );
+    }
+    if !detail.trim().is_empty() {
+        let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
+    }
+    let _ = writeln!(
+        out,
+        "\nThe local worktree was cleaned up without pushing an unverified branch. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
+    );
+    out
+}
+
+/// Formats the Stage 3 pull request body per ADR 0002 & ADR 0003:
+/// - Summary and bullets from `ImplementationOutput`
+/// - Runner-verified `## Validation` section built exclusively from runner-observed
+///   `checks.local_command` gate results and runner-observed `command.completed` telemetry
+///   (never trusting advisory LLM `tests_run` entries)
+/// - Deterministic `Closes #<issue_number>`
+/// - Single-line `<!-- fabrica:trace ... -->` correlation anchor
+#[allow(clippy::too_many_arguments)]
+pub fn format_pr_body(
+    issue_number: u64,
+    trace_id: &str,
+    claimed_at: DateTime<Utc>,
+    impl_output: &ImplementationOutput,
+    configured_local_command: Option<&str>,
+    local_gate_result: Option<&LocalGateCommandResult>,
+    local_fix_attempts: u32,
+    observed_commands: &[ObservedCommandEvent],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Summary\n");
+    let _ = writeln!(out, "{}\n", impl_output.summary.trim());
+
+    if !impl_output.pr_summary_bullets.is_empty() {
+        for bullet in &impl_output.pr_summary_bullets {
+            let trimmed = bullet.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(out, "- {trimmed}");
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "## Validation\n");
+    match (configured_local_command, local_gate_result) {
+        (Some(cmd), Some(res)) => {
+            let status = if res.passed { "PASSED" } else { "FAILED" };
+            let exit_display = res
+                .exit_code
+                .map_or_else(|| "none".to_string(), |c| c.to_string());
+            let _ = writeln!(
+                out,
+                "- **Runner local gate (`runner_gate`):** `{cmd}` — **{status}** (exit `{exit_display}`, {}ms, local fix attempts: {local_fix_attempts})",
+                res.duration_ms
+            );
+        }
+        (None, _) => {
+            let _ = writeln!(
+                out,
+                "- **Runner local gate (`runner_gate`):** disabled (`checks.local_command: null`)"
+            );
+        }
+        (Some(cmd), None) => {
+            let _ = writeln!(
+                out,
+                "- **Runner local gate (`runner_gate`):** `{cmd}` (not executed)"
+            );
+        }
+    }
+
+    if !observed_commands.is_empty() {
+        let _ = writeln!(out, "\n### Observed Stage Commands (`command.completed`)\n");
+        for cmd in observed_commands {
+            let status = if cmd.passed { "passed" } else { "failed" };
+            let _ = writeln!(
+                out,
+                "- `{}` [{}]: {} (exit `{}`, {}ms)",
+                cmd.command,
+                cmd.category.as_str(),
+                status,
+                cmd.exit_code,
+                cmd.duration_ms
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\nCloses #{issue_number}");
+
+    let anchor = TraceAnchor {
+        v: 1,
+        issue: issue_number,
+        trace_id: trace_id.to_string(),
+        claimed_at,
+    };
+    if let Ok(line) = anchor.format_comment_line() {
+        let _ = writeln!(out, "\n{line}");
+    }
+
+    out
+}
+
+/// Resolves a deterministic PR title from `ImplementationOutput` and issue metadata.
+pub fn resolve_pr_title(
+    impl_output: &ImplementationOutput,
+    issue_number: u64,
+    issue_title: &str,
+) -> String {
+    if let Some(title) = &impl_output.pr_title
+        && !title.trim().is_empty()
+    {
+        return title.trim().to_string();
+    }
+    if let Some(commit) = &impl_output.commit_summary
+        && !commit.trim().is_empty()
+    {
+        return commit.trim().to_string();
+    }
+    format!("feat: resolve #{issue_number}: {}", issue_title.trim())
+}
+
+// ---------- Outbound contract port traits ----------
+
+/// RAII handle for an isolated Git worktree (detached or feature branch).
+/// Dropping the handle removes the worktree (and local feature branch if applicable).
+pub trait WorktreeLease: Send + Sync {
+    fn path(&self) -> &Path;
+    fn base_sha(&self) -> &str;
+    fn branch(&self) -> Option<&str>;
+    fn cleanup(self: Box<Self>) -> Result<(), AgentPortError>;
+}
+
+/// Outbound port for GitHub issue/PR queries and mutations (implemented by `fabrica-github`).
+pub trait GitHubAgentPort: Send + Sync {
+    fn list_assigned_open_issues<'a>(
+        &'a self,
+        repo: &'a str,
+        assignee: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssue>, AgentPortError>>;
+
+    fn list_open_prs<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<AgentPullRequest>, AgentPortError>>;
+
+    fn get_issue_uncached<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<AgentIssue, AgentPortError>>;
+
+    fn get_issue_comments<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<AgentIssueComment>, AgentPortError>>;
+
+    fn get_issue_assignment_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<IssueAssignmentEvent>, AgentPortError>>;
+
+    fn get_issue_triage_timestamp<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AgentPortError>>;
+
+    fn add_issue_assignees<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn remove_issue_assignees<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        assignees: &'a [String],
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn add_issue_labels<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        labels: &'a [String],
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn comment_issue<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
+
+    fn create_pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        head: &'a str,
+        base: &'a str,
+    ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>>;
+
+    fn resolve_human_owner<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        backlog_issue_number: u64,
+        agent_logins: &'a [String],
+    ) -> BoxFuture<'a, Result<HumanOwnerResolution, AgentPortError>>;
+}
+
+/// Outbound port for ADR 0004 backlog scanning and locked mutations (implemented by `fabrica-github`).
+pub trait BacklogPort: Send + Sync {
+    fn scan_backlog<'a>(
+        &'a self,
+        repo: &'a str,
+        backlog_issue_number: u64,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>>;
+
+    fn apply_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        backlog_issue_number: u64,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
+}
+
+/// Outbound port for `origin/main` reads, worktrees, and branch push (implemented by `fabrica-git`).
+pub trait GitWorkspacePort: Send + Sync {
+    /// Refreshes `origin/main` and returns raw `.fabrica/config.yml` contents if present on `origin/main`.
+    fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError>;
+
+    fn load_prompt_overrides(
+        &self,
+        prompts_dir: &str,
+        stage: Stage,
+    ) -> Result<PromptOverrides, AgentPortError>;
+
+    fn read_origin_main_file(&self, relative_path: &str) -> Option<String>;
+
+    fn create_detached_readiness_worktree(
+        &self,
+        label: &str,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
+
+    fn create_feature_worktree(
+        &self,
+        issue_number: u64,
+        title_or_slug: &str,
+    ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
+
+    fn current_head_sha(&self, workdir: &Path) -> Result<String, AgentPortError>;
+
+    fn push_branch(
+        &self,
+        workdir: &Path,
+        branch: &str,
+        gh_token: Option<&SecretString>,
+    ) -> Result<(), AgentPortError>;
+}
+
+/// Outbound port for executing Copilot CLI stages (implemented by `fabrica-copilot`).
+pub trait StageRunnerPort: Send + Sync {
+    fn execute_stage<'a>(
+        &'a self,
+        config: &'a FabricaConfig,
+        request: &'a StageRunRequest,
+        issue_budget: &'a mut IssueCreditBudget,
+    ) -> BoxFuture<'a, Result<StageRunResult, StageRunError>>;
+}
+
+/// Outbound port for executing the deterministic pre-push `checks.local_command` gate.
+pub trait LocalCheckRunnerPort: Send + Sync {
+    fn run_local_check<'a>(
+        &'a self,
+        workdir: &'a Path,
+        command: &'a str,
+        timeout: Duration,
+        cache_state: CacheState,
+        config: &'a FabricaConfig,
+    ) -> BoxFuture<'a, Result<LocalGateCommandResult, AgentPortError>>;
+}
+
+/// Outbound runtime port for time, cancellable sleeps, jitter, and shutdown polling.
+pub trait AgentRuntimePort: Send + Sync {
+    fn now_utc(&self) -> DateTime<Utc>;
+    fn is_shutdown(&self) -> bool;
+    /// Sleeps for `duration`, returning `true` if interrupted early by shutdown.
+    fn sleep_or_shutdown(&self, duration: Duration) -> BoxFuture<'_, bool>;
+    /// Returns randomized claim verification jitter duration (typically 500–1500ms).
+    fn claim_jitter_duration(&self) -> Duration;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{
+        ImplementationStatus, ReadinessQuestion, ReadinessVerdict, ResolutionEvidence,
+        TestRunRecord,
+    };
+    use crate::telemetry::compute_issue_trace_id;
+    use chrono::TimeZone;
+
+    fn make_issue(number: u64, labels: &[&str], assignees: &[&str]) -> AgentIssue {
+        AgentIssue {
+            number,
+            title: format!("Issue #{number}"),
+            body: "Spec".to_string(),
+            state: "open".to_string(),
+            created_at: None,
+            author: Some(Actor::human("alice")),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            assignees: assignees.iter().map(|s| (*s).to_string()).collect(),
+            is_pull_request: false,
+        }
+    }
+
+    fn make_pr(number: u64, head_ref: &str, body: &str) -> AgentPullRequest {
+        AgentPullRequest {
+            number,
+            title: format!("PR #{number}"),
+            body: body.to_string(),
+            state: "open".to_string(),
+            head_ref: head_ref.to_string(),
+            head_sha: "a".repeat(40),
+            base_ref: "main".to_string(),
+            author: Some("agent-alpha".to_string()),
+            labels: vec!["needs-review".to_string()],
+            assignees: vec![],
+        }
+    }
+
+    #[test]
+    fn tier3_eligibility_rejects_assigned_closed_pr_and_blocking_labels() {
+        assert!(is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &["enhancement"],
+            &[]
+        )));
+        assert!(!is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &["needs-triage"],
+            &[]
+        )));
+        assert!(!is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &["Needs-Clarification"],
+            &[]
+        )));
+        assert!(!is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &["needs-human"],
+            &[]
+        )));
+        assert!(!is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &["blocked"],
+            &[]
+        )));
+        assert!(!is_issue_eligible_for_tier3_claim(&make_issue(
+            11,
+            &[],
+            &["agent-a"]
+        )));
+
+        let mut closed = make_issue(11, &[], &[]);
+        closed.state = "closed".to_string();
+        assert!(!is_issue_eligible_for_tier3_claim(&closed));
+    }
+
+    #[test]
+    fn tier1_resume_skips_backlog_excluded_labels_and_issues_with_open_prs() {
+        let open_prs = vec![
+            make_pr(32, "issue/10-harness", "Closes #10"),
+            make_pr(33, "feat/other", "Fixes #12"),
+        ];
+        assert!(is_issue_resumable_in_tier1(
+            &make_issue(11, &["enhancement"], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+        // Already has open PR via branch/Closes
+        assert!(!is_issue_resumable_in_tier1(
+            &make_issue(10, &[], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+        assert!(!is_issue_resumable_in_tier1(
+            &make_issue(12, &[], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+        // Excluded labels
+        assert!(!is_issue_resumable_in_tier1(
+            &make_issue(11, &["needs-clarification"], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+        assert!(!is_issue_resumable_in_tier1(
+            &make_issue(11, &["needs-human"], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+        // Backlog issue itself is excluded
+        assert!(!is_issue_resumable_in_tier1(
+            &make_issue(1, &["fabrica:backlog"], &["agent-alpha"]),
+            "agent-alpha",
+            1,
+            &open_prs
+        ));
+    }
+
+    #[test]
+    fn conwip_counts_backlog_owners_and_untracked_issue_prs_without_double_counting() {
+        let scan = BacklogScanSnapshot {
+            active_owner_count: 2,
+            active_owner_issues: BTreeSet::from([10, 11]),
+            eligible_items: vec![],
+            malformed_row_count: 0,
+        };
+        let prs = vec![
+            make_pr(30, "issue/10-already-counted", "Closes #10"),
+            make_pr(31, "issue/12-untracked", "Closes #12"),
+            make_pr(32, "chore/human-pr", "Manual docs update"),
+        ];
+        assert_eq!(count_conwip_active_items(&scan, &prs), 3);
+    }
+
+    #[test]
+    fn verify_sole_ownership_resolves_concurrent_race_by_earliest_active_assignment() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 1).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 2).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 3).unwrap();
+
+        let timeline = vec![
+            // beta assigned early then unassigned
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Assigned,
+                assignee: "agent-beta".to_string(),
+                created_at: Some(t1),
+            },
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Unassigned,
+                assignee: "agent-beta".to_string(),
+                created_at: Some(t1),
+            },
+            // alpha wins active race at t2, beta re-assigns later at t3
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Assigned,
+                assignee: "agent-alpha".to_string(),
+                created_at: Some(t2),
+            },
+            IssueAssignmentEvent {
+                event_type: AssignmentEventType::Assigned,
+                assignee: "agent-beta".to_string(),
+                created_at: Some(t3),
+            },
+        ];
+
+        let assignees = vec!["agent-alpha".to_string(), "agent-beta".to_string()];
+        assert_eq!(
+            verify_sole_ownership("agent-alpha", &assignees, &timeline),
+            OwnershipVerification::SoleOwner
+        );
+        assert_eq!(
+            verify_sole_ownership("agent-beta", &assignees, &timeline),
+            OwnershipVerification::LostRace {
+                winner: "agent-alpha".to_string()
+            }
+        );
+        assert_eq!(
+            verify_sole_ownership("agent-gamma", &assignees, &timeline),
+            OwnershipVerification::NotAssigned
+        );
+    }
+
+    #[test]
+    fn pr_body_renders_runner_verified_validation_and_ignores_advisory_tests_run() {
+        let impl_out = ImplementationOutput {
+            schema_version: 1,
+            stage: Stage::Implementation,
+            summary: "Implemented Stage 1-3 runner loop.".to_string(),
+            status: ImplementationStatus::Completed,
+            commit_summary: Some("feat(agent): implement runner loop".to_string()),
+            pr_title: Some("feat(agent): implement runner loop".to_string()),
+            pr_summary_bullets: vec!["Add Stage 1-3 orchestration".to_string()],
+            tests_run: vec![TestRunRecord {
+                command: "echo ADVISORY_FAKE_TEST".to_string(),
+                passed: true,
+                notes: Some("Model claimed this ran".to_string()),
+            }],
+            blocking_reason: None,
+        };
+        let gate = LocalGateCommandResult {
+            command: "./tools/check".to_string(),
+            category: CommandCategory::Check,
+            command_fingerprint: "cmd:1234".to_string(),
+            cache_state: CacheState::Cold,
+            exit_code: Some(0),
+            passed: true,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 4200,
+            output_tail: String::new(),
+        };
+        let observed = vec![ObservedCommandEvent {
+            category: CommandCategory::Test,
+            command: "cargo test -p fabrica-agent".to_string(),
+            command_fingerprint: "cmd:abcd".to_string(),
+            cache_state: CacheState::Cold,
+            exit_code: 0,
+            passed: true,
+            duration_ms: 1500,
+        }];
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 11);
+        let claimed_at = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        let body = format_pr_body(
+            11,
+            &trace_id,
+            claimed_at,
+            &impl_out,
+            Some("./tools/check"),
+            Some(&gate),
+            1,
+            &observed,
+        );
+
+        assert!(body.contains("## Validation"));
+        assert!(body.contains("./tools/check"));
+        assert!(body.contains("**PASSED**"));
+        assert!(body.contains("local fix attempts: 1"));
+        assert!(body.contains("cargo test -p fabrica-agent"));
+        assert!(!body.contains("ADVISORY_FAKE_TEST"));
+        assert!(body.contains("Closes #11"));
+        assert!(body.contains(&format!(
+            "<!-- fabrica:trace v=1 issue=11 trace_id={trace_id} claimed_at=2026-12-10T15:00:00Z -->"
+        )));
+    }
+
+    #[test]
+    fn readiness_comment_formatters_include_structured_details() {
+        let clarif = ReadinessOutput {
+            schema_version: 1,
+            stage: Stage::Readiness,
+            summary: "Need clarification on retry cap.".to_string(),
+            verdict: ReadinessVerdict::NeedsClarification,
+            questions: vec![ReadinessQuestion {
+                id: "q1".to_string(),
+                topic: "Retry cap".to_string(),
+                question: "Should timeout retry once?".to_string(),
+                file_refs: vec![
+                    "docs/adrs/0003-stage-prompts-contracts-observability.md".to_string(),
+                ],
+                suggested_default: Some("Yes".to_string()),
+            }],
+            resolution_evidence: vec![],
+            complexity_rationale: None,
+            suggested_subtasks: vec![],
+            acceptance_criteria_checked: vec![],
+            assumptions: vec![],
+        };
+        let c1 = format_readiness_clarification_comment(&clarif);
+        assert!(c1.contains("[q1]"));
+        assert!(c1.contains("Suggested default: Yes"));
+
+        let resolved = ReadinessOutput {
+            schema_version: 1,
+            stage: Stage::Readiness,
+            summary: "Already implemented on main.".to_string(),
+            verdict: ReadinessVerdict::AlreadyResolved,
+            questions: vec![],
+            resolution_evidence: vec![ResolutionEvidence {
+                criterion: "Parser exists".to_string(),
+                evidence: "Implemented in backlog.rs".to_string(),
+                refs: vec!["crates/fabrica-core/src/backlog.rs".to_string()],
+            }],
+            complexity_rationale: None,
+            suggested_subtasks: vec![],
+            acceptance_criteria_checked: vec![],
+            assumptions: vec![],
+        };
+        let c2 = format_readiness_already_resolved_comment(&resolved);
+        assert!(c2.contains("not closed automatically"));
+        assert!(c2.contains("Parser exists"));
+
+        let complex = ReadinessOutput {
+            schema_version: 1,
+            stage: Stage::Readiness,
+            summary: "Spans three independent subsystems.".to_string(),
+            verdict: ReadinessVerdict::TooComplex,
+            questions: vec![],
+            resolution_evidence: vec![],
+            complexity_rationale: Some("Too broad for a single PR.".to_string()),
+            suggested_subtasks: vec!["Split API".to_string(), "Split CLI".to_string()],
+            acceptance_criteria_checked: vec![],
+            assumptions: vec![],
+        };
+        let c3 = format_readiness_too_complex_comment(&complex);
+        assert!(c3.contains("Too broad for a single PR."));
+        assert!(c3.contains("- Split API"));
+    }
+
+    #[test]
+    fn selects_relevant_adrs_by_subsystem_and_extracts_decision_summary() {
+        let index = "\
+| ADR | Title | Subsystems | Summary | Status |
+|---|---|---|---|---|
+| [0001](./0001-monorepo-structure.md) | Repo | `repo`, `backlog` | Summary 1 | Accepted |
+| [0002](./0002-issue-agent-lifecycle.md) | Lifecycle | `agent`, `backlog` | Summary 2 | Accepted |
+| [0003](./0003-stage-prompts-contracts-observability.md) | Prompts | `agent` | Summary 3 | Accepted |
+| [0004](./0004-old.md) | Old | `agent` | Old | Superseded |
+";
+        let paths = select_relevant_adr_paths(index, &["agent".to_string()]);
+        assert_eq!(
+            paths,
+            vec![
+                "docs/adrs/0002-issue-agent-lifecycle.md",
+                "docs/adrs/0003-stage-prompts-contracts-observability.md"
+            ]
+        );
+
+        let adr_md =
+            "# Title\n\n## Decision summary\n\n* Rule A\n* Rule B\n\n## Context\n\nMore text\n";
+        assert_eq!(extract_decision_summary(adr_md), "* Rule A\n* Rule B");
+    }
+}

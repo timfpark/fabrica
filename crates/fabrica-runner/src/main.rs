@@ -7,24 +7,33 @@ use clap::Parser;
 use cli::{Cli, Command, DoctorArgs, InitArgs, RenderPromptArgs, RunArgs, VersionArgs};
 use config_loader::load_config;
 use doctor::{DoctorOptions, effective_log_format, run_doctor};
+use fabrica_agent::local_check::SystemLocalCheckRunner;
+use fabrica_agent::runner::{IssueAgentRunner, RunnerContext, RunnerPorts};
+use fabrica_agent::runtime::SystemAgentRuntime;
+use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
-use fabrica_core::config::{LogFormat, LogLevel};
+use fabrica_core::config::{EnvOverrides, LogFormat, LogLevel};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
-use fabrica_core::secret::SecretRedactor;
+use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
+use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
 use fabrica_git::worktree::{self, read_file_from_origin_main};
+use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
 use fabrica_github::app::GitHubReadOnlyCredentialProvider;
+use fabrica_github::gh::GhClient;
 use fabrica_observability::host::detect_host_profile;
 use fabrica_observability::logger::StructuredLogger;
 use fabrica_observability::metrics::build_metrics_sink;
 use serde::Serialize;
 use serde_json::{Map, json};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
@@ -269,20 +278,62 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let Some(config) = outcome.config else {
         return ExitCode::FAILURE;
     };
-
-    // Validate optional worktree directory placement early (ADR 0003).
-    if let Some(workdir) = &args.workdir
-        && let Ok(repo_root) = worktree::resolve_repo_root(&cwd)
-        && let Err(e) = worktree::WorktreeManager::new(&repo_root, workdir, &[])
-    {
-        eprintln!(
-            "{}",
-            outcome.redactor.redact(&format!("fatal_config_error: {e}"))
-        );
+    let Some(target_repo) = outcome.report.target_repo.clone() else {
+        eprintln!("fatal_config_error: target repository could not be resolved");
         return ExitCode::FAILURE;
-    }
+    };
+    let Some(backlog_issue_number) = outcome.report.backlog_issue else {
+        eprintln!("fatal_config_error: central Backlog Issue could not be resolved");
+        return ExitCode::FAILURE;
+    };
+    let Some(actor_login) = outcome.report.actor_login.clone() else {
+        eprintln!("fatal_config_error: GitHub actor login could not be resolved");
+        return ExitCode::FAILURE;
+    };
 
-    // Composition root wiring for telemetry, metrics, read-only GitHub credentials, and Copilot harness.
+    let repo_root = match worktree::resolve_repo_root(&cwd) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                outcome.redactor.redact(&format!("fatal_config_error: {e}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Validate worktree directory placement early (ADR 0003).
+    let worktree_base = args
+        .workdir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("fabrica-worktrees"));
+    let worktree_manager = match worktree::WorktreeManager::new(&repo_root, &worktree_base, &[]) {
+        Ok(mgr) => mgr,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                outcome.redactor.redact(&format!("fatal_config_error: {e}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let env_overrides = match EnvOverrides::from_lookup(|k| std::env::var(k).ok()) {
+        Ok(ov) => ov,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                outcome.redactor.redact(&format!("fatal_config_error: {e}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Graceful SIGTERM/SIGINT signal watcher shared across polling, Copilot harness, and local checks.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    spawn_shutdown_signal_handler(shutdown_tx);
+
+    // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
     let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
     let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
     let logger = Arc::new(StructuredLogger::stderr(
@@ -318,27 +369,41 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let _harness = CopilotStageHarness::new(
-        shared_redactor,
+    let harness = Arc::new(CopilotStageHarness::new(
+        shared_redactor.clone(),
         logger.clone(),
-        metrics,
+        metrics.clone(),
         cred_provider,
         Arc::new(GitWorktreeVerifier),
-    );
+    ));
+
+    let gh_token = std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(SecretString::new);
+    let gh_client = Arc::new(GhClient::new(gh_token.clone(), outcome.redactor.clone()));
+    let default_branch = gh_client
+        .get_repo_default_branch(&target_repo)
+        .await
+        .unwrap_or_else(|_| "main".to_string());
+
+    let copilot_home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".copilot"))
+        });
 
     let run_id = Uuid::new_v4().to_string();
+    let host_profile = detect_host_profile();
     let corr = CorrelationContext {
-        agent: outcome
-            .report
-            .actor_login
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
-        repo: outcome
-            .report
-            .target_repo
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string()),
-        run_id,
+        agent: actor_login.clone(),
+        repo: target_repo.clone(),
+        run_id: run_id.clone(),
         ..Default::default()
     };
     let mut fields = Map::new();
@@ -353,11 +418,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 .unwrap_or("defaults")
         ),
     );
-    fields.insert(
-        "backlog_issue".to_string(),
-        json!(outcome.report.backlog_issue),
-    );
-    fields.insert("host_profile".to_string(), json!(detect_host_profile()));
+    fields.insert("backlog_issue".to_string(), json!(backlog_issue_number));
+    fields.insert("host_profile".to_string(), json!(host_profile));
     fields.insert(
         "mode".to_string(),
         json!(if args.once { "once" } else { "continuous" }),
@@ -370,7 +432,84 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         fields,
     ));
 
-    ExitCode::SUCCESS
+    let runner_ctx = RunnerContext {
+        repo: target_repo,
+        default_branch: default_branch.clone(),
+        backlog_issue_number,
+        agent_login: actor_login.clone(),
+        run_id: run_id.clone(),
+        host_profile,
+        copilot_home,
+        gh_token,
+        explicit_config_path: args.overrides.config.clone(),
+        cli_overrides: args.overrides.to_cli_overrides(),
+        env_overrides,
+    };
+
+    let runner_ports = RunnerPorts {
+        github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
+        backlog: Arc::new(GitHubBacklogAdapter::new(
+            gh_client,
+            logger.clone(),
+            metrics.clone(),
+            actor_login,
+            run_id,
+            Some(default_branch),
+        )),
+        git: Arc::new(GitWorkspaceAdapter::new(&repo_root, worktree_manager)),
+        stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
+        local_checks: Arc::new(SystemLocalCheckRunner::new(
+            shared_redactor.clone(),
+            shutdown_rx.clone(),
+        )),
+        runtime: Arc::new(SystemAgentRuntime::new(shutdown_rx)),
+        telemetry: logger,
+        metrics,
+        redactor: shared_redactor,
+    };
+
+    let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports);
+    let run_result = if args.once {
+        runner.run_once().await.map(|_| ())
+    } else {
+        runner.run_loop().await.map(|_| ())
+    };
+
+    match run_result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                outcome.redactor.redact(&format!("runner error: {err}"))
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                () = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = shutdown_tx.send(true);
+    });
 }
 
 fn handle_init(args: &InitArgs) -> ExitCode {

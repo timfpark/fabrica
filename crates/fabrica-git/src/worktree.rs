@@ -1,3 +1,4 @@
+use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::worktree::{WorktreePathError, issue_branch_name, validate_worktree_base_dir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,6 +56,80 @@ pub fn read_file_from_origin_main(
 pub fn resolve_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
     let raw = run_git(dir, &["rev-parse", "--show-toplevel"])?;
     Ok(PathBuf::from(raw))
+}
+
+/// Returns the current `HEAD` commit SHA in `workdir`.
+pub fn current_head_sha(workdir: &Path) -> Result<String, WorktreeError> {
+    run_git(workdir, &["rev-parse", "HEAD"])
+}
+
+/// Pushes `HEAD` to `origin/<branch>` using the agent's `GH_TOKEN` via an ephemeral
+/// `GIT_ASKPASS` script (never embedding credentials in CLI arguments or remote URLs per ADR 0003).
+pub fn push_branch_with_token(
+    workdir: &Path,
+    branch: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<(), WorktreeError> {
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(workdir)
+        .args(["push", "-u", "origin", &refspec])
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    // Never leak Copilot credentials into Git subprocesses.
+    for (k, _) in std::env::vars() {
+        if k == "COPILOT_GITHUB_TOKEN" || k.starts_with("COPILOT_PROVIDER_") {
+            cmd.env_remove(&k);
+        }
+    }
+
+    let mut redactor = SecretRedactor::new();
+    let mut _askpass_dir: Option<tempfile::TempDir> = None;
+
+    if let Some(token) = gh_token
+        && !token.is_empty()
+    {
+        redactor.register(token);
+        let dir = tempfile::Builder::new()
+            .prefix("fabrica-git-askpass-")
+            .tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let script_path = dir.path().join("askpass.sh");
+        let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' 'x-access-token' ;;\n  *) printf '%s\\n' \"$FABRICA_GIT_PUSH_TOKEN\" ;;\nesac\n";
+        std::fs::write(&script_path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        cmd.env("GIT_ASKPASS", &script_path)
+            .env("FABRICA_GIT_PUSH_TOKEN", token.expose())
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "");
+        _askpass_dir = Some(dir);
+    }
+
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = redactor.redact(String::from_utf8_lossy(&output.stderr).trim());
+        return Err(WorktreeError::GitCommand {
+            args: vec![
+                "push".to_string(),
+                "-u".to_string(),
+                "origin".to_string(),
+                refspec,
+            ],
+            stderr,
+        });
+    }
+
+    Ok(())
 }
 
 /// RAII guard for a Git worktree (detached or feature branch).

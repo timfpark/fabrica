@@ -300,6 +300,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabrica-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fabrica-core",
+ "process-wrap",
+ "rand 0.9.5",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "fabrica-copilot"
 version = "0.1.0"
 dependencies = [
@@ -378,6 +393,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "fabrica-agent",
  "fabrica-copilot",
  "fabrica-core",
  "fabrica-git",

@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
+fabrica-agent.workspace = true
 fabrica-copilot.workspace = true
 fabrica-core.workspace = true
 fabrica-git.workspace = true
@@ -26,7 +27,7 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "signal", "sync"] }
 uuid.workspace = true
 
 [dev-dependencies]
