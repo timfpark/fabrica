@@ -1,0 +1,1276 @@
+use crate::agent::{
+    AgentPullRequest, AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN,
+    LABEL_NEEDS_REVIEW, has_any_label_ci,
+};
+use crate::attempt::AuthorAssociation;
+use crate::output::{
+    CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
+    FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
+};
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid diff hunk regex")
+});
+
+const INFRA_FLAKE_LOG_MARKERS: &[&str] = &[
+    "lost communication with the server",
+    "the hosted runner:",
+    "runner has received a shutdown signal",
+    "the self-hosted runner:",
+    "failed to download action",
+    "unable to download",
+    "transient platform error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "error: connect etimedout",
+];
+
+// ---------- Stage 4 & Stage 5 Domain DTOs ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPullRequestDetail {
+    pub pr: AgentPullRequest,
+    pub mergeable: Option<bool>,
+    pub mergeable_state: Option<String>,
+    pub review_decision: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReview {
+    pub id: u64,
+    pub author: String,
+    pub author_association: AuthorAssociation,
+    pub state: String,
+    pub commit_id: Option<String>,
+    pub body: String,
+    pub submitted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewThreadComment {
+    pub id: String,
+    pub database_id: Option<u64>,
+    pub author: String,
+    pub author_association: AuthorAssociation,
+    pub body: String,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewThread {
+    pub id: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub comments: Vec<PrReviewThreadComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunInfo {
+    pub id: u64,
+    pub name: String,
+    pub workflow_name: Option<String>,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub run_id: Option<u64>,
+    pub run_attempt: u32,
+    pub runner_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewSubmissionEvent {
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewSubmissionEvent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewInlineComment {
+    pub path: String,
+    pub line: u32,
+    pub side: DiffSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_side: Option<DiffSide>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSubmissionRequest {
+    pub commit_id: String,
+    pub event: ReviewSubmissionEvent,
+    pub body: String,
+    pub comments: Vec<ReviewInlineComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewSubmissionOutcome {
+    Submitted,
+    UnprocessableEntity { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDiffSnapshot {
+    pub unified_diff: String,
+    pub diff_stat: String,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOriginMainResult {
+    AlreadyUpToDate,
+    MergedCleanly { new_head_sha: String },
+    Conflicts { conflict_files: Vec<String> },
+}
+
+// ---------- CI Check Summarization & Failure Attribution ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiCheckStatus {
+    Passed,
+    Pending,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiChecksSummary {
+    pub status: CiCheckStatus,
+    pub has_any_failure: bool,
+    pub all_terminal: bool,
+    pub total_checks: usize,
+    pub failed_checks: Vec<CheckRunInfo>,
+}
+
+pub fn is_check_completed(check: &CheckRunInfo) -> bool {
+    check.status.eq_ignore_ascii_case("completed")
+}
+
+pub fn is_check_passing_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|c| {
+        matches!(
+            c.trim().to_ascii_lowercase().as_str(),
+            "success" | "neutral" | "skipped"
+        )
+    })
+}
+
+pub fn is_check_failing_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|c| !is_check_passing_conclusion(Some(c)))
+}
+
+/// Returns the latest check run per check name (highest `run_attempt`, then latest
+/// `completed_at`/`started_at`, then highest `id`).
+pub fn latest_check_runs_by_name(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
+    let mut latest: BTreeMap<String, &CheckRunInfo> = BTreeMap::new();
+    for check in checks {
+        let key = check.name.trim().to_ascii_lowercase();
+        latest
+            .entry(key)
+            .and_modify(|existing| {
+                if is_newer_check_run(check, existing) {
+                    *existing = check;
+                }
+            })
+            .or_insert(check);
+    }
+    latest.into_values().collect()
+}
+
+fn is_newer_check_run(candidate: &CheckRunInfo, existing: &CheckRunInfo) -> bool {
+    let cand_key = (
+        candidate.run_attempt,
+        candidate.completed_at.or(candidate.started_at),
+        candidate.id,
+    );
+    let exist_key = (
+        existing.run_attempt,
+        existing.completed_at.or(existing.started_at),
+        existing.id,
+    );
+    cand_key > exist_key
+}
+
+/// Evaluates check runs on a commit SHA.
+/// Per ADR 0002, zero configured checks are treated as passing.
+pub fn summarize_check_runs(checks: &[CheckRunInfo]) -> CiChecksSummary {
+    let latest = latest_check_runs_by_name(checks);
+    if latest.is_empty() {
+        return CiChecksSummary {
+            status: CiCheckStatus::Passed,
+            has_any_failure: false,
+            all_terminal: true,
+            total_checks: 0,
+            failed_checks: Vec::new(),
+        };
+    }
+
+    let mut all_terminal = true;
+    let mut failed_checks = Vec::new();
+    for check in &latest {
+        if !is_check_completed(check) {
+            all_terminal = false;
+        } else if is_check_failing_conclusion(check.conclusion.as_deref()) {
+            failed_checks.push((*check).clone());
+        }
+    }
+
+    let has_any_failure = !failed_checks.is_empty();
+    let status = if !all_terminal {
+        CiCheckStatus::Pending
+    } else if has_any_failure {
+        CiCheckStatus::Failed
+    } else {
+        CiCheckStatus::Passed
+    };
+
+    CiChecksSummary {
+        status,
+        has_any_failure,
+        all_terminal,
+        total_checks: latest.len(),
+        failed_checks,
+    }
+}
+
+/// Computes non-negative check run duration in milliseconds (`completed_at - started_at`),
+/// discarding missing or negative intervals per ADR 0003.
+pub fn check_run_duration_ms(check: &CheckRunInfo) -> Option<u64> {
+    let start = check.started_at?;
+    let end = check.completed_at?;
+    let ms = end.signed_duration_since(start).num_milliseconds();
+    u64::try_from(ms).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiFailureClass {
+    PrRegression,
+    InheritedFromMain,
+    InfraFlake,
+    Unknown,
+}
+
+impl CiFailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrRegression => "pr_regression",
+            Self::InheritedFromMain => "inherited_from_main",
+            Self::InfraFlake => "infra_flake",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiFailureAction {
+    CiFix,
+    Rerun,
+    Wait,
+    Escalate,
+}
+
+impl CiFailureAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CiFix => "ci_fix",
+            Self::Rerun => "rerun",
+            Self::Wait => "wait",
+            Self::Escalate => "escalate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiFailureClassification {
+    pub check_name: String,
+    pub classification: CiFailureClass,
+    pub main_status: String,
+    pub action: CiFailureAction,
+}
+
+/// Deterministically classifies a failing PR check run against `main`'s latest check runs
+/// and optional failure log text per ADR 0002 & ADR 0003.
+pub fn classify_ci_failure(
+    pr_check: &CheckRunInfo,
+    main_checks: &[CheckRunInfo],
+    failed_log: Option<&str>,
+) -> CiFailureClassification {
+    let latest_main = latest_check_runs_by_name(main_checks);
+    let main_match = latest_main
+        .into_iter()
+        .find(|mc| mc.name.eq_ignore_ascii_case(&pr_check.name));
+
+    let main_status = match main_match {
+        None => "missing",
+        Some(mc) if !is_check_completed(mc) => "pending",
+        Some(mc) if is_check_passing_conclusion(mc.conclusion.as_deref()) => "passed",
+        Some(_) => "failed",
+    };
+
+    let is_infra_conclusion = pr_check.conclusion.as_deref().is_some_and(|c| {
+        c.trim()
+            .to_ascii_lowercase()
+            .eq_ignore_ascii_case("startup_failure")
+    });
+    let is_infra_log = failed_log.is_some_and(|log| {
+        let lower = log.to_ascii_lowercase();
+        INFRA_FLAKE_LOG_MARKERS.iter().any(|m| lower.contains(m))
+    });
+
+    if is_infra_conclusion || is_infra_log {
+        return CiFailureClassification {
+            check_name: pr_check.name.clone(),
+            classification: CiFailureClass::InfraFlake,
+            main_status: main_status.to_string(),
+            action: CiFailureAction::Rerun,
+        };
+    }
+
+    let (classification, action) = match main_status {
+        "failed" => (CiFailureClass::InheritedFromMain, CiFailureAction::Wait),
+        "passed" => (CiFailureClass::PrRegression, CiFailureAction::CiFix),
+        _ => (CiFailureClass::Unknown, CiFailureAction::Escalate),
+    };
+
+    CiFailureClassification {
+        check_name: pr_check.name.clone(),
+        classification,
+        main_status: main_status.to_string(),
+        action,
+    }
+}
+
+/// Reduces per-check classifications on a failing PR head into a single deterministic Stage 5b action.
+pub fn select_aggregate_ci_failure_class(
+    classifications: &[CiFailureClassification],
+) -> CiFailureClass {
+    if classifications.is_empty() {
+        return CiFailureClass::Unknown;
+    }
+    if classifications
+        .iter()
+        .all(|c| c.classification == CiFailureClass::InfraFlake)
+    {
+        return CiFailureClass::InfraFlake;
+    }
+    if classifications
+        .iter()
+        .any(|c| c.classification == CiFailureClass::PrRegression)
+    {
+        return CiFailureClass::PrRegression;
+    }
+    if classifications
+        .iter()
+        .any(|c| c.classification == CiFailureClass::InheritedFromMain)
+    {
+        return CiFailureClass::InheritedFromMain;
+    }
+    CiFailureClass::Unknown
+}
+
+// ---------- Review Approval, Changes-Requested & Round Counting ----------
+
+fn is_decisive_review_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_uppercase().as_str(),
+        "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+    )
+}
+
+fn latest_decisive_peer_reviews<'a>(
+    pr_author: &str,
+    head_sha: Option<&str>,
+    reviews: &'a [PrReview],
+) -> BTreeMap<String, &'a PrReview> {
+    let mut ordered: Vec<&PrReview> = reviews
+        .iter()
+        .filter(|r| !r.author.eq_ignore_ascii_case(pr_author))
+        .filter(|r| is_decisive_review_state(&r.state))
+        .filter(|r| match head_sha {
+            Some(sha) => r
+                .commit_id
+                .as_deref()
+                .is_some_and(|cid| cid.eq_ignore_ascii_case(sha)),
+            None => true,
+        })
+        .collect();
+    ordered.sort_by_key(|r| (r.submitted_at, r.id));
+
+    let mut latest = BTreeMap::new();
+    for review in ordered {
+        latest.insert(review.author.trim().to_ascii_lowercase(), review);
+    }
+    latest
+}
+
+/// Counts distinct non-author peer logins whose latest decisive review on `head_sha` is `APPROVED`.
+pub fn count_distinct_peer_approvals(
+    pr_author: &str,
+    head_sha: &str,
+    reviews: &[PrReview],
+) -> BTreeSet<String> {
+    latest_decisive_peer_reviews(pr_author, Some(head_sha), reviews)
+        .into_iter()
+        .filter(|(_, r)| r.state.eq_ignore_ascii_case("APPROVED"))
+        .map(|(login, _)| login)
+        .collect()
+}
+
+/// Counts distinct non-author peer logins whose latest decisive review (regardless of SHA,
+/// excluding dismissed/superseded reviews) is `APPROVED`.
+pub fn count_active_non_dismissed_peer_approvals(
+    pr_author: &str,
+    reviews: &[PrReview],
+) -> BTreeSet<String> {
+    latest_decisive_peer_reviews(pr_author, None, reviews)
+        .into_iter()
+        .filter(|(_, r)| r.state.eq_ignore_ascii_case("APPROVED"))
+        .map(|(login, _)| login)
+        .collect()
+}
+
+/// Returns `true` if `peer_login` already has an active `APPROVED` review on `head_sha`.
+pub fn has_peer_active_approval(
+    peer_login: &str,
+    pr_author: &str,
+    head_sha: &str,
+    reviews: &[PrReview],
+) -> bool {
+    count_distinct_peer_approvals(pr_author, head_sha, reviews)
+        .contains(&peer_login.trim().to_ascii_lowercase())
+}
+
+/// Returns `true` if any non-author reviewer's latest decisive review is `CHANGES_REQUESTED`.
+pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bool {
+    latest_decisive_peer_reviews(pr_author, None, reviews)
+        .values()
+        .any(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+}
+
+/// Counts `CHANGES_REQUESTED` reviews submitted by non-author reviewers after `reset_at`.
+pub fn count_review_rounds(
+    pr_author: &str,
+    reviews: &[PrReview],
+    reset_at: Option<DateTime<Utc>>,
+) -> u32 {
+    let count = reviews
+        .iter()
+        .filter(|r| !r.author.eq_ignore_ascii_case(pr_author))
+        .filter(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        .filter(|r| match (reset_at, r.submitted_at) {
+            (Some(reset), Some(ts)) => ts > reset,
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Determines whether required peer approvals are currently satisfied after a push or before merge.
+pub fn are_required_approvals_met(
+    pr_author: &str,
+    head_sha: &str,
+    required_approvals: u8,
+    review_decision: Option<&str>,
+    reviews: &[PrReview],
+) -> bool {
+    let required = usize::from(required_approvals);
+    if required == 0 {
+        return true;
+    }
+    if has_active_changes_requested(pr_author, reviews) {
+        return false;
+    }
+    let on_head = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
+    if on_head >= required {
+        return true;
+    }
+    // If branch protection did not dismiss stale reviews on push and GitHub explicitly reports
+    // APPROVED, accept non-dismissed distinct peer approvals meeting `required_approvals`.
+    if review_decision.is_some_and(|d| d.eq_ignore_ascii_case("APPROVED")) {
+        return count_active_non_dismissed_peer_approvals(pr_author, reviews).len() >= required;
+    }
+    false
+}
+
+// ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
+
+/// Tier 1 priority 1: Interrupted peer review (`needs-review`, not `needs-human`,
+/// `author != @me`, and `@me` is assigned on the PR).
+pub fn is_interrupted_peer_review(pr: &AgentPullRequest, agent_login: &str) -> bool {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        return false;
+    }
+    let Some(author) = pr.author.as_deref() else {
+        return false;
+    };
+    !author.eq_ignore_ascii_case(agent_login)
+        && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+        && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+        && pr
+            .assignees
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(agent_login))
+}
+
+/// Tier 1 priority 3: Authored PR is actionable when `needs-review` is absent OR CI has failed
+/// on the current head SHA (skipping PRs waiting on CI or peer review so the author can service Tier 2).
+pub fn is_authored_pr_actionable(pr: &AgentPullRequest, ci_summary: &CiChecksSummary) -> bool {
+    if !pr.state.eq_ignore_ascii_case("open") || has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+    {
+        return false;
+    }
+    !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW]) || ci_summary.has_any_failure
+}
+
+/// Tier 2 basic filter: open PR with `needs-review`, without `needs-human`, where `author != @me`.
+pub fn is_peer_pr_candidate_for_tier2(pr: &AgentPullRequest, agent_login: &str) -> bool {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        return false;
+    }
+    let Some(author) = pr.author.as_deref() else {
+        return false;
+    };
+    !author.eq_ignore_ascii_case(agent_login)
+        && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+        && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+}
+
+/// Evaluates whether a Tier 2 candidate PR is unassigned or all existing assignees have
+/// timed out beyond `timeout`.
+///
+/// Returns:
+/// - `Some(vec![])` when the PR is unassigned and ready to claim.
+/// - `Some(stale_assignees)` when every existing assignee timed out and should be removed first.
+/// - `None` when at least one active reviewer claim is still within `timeout`.
+pub fn find_timed_out_pr_assignees(
+    current_assignees: &[String],
+    timeline: &[IssueAssignmentEvent],
+    now: DateTime<Utc>,
+    timeout: Duration,
+) -> Option<Vec<String>> {
+    if current_assignees.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut active_since: BTreeMap<String, Option<DateTime<Utc>>> = BTreeMap::new();
+    for ev in timeline {
+        let lower = ev.assignee.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        match ev.event_type {
+            AssignmentEventType::Assigned => {
+                active_since.insert(lower, ev.created_at);
+            }
+            AssignmentEventType::Unassigned => {
+                active_since.remove(&lower);
+            }
+        }
+    }
+
+    let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+    for assignee in current_assignees {
+        let lower = assignee.trim().to_ascii_lowercase();
+        let Some(Some(assigned_at)) = active_since.get(&lower) else {
+            return None;
+        };
+        let elapsed_ms = now.signed_duration_since(*assigned_at).num_milliseconds();
+        if elapsed_ms < timeout_ms {
+            return None;
+        }
+    }
+
+    Some(current_assignees.to_vec())
+}
+
+/// Determines whether a PR branch needs a `main` sync based on GitHub mergeability and Git ancestry.
+pub fn is_pr_behind_or_conflicted(
+    detail: &AgentPullRequestDetail,
+    origin_main_is_ancestor: bool,
+) -> bool {
+    if !origin_main_is_ancestor {
+        return true;
+    }
+    if detail.mergeable == Some(false) {
+        return true;
+    }
+    detail.mergeable_state.as_deref().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "dirty" | "behind" | "conflicting"
+        )
+    })
+}
+
+// ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
+
+/// Valid commentable `(left_lines, right_lines)` per repository-relative path in a PR diff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffLineMap {
+    files: BTreeMap<String, (BTreeSet<u32>, BTreeSet<u32>)>,
+}
+
+impl DiffLineMap {
+    pub fn contains_line(&self, path: &str, side: DiffSide, line: u32) -> bool {
+        let normalized = normalize_diff_path(path);
+        let Some((left, right)) = self.files.get(&normalized) else {
+            return false;
+        };
+        match side {
+            DiffSide::Left => left.contains(&line),
+            DiffSide::Right => right.contains(&line),
+        }
+    }
+
+    pub fn supports_finding(&self, finding: &ReviewFinding) -> bool {
+        if !self.contains_line(&finding.path, finding.side, finding.line) {
+            return false;
+        }
+        if let Some(end_line) = finding.end_line {
+            if end_line < finding.line {
+                return false;
+            }
+            if !self.contains_line(&finding.path, finding.side, end_line) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn normalize_diff_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .or_else(|| trimmed.strip_prefix("./"))
+        .unwrap_or(trimmed);
+    stripped.to_string()
+}
+
+/// Parses a unified Git diff to record every valid commentable line number on both `LEFT` and `RIGHT`.
+pub fn parse_diff_commentable_lines(unified_diff: &str) -> DiffLineMap {
+    let mut map = DiffLineMap::default();
+    let mut current_path: Option<String> = None;
+    let mut in_hunk = false;
+    let mut old_line: u32 = 0;
+    let mut new_line: u32 = 0;
+
+    for raw_line in unified_diff.lines() {
+        if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+            in_hunk = false;
+            current_path = parse_diff_git_header_path(rest);
+            continue;
+        }
+        if let Some(path) = raw_line.strip_prefix("+++ ") {
+            let trimmed = path.trim();
+            if trimmed != "/dev/null" {
+                current_path = Some(normalize_diff_path(trimmed));
+            }
+            continue;
+        }
+        if let Some(path) = raw_line.strip_prefix("--- ") {
+            let trimmed = path.trim();
+            if current_path.is_none() && trimmed != "/dev/null" {
+                current_path = Some(normalize_diff_path(trimmed));
+            }
+            continue;
+        }
+        if let Some(caps) = DIFF_HUNK_RE.captures(raw_line) {
+            old_line = caps[1].parse::<u32>().unwrap_or(0);
+            new_line = caps[3].parse::<u32>().unwrap_or(0);
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let Some(ref path) = current_path else {
+            continue;
+        };
+
+        if raw_line.starts_with('+') {
+            let entry = map.files.entry(path.clone()).or_default();
+            entry.1.insert(new_line);
+            new_line = new_line.saturating_add(1);
+        } else if raw_line.starts_with('-') {
+            let entry = map.files.entry(path.clone()).or_default();
+            entry.0.insert(old_line);
+            old_line = old_line.saturating_add(1);
+        } else if raw_line.starts_with(' ') {
+            let entry = map.files.entry(path.clone()).or_default();
+            entry.0.insert(old_line);
+            entry.1.insert(new_line);
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        } else if raw_line.starts_with('\\') {
+            // `\ No newline at end of file` — do not advance counters.
+        } else {
+            in_hunk = false;
+        }
+    }
+
+    map
+}
+
+fn parse_diff_git_header_path(rest: &str) -> Option<String> {
+    // Typical form: `a/path/to/file b/path/to/file`
+    let b_pos = rest.rfind(" b/")?;
+    let b_path = &rest[b_pos + 3..];
+    if b_path.is_empty() {
+        None
+    } else {
+        Some(b_path.trim().trim_matches('"').to_string())
+    }
+}
+
+fn format_finding_inline_body(finding: &ReviewFinding) -> String {
+    let badge = match finding.severity {
+        FindingSeverity::Blocking => "**[blocking]**",
+        FindingSeverity::NonBlocking => "**[non-blocking]**",
+    };
+    let mut body = format!("{badge} {}", finding.comment.trim());
+    if let Some(suggestion) = &finding.suggestion
+        && !suggestion.trim().is_empty()
+    {
+        let _ = write!(body, "\n\n**Suggestion:** {}", suggestion.trim());
+    }
+    body
+}
+
+/// Builds a `commit_id`-pinned GitHub Reviews API submission payload from `ReviewOutput`.
+///
+/// Any finding outside the PR diff hunk (or all findings when `fold_all == true` after HTTP 422)
+/// is deterministically folded into a structured `## Findings` section in `body`.
+pub fn build_review_submission(
+    output: &ReviewOutput,
+    head_sha: &str,
+    diff_map: Option<&DiffLineMap>,
+    fold_all: bool,
+) -> ReviewSubmissionRequest {
+    let mut inline_comments = Vec::new();
+    let mut folded_findings = Vec::new();
+
+    for finding in &output.findings {
+        let can_inline = !fold_all && diff_map.is_some_and(|dm| dm.supports_finding(finding));
+        if can_inline {
+            let normalized_path = normalize_diff_path(&finding.path);
+            let (line, start_line, start_side) = match finding.end_line {
+                Some(end) if end > finding.line => (end, Some(finding.line), Some(finding.side)),
+                _ => (finding.line, None, None),
+            };
+            inline_comments.push(ReviewInlineComment {
+                path: normalized_path,
+                line,
+                side: finding.side,
+                start_line,
+                start_side,
+                body: format_finding_inline_body(finding),
+            });
+        } else {
+            folded_findings.push(finding);
+        }
+    }
+
+    let mut body = output.review_body.trim().to_string();
+    if body.is_empty() {
+        body = output.summary.trim().to_string();
+    }
+
+    if !folded_findings.is_empty() {
+        let _ = writeln!(body, "\n\n## Findings\n");
+        for finding in folded_findings {
+            let severity = match finding.severity {
+                FindingSeverity::Blocking => "blocking",
+                FindingSeverity::NonBlocking => "non-blocking",
+            };
+            let loc = match finding.end_line {
+                Some(end) if end > finding.line => {
+                    format!("`{}:{}-{}`", finding.path, finding.line, end)
+                }
+                _ => format!("`{}:{}`", finding.path, finding.line),
+            };
+            let _ = writeln!(body, "- **[{severity}]** {loc}: {}", finding.comment.trim());
+            if let Some(suggestion) = &finding.suggestion
+                && !suggestion.trim().is_empty()
+            {
+                let _ = writeln!(body, "  - **Suggestion:** {}", suggestion.trim());
+            }
+        }
+    }
+
+    let event = match output.verdict {
+        ReviewVerdict::Approve => ReviewSubmissionEvent::Approve,
+        ReviewVerdict::RequestChanges => ReviewSubmissionEvent::RequestChanges,
+    };
+
+    ReviewSubmissionRequest {
+        commit_id: head_sha.to_string(),
+        event,
+        body,
+        comments: inline_comments,
+    }
+}
+
+// ---------- Stage 4 & Stage 5 Deterministic Comment Formatters ----------
+
+pub fn format_review_failure_comment(reason_code: &str, detail: &str, marker_line: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Peer Code Review Failure (`{reason_code}`)\n");
+    let _ = writeln!(
+        out,
+        "The peer review session did not complete with a valid structured review; no partial review was submitted.\n"
+    );
+    if !detail.trim().is_empty() {
+        let _ = writeln!(out, "### Diagnostics\n\n{}\n", detail.trim());
+    }
+    let _ = writeln!(out, "{marker_line}");
+    out
+}
+
+pub fn format_review_escalation_comment(
+    review_failures: u32,
+    limit: u32,
+    head_sha: &str,
+    detail: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## Human Escalation Required (`{LABEL_NEEDS_HUMAN}`)\n"
+    );
+    let _ = writeln!(out, "- **Stage:** `review`");
+    let _ = writeln!(out, "- **Reason:** `max_review_failures_exceeded`");
+    let _ = writeln!(out, "- **Head SHA:** `{head_sha}`");
+    let _ = writeln!(
+        out,
+        "- **Peer review failures:** {review_failures} / {limit}"
+    );
+    if !detail.trim().is_empty() {
+        let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
+    }
+    let _ = writeln!(
+        out,
+        "\nRepeated peer review failures reached `limits.max_review_failures`. `{LABEL_NEEDS_REVIEW}` was removed and `{LABEL_NEEDS_HUMAN}` was applied. Please investigate and remove `{LABEL_NEEDS_HUMAN}` when ready."
+    );
+    out
+}
+
+pub fn format_feedback_thread_reply(disposition: &FeedbackDisposition) -> String {
+    match disposition.action {
+        DispositionAction::Implemented => {
+            if let Some(sha) = &disposition.commit_sha
+                && !sha.trim().is_empty()
+            {
+                format!(
+                    "**Implemented** (commit `{}`): {}",
+                    sha.trim(),
+                    disposition.rationale.trim()
+                )
+            } else {
+                format!("**Implemented**: {}", disposition.rationale.trim())
+            }
+        }
+        DispositionAction::Declined => {
+            format!("**Declined**: {}", disposition.rationale.trim())
+        }
+        DispositionAction::Deferred => {
+            format!(
+                "**Deferred**: {}\n\n*(This item will be evaluated during Stage 7 follow-up discovery rather than opening an un-triaged issue mid-PR.)*",
+                disposition.rationale.trim()
+            )
+        }
+    }
+}
+
+pub fn format_feedback_summary_comment(
+    output: &FeedbackOutput,
+    review_round: u32,
+    non_thread_dispositions: &[&FeedbackDisposition],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Review Feedback Addressed (Round {review_round})\n");
+    let _ = writeln!(out, "{}\n", output.summary.trim());
+    if !non_thread_dispositions.is_empty() {
+        let _ = writeln!(out, "### Dispositions\n");
+        for disp in non_thread_dispositions {
+            let _ = writeln!(
+                out,
+                "- `{}`: {}",
+                disp.thread_id,
+                format_feedback_thread_reply(disp)
+            );
+        }
+    }
+    out
+}
+
+pub fn format_ci_fix_comment(output: &CiFixOutput, marker_line: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## CI Fix Applied\n");
+    let _ = writeln!(out, "{}\n", output.summary.trim());
+    if let Some(root_cause) = &output.root_cause
+        && !root_cause.trim().is_empty()
+    {
+        let _ = writeln!(out, "- **Root cause:** {}", root_cause.trim());
+    }
+    if !output.failing_checks.is_empty() {
+        let checks: Vec<String> = output
+            .failing_checks
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect();
+        let _ = writeln!(out, "- **Failing checks:** {}", checks.join(", "));
+    }
+    if let Some(changes_summary) = &output.changes_summary
+        && !changes_summary.trim().is_empty()
+    {
+        let _ = writeln!(out, "- **Changes:** {}", changes_summary.trim());
+    }
+    let _ = writeln!(out, "\n{marker_line}");
+    out
+}
+
+pub fn format_ci_inherited_from_main_comment(failing_checks: &[String], main_ref: &str) -> String {
+    let checks: Vec<String> = failing_checks.iter().map(|c| format!("`{c}`")).collect();
+    format!(
+        "## CI Failure Attributed to `{main_ref}` (`inherited_from_main`)\n\n\
+         The following failing check(s) are also currently failing on `{main_ref}`: {}.\n\n\
+         Per ADR 0002, `ci_fix` was not invoked and `ci_fix_attempts` was not consumed. \
+         Waiting for `{main_ref}` to recover before escalating if `{main_ref}` remains red.",
+        checks.join(", ")
+    )
+}
+
+pub fn format_sync_comment(
+    conflict_resolution: Option<&ConflictResolutionOutput>,
+    marker_line: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Synced Branch with `origin/main`\n");
+    if let Some(cr) = conflict_resolution {
+        let _ = writeln!(out, "{}\n", cr.summary.trim());
+        if !cr.resolved_files.is_empty() {
+            let _ = writeln!(out, "### Resolved Conflicts\n");
+            for f in &cr.resolved_files {
+                let _ = writeln!(out, "- `{}`: {}", f.path, f.resolution_summary.trim());
+            }
+            let _ = writeln!(out);
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "Merged `origin/main` cleanly with no conflicts and verified local checks before pushing.\n"
+        );
+    }
+    let _ = writeln!(out, "{marker_line}");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::Stage;
+    use chrono::TimeZone;
+
+    const SHA_1: &str = "1111111111111111111111111111111111111111";
+    const SHA_2: &str = "2222222222222222222222222222222222222222";
+
+    fn check(name: &str, status: &str, conclusion: Option<&str>, id: u64) -> CheckRunInfo {
+        CheckRunInfo {
+            id,
+            name: name.to_string(),
+            workflow_name: Some("CI".to_string()),
+            status: status.to_string(),
+            conclusion: conclusion.map(ToString::to_string),
+            started_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap()),
+            completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 1, 0).unwrap()),
+            run_id: Some(100),
+            run_attempt: 1,
+            runner_label: Some("ubuntu-latest".to_string()),
+        }
+    }
+
+    #[test]
+    fn summarize_check_runs_treats_zero_checks_as_passing_and_deduplicates_latest() {
+        let empty = summarize_check_runs(&[]);
+        assert_eq!(empty.status, CiCheckStatus::Passed);
+        assert!(empty.all_terminal);
+        assert!(!empty.has_any_failure);
+
+        let mut rerun = check("rust-test", "completed", Some("success"), 2);
+        rerun.run_attempt = 2;
+        let checks = vec![
+            check("rust-test", "completed", Some("failure"), 1),
+            rerun,
+            check("lint", "completed", Some("skipped"), 3),
+        ];
+        let summary = summarize_check_runs(&checks);
+        assert_eq!(summary.status, CiCheckStatus::Passed);
+        assert_eq!(summary.total_checks, 2);
+        assert_eq!(summary.failed_checks.len(), 0);
+    }
+
+    #[test]
+    fn classify_ci_failure_distinguishes_all_four_adr_0002_categories() {
+        let main_checks = vec![
+            check("rust-test", "completed", Some("success"), 10),
+            check("docs-lint", "completed", Some("failure"), 11),
+        ];
+
+        // 1. pr_regression: passes on main, fails on PR
+        let pr_reg = classify_ci_failure(
+            &check("rust-test", "completed", Some("failure"), 20),
+            &main_checks,
+            Some("assertion failed"),
+        );
+        assert_eq!(pr_reg.classification, CiFailureClass::PrRegression);
+        assert_eq!(pr_reg.main_status, "passed");
+        assert_eq!(pr_reg.action, CiFailureAction::CiFix);
+
+        // 2. inherited_from_main: fails on main too
+        let inherited = classify_ci_failure(
+            &check("docs-lint", "completed", Some("failure"), 21),
+            &main_checks,
+            Some("MD060 failed"),
+        );
+        assert_eq!(inherited.classification, CiFailureClass::InheritedFromMain);
+        assert_eq!(inherited.main_status, "failed");
+        assert_eq!(inherited.action, CiFailureAction::Wait);
+
+        // 3. infra_flake: startup_failure or runner lost log
+        let flake = classify_ci_failure(
+            &check("rust-test", "completed", Some("startup_failure"), 22),
+            &main_checks,
+            None,
+        );
+        assert_eq!(flake.classification, CiFailureClass::InfraFlake);
+        assert_eq!(flake.action, CiFailureAction::Rerun);
+
+        let runner_lost = classify_ci_failure(
+            &check("rust-test", "completed", Some("failure"), 23),
+            &main_checks,
+            Some("The hosted runner: GitHub Actions 42 lost communication with the server."),
+        );
+        assert_eq!(runner_lost.classification, CiFailureClass::InfraFlake);
+
+        // 4. unknown: no baseline check on main
+        let unknown = classify_ci_failure(
+            &check("brand-new-check", "completed", Some("failure"), 24),
+            &main_checks,
+            Some("some error"),
+        );
+        assert_eq!(unknown.classification, CiFailureClass::Unknown);
+        assert_eq!(unknown.main_status, "missing");
+        assert_eq!(unknown.action, CiFailureAction::Escalate);
+    }
+
+    #[test]
+    fn peer_approval_and_review_round_counting_respect_head_sha_and_reset_window() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+
+        let reviews = vec![
+            // Author self-approval is ignored
+            PrReview {
+                id: 1,
+                author: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: String::new(),
+                submitted_at: Some(t1),
+            },
+            // Peer 1 requested changes on SHA_1 before reset
+            PrReview {
+                id: 2,
+                author: "agent-peer-1".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Fix bug".to_string(),
+                submitted_at: Some(t1),
+            },
+            // Peer 1 approved on SHA_2
+            PrReview {
+                id: 3,
+                author: "agent-peer-1".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(t2),
+            },
+            // Peer 1 later left a COMMENTED review — must NOT clear approval
+            PrReview {
+                id: 4,
+                author: "agent-peer-1".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "Nit".to_string(),
+                submitted_at: Some(t3),
+            },
+            // Peer 2 approved on SHA_2
+            PrReview {
+                id: 5,
+                author: "agent-peer-2".to_string(),
+                author_association: AuthorAssociation::Collaborator,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(t3),
+            },
+        ];
+
+        let approvals = count_distinct_peer_approvals("agent-author", SHA_2, &reviews);
+        assert_eq!(approvals.len(), 2);
+        assert!(has_peer_active_approval(
+            "agent-peer-1",
+            "agent-author",
+            SHA_2,
+            &reviews
+        ));
+        assert!(!has_active_changes_requested("agent-author", &reviews));
+        assert_eq!(count_review_rounds("agent-author", &reviews, None), 1);
+        assert_eq!(count_review_rounds("agent-author", &reviews, Some(t1)), 0);
+    }
+
+    #[test]
+    fn diff_line_map_and_review_submission_inline_valid_lines_and_fold_out_of_diff_findings() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,5 @@ pub fn demo() {
+     let a = 1;
+-    let b = 2;
++    let b = 3;
++    let c = 4;
++    let d = 5;
+     println!(\"{a}\");
+";
+        let diff_map = parse_diff_commentable_lines(diff);
+        assert!(diff_map.contains_line("src/lib.rs", DiffSide::Right, 11));
+        assert!(diff_map.contains_line("src/lib.rs", DiffSide::Right, 13));
+        assert!(diff_map.contains_line("src/lib.rs", DiffSide::Left, 11));
+        assert!(!diff_map.contains_line("src/lib.rs", DiffSide::Right, 99));
+
+        let review = ReviewOutput {
+            schema_version: 1,
+            stage: Stage::Review,
+            summary: "Found one blocking bug and one out-of-diff note.".to_string(),
+            verdict: ReviewVerdict::RequestChanges,
+            review_body: "Please address the blocking issue below.".to_string(),
+            findings: vec![
+                ReviewFinding {
+                    severity: FindingSeverity::Blocking,
+                    path: "src/lib.rs".to_string(),
+                    line: 11,
+                    end_line: Some(13),
+                    side: DiffSide::Right,
+                    comment: "Unused local variables.".to_string(),
+                    suggestion: Some("Remove unused vars.".to_string()),
+                },
+                ReviewFinding {
+                    severity: FindingSeverity::NonBlocking,
+                    path: "src/other.rs".to_string(),
+                    line: 50,
+                    end_line: None,
+                    side: DiffSide::Right,
+                    comment: "Consider updating caller in other.rs.".to_string(),
+                    suggestion: None,
+                },
+            ],
+        };
+
+        let req = build_review_submission(&review, SHA_1, Some(&diff_map), false);
+        assert_eq!(req.commit_id, SHA_1);
+        assert_eq!(req.event, ReviewSubmissionEvent::RequestChanges);
+        assert_eq!(req.comments.len(), 1);
+        assert_eq!(req.comments[0].path, "src/lib.rs");
+        assert_eq!(req.comments[0].start_line, Some(11));
+        assert_eq!(req.comments[0].line, 13);
+        assert!(req.body.contains("## Findings"));
+        assert!(req.body.contains("src/other.rs:50"));
+        assert!(!req.body.contains("src/lib.rs:11"));
+
+        // On HTTP 422 retry (`fold_all = true`), all findings fold into body with empty comments.
+        let folded_req = build_review_submission(&review, SHA_1, Some(&diff_map), true);
+        assert_eq!(folded_req.comments.len(), 0);
+        assert!(folded_req.body.contains("src/lib.rs:11-13"));
+        assert!(folded_req.body.contains("src/other.rs:50"));
+    }
+
+    #[test]
+    fn find_timed_out_pr_assignees_detects_stale_and_active_claims() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 10, 20, 0).unwrap();
+        let timeout = Duration::from_mins(15);
+
+        // Unassigned => ready immediately
+        assert_eq!(
+            find_timed_out_pr_assignees(&[], &[], t_now, timeout),
+            Some(vec![])
+        );
+
+        // Assigned 20m ago (> 15m timeout) => stale
+        let stale_timeline = vec![IssueAssignmentEvent {
+            event_type: AssignmentEventType::Assigned,
+            assignee: "agent-stale".to_string(),
+            created_at: Some(t0),
+        }];
+        assert_eq!(
+            find_timed_out_pr_assignees(
+                &["agent-stale".to_string()],
+                &stale_timeline,
+                t_now,
+                timeout
+            ),
+            Some(vec!["agent-stale".to_string()])
+        );
+
+        // Assigned 5m ago (< 15m timeout) => still active
+        let fresh_timeline = vec![IssueAssignmentEvent {
+            event_type: AssignmentEventType::Assigned,
+            assignee: "agent-fresh".to_string(),
+            created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 15, 0).unwrap()),
+        }];
+        assert_eq!(
+            find_timed_out_pr_assignees(
+                &["agent-fresh".to_string()],
+                &fresh_timeline,
+                t_now,
+                timeout
+            ),
+            None
+        );
+    }
+}

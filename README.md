@@ -15,7 +15,7 @@ estimated_reading_time: 3
 
 ## Overview
 
-Fabrica is a GitHub-native "software factory" runner that enables one or more GitHub Copilot CLI Issue Agents to take prioritized GitHub Issues from a central Backlog Issue through readiness assessment, implementation in isolated Git worktrees, deterministic local verification, and pull request creation — coordinating solely through standard GitHub primitives (`Issues`, `Pull Requests`, `Reviews`, `Actions`, and an atomic Git-ref lock).
+Fabrica is a GitHub-native "software factory" runner that enables multiple GitHub Copilot CLI Issue Agents to take prioritized GitHub Issues from a central Backlog Issue through readiness assessment, implementation in isolated Git worktrees, deterministic local verification, pull request creation, cross-model peer code review, and bounded PR convergence — coordinating solely through standard GitHub primitives (`Issues`, `Pull Requests`, `Reviews`, `Actions`, and an atomic Git-ref lock).
 
 ## Goals
 
@@ -76,9 +76,12 @@ To queue work for agents, triage an issue (remove `needs-triage`) and add a row 
 
 Fabrica strictly separates GitHub Copilot CLI authentication from the repository actor identity (`GH_TOKEN`):
 
-1. **Authenticate GitHub Copilot CLI** with the account that holds Copilot access (`copilot /login` or `COPILOT_GITHUB_TOKEN`). When running with `copilot.sandbox: true` (the default in [.fabrica/config.yml](./.fabrica/config.yml)), configure `COPILOT_HOME/settings.json` (or `~/.copilot/settings.json`) to disable sandbox token forwarding per [ADR 0003](./docs/adrs/0003-stage-prompts-contracts-observability.md):
+1. **Use a dedicated `COPILOT_HOME` and authenticate GitHub Copilot CLI** (strongly recommended over sharing your personal `~/.copilot` directory so unattended agent runs stay isolated from your interactive sessions, trusted folders, and sandbox auth preferences). When running with `copilot.sandbox: true` (the default in [.fabrica/config.yml](./.fabrica/config.yml)), disable sandbox token forwarding in `$COPILOT_HOME/settings.json` per [ADR 0003](./docs/adrs/0003-stage-prompts-contracts-observability.md):
 
-   ```json
+   ```bash
+   export COPILOT_HOME="$HOME/.copilot-fabrica"
+   mkdir -p "$COPILOT_HOME" && chmod 700 "$COPILOT_HOME"
+   cat > "$COPILOT_HOME/settings.json" <<'EOF'
    {
      "sandbox": {
        "auth": {
@@ -87,9 +90,13 @@ Fabrica strictly separates GitHub Copilot CLI authentication from the repository
        }
      }
    }
+   EOF
+   chmod 600 "$COPILOT_HOME/settings.json"
    ```
 
-2. **Provide a per-agent `GH_TOKEN`** distinct from your Copilot token, with repository permissions to read/write Issues, Pull Requests, and Contents (used by the outer runner for polling, `refs/fabrica/locks/backlog`, branch pushes, and PR creation — never exposed to `copilot` subprocesses):
+   Then authenticate that isolated `COPILOT_HOME` with the account holding Copilot access (`copilot /login` with `COPILOT_HOME` exported, or set `COPILOT_GITHUB_TOKEN` to a token distinct from `GH_TOKEN`). *(If you choose to reuse `~/.copilot` instead, add the `"sandbox"` block above to `~/.copilot/settings.json` alongside your existing keys; note that this also disables `gh`/`git` auth forwarding in your own interactive `copilot --sandbox` sessions.)*
+
+2. **Provide a per-agent `GH_TOKEN`** distinct from your Copilot token, with repository permissions to read/write Issues, Pull Requests, Contents, and Actions (used by the outer runner for polling, `refs/fabrica/locks/backlog`, branch pushes, PR creation, `commit_id`-pinned peer reviews, failed workflow log inspection, and infra-flake reruns — never exposed to `copilot` subprocesses). Run at least `review.required_approvals + 1` distinct agent identities (for example, two agents when `review.required_approvals: 1`) so peers can review each other's PRs without self-approval conflicts:
 
    ```bash
    export GH_TOKEN="<agent-role-token>"
@@ -112,7 +119,7 @@ fabrica doctor --log-format pretty
 Once `fabrica doctor` passes, run a single poll/execution cycle or start the continuous polling loop:
 
 ```bash
-# Execute a single Stage 1-3 cycle and exit
+# Execute a single Stage 1-5 poll/execution cycle and exit
 fabrica run --once --log-format pretty
 
 # Run continuously (polls on polling.interval_seconds; stops cleanly on SIGTERM/SIGINT)
@@ -129,7 +136,15 @@ Common runtime overrides (CLI flags > environment variables > `.fabrica/config.y
 
 ### Current lifecycle coverage
 
-The Bootstrap Agent MVP runs **Stage 1** (Tier 1 resume of assigned issues and Tier 3 CONWIP/prerequisite backlog claiming with two-step sole-ownership verification), **Stage 2** (readiness assessment across `ready`, `needs_clarification`, `already_resolved`, and `too_complex`), and **Stage 3** (isolated `issue/<n>-<slug>` worktree implementation, deterministic pre-push `checks.local_command` verification with bounded `ci_fix` retries, branch push, PR creation with `Closes #<n>`, runner-verified `## Validation`, and `needs-review`, plus locked Backlog updates). Peer code review / PR convergence (Stages 4–5, `#12`) and automated merge / follow-up cleanup (Stages 6–7, `#13`) are handled manually until those stories land.
+Fabrica currently runs **Stages 1–5** of [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md):
+
+* **Stage 1 (Identify and claim work):** Tier 1 resumes interrupted peer reviews, owned open issues without PRs, and actionable authored PRs (skipping authored PRs awaiting CI or peer review so authors can service peer reviews); Tier 2 claims green peer PRs carrying `needs-review` with `review.wait_for_ci`, `review.required_approvals`, stale-claim timeout takeover, and two-step PR assignee verification; Tier 3 enforces per-agent and repo-wide CONWIP/prerequisite rules with two-step issue claiming and locked Backlog updates.
+* **Stage 2 (Assess readiness):** Evaluates `ready`, `needs_clarification`, `already_resolved`, and `too_complex` against a clean `origin/main` checkout.
+* **Stage 3 (Implement and open PR):** Implements in an isolated `issue/<n>-<slug>` worktree, enforces the deterministic pre-push `checks.local_command` gate (with bounded local `ci_fix` retries), pushes the branch, opens a PR with `Closes #<n>`, runner-verified `## Validation`, and `needs-review`, and updates the Backlog Issue under lock.
+* **Stage 4 (Peer code review):** Checks out the exact PR `headRefOid` into a detached temporary review worktree, runs a read-only `review` session with `--no-custom-instructions` and `origin/main` `scoped_guides`, discards stale reviews if the head moves, submits `commit_id`-pinned reviews via the GitHub Reviews API (folding out-of-diff and HTTP `422` findings into `## Findings`), manages multi-approval `needs-review` removal, and bounds terminal failures via `review_failure` attempt markers and `limits.max_review_failures`.
+* **Stage 5 (PR convergence loop):** Reconstructs remote PR worktrees, addresses review feedback with independent Git commit verification and itemized thread replies (5a), watches and deterministically attributes CI failures across `pr_regression`, `inherited_from_main`, `infra_flake`, and `unknown` with `ci_fix` and `gh run rerun --failed` (5b), syncs behind/conflicted branches with `origin/main` and `conflict_resolution` (5c), gates every push on `checks.local_command`, derives retry counters and `limits.max_credits_per_issue` from GitHub state (honoring authorized human `needs-human` label-removal resets), and executes full Human Escalation on exceeded limits or unrecoverable failures.
+
+Automated merging, reserved-path human merge handoffs, Backlog completion, and follow-up discovery/cleanup (**Stages 6–7**, `#13`) remain manual until `#13` lands.
 
 ## Contributing and development
 

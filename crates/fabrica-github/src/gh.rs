@@ -1,13 +1,21 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{AssignmentEventType, IssueAssignmentEvent};
+use fabrica_core::attempt::{
+    AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
+};
+use fabrica_core::convergence::{
+    CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
+    ReviewSubmissionRequest,
+};
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::http::{
     HttpParseError, RateLimitInfo, compute_rate_limit_backoff, parse_gh_api_include_output,
 };
+use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -215,6 +223,14 @@ pub struct GhPullRequest {
     pub labels: Vec<GhLabel>,
     #[serde(default)]
     pub assignees: Vec<GhUser>,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub mergeable_state: Option<String>,
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -222,6 +238,8 @@ pub struct GhIssueComment {
     pub id: u64,
     #[serde(default)]
     pub user: Option<GhUser>,
+    #[serde(default)]
+    pub author_association: Option<String>,
     #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
@@ -245,14 +263,143 @@ pub struct GhGitRef {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhCheckRun {
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub details_url: Option<String>,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<u64>,
+    #[serde(default)]
+    pub run_attempt: Option<u32>,
+    #[serde(default)]
+    pub runner_label: Option<String>,
+}
+
+impl GhCheckRun {
+    pub fn into_check_run_info(self) -> CheckRunInfo {
+        let extracted_run_id = self
+            .run_id
+            .or_else(|| self.details_url.as_deref().and_then(extract_actions_run_id));
+        CheckRunInfo {
+            id: self.id,
+            name: self.name,
+            workflow_name: self.workflow_name,
+            status: self.status,
+            conclusion: self.conclusion,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+            run_id: extracted_run_id,
+            run_attempt: self.run_attempt.unwrap_or(1),
+            runner_label: self.runner_label,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct CheckRunsEnvelope {
     check_runs: Vec<GhCheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPrReview {
+    id: u64,
+    #[serde(default)]
+    user: Option<GhUser>,
+    #[serde(default)]
+    author_association: Option<String>,
+    state: String,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CollaboratorPermissionResponse {
+    #[serde(default)]
+    permission: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlReviewThreadsResponse {
+    #[serde(default)]
+    data: Option<GraphqlRepoData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlRepoData {
+    #[serde(default)]
+    repository: Option<GraphqlPrData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlPrData {
+    #[serde(rename = "pullRequest", default)]
+    pull_request: Option<GraphqlReviewThreadsNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlReviewThreadsNode {
+    #[serde(rename = "reviewThreads", default)]
+    review_threads: Option<GraphqlReviewThreadNodes>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlReviewThreadNodes {
+    #[serde(default)]
+    nodes: Vec<GraphqlReviewThread>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlReviewThread {
+    id: String,
+    #[serde(rename = "isResolved", default)]
+    is_resolved: bool,
+    #[serde(rename = "isOutdated", default)]
+    is_outdated: bool,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default)]
+    comments: Option<GraphqlThreadCommentNodes>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlThreadCommentNodes {
+    #[serde(default)]
+    nodes: Vec<GraphqlThreadComment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlThreadComment {
+    id: String,
+    #[serde(rename = "databaseId", default)]
+    database_id: Option<u64>,
+    #[serde(default)]
+    author: Option<GraphqlActor>,
+    #[serde(rename = "authorAssociation", default)]
+    author_association: Option<String>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlActor {
+    login: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1019,6 +1166,394 @@ impl<E: GhExecutor> GhClient<E> {
             .await?;
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
+
+    /// Fetches a pull request bypassing conditional `ETag` caching (for Stage 4 freshness checks
+    /// and Stage 5c mergeability inspection).
+    pub async fn get_pr_uncached(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<GhPullRequest, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    /// Removes a label from an issue or PR, treating HTTP `404` as a benign no-op.
+    pub async fn remove_label_optional(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), GhError> {
+        let encoded = url_encode_query_component(label);
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/labels/{encoded}");
+        let _ = self
+            .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404])
+            .await?;
+        Ok(())
+    }
+
+    /// Lists pull request reviews uncached via `GET /repos/{owner}/{repo}/pulls/{pr}/reviews`.
+    pub async fn get_pr_reviews(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PrReview>, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/reviews?per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let raw: Vec<RawPrReview> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(raw
+            .into_iter()
+            .map(|r| PrReview {
+                id: r.id,
+                author: r.user.map_or_else(|| "unknown".to_string(), |u| u.login),
+                author_association: parse_author_association(r.author_association.as_deref()),
+                state: r.state,
+                commit_id: r.commit_id,
+                body: r.body.unwrap_or_default(),
+                submitted_at: r.submitted_at,
+            })
+            .collect())
+    }
+
+    /// Submits a `commit_id`-pinned pull request review via
+    /// `POST /repos/{owner}/{repo}/pulls/{pr}/reviews` (never `gh pr review`), returning
+    /// `ReviewSubmissionOutcome::UnprocessableEntity` on HTTP `422` so callers can fold inline
+    /// findings into `## Findings` deterministically.
+    pub async fn submit_pr_review(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        request: &ReviewSubmissionRequest,
+    ) -> Result<ReviewSubmissionOutcome, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/reviews");
+        let comments: Vec<serde_json::Value> = request
+            .comments
+            .iter()
+            .map(|c| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("path".to_string(), serde_json::json!(c.path));
+                obj.insert("line".to_string(), serde_json::json!(c.line));
+                obj.insert("side".to_string(), serde_json::json!(diff_side_str(c.side)));
+                if let Some(start_line) = c.start_line {
+                    obj.insert("start_line".to_string(), serde_json::json!(start_line));
+                    obj.insert(
+                        "start_side".to_string(),
+                        serde_json::json!(diff_side_str(c.start_side.unwrap_or(c.side))),
+                    );
+                }
+                obj.insert("body".to_string(), serde_json::json!(self.redact(&c.body)));
+                serde_json::Value::Object(obj)
+            })
+            .collect();
+
+        let payload = serde_json::json!({
+            "commit_id": request.commit_id,
+            "event": request.event.as_str(),
+            "body": self.redact(&request.body),
+            "comments": comments,
+        });
+
+        let resp = self
+            .api_request_allowing_statuses("POST", &endpoint, Some(&payload), false, &[422])
+            .await?;
+
+        if resp.status_code == 422 {
+            return Ok(ReviewSubmissionOutcome::UnprocessableEntity {
+                message: self.redact(resp.body.trim()),
+            });
+        }
+        Ok(ReviewSubmissionOutcome::Submitted)
+    }
+
+    /// Lists pull request review threads (with resolution state and comments) via GraphQL.
+    pub async fn get_pr_review_threads(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PrReviewThread>, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+        let query = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 50) {
+            nodes {
+              id
+              databaseId
+              author { login }
+              authorAssociation
+              body
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+}
+";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": {
+                "owner": owner,
+                "name": name,
+                "number": pr_number,
+            }
+        });
+
+        let resp = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        let parsed: GraphqlReviewThreadsResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+        let nodes = parsed
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request)
+            .and_then(|pr| pr.review_threads)
+            .map_or_else(Vec::new, |rt| rt.nodes);
+
+        Ok(nodes
+            .into_iter()
+            .map(|t| PrReviewThread {
+                id: t.id,
+                is_resolved: t.is_resolved,
+                is_outdated: t.is_outdated,
+                path: t.path,
+                line: t.line,
+                comments: t
+                    .comments
+                    .map_or_else(Vec::new, |c| c.nodes)
+                    .into_iter()
+                    .map(|c| PrReviewThreadComment {
+                        id: c.id,
+                        database_id: c.database_id,
+                        author: c.author.map_or_else(|| "unknown".to_string(), |a| a.login),
+                        author_association: parse_author_association(
+                            c.author_association.as_deref(),
+                        ),
+                        body: c.body,
+                        created_at: c.created_at,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Posts a reply to a pull request review thread via GraphQL `addPullRequestReviewThreadReply`.
+    pub async fn reply_to_review_thread(
+        &self,
+        thread_id: &str,
+        body_markdown: &str,
+    ) -> Result<(), GhError> {
+        let mutation = "
+mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+    comment { id }
+  }
+}
+";
+        let payload = serde_json::json!({
+            "query": mutation,
+            "variables": {
+                "threadId": thread_id,
+                "body": self.redact(body_markdown),
+            }
+        });
+        let _ = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        Ok(())
+    }
+
+    /// Fetches top-level PR conversation comments with `authorAssociation` for ADR 0003 attempt counting.
+    pub async fn get_pr_conversation_comments(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PrConversationComment>, GhError> {
+        let raw = self.get_issue_comments(repo, pr_number).await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|c| {
+                let created_at = c.created_at?;
+                Some(PrConversationComment {
+                    id: c.id.to_string(),
+                    author_login: c.user.map_or_else(|| "unknown".to_string(), |u| u.login),
+                    author_association: parse_author_association(c.author_association.as_deref()),
+                    created_at,
+                    body: c.body.unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    /// Fetches `needs-human` `unlabeled` timeline events on a PR and verifies each actor's
+    /// repository write/maintain/admin permission per ADR 0003 Section 4.
+    pub async fn get_needs_human_unlabel_events(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<NeedsHumanUnlabelEvent>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{pr_number}/timeline?per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let raw_events: Vec<RawTimelineEvent> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+        let matching: Vec<(String, String, DateTime<Utc>)> = raw_events
+            .into_iter()
+            .filter(|ev| ev.event.as_deref() == Some("unlabeled"))
+            .filter_map(|ev| {
+                let label = ev.label?.name;
+                if !label.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL) {
+                    return None;
+                }
+                let actor = ev.actor?.login;
+                let created_at = ev.created_at?;
+                Some((label, actor, created_at))
+            })
+            .collect();
+
+        let mut perm_cache: HashMap<String, bool> = HashMap::new();
+        let unique_actors: HashSet<String> = matching.iter().map(|(_, a, _)| a.clone()).collect();
+        for actor in unique_actors {
+            let has_write = self.user_has_write_permission(repo, &actor).await?;
+            perm_cache.insert(actor, has_write);
+        }
+
+        Ok(matching
+            .into_iter()
+            .map(|(label, actor_login, created_at)| {
+                let actor_has_write_permission =
+                    perm_cache.get(&actor_login).copied().unwrap_or(false);
+                NeedsHumanUnlabelEvent {
+                    label,
+                    actor_login,
+                    actor_has_write_permission,
+                    created_at,
+                }
+            })
+            .collect())
+    }
+
+    /// Checks whether `username` holds `write`, `maintain`, or `admin` permission on `repo`.
+    pub async fn user_has_write_permission(
+        &self,
+        repo: &str,
+        username: &str,
+    ) -> Result<bool, GhError> {
+        let encoded = url_encode_query_component(username);
+        let endpoint = format!("/repos/{repo}/collaborators/{encoded}/permission");
+        let resp = self
+            .api_request_allowing_statuses("GET", &endpoint, None, true, &[403, 404])
+            .await?;
+        if resp.status_code == 403 || resp.status_code == 404 {
+            return Ok(false);
+        }
+        let parsed: CollaboratorPermissionResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(matches!(
+            parsed.permission.trim().to_ascii_lowercase().as_str(),
+            "admin" | "maintain" | "write"
+        ))
+    }
+
+    /// Fetches check runs for a commit SHA or branch ref as [`CheckRunInfo`] records.
+    pub async fn get_check_runs_info(
+        &self,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<Vec<CheckRunInfo>, GhError> {
+        let encoded = url_encode_query_component(git_ref);
+        let endpoint = format!("/repos/{repo}/commits/{encoded}/check-runs?per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, true).await?;
+        let envelope: CheckRunsEnvelope = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(envelope
+            .check_runs
+            .into_iter()
+            .map(GhCheckRun::into_check_run_info)
+            .collect())
+    }
+
+    /// Fetches failed workflow run logs via `gh run view <run_id> --repo <repo> --log-failed`.
+    pub async fn get_failed_run_logs(&self, repo: &str, run_id: u64) -> Result<String, GhError> {
+        let args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            run_id.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--log-failed".to_string(),
+        ];
+        let output = self.run_raw(&args, None).await?;
+        if !output.success() {
+            return Err(GhError::CommandFailed {
+                exit_code: output.status_code,
+                message: self.redact(output.stderr.trim()),
+            });
+        }
+        Ok(self.redact(&output.stdout))
+    }
+
+    /// Re-runs failed jobs in a workflow run via `gh run rerun <run_id> --repo <repo> --failed`.
+    pub async fn rerun_failed_workflow(&self, repo: &str, run_id: u64) -> Result<(), GhError> {
+        let args = vec![
+            "run".to_string(),
+            "rerun".to_string(),
+            run_id.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--failed".to_string(),
+        ];
+        let output = self.run_raw(&args, None).await?;
+        if !output.success() {
+            return Err(GhError::CommandFailed {
+                exit_code: output.status_code,
+                message: self.redact(output.stderr.trim()),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn diff_side_str(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Right => "RIGHT",
+        DiffSide::Left => "LEFT",
+    }
+}
+
+fn parse_author_association(raw: Option<&str>) -> AuthorAssociation {
+    match raw.map_or("", str::trim).to_ascii_uppercase().as_str() {
+        "OWNER" => AuthorAssociation::Owner,
+        "MEMBER" => AuthorAssociation::Member,
+        "COLLABORATOR" => AuthorAssociation::Collaborator,
+        "CONTRIBUTOR" => AuthorAssociation::Contributor,
+        "FIRST_TIME_CONTRIBUTOR" => AuthorAssociation::FirstTimeContributor,
+        "FIRST_TIMER" => AuthorAssociation::FirstTimer,
+        "MANNEQUIN" => AuthorAssociation::Mannequin,
+        _ => AuthorAssociation::None,
+    }
+}
+
+fn extract_actions_run_id(details_url: &str) -> Option<u64> {
+    let after = details_url.split("/actions/runs/").nth(1)?;
+    let digits = after.split(['/', '?', '#']).next()?;
+    digits.parse::<u64>().ok()
 }
 
 fn url_encode_query_component(raw: &str) -> String {
@@ -1238,5 +1773,108 @@ X-RateLimit-Remaining: 4990\r\n\
             err,
             GhError::BacklogDiscovery(BacklogDiscoveryError::Ambiguous { count: 2, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn submit_pr_review_pins_commit_id_and_returns_422_outcome() {
+        use fabrica_core::convergence::{ReviewInlineComment, ReviewSubmissionEvent};
+
+        let ok_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n{\"id\":1}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let err_422 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 422 Unprocessable Entity\r\nDate: Thu, 10 Dec 2026 21:00:01 GMT\r\n\r\n{\"message\":\"Line could not be resolved\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let mock = MockGhExecutor::new(vec![ok_resp, err_422]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let req = ReviewSubmissionRequest {
+            commit_id: "a".repeat(40),
+            event: ReviewSubmissionEvent::RequestChanges,
+            body: "Please fix".to_string(),
+            comments: vec![ReviewInlineComment {
+                path: "src/lib.rs".to_string(),
+                line: 12,
+                side: DiffSide::Right,
+                start_line: None,
+                start_side: None,
+                body: "Fix this".to_string(),
+            }],
+        };
+
+        let res1 = client
+            .submit_pr_review("example-org/example-repo", 42, &req)
+            .await
+            .unwrap();
+        assert_eq!(res1, ReviewSubmissionOutcome::Submitted);
+
+        let res2 = client
+            .submit_pr_review("example-org/example-repo", 42, &req)
+            .await
+            .unwrap();
+        assert!(matches!(
+            res2,
+            ReviewSubmissionOutcome::UnprocessableEntity { .. }
+        ));
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(
+            calls[0]
+                .args
+                .iter()
+                .any(|a| a == "/repos/example-org/example-repo/pulls/42/reviews")
+        );
+    }
+
+    #[tokio::test]
+    async fn check_runs_extract_run_id_and_workflow_cli_wrappers_work() {
+        let check_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n\
+{\"check_runs\":[{\"id\":99,\"name\":\"Rust CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\
+\"details_url\":\"https://github.com/example-org/example-repo/actions/runs/555123/job/99\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let log_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "test failed: assertion".to_string(),
+            stderr: String::new(),
+        };
+        let rerun_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let mock = MockGhExecutor::new(vec![check_resp, log_resp, rerun_resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let checks = client
+            .get_check_runs_info("example-org/example-repo", &"a".repeat(40))
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].run_id, Some(555_123));
+
+        let logs = client
+            .get_failed_run_logs("example-org/example-repo", 555_123)
+            .await
+            .unwrap();
+        assert!(logs.contains("assertion"));
+
+        client
+            .rerun_failed_workflow("example-org/example-repo", 555_123)
+            .await
+            .unwrap();
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(calls[1].args.contains(&"--log-failed".to_string()));
+        assert!(calls[2].args.contains(&"--failed".to_string()));
     }
 }

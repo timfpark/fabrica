@@ -3,6 +3,7 @@ pub mod attempt;
 pub mod backlog;
 pub mod backlog_lock;
 pub mod config;
+pub mod convergence;
 pub mod copilot;
 pub mod diagnostics;
 pub mod http;

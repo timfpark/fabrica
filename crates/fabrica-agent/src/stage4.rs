@@ -1,0 +1,551 @@
+use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use fabrica_core::agent::{
+    AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
+    extract_pr_linked_issues, extract_subsystems_from_issue_body,
+};
+use fabrica_core::attempt::{
+    AttemptMarker, AttemptType, compute_pr_attempt_counts, parse_trace_anchor,
+};
+use fabrica_core::config::LogLevel;
+use fabrica_core::convergence::{
+    ReviewSubmissionOutcome, build_review_submission, count_distinct_peer_approvals,
+    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
+};
+use fabrica_core::copilot::IssueCreditBudget;
+use fabrica_core::output::{
+    FindingSeverity, OutputValidationContext, ReviewOutput, ReviewVerdict, StageOutput,
+};
+use fabrica_core::prompt::{CommentEntry, PromptContext};
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, METRIC_REVIEW_FINDINGS_COUNT, MetricRecord,
+    compute_issue_trace_id, events,
+};
+use serde_json::{Map, json};
+use std::collections::BTreeMap;
+
+impl IssueAgentRunner {
+    pub(crate) fn pr_corr(
+        &self,
+        issue_number: Option<u64>,
+        pr_number: u64,
+        stage: Option<Stage>,
+    ) -> CorrelationContext {
+        CorrelationContext {
+            agent: self.ctx.agent_login.clone(),
+            repo: self.ctx.repo.clone(),
+            run_id: self.ctx.run_id.clone(),
+            stage,
+            issue_number,
+            issue_trace_id: issue_number.map(|n| compute_issue_trace_id(&self.ctx.repo, n)),
+            pr_number: Some(pr_number),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn resolve_pr_issue_number(pr: &AgentPullRequest) -> Option<u64> {
+        if let Some(anchor) = parse_trace_anchor(&pr.body) {
+            return Some(anchor.issue);
+        }
+        extract_pr_linked_issues(pr).into_iter().next()
+    }
+
+    /// Executes Stage 4 (Peer Code Review) per ADRs 0002 & 0003:
+    /// - Detached temporary worktree at exact PR `headRefOid`
+    /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
+    ///   trusted `origin/main` `scoped_guides`
+    /// - Freshness re-check right before submitting (discarding stale reviews if head moved)
+    /// - `commit_id`-pinned Reviews API submission with deterministic out-of-diff & HTTP 422 folding
+    /// - Bounded `review_failure` retry tracking and escalation at `limits.max_review_failures`
+    pub(crate) async fn execute_stage4_peer_review(
+        &self,
+        pr: AgentPullRequest,
+    ) -> Result<CycleOutcome, AgentError> {
+        let linked_issue_number = Self::resolve_pr_issue_number(&pr);
+        let reviewed_head_sha = pr.head_sha.clone();
+        let pr_author = pr.author.clone().unwrap_or_default();
+
+        let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(reviewed_head_sha.clone());
+        self.emit_stage_transition(&corr, None, Stage::Review);
+
+        let mut issue_budget =
+            IssueCreditBudget::new(self.config.limits.max_credits_per_issue, 0.0);
+
+        // 1. Check out exact PR `headRefOid` into a clean detached temporary review worktree.
+        let review_wt = match self.ports.git.create_detached_review_worktree(
+            pr.number,
+            &reviewed_head_sha,
+            &pr.head_ref,
+        ) {
+            Ok(wt) => wt,
+            Err(err) => {
+                return self
+                    .handle_stage4_terminal_failure(
+                        &pr,
+                        linked_issue_number,
+                        &reviewed_head_sha,
+                        "worktree_setup_failed",
+                        &err.to_string(),
+                        None,
+                    )
+                    .await;
+            }
+        };
+
+        // 2. Compute PR diff, diff stat, changed files, and unified diff line map.
+        let diff_snapshot =
+            match self
+                .ports
+                .git
+                .compute_pr_diff(review_wt.path(), &pr.base_ref, &reviewed_head_sha)
+            {
+                Ok(snap) => snap,
+                Err(err) => {
+                    let _ = review_wt.cleanup();
+                    return self
+                        .handle_stage4_terminal_failure(
+                            &pr,
+                            linked_issue_number,
+                            &reviewed_head_sha,
+                            "pr_diff_failed",
+                            &err.to_string(),
+                            None,
+                        )
+                        .await;
+                }
+            };
+        let diff_map = parse_diff_commentable_lines(&diff_snapshot.unified_diff);
+
+        // 3. Load linked issue context (best-effort) and trusted `origin/main` guides + `scoped_guides`.
+        let (issue_title, issue_body, issue_comments, subsystems) =
+            if let Some(issue_num) = linked_issue_number {
+                match self
+                    .ports
+                    .github
+                    .get_issue_uncached(&self.ctx.repo, issue_num)
+                    .await
+                {
+                    Ok(issue) => {
+                        let comments = self
+                            .ports
+                            .github
+                            .get_issue_comments(&self.ctx.repo, issue_num)
+                            .await
+                            .unwrap_or_default();
+                        let entries = comments
+                            .iter()
+                            .map(|c| CommentEntry {
+                                id: c.id.clone(),
+                                resolved: false,
+                                body: format!("@{}: {}", c.author, c.body),
+                            })
+                            .collect();
+                        let subs = extract_subsystems_from_issue_body(&issue.body);
+                        (issue.title, issue.body, entries, subs)
+                    }
+                    Err(_) => (pr.title.clone(), pr.body.clone(), Vec::new(), Vec::new()),
+                }
+            } else {
+                (pr.title.clone(), pr.body.clone(), Vec::new(), Vec::new())
+            };
+
+        let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
+        let scoped_guide_sources = self
+            .ports
+            .git
+            .load_scoped_guides(&diff_snapshot.changed_files)
+            .ok();
+
+        let prompt_ctx = PromptContext {
+            repo: self.ctx.repo.clone(),
+            issue_number: linked_issue_number.unwrap_or(pr.number),
+            issue_title,
+            issue_body,
+            issue_comments,
+            adr_index,
+            relevant_adrs,
+            agents_guide,
+            pr_number: Some(pr.number),
+            pr_title: Some(pr.title.clone()),
+            pr_body: Some(pr.body.clone()),
+            pr_diff: Some(diff_snapshot.unified_diff.clone()),
+            pr_diff_stat: Some(diff_snapshot.diff_stat.clone()),
+            changed_files: diff_snapshot.changed_files.clone(),
+            base_branch: Some(pr.base_ref.clone()),
+            head_branch: Some(pr.head_ref.clone()),
+            head_sha: Some(reviewed_head_sha.clone()),
+            scoped_guide_sources,
+            ..Default::default()
+        };
+
+        let rendered_prompt =
+            match self.render_prompt_with_telemetry(Stage::Review, &prompt_ctx, &corr) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = review_wt.cleanup();
+                    return self
+                        .handle_stage4_terminal_failure(
+                            &pr,
+                            linked_issue_number,
+                            &reviewed_head_sha,
+                            "prompt_render_failed",
+                            &err.to_string(),
+                            None,
+                        )
+                        .await;
+                }
+            };
+
+        let req = StageRunRequest {
+            stage: Stage::Review,
+            workdir: review_wt.path().to_path_buf(),
+            base_sha: reviewed_head_sha.clone(),
+            rendered_prompt,
+            correlation: corr.clone(),
+            validation_ctx: OutputValidationContext::default(),
+            host_profile: self.ctx.host_profile.clone(),
+            copilot_home: self.ctx.copilot_home.clone(),
+            timeout_override: None,
+        };
+
+        let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
+        // Always delete the temporary review worktree immediately after Stage 4 exits.
+        let _ = review_wt.cleanup();
+
+        let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
+
+        let review_output: ReviewOutput = match stage_attempt {
+            StageAttemptOutcome::Cancelled => {
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_assignees(
+                        &self.ctx.repo,
+                        pr.number,
+                        std::slice::from_ref(&self.ctx.agent_login),
+                    )
+                    .await;
+                return Ok(CycleOutcome::Shutdown);
+            }
+            StageAttemptOutcome::BudgetExceeded { spent, limit } => {
+                self.emit_budget_exceeded(&corr, "issue", spent, limit);
+                return self
+                    .handle_stage4_terminal_failure(
+                        &pr,
+                        linked_issue_number,
+                        &reviewed_head_sha,
+                        "budget_exceeded",
+                        &format!(
+                            "Cumulative issue AI credit budget exceeded during Stage 4 review ({spent:.2} > {limit:.2})."
+                        ),
+                        stage_credits,
+                    )
+                    .await;
+            }
+            StageAttemptOutcome::Failed {
+                reason_code,
+                detail,
+            } => {
+                return self
+                    .handle_stage4_terminal_failure(
+                        &pr,
+                        linked_issue_number,
+                        &reviewed_head_sha,
+                        &reason_code,
+                        &detail,
+                        stage_credits,
+                    )
+                    .await;
+            }
+            StageAttemptOutcome::Completed(res) => match res.parsed_output.map(|p| p.output) {
+                Some(StageOutput::Review(out)) => out,
+                _ => {
+                    return self
+                        .handle_stage4_terminal_failure(
+                            &pr,
+                            linked_issue_number,
+                            &reviewed_head_sha,
+                            "schema_error",
+                            "Review stage did not return a valid ReviewOutput payload.",
+                            stage_credits,
+                        )
+                        .await;
+                }
+            },
+        };
+
+        // 4. Freshness re-check right before submitting: discard stale review if head moved.
+        let live_detail = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, pr.number)
+            .await?;
+        if !live_detail.pr.state.eq_ignore_ascii_case("open")
+            || !live_detail
+                .pr
+                .head_sha
+                .eq_ignore_ascii_case(&reviewed_head_sha)
+        {
+            self.ports
+                .github
+                .remove_issue_assignees(
+                    &self.ctx.repo,
+                    pr.number,
+                    std::slice::from_ref(&self.ctx.agent_login),
+                )
+                .await?;
+            return Ok(CycleOutcome::PeerReviewDiscardedStale {
+                pr_number: pr.number,
+                reviewed_head_sha,
+                live_head_sha: live_detail.pr.head_sha,
+            });
+        }
+
+        // 5. Submit review pinned to `commit_id` via Reviews API; fold all findings on HTTP 422.
+        let initial_submission =
+            build_review_submission(&review_output, &reviewed_head_sha, Some(&diff_map), false);
+        let submit_result = self
+            .ports
+            .github
+            .submit_pr_review(&self.ctx.repo, pr.number, &initial_submission)
+            .await?;
+
+        if let ReviewSubmissionOutcome::UnprocessableEntity { message } = submit_result {
+            let folded_submission =
+                build_review_submission(&review_output, &reviewed_head_sha, Some(&diff_map), true);
+            let retry_result = self
+                .ports
+                .github
+                .submit_pr_review(&self.ctx.repo, pr.number, &folded_submission)
+                .await?;
+            if let ReviewSubmissionOutcome::UnprocessableEntity { message: retry_msg } =
+                retry_result
+            {
+                return self
+                    .handle_stage4_terminal_failure(
+                        &pr,
+                        linked_issue_number,
+                        &reviewed_head_sha,
+                        "review_submit_422",
+                        &format!(
+                            "GitHub Reviews API rejected both inline ({message}) and folded ({retry_msg}) review payloads."
+                        ),
+                        stage_credits,
+                    )
+                    .await;
+            }
+        }
+
+        // 6. Unassign `@me` from the PR immediately after submitting.
+        self.ports
+            .github
+            .remove_issue_assignees(
+                &self.ctx.repo,
+                pr.number,
+                std::slice::from_ref(&self.ctx.agent_login),
+            )
+            .await?;
+
+        // 7. Update `needs-review` per ADR 0002 & ADR 0003.
+        let required_approvals = self.config.review.required_approvals;
+        let (approvals_count, needs_review_removed) = match review_output.verdict {
+            ReviewVerdict::RequestChanges => {
+                self.ports
+                    .github
+                    .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+                    .await?;
+                (0usize, true)
+            }
+            ReviewVerdict::Approve => {
+                let reviews = self
+                    .ports
+                    .github
+                    .get_pr_reviews(&self.ctx.repo, pr.number)
+                    .await?;
+                let mut approvers =
+                    count_distinct_peer_approvals(&pr_author, &reviewed_head_sha, &reviews);
+                // Ensure our just-submitted non-author approval is counted even under read lag.
+                if !self.ctx.agent_login.eq_ignore_ascii_case(&pr_author) {
+                    approvers.insert(self.ctx.agent_login.trim().to_ascii_lowercase());
+                }
+                let count = approvers.len();
+                let met = count >= usize::from(required_approvals);
+                if met {
+                    self.ports
+                        .github
+                        .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+                        .await?;
+                }
+                (count, met)
+            }
+        };
+
+        // 8. Emit `review.submitted` event and `fabrica.review.findings.count` metric.
+        let blocking_count = review_output
+            .findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Blocking)
+            .count();
+        let non_blocking_count = review_output
+            .findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::NonBlocking)
+            .count();
+        let verdict_str = match review_output.verdict {
+            ReviewVerdict::Approve => "approve",
+            ReviewVerdict::RequestChanges => "request_changes",
+        };
+        let model = self.config.resolved_model(Stage::Review).to_string();
+        let now = self.ports.runtime.now_utc();
+
+        let mut fields = Map::new();
+        fields.insert("verdict".to_string(), json!(verdict_str));
+        fields.insert("blocking_count".to_string(), json!(blocking_count));
+        fields.insert("non_blocking_count".to_string(), json!(non_blocking_count));
+        fields.insert("model".to_string(), json!(model));
+        fields.insert("head_sha".to_string(), json!(reviewed_head_sha));
+        fields.insert("required_approvals".to_string(), json!(required_approvals));
+        fields.insert("approvals_count".to_string(), json!(approvals_count));
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::REVIEW_SUBMITTED,
+            &corr,
+            now,
+            fields,
+        ));
+
+        for (severity, count) in [
+            ("blocking", blocking_count),
+            ("non_blocking", non_blocking_count),
+        ] {
+            if count > 0 {
+                let mut labels = BTreeMap::new();
+                labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("severity".to_string(), severity.to_string());
+                labels.insert("verdict".to_string(), verdict_str.to_string());
+                #[allow(clippy::cast_precision_loss)]
+                self.ports.metrics.record(MetricRecord::counter(
+                    METRIC_REVIEW_FINDINGS_COUNT,
+                    count as f64,
+                    labels,
+                    now,
+                ));
+            }
+        }
+
+        Ok(CycleOutcome::PeerReviewSubmitted {
+            pr_number: pr.number,
+            verdict: review_output.verdict,
+            needs_review_removed,
+        })
+    }
+
+    async fn handle_stage4_terminal_failure(
+        &self,
+        pr: &AgentPullRequest,
+        linked_issue_number: Option<u64>,
+        head_sha: &str,
+        reason_code: &str,
+        detail: &str,
+        credits: Option<f64>,
+    ) -> Result<CycleOutcome, AgentError> {
+        let mut corr = self.pr_corr(linked_issue_number, pr.number, Some(Stage::Review));
+        corr.head_sha = Some(head_sha.to_string());
+
+        let pr_author = pr.author.as_deref().unwrap_or("");
+        let comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+            .await
+            .unwrap_or_default();
+        let unlabels = self
+            .ports
+            .github
+            .get_needs_human_unlabel_events(&self.ctx.repo, pr.number)
+            .await
+            .unwrap_or_default();
+        let counts = compute_pr_attempt_counts(pr_author, head_sha, &comments, &unlabels, &[]);
+        let next_failures = counts.review_failures.saturating_add(1);
+        let limit = self.config.limits.max_review_failures;
+        let now = self.ports.runtime.now_utc();
+
+        let marker = AttemptMarker {
+            v: 1,
+            attempt_type: AttemptType::ReviewFailure,
+            count: next_failures,
+            head: head_sha.to_string(),
+            from: None,
+            agent: Some(self.ctx.agent_login.clone()),
+            at: Some(now),
+            credits,
+        };
+        let marker_line = marker.format_comment_line().unwrap_or_default();
+        let failure_comment = self.redact(&format_review_failure_comment(
+            reason_code,
+            detail,
+            &marker_line,
+        ));
+        self.ports
+            .github
+            .comment_issue(&self.ctx.repo, pr.number, &failure_comment)
+            .await?;
+
+        // Always release our temporary PR review assignment.
+        let _ = self
+            .ports
+            .github
+            .remove_issue_assignees(
+                &self.ctx.repo,
+                pr.number,
+                std::slice::from_ref(&self.ctx.agent_login),
+            )
+            .await;
+
+        let exceeded = next_failures >= limit;
+        self.emit_retry_checked(&corr, "review_failures", next_failures, limit, exceeded);
+
+        if exceeded {
+            self.ports
+                .github
+                .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+                .await?;
+            self.ports
+                .github
+                .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+                .await?;
+            if let Some(issue_num) = linked_issue_number {
+                let _ = self
+                    .ports
+                    .github
+                    .add_issue_labels(&self.ctx.repo, issue_num, &[LABEL_NEEDS_HUMAN.to_string()])
+                    .await;
+            }
+
+            let esc_comment = self.redact(&format_review_escalation_comment(
+                next_failures,
+                limit,
+                head_sha,
+                detail,
+            ));
+            self.ports
+                .github
+                .comment_issue(&self.ctx.repo, pr.number, &esc_comment)
+                .await?;
+
+            self.emit_escalation_triggered(
+                &corr,
+                LABEL_NEEDS_HUMAN,
+                "max_review_failures_exceeded",
+                None,
+            );
+        }
+
+        Ok(CycleOutcome::PeerReviewFailed {
+            pr_number: pr.number,
+            escalated: exceeded,
+            reason_code: reason_code.to_string(),
+        })
+    }
+}
