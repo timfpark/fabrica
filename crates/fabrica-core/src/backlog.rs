@@ -1796,6 +1796,18 @@ pub fn patch_backlog_body(
     repo: Option<&str>,
     mutation: &BacklogMutation,
 ) -> Result<PatchedBacklog, BacklogPatchError> {
+    patch_backlog_body_with_unblocked(raw_body, repo, mutation, &[])
+}
+
+/// Applies a surgical row patch to `raw_body` while carrying forward any dependent issue numbers
+/// previously unblocked by an earlier attempt of `BacklogMutation::Complete` (used during
+/// post-write conflict retries so a partial revert of an unblocked row's `Outcome` is re-applied).
+pub fn patch_backlog_body_with_unblocked(
+    raw_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    previously_unblocked: &[u64],
+) -> Result<PatchedBacklog, BacklogPatchError> {
     let doc = parse_backlog_document(raw_body, repo)?;
 
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
@@ -1907,6 +1919,20 @@ pub fn patch_backlog_body(
                     replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
                     expected_modified_indices.insert(idx);
                     updated_dependent_issues.push(valid.issue_number);
+                } else if previously_unblocked.contains(&valid.issue_number)
+                    && valid.prerequisites.is_empty()
+                    && valid.owner.is_none()
+                    && is_blocked_on_prerequisites(&valid.outcome)
+                {
+                    let edits = [(
+                        doc.columns.outcome,
+                        OUTCOME_READY_FOR_IMPLEMENTATION.to_string(),
+                    )];
+                    let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
+                    replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+                    expected_modified_indices.insert(idx);
+                    updated_dependent_issues.push(valid.issue_number);
+                    unblocked_dependent_issues.push(valid.issue_number);
                 }
             }
         }
@@ -2066,7 +2092,12 @@ pub fn verify_patch_invariants(
                 .iter()
                 .filter_map(|&orig_idx| original_doc.rows.get(orig_idx))
                 .filter_map(BacklogRow::as_valid)
-                .filter(|valid| should_unblock_on_complete(valid, *issue_number))
+                .filter(|valid| {
+                    should_unblock_on_complete(valid, *issue_number)
+                        || (valid.prerequisites.is_empty()
+                            && valid.owner.is_none()
+                            && is_blocked_on_prerequisites(&valid.outcome))
+                })
                 .map(|valid| valid.issue_number)
                 .collect();
             verify_backlog_mutation_with_unblocked(
@@ -2100,17 +2131,18 @@ pub enum VerificationOutcome {
 
 /// Evaluates ADR 0004 Section 5 semantic post-write verification predicates.
 ///
-/// For `BacklogMutation::Complete`, this unscoped helper checks every valid unowned row with no
-/// remaining prerequisites and fails if any still has `Outcome` `Blocked on prerequisites`
-/// (including unrelated pre-existing stale rows). Callers that have a [`PatchedBacklog`] from
-/// [`patch_backlog_body`] should prefer [`verify_backlog_mutation_with_unblocked`] with
-/// `patched.unblocked_dependent_issues` to scope the check to rows unblocked by this mutation.
+/// For `BacklogMutation::Complete`, this helper verifies row removal and prerequisite stripping
+/// while skipping the `Outcome` unblocked-row check (so pre-existing stale rows do not cause
+/// false failures when no unblocked row list is supplied). Callers that have a [`PatchedBacklog`]
+/// from [`patch_backlog_body`] should call [`verify_backlog_mutation_with_unblocked`] with
+/// `patched.unblocked_dependent_issues` to also verify the `Outcome` transition on rows unblocked
+/// by this mutation.
 pub fn verify_backlog_mutation(
     body: &str,
     repo: Option<&str>,
     mutation: &BacklogMutation,
 ) -> VerificationOutcome {
-    verify_backlog_mutation_inner(body, repo, mutation, None)
+    verify_backlog_mutation_with_unblocked(body, repo, mutation, &[])
 }
 
 /// Evaluates ADR 0004 Section 5 semantic post-write verification predicates while scoping the
@@ -2120,15 +2152,6 @@ pub fn verify_backlog_mutation_with_unblocked(
     repo: Option<&str>,
     mutation: &BacklogMutation,
     expected_unblocked_issues: &[u64],
-) -> VerificationOutcome {
-    verify_backlog_mutation_inner(body, repo, mutation, Some(expected_unblocked_issues))
-}
-
-fn verify_backlog_mutation_inner(
-    body: &str,
-    repo: Option<&str>,
-    mutation: &BacklogMutation,
-    expected_unblocked_issues: Option<&[u64]>,
 ) -> VerificationOutcome {
     let doc = match parse_backlog_document(body, repo) {
         Ok(d) => d,
@@ -2225,9 +2248,7 @@ fn verify_backlog_mutation_inner(
                         ),
                     };
                 }
-                let should_check_unblocked = expected_unblocked_issues
-                    .is_none_or(|issues| issues.contains(&valid.issue_number));
-                if should_check_unblocked
+                if expected_unblocked_issues.contains(&valid.issue_number)
                     && valid.prerequisites.is_empty()
                     && valid.owner.is_none()
                     && is_blocked_on_prerequisites(&valid.outcome)
@@ -2999,14 +3020,59 @@ Footer line.
     }
 
     #[test]
+    fn patch_backlog_body_with_unblocked_reapplies_outcome_on_conflict_retry() {
+        let partial_revert_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Previously unblocked | `agent` | | Blocked on prerequisites | None |
+| 23 | #23 Owned previously unblocked | `agent` | `@agent-beta` | Blocked on prerequisites | None |
+| 24 | #24 Regained prereq | `agent` | | Blocked on prerequisites | #30 |
+| 28 | #28 Unrelated stale | `agent` | | Blocked on prerequisites | None |
+";
+        let patched = patch_backlog_body_with_unblocked(
+            partial_revert_body,
+            None,
+            &BacklogMutation::complete(19),
+            &[22, 23, 24],
+        )
+        .unwrap();
+
+        assert!(patched.changed);
+        assert_eq!(patched.unblocked_dependent_issues, vec![22]);
+        assert!(patched.body.contains(
+            "| 22 | #22 Previously unblocked | `agent` | | Ready for implementation | None |\n"
+        ));
+        assert!(patched.body.contains(
+            "| 23 | #23 Owned previously unblocked | `agent` | `@agent-beta` | Blocked on prerequisites | None |\n"
+        ));
+        assert!(patched.body.contains(
+            "| 24 | #24 Regained prereq | `agent` | | Blocked on prerequisites | #30 |\n"
+        ));
+        assert!(patched.body.contains(
+            "| 28 | #28 Unrelated stale | `agent` | | Blocked on prerequisites | None |\n"
+        ));
+    }
+
+    #[test]
     fn verify_backlog_mutation_complete_checks_unblocked_outcome() {
         let stale_unblocked = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
 | 22 | #22 Dependent | `agent` | | Blocked on prerequisites | None |
 ";
-        assert!(matches!(
+        // Without an unblocked-row list, verify_backlog_mutation skips the Outcome check to avoid
+        // false failures on unrelated pre-existing stale rows.
+        assert_eq!(
             verify_backlog_mutation(stale_unblocked, None, &BacklogMutation::complete(19)),
+            VerificationOutcome::Verified
+        );
+        assert!(matches!(
+            verify_backlog_mutation_with_unblocked(
+                stale_unblocked,
+                None,
+                &BacklogMutation::complete(19),
+                &[22],
+            ),
             VerificationOutcome::Failed { .. }
         ));
 
@@ -3016,7 +3082,12 @@ Footer line.
 | 22 | #22 Dependent | `agent` | |   blocked ON prerequisites   | None |
 ";
         assert!(matches!(
-            verify_backlog_mutation(stale_mixed_case, None, &BacklogMutation::complete(19)),
+            verify_backlog_mutation_with_unblocked(
+                stale_mixed_case,
+                None,
+                &BacklogMutation::complete(19),
+                &[22],
+            ),
             VerificationOutcome::Failed { .. }
         ));
 
@@ -3029,7 +3100,12 @@ Footer line.
 | 26 | #26 Human | `agent` | | Needs human | None |
 ";
         assert_eq!(
-            verify_backlog_mutation(verified_body, None, &BacklogMutation::complete(19)),
+            verify_backlog_mutation_with_unblocked(
+                verified_body,
+                None,
+                &BacklogMutation::complete(19),
+                &[22, 24, 25, 26],
+            ),
             VerificationOutcome::Verified
         );
 
