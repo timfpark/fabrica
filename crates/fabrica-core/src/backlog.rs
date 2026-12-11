@@ -2099,6 +2099,12 @@ pub enum VerificationOutcome {
 }
 
 /// Evaluates ADR 0004 Section 5 semantic post-write verification predicates.
+///
+/// For `BacklogMutation::Complete`, this unscoped helper checks every valid unowned row with no
+/// remaining prerequisites and fails if any still has `Outcome` `Blocked on prerequisites`
+/// (including unrelated pre-existing stale rows). Callers that have a [`PatchedBacklog`] from
+/// [`patch_backlog_body`] should prefer [`verify_backlog_mutation_with_unblocked`] with
+/// `patched.unblocked_dependent_issues` to scope the check to rows unblocked by this mutation.
 pub fn verify_backlog_mutation(
     body: &str,
     repo: Option<&str>,

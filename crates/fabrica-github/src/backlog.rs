@@ -1393,4 +1393,202 @@ mod tests {
                 && e.fields["action"] == json!("claim")
         }));
     }
+
+    #[tokio::test]
+    async fn stage6_complete_verifies_unblocked_outcome_and_recomputes_on_conflict_retry() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `agent` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | #19 |
+| 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |
+";
+        // Concurrent human UI save overwrites our completion and adds a new dependent row #29.
+        let overwritten_by_human = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `agent` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | #19 |
+| 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |
+| 29 | #29 Newly added dependent | `agent` | | Blocked on prerequisites | #19 |
+";
+        // After retry, both #22 and #29 are unblocked while pre-existing stale #28 stays untouched.
+        let verified_after_retry = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Dependent story | `agent` | | Ready for implementation | None |
+| 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |
+| 29 | #29 Newly added dependent | `agent` | | Ready for implementation | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // PATCH #1
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 sees human overwrite with #29 added
+        responses.push(issue_resp(1, overwritten_by_human));
+        // Retry pre-write fencing OK
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // PATCH #2 recomputes unblocked rows ([22, 29])
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        // Verification GET #2 passes while ignoring unrelated stale row #28
+        responses.push(issue_resp(1, verified_after_retry));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 1,
+                no_op: false
+            }
+        );
+
+        let patches: Vec<_> = gh
+            .executor_for_test()
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 2);
+
+        let second_patch_body = patches[1].body.as_deref().unwrap();
+        assert!(second_patch_body.contains(
+            "| 22 | #22 Dependent story | `agent` | | Ready for implementation | None |"
+        ));
+        assert!(second_patch_body.contains(
+            "| 29 | #29 Newly added dependent | `agent` | | Ready for implementation | None |"
+        ));
+        assert!(second_patch_body.contains(
+            "| 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |"
+        ));
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_CONFLICT_RETRYING
+                && e.fields["attempt"] == json!(1)
+                && e.fields["action"] == json!("complete")
+        }));
+        assert!(events.iter().any(|e| e.event == events::BACKLOG_UPDATED));
+    }
+
+    #[tokio::test]
+    async fn stage6_complete_fails_verification_when_human_reverts_unblocked_outcome() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `agent` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | #19 |
+";
+        // Row #19 is gone and #22's Prerequisite is None, but #22's Outcome was reverted to Blocked.
+        let reverted_outcome = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | None |
+";
+
+        let locks = LocksConfig {
+            max_verify_retries: 0,
+            ..LocksConfig::default()
+        };
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET sees reverted Outcome on unblocked row #22
+        responses.push(issue_resp(1, reverted_outcome));
+        // Diagnostic comment posted on closed issue #19
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            "{}",
+        ));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            locks,
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::VerificationFailedNotedOnIssue {
+                retries_attempted: 0
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "POST" && c.endpoint.ends_with("/issues/19/comments"))
+        );
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_VERIFICATION_FAILED
+                && e.fields["retries_attempted"] == json!(0)
+                && e.fields["action"] == json!("complete")
+        }));
+    }
 }
