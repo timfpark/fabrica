@@ -1,6 +1,6 @@
 ---
 title: "ADR 0008: Observability Web UI, Live Agent Fleet View, and Dashboard Deployment"
-description: Defines the embedded build-free Rust-served observability web UI, four read-only operator dashboard views, SSE live-update and degradation behavior, security and reverse-proxy auth posture, and container and Docker Compose packaging
+description: Defines the functional scope, four read-only operator views, SSE live-update and degradation behavior, security and reverse-proxy auth posture, and deployment requirements for Fabrica's observability dashboard
 author: Tim Park
 ms.date: 2026-12-11
 ms.topic: concept
@@ -17,53 +17,48 @@ keywords:
   - sse
   - security
   - deployment
-estimated_reading_time: 12
+estimated_reading_time: 10
 ---
 
 ## Decision summary
 
-* Status: Accepted (2026-12-11); amends [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (adds `crates/fabrica-telemetry-ui`, `ghcr.io/<owner>/fabrica-telemetry-api` container packaging, and extends `.devcontainer/`/CI Node.js LTS scope to zero-dependency `node --check` JS syntax validation) and [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (clarifies `--allow-insecure-no-auth` on loopback-published private networks so `FABRICA_TELEMETRY_INGEST_TOKEN` remains enforced on `/v1/ingest/*` when set, and adds `fabrica-telemetry-api healthcheck` for exec-form container health checks)
+* Status: Accepted (2026-12-11); amends [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (adds `ghcr.io/<owner>/fabrica-telemetry-api` container packaging) and [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (clarifies `--allow-insecure-no-auth` on loopback-published private networks so `FABRICA_TELEMETRY_INGEST_TOKEN` remains enforced on `/v1/ingest/*` when set, and adds `fabrica-telemetry-api healthcheck` for exec-form container health checks). Webapp implementation decisions (frontend stack, build toolchain, API client generation, asset hosting/embedding, and UI CI validation) are intentionally deferred to a dedicated follow-up ADR tracked in `#60`.
 * Subsystems: `observability`, `deploy`, `repo`
-* Fabrica serves a **purpose-built, strictly read-only Observability Web UI** directly from `crates/fabrica-telemetry-api` via a new **Implementation** crate **`crates/fabrica-telemetry-ui`**, using **embedded, build-free ES2022 modules, semantic HTML, modern CSS, and inline SVG charts**—introducing zero `package.json`, `node_modules`, frontend bundler, or `.devcontainer/` toolchain changes.
-* The MVP dashboard delivers **four operator views** consuming [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s Phase 1 `/v1/*` read-only JSON endpoints and `GET /v1/stream/events` SSE stream:
+* Fabrica provides a **purpose-built, strictly read-only Observability Web UI** consuming [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s Phase 1 `/v1/*` read-only JSON endpoints and `GET /v1/stream/events` SSE stream, with UI serving toggleable (`--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED=false`) for headless API-only deployments.
+* The MVP dashboard delivers **four operator views**:
   1. **Live Agent Fleet & Active Work (`/`):** per-agent liveness (`active`, `idle`, `stale`, `offline`, `unmonitored`), current Stage 1–7, active issue/PR, model, client-side live elapsed timer, host profile, recent errors, and collapsible live event tail.
   2. **Engineering System KPIs & Baselines (`/kpis`):** merge throughput, Lead/Cycle Time distributions (`p50`/`p90`/`p95`) with 7-bucket wall-clock phase breakdowns and orthogonal `rework_ms`, review effectiveness by `(author_model, reviewer_model)`, rolling pre/post-merge command and CI baselines, lock health, escalations, and AI spend per merged PR.
   3. **Life-of-an-Issue Trace Drill-Down (`/issues` and `/issues/{n}`):** paginated issue index and chronological `issue_trace_id` timeline joining multi-agent runner stages, retries, CI checks, human pauses, and reconciled GitHub merge/close milestones.
   4. **Backlog & CONWIP Visibility (`/backlog`):** read-only active CONWIP utilization, in-flight work items, backlog lock contention, and `backlog.row_malformed` / `backlog.prerequisite_anomaly` diagnostics.
 * Live updates use **Server-Sent Events (`GET /v1/stream/events`)** with `Last-Event-ID` replay, `stream.resync_required` snapshot recovery, 45s keep-alive watchdog, and automatic graceful degradation to bounded REST polling when streaming is blocked by a proxy.
-* Security defaults enforce **loopback-only host exposure (`127.0.0.1:8080`)**, strictly read-only routes with zero write credentials, **reverse-proxy authentication + server-side `FABRICA_TELEMETRY_READ_TOKEN` injection** for shared deployments (never query-string tokens or `localStorage`), a **strict Content Security Policy (`default-src 'none'`)**, and **DOM-safe rendering (`textContent` / `createElement` / `createElementNS`, forbidding `innerHTML`)** against untrusted GitHub payloads.
-* Packaging ships the UI inside the single static `fabrica-telemetry-api` binary and a minimal `ghcr.io/<owner>/fabrica-telemetry-api` multi-arch OCI image, wired into `deploy/compose.example.yml` behind an opt-in `profiles: ["observability"]` profile so stateless pools remain unchanged by default.
+* Security defaults enforce **loopback-only host exposure (`127.0.0.1:8080`)**, strictly read-only routes with zero write credentials, **reverse-proxy authentication + server-side `FABRICA_TELEMETRY_READ_TOKEN` injection** for shared deployments (never query-string tokens or `localStorage`), a **strict Content Security Policy (`default-src 'none'`)**, and **XSS-safe rendering** against untrusted GitHub payloads.
+* Deployment ships `fabrica-telemetry-api` as static release binaries and a minimal `ghcr.io/<owner>/fabrica-telemetry-api` multi-arch OCI image, wired into `deploy/compose.example.yml` behind an opt-in `profiles: ["observability"]` profile so stateless pools remain unchanged by default.
 
 ## Context
 
-[ADR 0003](./0003-stage-prompts-contracts-observability.md) defines 15 canonical `fabrica.*` metrics and an ingestion-ready NDJSON event catalog (`telemetry_schema_version: 1`, `event_id`, deterministic `issue_trace_id`). [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) establishes a Rust-first Cargo workspace (retaining Node.js only for `markdownlint-cli2`) and 1:1 container-per-identity agent pools. [ADR 0006](./0006-github-app-agent-identities.md) adds Spanish A–Z GitHub App agent identities (`<slug>[bot]`), and [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) defines the Phase 1 Rust telemetry database (`crates/fabrica-telemetry-sqlite`, `crates/fabrica-telemetry-postgres`), live agent heartbeat and liveness model, read-only GitHub timeline reconciler, `/v1/*` analytical query API, and `GET /v1/stream/events` SSE stream.
+[ADR 0003](./0003-stage-prompts-contracts-observability.md) defines 15 canonical `fabrica.*` metrics and an ingestion-ready NDJSON event catalog (`telemetry_schema_version: 1`, `event_id`, deterministic `issue_trace_id`). [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) establishes a Rust-first Cargo workspace and 1:1 container-per-identity agent pools. [ADR 0006](./0006-github-app-agent-identities.md) adds Spanish A–Z GitHub App agent identities (`<slug>[bot]`), and [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) defines the Phase 1 Rust telemetry database (`crates/fabrica-telemetry-sqlite`, `crates/fabrica-telemetry-postgres`), live agent heartbeat and liveness model, read-only GitHub timeline reconciler, `/v1/*` analytical query API, and `GET /v1/stream/events` SSE stream.
 
 Operators running multi-agent pools need a web dashboard to observe live fleet activity (issues, stages, PRs, peer reviews, CI, stalled agents) and track engineering-system performance (throughput, lead/cycle time phase breakdowns, review effectiveness, build/CI duration trends, escalations, and AI credit/token spend) without tailing individual container NDJSON logs.
 
-Before implementing the web UI, Fabrica must settle five architectural choices without compromising [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md)'s lean Rust-only workspace, single-binary ergonomics, or strict security boundaries against untrusted GitHub issue and PR content:
+Because this dashboard is expected to evolve over time alongside the broader web ecosystem, this ADR intentionally separates **what** the Observability Web UI must do from **how** the web application is implemented. Specifically, this ADR settles:
 
-1. Web UI architecture, stack, and hosting model.
-2. Core MVP dashboard views and read-only contracts against [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s Phase 1 API.
+1. Purpose-built dashboard scope and strictly read-only API consumption against [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md).
+2. Core MVP dashboard views and operator workflows.
 3. Live update transport, reconnection, and graceful degradation behavior.
-4. Security, authentication, network exposure, and XSS defense posture.
-5. Build, CI validation, container/release packaging, and local Docker Compose wiring.
+4. Security, authentication, network exposure, and XSS defense requirements.
+5. Telemetry service container packaging and local Docker Compose deployment boundaries.
+
+Decisions about **how** the web application itself is architected, built, typed, tested, and served (frontend language/framework, build tooling, OpenAPI/client generation, asset embedding vs. separate hosting, and UI CI checks) are deferred to a dedicated follow-up ADR tracked in `#60`.
 
 ## Decisions
 
-### 1. Web UI architecture, stack, and hosting model
+### 1. Purpose-built read-only dashboard scope
 
-#### Embedded, build-free SPA served directly by `crates/fabrica-telemetry-api`
+Fabrica delivers a **purpose-built, strictly read-only Observability Web UI** dedicated to Fabrica's live fleet state, multi-agent `issue_trace_id` timelines, and engineering-system KPIs rather than relying solely on external Grafana dashboards:
 
-Fabrica embeds the Observability Web UI directly into `crates/fabrica-telemetry-api` through a dedicated Rust **Implementation** library crate, **`crates/fabrica-telemetry-ui`**, serving static assets at `/` and `/assets/*` on the same HTTP origin as `/v1/*`:
-
-* **Crate boundary (preserving [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) crate-kind rules):**
-  * `crates/fabrica-telemetry-ui` (**Implementation**, lib): depends only on `crates/fabrica-core` (plus HTTP/embedding crates such as `axum` and `http`), **never** on sibling Implementation crates (`crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, `crates/fabrica-telemetry-postgres`, or `crates/fabrica-github`). It embeds static assets from `crates/fabrica-telemetry-ui/assets/` at compile time (`include_bytes!` / `include_str!` or `rust-embed`), exposes an `axum::Router` serving `/`, SPA fallback routes (`/kpis`, `/issues`, `/issues/{n}`, `/backlog`), and `/assets/*` with security and cache headers.
-  * `crates/fabrica-telemetry-api` (**Binary**, bin): composes the `crates/fabrica-telemetry` `/v1/*` router and the `crates/fabrica-telemetry-ui` router onto the same listener. UI serving is enabled by default and toggleable via `--no-ui` or `FABRICA_TELEMETRY_UI_ENABLED=false` for headless API-only deployments.
-* **Zero-build-step frontend stack:**
-  * Static assets consist of semantic HTML (`index.html`), modern CSS (`app.css` with custom properties, CSS Grid/Flexbox, responsive layout, and automatic light/dark `prefers-color-scheme` support), native **ES2022 modules** (`app.js`, `api.js`, `sse.js`, `charts.js`, `views/fleet.js`, `views/kpis.js`, `views/issues.js`, `views/backlog.js`), and **inline SVG** visualizations (stacked phase-wait bars, percentile bars, duration sparklines, CONWIP gauges).
-  * **Zero Node.js build pipeline:** No `package.json`, `package-lock.json`, `node_modules`, TypeScript transpiler, or bundler (Vite/Webpack/esbuild) is added to the repository, `.devcontainer/`, `deploy/Dockerfile`, or `.github/workflows/release.yml`. Cross-compiling `fabrica-telemetry-api` for all four static targets (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`) remains pure `cargo build --release --locked`.
-  * **Same-origin API consumption:** Because the UI and `/v1/*` endpoints share one origin, the UI requires zero CORS configuration, cannot drift out of sync with the API version, and exercises the exact same versioned JSON contracts used by CLI tools and external integrations.
-  * **Cache busting:** Asset URLs embed the crate's compile-time build/version hash (or `ETag` derived from asset content hashes) with `Cache-Control: public, max-age=31536000, immutable` on fingerprinted assets and `Cache-Control: no-cache` on `index.html`.
+* **API-contract driven:** The web UI consumes [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s versioned `/v1/*` read-only JSON endpoints and `GET /v1/stream/events` SSE stream—the same public contracts available to CLI tools and external integrations.
+* **Headless opt-out:** Operators who run `fabrica-telemetry-api` purely as a JSON/SSE backend (for example, behind custom internal dashboards) can disable UI serving via `--no-ui` or `FABRICA_TELEMETRY_UI_ENABLED=false`.
+* **Deferred implementation architecture (`#60`):** Frontend framework/stack selection, workspace layout, build pipeline, API client generation, static asset embedding/serving, and UI test/lint tooling are intentionally left undecided here and will be settled in `#60` before UI implementation begins.
 
 ### 2. Core dashboard views and operator workflows
 
@@ -74,7 +69,7 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 * Persistent header with:
   * **Repository selector** (`?repo=<owner/name>`), populated from active repositories observed in `/v1/fleet/agents` and `/v1/health`.
   * **Time-window selector** (`24h`, `7d`, `30d`, or custom `from`/`to` RFC 3339 bounds) applied consistently to analytical endpoints.
-  * **Navigation tabs** for the four views (`/`, `/kpis`, `/issues`, `/backlog`), using History API client-side routing with deep-linkable URLs (so `/issues/42?repo=timfpark/fabrica` loads directly on refresh).
+  * **Navigation tabs** for the four views (`/`, `/kpis`, `/issues`, `/backlog`), with deep-linkable URLs (so `/issues/42?repo=timfpark/fabrica` loads directly on refresh) and responsive light/dark presentation (`prefers-color-scheme`).
   * **Live stream & sync status badge** displaying SSE state (`Live`, `Reconnecting`, `Polling`, `Offline`) plus backend type and last GitHub reconciler sync timestamp from `GET /v1/health`.
 
 #### View 1: Live Agent Fleet & Active Work (`/` — default view)
@@ -89,9 +84,9 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 
 * **Data sources:** `GET /v1/kpis/summary`, `GET /v1/reviews/effectiveness`, `GET /v1/locks/health`, `GET /v1/baselines/commands`, and `GET /v1/baselines/ci`.
 * **Operator display:**
-  * **Throughput & Lead/Cycle Time:** `merged_prs` (highlighting `human_merged_prs` reconciled from Stage 6 handoffs), Lead Time and Cycle Time percentiles (`p50`, `p90`, `p95`, `mean`), and an inline SVG **7-bucket stacked phase-wait bar** (`pre_claim_triage_wait_ms`, `pre_claim_backlog_wait_ms`, `active_agent_execution_ms` with `copilot_llm_ms`/`local_checks_ms` sub-attribution, `remote_ci_wait_ms`, `peer_review_queue_wait_ms`, `human_wait_ms`, `unattributed_gap_ms`) paired with an orthogonal `rework_ms` callout so rework is never double-counted.
+  * **Throughput & Lead/Cycle Time:** `merged_prs` (highlighting `human_merged_prs` reconciled from Stage 6 handoffs), Lead Time and Cycle Time percentiles (`p50`, `p90`, `p95`, `mean`), and a **7-bucket stacked phase-wait visualization** (`pre_claim_triage_wait_ms`, `pre_claim_backlog_wait_ms`, `active_agent_execution_ms` with `copilot_llm_ms`/`local_checks_ms` sub-attribution, `remote_ci_wait_ms`, `peer_review_queue_wait_ms`, `human_wait_ms`, `unattributed_gap_ms`) paired with an orthogonal `rework_ms` callout so rework is never double-counted.
   * **Review Effectiveness & Cross-Model Calibration:** Table grouped by `(author_model, reviewer_model)` showing findings count, disposition rates (`fixed`, `disputed`, `deferred`), first-pass approval rate, rework rounds, and `review_queue_wait_ms` p50/p90.
-  * **Rolling Command & CI Baselines:** Pre-merge (`branch_context=pr`) vs. post-merge (`branch_context=main`) p50/p90 duration comparison tables and SVG trend sparklines grouped by `(command_fingerprint, cache_state, host_profile)` and `(check_name, runner_label)`.
+  * **Rolling Command & CI Baselines:** Pre-merge (`branch_context=pr`) vs. post-merge (`branch_context=main`) p50/p90 duration comparison tables and trend sparklines grouped by `(command_fingerprint, cache_state, host_profile)` and `(check_name, runner_label)`.
   * **Escalations, Lock Health & AI Spend:** Escalation counts by reason, Backlog lock contention rate / `lock_wait_ms` & `lock_hold_ms` p50-p90 / stale-lock deletions / conflict retries, and AI cost metrics (`total_ai_credits`, `credits_per_merge`, `tokens_per_merge`).
 
 #### View 3: Life-of-an-Issue Trace Drill-Down (`/issues` and `/issues/{n}`)
@@ -99,7 +94,7 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 * **Data sources:** `GET /v1/issues` (cursor-paginated list, filterable by lifecycle status such as `active`, `awaiting_human_merge`, `merged`, `closed`, `escalated`, or owner agent) and `GET /v1/issues/{issue_number}/timeline` (plus live `lifecycle.updated` SSE refreshes when viewing an active issue).
 * **Operator display:**
   * **Issue header:** Issue `#N`, deterministic `issue_trace_id`, lifecycle status, owner agent, linked PR `#P`, Lead/Cycle Time totals, rework rounds, AI credits/tokens, and sanitized external links to GitHub.
-  * **Phase-span SVG timeline:** Horizontal wall-clock Gantt/phase bar visualizing each phase bucket, human pauses (`needs-triage`, `needs-clarification`, `needs-human`, `pr.handoff_human_merge`), and multi-agent handoffs between author and peer reviewer.
+  * **Phase-span timeline:** Horizontal wall-clock Gantt/phase visualization showing each phase bucket, human pauses (`needs-triage`, `needs-clarification`, `needs-human`, `pr.handoff_human_merge`), and multi-agent handoffs between author and peer reviewer.
   * **Chronological unified event trace:** Unified feed of runner events (Stages 1–7, local check commands, CI runs, retry attempts, escalations) and reconciled GitHub milestones (`issue.created`, label transitions, `pr.merged_reconciled`, `issue.completed_reconciled`) showing timestamp, actor/agent, stage, model, duration, and credits.
 
 #### View 4: Backlog & CONWIP Visibility (`/backlog`)
@@ -112,23 +107,23 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 
 ### 3. Live update transport, reconnection, and graceful degradation
 
-* **Primary transport — Server-Sent Events (SSE):** The UI connects to `GET /v1/stream/events?repo=<owner/name>&topics=fleet,lifecycle,events` using the browser's native `EventSource` API, matching [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) without introducing WebSocket upgrade complexity.
+* **Primary transport — Server-Sent Events (SSE):** The UI connects to `GET /v1/stream/events?repo=<owner/name>&topics=fleet,lifecycle,events`, matching [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) without introducing WebSocket upgrade complexity.
 * **Hydrate-then-stream pattern:** Switching repositories or navigating to a view executes an authoritative REST fetch first, then applies incremental `fleet.updated`, `lifecycle.updated`, and `telemetry.event` frames to in-memory state.
 * **Reconnection & replay:**
-  * `EventSource` automatically sends `Last-Event-ID` on transient disconnects to replay missed events up to [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s server replay window (default 1,000 events).
+  * Reconnects send `Last-Event-ID` on transient disconnects to replay missed events up to [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s server replay window (default 1,000 events).
   * On receiving `stream.resync_required` (client fell behind the replay window or server restarted with a gap), the UI triggers a full REST snapshot refresh for the active view while preserving current filters and scroll position.
-  * On connection errors where the browser closes the `EventSource`, the client reconnects using bounded exponential backoff with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s` cap).
+  * On connection errors where the stream closes, the client reconnects using bounded exponential backoff with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s` cap).
   * **Keep-alive watchdog:** [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) emits keep-alive comments or `stream.heartbeat` frames every 15 seconds. If 45 seconds elapse with no frame, the UI transitions its status badge to `Reconnecting`, closes the stale stream, and re-establishes SSE + snapshot sync.
 * **Graceful degradation to bounded polling:**
   * After 3 consecutive SSE connection failures (for example, a corporate proxy buffering or blocking `text/event-stream`), the UI automatically switches to bounded REST polling (`15s` on `/` and active `/issues/{n}`, `60s` on `/kpis` and `/backlog`), displays a visible `Polling (SSE unavailable)` badge, and retries SSE periodically (every 5 minutes) or on manual operator click.
-  * **Background tab throttling:** When `document.visibilityState === "hidden"`, client-side 1-second elapsed timers and periodic KPI polls pause; on tab focus, elapsed timers resume and a lightweight refresh runs if the tab was hidden for more than 60 seconds.
+  * **Background tab throttling:** When the browser tab is hidden, client-side 1-second elapsed timers and periodic KPI polls pause; on tab focus, elapsed timers resume and a lightweight refresh runs if the tab was hidden for more than 60 seconds.
   * **Lag & restart transparency:** When `GET /v1/health` shows delayed GitHub timeline reconciliation or an agent transitions to `stale`/`offline`, the UI renders an explicit staleness banner rather than presenting frozen numbers as current.
 
 ### 4. Security, authentication, and network exposure posture
 
 #### Strictly read-only MVP surface
 
-* `crates/fabrica-telemetry-ui` exposes only `GET` and `HEAD` static asset routes. No UI route triggers GitHub writes, backlog edits, or agent control actions.
+* The web UI exposes only read-only (`GET` and `HEAD`) document/asset routes. No UI route triggers GitHub writes, backlog edits, or agent control actions.
 * Phase 1 `fabrica-telemetry-api` holds at most the shared read-only GitHub App credential (for timeline reconciliation) and never stores write-capable agent tokens. All telemetry payloads are already redacted by `SecretRedactor` in `fabrica-observability` and scrubbed defensively at ingestion ([ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)).
 
 #### Network binding and authentication
@@ -145,23 +140,23 @@ All MVP views are **strictly read-only** and consume [ADR 0007](./0007-telemetry
 
 #### XSS and untrusted-data defense
 
-GitHub issue titles, PR titles, labels, actor logins, and `last_error` messages are untrusted external inputs:
+GitHub issue titles, PR titles, labels, actor logins, and `last_error` messages are untrusted external inputs. Regardless of the frontend implementation chosen in `#60`, the dashboard must enforce these security invariants:
 
-* **Strict HTTP security headers** attached to every response from `crates/fabrica-telemetry-ui`:
+* **Strict HTTP security headers** attached to every UI response:
   * `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`
   * `X-Content-Type-Options: nosniff`
   * `Referrer-Policy: no-referrer`
   * `Permissions-Policy: camera=(), microphone=(), geolocation=()`
-* **CSP-compliant styling invariant:** Because `style-src 'self'` blocks `<style>` elements and inline `style` attributes (including `setAttribute("style", ...)` on HTML or SVG nodes), all views and inline SVG chart helpers (`charts.js`) must style elements exclusively through CSS classes in `app.css` and SVG geometry/presentation attributes (`x`, `y`, `width`, `height`, `d`, `fill`, `stroke`, `viewBox`, etc.), never inline `style` attributes or `<style>` blocks.
-* **DOM-safe rendering invariant:** Every view renders untrusted JSON fields strictly via `document.createElement`, `document.createElementNS`, and `.textContent` / safe attribute setters. Using `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function` is forbidden and guarded by an automated static test in `crates/fabrica-telemetry-ui`.
+* **No inline scripts, inline styles, or raw HTML injection:** Untrusted telemetry and GitHub strings must always be rendered as text—never injected as raw HTML or evaluated dynamically—and styling/charting must operate without inline `<script>`, `<style>`, or `style="..."` attributes under `style-src 'self'`.
 * **Safe external link construction:** GitHub links are synthesized strictly from validated `owner/repo` regex matches and integer issue/PR numbers (`https://github.com/<owner>/<repo>/issues/<n>` and `https://github.com/<owner>/<repo>/pull/<p>`) rather than rendering raw URLs from telemetry payloads, always with `target="_blank" rel="noopener noreferrer"`.
 
-### 5. Packaging, Docker Compose wiring, and CI validation
+### 5. Telemetry service packaging and local Docker Compose wiring
 
 #### Binary and OCI container packaging
 
-* **Static release binaries (`.github/workflows/release.yml`):** Build and publish `fabrica-telemetry-api-<tag>-<platform>.tar.gz` (with `.sha256` checksums, combined `SHA256SUMS.txt`, and build provenance attestations) alongside `fabrica` across `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, and `darwin-x86_64`. Because the UI is embedded in Rust, no extra asset archive is required.
+* **Static release binaries (`.github/workflows/release.yml`):** Build and publish `fabrica-telemetry-api-<tag>-<platform>.tar.gz` (with `.sha256` checksums, combined `SHA256SUMS.txt`, and build provenance attestations) alongside `fabrica` across `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, and `darwin-x86_64`.
 * **Minimal OCI container image (`deploy/Dockerfile.telemetry`):** Add a multi-stage Dockerfile compiling `cargo build --release --locked -p fabrica-telemetry-api` and copying the stripped binary into a minimal `ubuntu:24.04` (or distroless/slim) non-root runtime stage containing only `ca-certificates`, non-root user `fabrica` (UID `10001`), and `/var/lib/fabrica` for SQLite WAL persistence—omitting `git`, `gh`, `copilot`, `curl`, and `wget` to keep the telemetry image small and free of unnecessary tooling. Because minimal/distroless runtime stages include no shell or external HTTP client, `fabrica-telemetry-api` provides a built-in `fabrica-telemetry-api healthcheck` subcommand (probing `http://127.0.0.1:8080/v1/health` via its embedded HTTP client and exiting `0` on HTTP `200`) invoked via exec-form `HEALTHCHECK CMD ["/usr/local/bin/fabrica-telemetry-api", "healthcheck"]`. Publish multi-arch (`linux/amd64`, `linux/arm64`) images as `ghcr.io/<owner>/fabrica-telemetry-api:<semver>` in `.github/workflows/release.yml` with provenance attestations.
+* **Webapp build, asset packaging, and CI validation (deferred to `#60`):** How web UI assets are compiled, bundled or hosted alongside `fabrica-telemetry-api`, and validated in `./tools/check`, `.github/workflows/ci.yml`, `deploy/Dockerfile.telemetry`, and `.github/workflows/release.yml` will be defined by the webapp implementation ADR (`#60`).
 
 #### Local Docker Compose wiring (`deploy/compose.example.yml` and `docs/operations.md`)
 
@@ -172,58 +167,39 @@ GitHub issue titles, PR titles, labels, actor logins, and `last_error` messages 
   * Shares a private `fabrica_telemetry` bridge network with the agent containers; agent containers pass optional `FABRICA_TELEMETRY_API_URL: ${FABRICA_TELEMETRY_API_URL:-}` and `FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:-}` so operators can enable shipping via `deploy/.env` without modifying `.fabrica/config.yml`.
 * Extend `docs/operations.md` with a concise **Observability dashboard and telemetry API** section covering local Compose profile startup, accessing `http://127.0.0.1:8080`, SQLite backup/retention, and a reference reverse-proxy configuration (Nginx/Caddy) with `proxy_buffering off` for SSE and server-side `FABRICA_TELEMETRY_READ_TOKEN` injection.
 
-#### Validation in `./tools/check` and `.github/workflows/ci.yml`
-
-* **Rust workspace gates (unchanged commands, expanded coverage):** `./tools/check` and `.github/workflows/ci.yml` (`rust-fmt`, `rust-clippy`, `rust-test`) automatically build and test `crates/fabrica-telemetry-ui`, including unit/router tests asserting:
-  * All referenced assets exist and serve with expected `Content-Type` and `Cache-Control` headers.
-  * SPA routes (`/`, `/kpis`, `/issues`, `/issues/42`, `/backlog`) return `200 OK` with `index.html`, while unknown `/v1/*` routes still return JSON `404`.
-  * Strict CSP and security headers are present on every UI response.
-  * Static asset guard test fails if any JS asset introduces `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval(`, or `new Function(`.
-* **Zero-dependency JS syntax check:** Add a lightweight `node --check` step in `./tools/check` over `crates/fabrica-telemetry-ui/assets/**/*.js` (reusing Node.js LTS already present in `.devcontainer/` and `ci.yml`'s `check` job for `markdownlint-cli2`—requiring zero npm packages).
-
 ## Alternatives considered
 
-### 1. Embedded TypeScript / React / Vite SPA
+### 1. Pre-built Grafana dashboards only (OTel / Prometheus / Loki)
 
-A React or Svelte SPA compiled via Vite offers a familiar component ecosystem, but introduces `package.json`, `package-lock.json`, `node_modules`, a Node.js build step in `deploy/Dockerfile` and `.github/workflows/release.yml`, Dependabot/npm supply-chain churn, and slower cross-platform builds—all for a focused four-view read-only operator dashboard. Native ES2022 modules, modern CSS, and inline SVG achieve full interactivity and timeline fidelity with zero build dependencies.
+Relying solely on Grafana dashboards requires operators to deploy and maintain multiple extra containers (Grafana, Prometheus/OTel Collector, Loki) even for a 3-agent local pool, and still cannot natively render Fabrica's multi-agent `issue_trace_id` wall-clock phase decomposition or live `agent_fleet_state` without custom plugins. Fabrica continues exporting OTLP metrics (with `agent` labels per [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)) and `stderr` NDJSON so teams with existing Grafana stacks can pair them with the purpose-built UI.
 
-### 2. Server-rendered HTML templates (Askama/Maud) + HTMX
+### 2. Frontend implementation architectures (deferred to `#60`)
 
-Server-rendered templates with HTMX avoid a frontend bundler, but would couple HTML rendering directly to `crates/fabrica-telemetry` query execution (violating clean Implementation-crate separation unless duplicated through HTTP), still require vendoring HTMX JS, and make live 1-second elapsed-stage timers and interactive SVG phase-decomposition timelines awkward without custom client-side JavaScript anyway. Consuming `/v1/*` JSON directly keeps `crates/fabrica-telemetry-ui` cleanly decoupled and validates the public API contracts continuously.
-
-### 3. Separate frontend application and container
-
-Running a dedicated Nginx/Node frontend container adds a second image to release, CORS/proxy routing complexity in local Docker Compose, and version-skew risk between UI and `/v1/*` API schemas. Embedding the UI in `crates/fabrica-telemetry-api` (with `--no-ui` opt-out) gives single-binary simplicity locally while still allowing organizations to host a custom external UI against `/v1/*` if desired.
-
-### 4. Pre-built Grafana dashboards only (OTel / Prometheus / Loki)
-
-Relying solely on Grafana dashboards requires operators to deploy and maintain multiple extra containers (Grafana, Prometheus/OTel Collector, Loki) even for a 3-agent local pool, and still cannot natively render Fabrica's multi-agent `issue_trace_id` wall-clock phase decomposition or live `agent_fleet_state` without custom plugins. Fabrica continues exporting OTLP metrics (with `agent` labels per [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)) and `stderr` NDJSON so teams with existing Grafana stacks can pair them with the embedded UI.
+Specific frontend implementation models—such as a dedicated typed SPA project (TypeScript + React/Preact/Svelte + Vite with generated OpenAPI clients), a build-free native ES2022 + inline SVG SPA, server-rendered HTML/HTMX, or a separate frontend container—have meaningful long-term trade-offs for evolvability, autonomous agent verification, and workspace tooling. Rather than locking in a frontend stack prematurely here, those options are evaluated in `#60`.
 
 ## Consequences
 
-* **Zero toolchain bloat:** The repository remains Rust-only for application code; `.devcontainer/devcontainer.json` requires no new tools, and `cargo build --release --locked` continues producing self-contained static binaries.
-* **Immediate single-command operator visibility:** Running `fabrica-telemetry-api` locally (or `docker compose --profile observability up -d`) immediately serves both the `/v1/*` API and the live dashboard at `http://127.0.0.1:8080`.
-* **Strong default security against untrusted GitHub input:** Strict CSP (requiring CSS classes and SVG presentation attributes instead of inline `style` attributes), DOM-safe rendering (`textContent`), validated GitHub link templates, loopback-only host exposure (including the loopback-published private-network boundary in local Compose), and reverse-proxy token injection for shared deployments eliminate common dashboard XSS and token-leak failure modes.
-* **Modest bespoke UI discipline:** Without a frontend framework or TypeScript compiler, contributors must keep ES2022 modules small, modular, and covered by `node --check`, static security-invariant tests in Rust, and clean DOM helper utilities.
-* **Future Phase 2 extensibility:** Because the UI is strictly read-only in Phase 1 and cleanly isolated in `crates/fabrica-telemetry-ui`, any future Phase 2 operational views (such as `github_outbox` queue depth or `ledger_work_items` inspection) can be added as incremental read-only views without altering the architecture.
+* **Clear product, security, and operational contract:** Operators and contributors have a settled specification for the four read-only views, SSE/polling behavior, CSP/XSS invariants, loopback/reverse-proxy auth posture, and Docker Compose observability profile.
+* **Decoupled frontend evolution:** Separating *what* the dashboard does (this ADR) from *how* the web application is built (`#60`) lets Fabrica evaluate typed frontend toolchains, API client generation, and UI testing frameworks deliberately for a web app expected to evolve over time.
+* **Strong default security against untrusted GitHub input:** Strict CSP (`default-src 'none'`, `style-src 'self'`), text-only rendering of untrusted fields, validated GitHub link templates, loopback-only host exposure, and reverse-proxy token injection for shared deployments eliminate common dashboard XSS and token-leak failure modes regardless of frontend stack.
+* **Sequenced UI delivery:** Web UI scaffolding and view implementation wait on `#60` so the frontend project layout, API typing, and CI checks are settled once before code is written; telemetry API packaging and Compose wiring can proceed independently and integrate the web UI once `#60` is accepted.
+* **Future Phase 2 extensibility:** Because the MVP UI is strictly read-only and cleanly decoupled behind `/v1/*`, future Phase 2 operational views (such as `github_outbox` queue depth or `ledger_work_items` inspection) can be added incrementally without altering the core API or security boundaries.
 
 ## Follow-up decisions
 
-The following concrete, agent-ready implementation stories execute this ADR once [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) Phase 1's `crates/fabrica-telemetry-api` and `/v1/*` endpoints are in place:
+The following concrete stories execute this ADR once [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) Phase 1's `crates/fabrica-telemetry-api` and `/v1/*` endpoints are in place:
 
-1. **Scaffold `crates/fabrica-telemetry-ui` and wire into `crates/fabrica-telemetry-api` (`crates/fabrica-telemetry-ui`, `crates/fabrica-telemetry-api`, `tools/check`):**
-   * Create **Implementation** crate `crates/fabrica-telemetry-ui` (depending only on `crates/fabrica-core` + HTTP crates) embedding static assets from `crates/fabrica-telemetry-ui/assets/`, serving `/`, SPA fallback routes (`/kpis`, `/issues`, `/issues/{n}`, `/backlog`), and `/assets/*` with content-hashed cache headers and strict CSP / `X-Content-Type-Options` / `Referrer-Policy` / `Permissions-Policy` headers.
-   * Mount the UI router in `crates/fabrica-telemetry-api` with `--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED` opt-out while keeping unknown `/v1/*` paths returning JSON `404`; ensure `--allow-insecure-no-auth` permits unauthenticated read-only UI/query/SSE routes without disabling `FABRICA_TELEMETRY_INGEST_TOKEN` validation on `/v1/ingest/*` when set, and add the `fabrica-telemetry-api healthcheck` subcommand probing `http://127.0.0.1:8080/v1/health`.
-   * Add Rust unit/integration tests for asset serving, SPA fallback, security headers, and a static guard rejecting `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`eval`/`new Function` in JS assets; add zero-dependency `node --check` validation of `crates/fabrica-telemetry-ui/assets/**/*.js` to `./tools/check`.
-2. **Implement UI shell, API/SSE client, and Live Agent Fleet view (`crates/fabrica-telemetry-ui`):**
-   * Build the responsive shell (`index.html`, `app.css`, `app.js`, `api.js`, `sse.js`, DOM-safe helpers) with repository selector, time-range selector, client-side routing, `/v1/health` sync indicator, and `EventSource` SSE client supporting `Last-Event-ID`, `stream.resync_required` snapshot recovery, 45s keep-alive watchdog, exponential backoff, automatic fallback to bounded REST polling, and background-tab throttling.
+1. **Settle webapp implementation architecture ADR (`#60`):**
+   * Evaluate and decide the frontend stack, workspace layout, build pipeline, OpenAPI/client typing strategy, asset hosting/embedding (`--no-ui` opt-out, SPA fallback, security/cache headers), and UI linting/type-checking/testing gates in `./tools/check` and CI.
+2. **Implement UI shell, live-update SSE/polling client, and Live Agent Fleet view (depends on `#60`):**
+   * Build the responsive shell with repository selector, time-range selector, deep-linkable routing, `/v1/health` sync indicator, and SSE client supporting `Last-Event-ID`, `stream.resync_required` snapshot recovery, 45s keep-alive watchdog, exponential backoff, automatic fallback to bounded REST polling, and background-tab throttling.
    * Build the **Live Agent Fleet & Active Work (`/`)** view consuming `GET /v1/fleet/agents` and live `fleet.updated` / `telemetry.event` frames with liveness status strip, per-agent cards/table, live client-side elapsed stage timers, sanitized GitHub links, `last_error` indicators, and collapsible live event tail.
-3. **Implement Engineering System KPIs, Issue Trace Drill-Down, and Backlog/CONWIP views (`crates/fabrica-telemetry-ui`):**
-   * Build reusable inline SVG chart helpers (`charts.js`) for 7-bucket stacked phase-wait bars, percentile distributions, baseline sparklines, and CONWIP gauges styled strictly via CSS classes and SVG geometry/presentation attributes (no inline `style` attributes or `<style>` blocks under `style-src 'self'`).
-   * Build **Engineering System KPIs (`/kpis`)** consuming `/v1/kpis/summary`, `/v1/reviews/effectiveness`, `/v1/locks/health`, `/v1/baselines/commands`, and `/v1/baselines/ci`.
-   * Build **Life-of-an-Issue Trace Drill-Down (`/issues` and `/issues/{n}`)** consuming `/v1/issues` and `/v1/issues/{n}/timeline` (with live `lifecycle.updated` refreshes for active issues).
+3. **Implement Engineering System KPIs, Issue Trace Drill-Down, and Backlog/CONWIP views (depends on `#60`):**
+   * Build **Engineering System KPIs (`/kpis`)** consuming `/v1/kpis/summary`, `/v1/reviews/effectiveness`, `/v1/locks/health`, `/v1/baselines/commands`, and `/v1/baselines/ci`, including 7-bucket stacked phase-wait visualizations (with orthogonal `rework_ms`), review calibration tables, and baseline duration sparklines.
+   * Build **Life-of-an-Issue Trace Drill-Down (`/issues` and `/issues/{n}`)** consuming `/v1/issues` and `/v1/issues/{n}/timeline` (with live `lifecycle.updated` refreshes for active issues), including a horizontal phase-span Gantt visualization and unified event feed.
    * Build **Backlog & CONWIP Visibility (`/backlog`)** surfacing CONWIP utilization, active/handoff work items, lock contention, and `backlog.row_malformed` / `backlog.prerequisite_anomaly` diagnostics.
-4. **Container packaging, release artifacts, Docker Compose profile, and operations docs (`deploy/`, `.github/workflows/release.yml`, `docs/operations.md`):**
-   * Add `deploy/Dockerfile.telemetry` (minimal non-root runtime stage with `fabrica-telemetry-api`, `ca-certificates`, `/var/lib/fabrica`, and exec-form `HEALTHCHECK CMD ["/usr/local/bin/fabrica-telemetry-api", "healthcheck"]`) and update `.github/workflows/release.yml` to publish `fabrica-telemetry-api` static archives + checksums + attestations and multi-arch `ghcr.io/<owner>/fabrica-telemetry-api` OCI images.
+4. **Telemetry service packaging, Docker Compose profile, and operations docs (`deploy/`, `.github/workflows/release.yml`, `docs/operations.md`):**
+   * Ensure `crates/fabrica-telemetry-api` supports `--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED`, preserves `FABRICA_TELEMETRY_INGEST_TOKEN` validation on `/v1/ingest/*` when `--allow-insecure-no-auth` is set for loopback-published private networks, and provides the `fabrica-telemetry-api healthcheck` subcommand probing `http://127.0.0.1:8080/v1/health`.
+   * Add `deploy/Dockerfile.telemetry` (minimal non-root runtime stage with `fabrica-telemetry-api`, `ca-certificates`, `/var/lib/fabrica`, and exec-form `HEALTHCHECK CMD ["/usr/local/bin/fabrica-telemetry-api", "healthcheck"]`) and update `.github/workflows/release.yml` to publish `fabrica-telemetry-api` static archives + checksums + attestations and multi-arch `ghcr.io/<owner>/fabrica-telemetry-api` OCI images (incorporating the web UI packaging pipeline once `#60` is accepted).
    * Add the opt-in `telemetry-api` service (`profiles: ["observability"]`, container bind `0.0.0.0:8080` with `--allow-insecure-no-auth` for read-only UI/query/SSE and `FABRICA_TELEMETRY_INGEST_TOKEN` enforced on `/v1/ingest/*`, host loopback publish `127.0.0.1:8080:8080`, `telemetry_data` volume, `fabrica_ro_app_key` secret, internal `fabrica_telemetry` network, and exec-form `healthcheck`) and optional agent `FABRICA_TELEMETRY_API_URL` / `FABRICA_TELEMETRY_INGEST_TOKEN` env wiring to `deploy/compose.example.yml`.
    * Document local dashboard startup (including the loopback-only Compose auth boundary), SQLite persistence, and shared reverse-proxy auth + SSE (`proxy_buffering off`, server-side `FABRICA_TELEMETRY_READ_TOKEN` injection, `/v1/ingest/*` external block) in `docs/operations.md`.
