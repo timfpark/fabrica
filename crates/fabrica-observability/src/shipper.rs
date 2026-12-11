@@ -99,34 +99,69 @@ impl BoundedEventBuffer {
         evicted
     }
 
-    /// Re-queues a failed batch at the front while enforcing capacity and milestone preservation.
-    pub fn requeue_front(&mut self, mut batch: Vec<LogRecord>) -> u64 {
-        let mut evicted_count = 0u64;
-        while let Some(record) = batch.pop() {
-            if self.items.len() >= self.capacity {
-                // Evict oldest non-milestone from the buffer if possible; otherwise drop the
-                // incoming non-milestone item or oldest item.
-                if let Some(pos) = self
-                    .items
-                    .iter()
-                    .position(|r| !is_milestone_event(&r.event))
-                {
-                    self.items.remove(pos);
-                } else if !is_milestone_event(&record.event) {
-                    self.dropped_total = self.dropped_total.saturating_add(1);
-                    self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
-                    evicted_count = evicted_count.saturating_add(1);
-                    continue;
-                } else {
-                    self.items.pop_front();
-                }
-                self.dropped_total = self.dropped_total.saturating_add(1);
-                self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
-                evicted_count = evicted_count.saturating_add(1);
+    /// Re-queues a failed batch at the front while enforcing capacity and ADR 0007's
+    /// "drop oldest non-milestone first" policy. Because `batch` contains older records than
+    /// `self.items`, incoming non-milestones are dropped before evicting newer buffered entries.
+    pub fn requeue_front(&mut self, batch: Vec<LogRecord>) -> u64 {
+        let total = batch.len().saturating_add(self.items.len());
+        if total <= self.capacity {
+            for record in batch.into_iter().rev() {
+                self.items.push_front(record);
             }
+            return 0;
+        }
+
+        let evicted_count = (total - self.capacity) as u64;
+        let mut to_drop = total - self.capacity;
+
+        // 1. Drop oldest non-milestone records from the incoming (older) batch first.
+        let mut kept_batch = Vec::with_capacity(batch.len());
+        for record in batch {
+            if to_drop > 0 && !is_milestone_event(&record.event) {
+                to_drop -= 1;
+            } else {
+                kept_batch.push(record);
+            }
+        }
+
+        // 2. If still over capacity, drop oldest non-milestone records from the newer buffer.
+        while to_drop > 0 {
+            if let Some(pos) = self
+                .items
+                .iter()
+                .position(|r| !is_milestone_event(&r.event))
+            {
+                self.items.remove(pos);
+                to_drop -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // 3. Only milestones remain: drop oldest milestones from the incoming batch first.
+        let drop_batch_milestones = to_drop.min(kept_batch.len());
+        if drop_batch_milestones > 0 {
+            kept_batch.drain(..drop_batch_milestones);
+            to_drop -= drop_batch_milestones;
+        }
+
+        // 4. If still over capacity, drop oldest milestones from the newer buffer.
+        if to_drop > 0 {
+            let drop_item_milestones = to_drop.min(self.items.len());
+            self.items.drain(..drop_item_milestones);
+        }
+
+        for record in kept_batch.into_iter().rev() {
             self.items.push_front(record);
         }
+
+        self.record_dropped(evicted_count);
         evicted_count
+    }
+
+    pub fn record_dropped(&mut self, count: u64) {
+        self.dropped_total = self.dropped_total.saturating_add(count);
+        self.dropped_since_warn = self.dropped_since_warn.saturating_add(count);
     }
 
     pub fn drain_batch(&mut self, max_batch: usize) -> Vec<LogRecord> {
@@ -184,18 +219,35 @@ impl BoundedMetricBuffer {
         evicted
     }
 
-    pub fn requeue_front(&mut self, mut batch: Vec<MetricRecord>) -> u64 {
-        let mut evicted_count = 0u64;
-        while let Some(metric) = batch.pop() {
-            if self.items.len() >= self.capacity {
-                self.items.pop_back();
-                self.dropped_total = self.dropped_total.saturating_add(1);
-                self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
-                evicted_count = evicted_count.saturating_add(1);
+    /// Re-queues a failed metric batch at the front, dropping the oldest metrics first
+    /// (incoming batch before newer buffered items) on overflow.
+    pub fn requeue_front(&mut self, batch: Vec<MetricRecord>) -> u64 {
+        let total = batch.len().saturating_add(self.items.len());
+        if total <= self.capacity {
+            for metric in batch.into_iter().rev() {
+                self.items.push_front(metric);
             }
+            return 0;
+        }
+
+        let to_drop = total - self.capacity;
+        let drop_from_batch = to_drop.min(batch.len());
+        let drop_from_items = to_drop - drop_from_batch;
+        if drop_from_items > 0 {
+            self.items.drain(..drop_from_items);
+        }
+        for metric in batch.into_iter().skip(drop_from_batch).rev() {
             self.items.push_front(metric);
         }
+
+        let evicted_count = to_drop as u64;
+        self.record_dropped(evicted_count);
         evicted_count
+    }
+
+    pub fn record_dropped(&mut self, count: u64) {
+        self.dropped_total = self.dropped_total.saturating_add(count);
+        self.dropped_since_warn = self.dropped_since_warn.saturating_add(count);
     }
 
     pub fn drain_batch(&mut self, max_batch: usize) -> Vec<MetricRecord> {
@@ -264,6 +316,8 @@ impl TelemetryShipper {
         let worker_buffers = buffers.clone();
         let worker_notify = notify.clone();
         let worker_config = config.clone();
+        let worker_stderr = stderr_sink.clone();
+        let worker_warn_corr = warn_corr.clone();
 
         let handle = tokio::spawn(async move {
             run_shipper_loop(
@@ -272,6 +326,8 @@ impl TelemetryShipper {
                 worker_buffers,
                 worker_notify,
                 shutdown_rx,
+                worker_stderr,
+                worker_warn_corr,
             )
             .await;
         });
@@ -372,17 +428,38 @@ impl TelemetryShipper {
     }
 
     fn emit_drop_warning(&self, dropped_events: u64, dropped_metrics: u64) {
-        let mut fields = Map::new();
-        fields.insert("dropped_events".to_string(), json!(dropped_events));
-        fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
-        self.stderr_sink.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::TELEMETRY_SHIP_DROPPED,
+        emit_drop_warning(
+            self.stderr_sink.as_ref(),
             &self.warn_corr,
-            Utc::now(),
-            fields,
-        ));
+            dropped_events,
+            dropped_metrics,
+        );
     }
+}
+
+fn emit_drop_warning(
+    stderr_sink: &dyn TelemetrySink,
+    warn_corr: &CorrelationContext,
+    dropped_events: u64,
+    dropped_metrics: u64,
+) {
+    let mut fields = Map::new();
+    fields.insert("dropped_events".to_string(), json!(dropped_events));
+    fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
+    stderr_sink.emit(LogRecord::new(
+        LogLevel::Warn,
+        events::TELEMETRY_SHIP_DROPPED,
+        warn_corr,
+        Utc::now(),
+        fields,
+    ));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostOutcome {
+    Success,
+    RetryableFailure,
+    PermanentFailure,
 }
 
 fn maybe_take_drop_warning(
@@ -411,6 +488,8 @@ async fn run_shipper_loop(
     buffers: Arc<Mutex<ShipperBuffers>>,
     notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
+    stderr_sink: Arc<dyn TelemetrySink>,
+    warn_corr: CorrelationContext,
 ) {
     let events_url = format!("{}/v1/ingest/events", config.api_url.trim_end_matches('/'));
     let metrics_url = format!("{}/v1/ingest/metrics", config.api_url.trim_end_matches('/'));
@@ -422,17 +501,44 @@ async fn run_shipper_loop(
             () = notify.notified() => {}
             _ = shutdown_rx.changed() => {
                 // Best-effort final flush on shutdown without sleeping on backoff.
-                let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+                let _ = flush_once(
+                    &client,
+                    &config,
+                    &events_url,
+                    &metrics_url,
+                    &buffers,
+                    stderr_sink.as_ref(),
+                    &warn_corr,
+                )
+                .await;
                 return;
             }
         }
 
         if *shutdown_rx.borrow() {
-            let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+            let _ = flush_once(
+                &client,
+                &config,
+                &events_url,
+                &metrics_url,
+                &buffers,
+                stderr_sink.as_ref(),
+                &warn_corr,
+            )
+            .await;
             return;
         }
 
-        let succeeded = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+        let succeeded = flush_once(
+            &client,
+            &config,
+            &events_url,
+            &metrics_url,
+            &buffers,
+            stderr_sink.as_ref(),
+            &warn_corr,
+        )
+        .await;
         if succeeded {
             backoff = config.initial_backoff;
         } else {
@@ -442,7 +548,16 @@ async fn run_shipper_loop(
                 () = tokio::time::sleep(sleep_for) => {}
                 _ = shutdown_rx.changed() => {
                     // Best-effort final flush on shutdown even when waking from backoff.
-                    let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+                    let _ = flush_once(
+                        &client,
+                        &config,
+                        &events_url,
+                        &metrics_url,
+                        &buffers,
+                        stderr_sink.as_ref(),
+                        &warn_corr,
+                    )
+                    .await;
                     return;
                 }
             }
@@ -456,6 +571,8 @@ async fn flush_once(
     events_url: &str,
     metrics_url: &str,
     buffers: &Arc<Mutex<ShipperBuffers>>,
+    stderr_sink: &dyn TelemetrySink,
+    warn_corr: &CorrelationContext,
 ) -> bool {
     let mut all_ok = true;
 
@@ -470,16 +587,41 @@ async fn flush_once(
             guard.events.drain_batch(config.batch_size)
         };
 
+        let batch_len = batch.len() as u64;
         let payload = IngestEventsRequest { events: batch };
-        if post_json(client, events_url, config.ingest_token.as_ref(), &payload).await {
-            continue;
+        match post_json(client, events_url, config.ingest_token.as_ref(), &payload).await {
+            PostOutcome::Success => {}
+            PostOutcome::PermanentFailure => {
+                let warn_payload = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.events.record_dropped(batch_len);
+                    maybe_take_drop_warning(&mut guard, config.drop_warning_interval)
+                };
+                if let Some((dropped_events, dropped_metrics)) = warn_payload {
+                    emit_drop_warning(stderr_sink, warn_corr, dropped_events, dropped_metrics);
+                }
+            }
+            PostOutcome::RetryableFailure => {
+                let warn_payload = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let evicted = guard.events.requeue_front(payload.events);
+                    if evicted > 0 {
+                        maybe_take_drop_warning(&mut guard, config.drop_warning_interval)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((dropped_events, dropped_metrics)) = warn_payload {
+                    emit_drop_warning(stderr_sink, warn_corr, dropped_events, dropped_metrics);
+                }
+                all_ok = false;
+                break;
+            }
         }
-        let mut guard = buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.events.requeue_front(payload.events);
-        all_ok = false;
-        break;
     }
 
     if !all_ok {
@@ -497,16 +639,41 @@ async fn flush_once(
             guard.metrics.drain_batch(config.batch_size)
         };
 
+        let batch_len = batch.len() as u64;
         let payload = IngestMetricsRequest { metrics: batch };
-        if post_json(client, metrics_url, config.ingest_token.as_ref(), &payload).await {
-            continue;
+        match post_json(client, metrics_url, config.ingest_token.as_ref(), &payload).await {
+            PostOutcome::Success => {}
+            PostOutcome::PermanentFailure => {
+                let warn_payload = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.metrics.record_dropped(batch_len);
+                    maybe_take_drop_warning(&mut guard, config.drop_warning_interval)
+                };
+                if let Some((dropped_events, dropped_metrics)) = warn_payload {
+                    emit_drop_warning(stderr_sink, warn_corr, dropped_events, dropped_metrics);
+                }
+            }
+            PostOutcome::RetryableFailure => {
+                let warn_payload = {
+                    let mut guard = buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let evicted = guard.metrics.requeue_front(payload.metrics);
+                    if evicted > 0 {
+                        maybe_take_drop_warning(&mut guard, config.drop_warning_interval)
+                    } else {
+                        None
+                    }
+                };
+                if let Some((dropped_events, dropped_metrics)) = warn_payload {
+                    emit_drop_warning(stderr_sink, warn_corr, dropped_events, dropped_metrics);
+                }
+                all_ok = false;
+                break;
+            }
         }
-        let mut guard = buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.metrics.requeue_front(payload.metrics);
-        all_ok = false;
-        break;
     }
 
     all_ok
@@ -517,7 +684,7 @@ async fn post_json<T: serde::Serialize>(
     url: &str,
     ingest_token: Option<&SecretString>,
     payload: &T,
-) -> bool {
+) -> PostOutcome {
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -528,8 +695,22 @@ async fn post_json<T: serde::Serialize>(
         req = req.header("Authorization", format!("Bearer {}", token.expose()));
     }
     match req.send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                PostOutcome::Success
+            } else if status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+            {
+                PostOutcome::RetryableFailure
+            } else if status.is_client_error() {
+                PostOutcome::PermanentFailure
+            } else {
+                PostOutcome::RetryableFailure
+            }
+        }
+        Err(_) => PostOutcome::RetryableFailure,
     }
 }
 
@@ -932,5 +1113,230 @@ mod tests {
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].contains("\"work.claimed\""));
         assert!(bodies[0].contains("\"runner.stopped\""));
+    }
+
+    #[test]
+    fn requeue_front_under_saturation_drops_oldest_non_milestones_and_metrics_first() {
+        // Event buffer: capacity 3.
+        // Older failed batch: [nm_old1, m_old, nm_old2]
+        // Newer buffered items: [nm_new1, m_new]
+        // Combined chronological order has 5 items -> must drop 2 oldest non-milestones (nm_old1, nm_old2)
+        // and preserve [m_old, nm_new1, m_new].
+        let mut ev_buf = BoundedEventBuffer::new(3);
+        ev_buf.push(make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "nm_new1",
+        ));
+        ev_buf.push(make_record(LogLevel::Info, events::PR_OPENED, "m_new"));
+
+        let failed_batch = vec![
+            make_record(LogLevel::Info, events::PROMPT_RENDERED, "nm_old1"),
+            make_record(LogLevel::Info, events::WORK_CLAIMED, "m_old"),
+            make_record(LogLevel::Info, events::PROMPT_RENDERED, "nm_old2"),
+        ];
+        let evicted = ev_buf.requeue_front(failed_batch);
+        assert_eq!(evicted, 2);
+        assert_eq!(ev_buf.dropped_total(), 2);
+        assert_eq!(ev_buf.take_dropped_since_warn(), 2);
+
+        let drained = ev_buf.drain_batch(10);
+        let details: Vec<&str> = drained
+            .iter()
+            .map(|r| r.fields["detail"].as_str().unwrap())
+            .collect();
+        assert_eq!(details, vec!["m_old", "nm_new1", "m_new"]);
+
+        // Metric buffer: capacity 3.
+        // Older failed batch: [1.0, 2.0]; newer buffered: [3.0, 4.0].
+        // Overflow by 1 -> must drop oldest (1.0) and keep [2.0, 3.0, 4.0].
+        let make_metric = |v: f64| {
+            MetricRecord::histogram(METRIC_STAGE_DURATION_MS, v, BTreeMap::new(), Utc::now())
+        };
+        let mut met_buf = BoundedMetricBuffer::new(3);
+        met_buf.push(make_metric(3.0));
+        met_buf.push(make_metric(4.0));
+        let met_evicted = met_buf.requeue_front(vec![make_metric(1.0), make_metric(2.0)]);
+        assert_eq!(met_evicted, 1);
+        assert_eq!(met_buf.take_dropped_since_warn(), 1);
+        let values: Vec<f64> = met_buf
+            .drain_batch(10)
+            .into_iter()
+            .map(|m| m.value)
+            .collect();
+        assert_eq!(values, vec![2.0, 3.0, 4.0]);
+    }
+
+    #[tokio::test]
+    async fn shipper_drops_permanent_4xx_batch_warns_and_ships_subsequent_batches() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let delivered_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered_bodies.clone();
+        let server = tokio::spawn(async move {
+            // 1. Reject first batch with permanent 400 Bad Request.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            drop(socket);
+
+            // 2. Accept second batch with 200 OK (proves no head-of-line blocking).
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            delivered_srv.lock().unwrap().push(req);
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await;
+        });
+
+        let stderr_capture = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            drop_warning_interval: Duration::from_secs(60),
+        };
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            stderr_capture.clone(),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "bad-batch-1",
+        ));
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "good-batch-2",
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("second batch should be delivered after dropping 400 batch")
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        let bodies = delivered_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("good-batch-2"));
+        assert!(!bodies[0].contains("bad-batch-1"));
+
+        let warns = stderr_capture.0.lock().unwrap();
+        assert!(
+            warns.iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields
+                        .get("dropped_events")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(1)
+            }),
+            "expected telemetry.ship_dropped warning for permanently rejected 400 batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn shipper_emits_drop_warning_on_requeue_eviction() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let request_arrived = Arc::new(tokio::sync::Notify::new());
+        let request_arrived_srv = request_arrived.clone();
+        let release_response = Arc::new(tokio::sync::Notify::new());
+        let release_response_srv = release_response.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            request_arrived_srv.notify_one();
+            release_response_srv.notified().await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let stderr_capture = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 2,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            drop_warning_interval: Duration::from_secs(60),
+        };
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            stderr_capture.clone(),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        // Batch 1 is drained and held in flight on the server.
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "in-flight-1",
+        ));
+        tokio::time::timeout(Duration::from_secs(2), request_arrived.notified())
+            .await
+            .expect("first batch should reach server");
+
+        // Fill buffer to exact capacity (2) without triggering enqueue-side eviction.
+        shipper.enqueue_event(&make_record(LogLevel::Info, events::WORK_CLAIMED, "buf-1"));
+        shipper.enqueue_event(&make_record(LogLevel::Info, events::PR_OPENED, "buf-2"));
+        assert!(
+            stderr_capture.0.lock().unwrap().is_empty(),
+            "enqueue should not have evicted yet"
+        );
+
+        // Release 503 so requeue_front overflows capacity 2 and must emit telemetry.ship_dropped.
+        release_response.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if stderr_capture
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.event == events::TELEMETRY_SHIP_DROPPED)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected telemetry.ship_dropped warning from requeue eviction");
+
+        shipper.shutdown_and_flush(Duration::from_millis(200)).await;
     }
 }

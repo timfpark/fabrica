@@ -1486,14 +1486,12 @@ impl FabricaConfig {
         if let Some(api_url) = &self.observability.telemetry_api_url {
             let parsed = url::Url::parse(api_url).map_err(|e| ConfigError::InvalidValue {
                 field: "observability.telemetry_api_url".to_string(),
-                message: format!("invalid URL '{api_url}': {e}"),
+                message: format!("invalid URL: {e}"),
             })?;
             if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
                 return Err(ConfigError::InvalidValue {
                     field: "observability.telemetry_api_url".to_string(),
-                    message: format!(
-                        "must be an absolute http:// or https:// URL, got '{api_url}'"
-                    ),
+                    message: "must be an absolute http:// or https:// URL".to_string(),
                 });
             }
             if self.observability.heartbeat_interval_seconds < 5 {
@@ -1942,5 +1940,30 @@ observability:
         assert_eq!(valid.observability.telemetry_flush_interval_ms, 1500);
         assert_eq!(valid.observability.telemetry_buffer_capacity, 500);
         assert_eq!(valid.observability.heartbeat_interval_seconds, 5);
+
+        // Validation errors for telemetry_api_url must not echo embedded userinfo credentials
+        for bad_url in [
+            "ftp://operator:super-secret-pass@telemetry.internal.example/v1",
+            "not a valid url://operator:super-secret-pass@host",
+        ] {
+            let yaml = format!(
+                "version: 1\nobservability:\n  telemetry_api_url: \"{bad_url}\"\n  heartbeat_interval_seconds: 10\n"
+            );
+            let err = FabricaConfig::load_from_yaml_str(
+                Some(&yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "observability.telemetry_api_url"),
+                "expected telemetry_api_url error for {bad_url}, got {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("super-secret-pass") && !rendered.contains("operator:"),
+                "validation error leaked URL userinfo: {rendered}"
+            );
+        }
     }
 }

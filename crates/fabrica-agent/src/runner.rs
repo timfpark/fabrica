@@ -246,8 +246,14 @@ impl IssueAgentRunner {
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
         let result = self.run_once_inner().await;
         match &result {
-            Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
-            Ok(_) => self.set_heartbeat_state(RunnerState::Idle),
+            Ok(CycleOutcome::Shutdown) => {
+                self.heartbeat.set_last_error(None);
+                self.set_heartbeat_state(RunnerState::Draining);
+            }
+            Ok(_) => {
+                self.heartbeat.set_last_error(None);
+                self.set_heartbeat_state(RunnerState::Idle);
+            }
             Err(err) => {
                 self.heartbeat.set_last_error(Some(err.to_string()));
                 self.set_heartbeat_state(RunnerState::Idle);
@@ -6498,6 +6504,114 @@ mod tests {
                 && b.contains("fabrica:review-claim")
                 && b.contains("state=released")),
             "bot reviewer must post released review-claim marker after review"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_clears_heartbeat_last_error_after_subsequent_ok_cycle() {
+        struct FailOnceBacklog {
+            fail_first: AtomicBool,
+            inner: Arc<FakeBacklog>,
+        }
+
+        impl BacklogPort for FailOnceBacklog {
+            fn scan_backlog<'a>(
+                &'a self,
+                repo: &'a str,
+                backlog_issue_number: u64,
+                corr: &'a CorrelationContext,
+            ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
+                Box::pin(async move {
+                    if self.fail_first.swap(false, Ordering::SeqCst) {
+                        return Err(AgentPortError::Backlog(
+                            "transient backlog outage".to_string(),
+                        ));
+                    }
+                    self.inner
+                        .scan_backlog(repo, backlog_issue_number, corr)
+                        .await
+                })
+            }
+
+            fn apply_mutation<'a>(
+                &'a self,
+                repo: &'a str,
+                backlog_issue_number: u64,
+                config: &'a FabricaConfig,
+                mutation: &'a BacklogMutation,
+                corr: &'a CorrelationContext,
+            ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+                self.inner
+                    .apply_mutation(repo, backlog_issue_number, config, mutation, corr)
+            }
+        }
+
+        let backlog = Arc::new(FailOnceBacklog {
+            fail_first: AtomicBool::new(true),
+            inner: FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+        });
+        let hb = Arc::new(RecordingHeartbeat(Mutex::new(Vec::new())));
+        let ctx = RunnerContext {
+            repo: "example-org/example-repo".to_string(),
+            default_branch: "main".to_string(),
+            backlog_issue_number: 1,
+            agent_login: "agent-a".to_string(),
+            run_id: "run-last-error".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            copilot_home: None,
+            gh_token: None,
+            explicit_config_path: None,
+            cli_overrides: CliOverrides::default(),
+            env_overrides: EnvOverrides::default(),
+        };
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: FakeGitHub::new(FakeGitHubState::default()),
+                backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        )
+        .with_heartbeat(hb.clone());
+
+        // First cycle fails -> last_error is populated.
+        let err = runner.run_once().await.unwrap_err();
+        assert!(err.to_string().contains("transient backlog outage"));
+        assert!(
+            hb.snapshot()
+                .last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("transient backlog outage")),
+            "expected last_error to record failing cycle"
+        );
+
+        // Next cycle succeeds -> last_error must be cleared.
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            hb.snapshot().last_error,
+            None,
+            "expected last_error to be cleared after a successful cycle"
         );
     }
 }
