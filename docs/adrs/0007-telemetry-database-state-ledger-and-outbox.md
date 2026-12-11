@@ -23,13 +23,13 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-11)
+* Status: Accepted (2026-12-11); amends [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md) (Phase 2 Backlog conflict reconciliation) and [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (adds `crates/fabrica-telemetry`)
 * Subsystems: `agent`, `backlog`, `observability`
 * Fabrica delivers software factory observability and optional high-scale coordination in **two strictly decoupled phases**, keeping the baseline stateless GitHub-native runner (`observability.telemetry_api_url: null`, `ledger.mode: github`) unchanged for simple single-agent and small-pool adoption.
 * **Phase 1 (Passive Observability — unblocks Issues #39 and #22):**
-  * Extends `crates/fabrica-core` (**Contract** lib) with pure ingestion, heartbeat, query, timeline phase-decomposition, and rolling-baseline contracts, and adds `crates/fabrica-telemetry` (**Implementation** lib) plus `crates/fabrica-telemetry-api` (**Binary** bin, reserved by [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md)).
+  * Extends `crates/fabrica-core` (**Contract** lib) with pure ingestion, heartbeat, query, timeline phase-decomposition, and rolling-baseline contracts plus storage and GitHub timeline-read port traits, and adds `crates/fabrica-telemetry` (**Implementation** lib) plus `crates/fabrica-telemetry-api` (**Binary** bin, reserved by [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md)) injecting concrete `fabrica-github` adapters at the composition root.
   * Supports **SQLite (WAL mode)** by default for zero-ops local and Docker Compose pools and **PostgreSQL 16+** behind the same storage port for multi-host or high-retention deployments, with versioned forward-only embedded SQL migrations and idempotent `event_id` ingestion (`ON CONFLICT DO NOTHING`).
-  * Adds non-blocking, best-effort HTTP batch telemetry shipping from `fabrica-observability` (alongside `stderr` NDJSON and OTLP metrics), periodic `runner.heartbeat` and `runner.stopped` events, consistent `agent` metric labeling across all 15 canonical `fabrica.*` metrics, and deterministic fleet liveness classification (`active`, `idle`, `stale`, `offline`).
+  * Adds non-blocking, best-effort HTTP batch telemetry shipping from `fabrica-observability` (alongside `stderr` NDJSON and OTLP metrics), periodic `runner.heartbeat` and `runner.stopped` events, consistent `agent` metric labeling across all 15 canonical `fabrica.*` metrics, and deterministic fleet liveness classification (`active`, `idle`, `stale`, `offline`, and defensive `unmonitored`).
   * Runs a read-only GitHub timeline reconciler (using the shared read-only GitHub App credential with conditional `ETag` polling) to join multi-agent `issue_trace_id` events with GitHub issue/PR milestones, decompose wall-clock lead time and cycle time into explicit wait/execution phases, and close out Stage 6 `pr.handoff_human_merge` lifecycles once a human merges the PR.
   * Exposes versioned read-only HTTP query endpoints (`/v1/fleet/agents`, `/v1/kpis/summary`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/reviews/effectiveness`, `/v1/locks/health`, `/v1/baselines/commands`, `/v1/baselines/ci`) and a `Last-Event-ID`-resumable Server-Sent Events stream (`GET /v1/stream/events`).
 * **Phase 2 (Opt-In Central State Ledger & Outbox-First GitHub Writes):**
@@ -58,9 +58,9 @@ At the same time, Fabrica must preserve its low-friction adoption path: a team r
 
 Following [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) and the repository's Rust crate-kind rules (Contract / Implementation / Binary):
 
-* `crates/fabrica-core` (**Contract**, lib): remains pure and I/O-free. Owns `telemetry_schema_version: 1` event/metric/heartbeat structs, ingestion batch DTOs, read/query response DTOs, pure timeline phase-decomposition and percentile/baseline calculations, storage/reconciler port traits, and (in Phase 2) ledger/outbox contracts.
-* `crates/fabrica-telemetry` (**Implementation**, lib): owns concrete SQLite and PostgreSQL storage adapters, embedded SQL schema migrations, the idempotent ingestion pipeline, live fleet state projector, read-only GitHub timeline reconciler, Axum HTTP and SSE route handlers, and (in Phase 2) the central state ledger and outbox dispatcher.
-* `crates/fabrica-telemetry-api` (**Binary**, bin): thin executable (`fabrica-telemetry-api`) limited to CLI/environment configuration, database pool initialization, optional `--migrate-only` execution, HTTP listener binding (default `127.0.0.1:8080`), graceful signal shutdown, and dependency wiring.
+* `crates/fabrica-core` (**Contract**, lib): remains pure and I/O-free. Owns `telemetry_schema_version: 1` event/metric/heartbeat structs, ingestion batch DTOs, read/query response DTOs, pure timeline phase-decomposition and percentile/baseline calculations, the `TelemetryStore` storage port trait, the `GitHubTimelineClient` read-only GitHub timeline/ETag port trait, and (in Phase 2) ledger/outbox contracts plus `GitHubOutboxClient` / per-agent token-provider port traits.
+* `crates/fabrica-telemetry` (**Implementation**, lib): depends only on `crates/fabrica-core` (never on sibling Implementation crate `crates/fabrica-github`). Owns concrete SQLite and PostgreSQL `TelemetryStore` adapters, embedded SQL schema migrations, the idempotent ingestion pipeline, live fleet state projector, read-only GitHub timeline reconciler (programmed against `GitHubTimelineClient`), Axum HTTP and SSE route handlers, and (in Phase 2) the central state ledger and outbox dispatcher (programmed against `GitHubOutboxClient`).
+* `crates/fabrica-telemetry-api` (**Binary**, bin): thin executable (`fabrica-telemetry-api`) acting as the composition root—limited to CLI/environment configuration, database pool initialization, optional `--migrate-only` execution, HTTP listener binding (default `127.0.0.1:8080`), graceful signal shutdown, and injecting concrete `crates/fabrica-github` adapters (read-only App token minting + conditional `ETag` client in Phase 1; per-agent `AgentAppTokenProvider` + write adapter in Phase 2) into `crates/fabrica-telemetry`.
 
 #### Storage backends and migrations
 
@@ -70,7 +70,7 @@ Following [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) and 
 
 #### Phase 1 relational schema
 
-* `telemetry_events`: append-only canonical event log with `event_id TEXT PRIMARY KEY` (idempotent `INSERT ... ON CONFLICT (event_id) DO NOTHING`), columns `telemetry_schema_version`, `ts`, `level`, `event`, `agent`, `repo`, `run_id`, `stage`, `issue_number`, `issue_trace_id`, `pr_number`, `base_sha`, `head_sha`, `merge_commit_sha`, `copilot_session_id`, `fields_json`, and `seq INTEGER` (monotonic ingestion sequence for SSE `Last-Event-ID`). Indexed on `(repo, issue_trace_id, ts)`, `(repo, agent, ts)`, `(event, ts)`, `(repo, head_sha)`, and `(repo, merge_commit_sha)`.
+* `telemetry_events`: append-only canonical event log with `event_id TEXT PRIMARY KEY` (idempotent `INSERT ... ON CONFLICT (event_id) DO NOTHING`), columns `telemetry_schema_version`, `ts`, `level`, `event`, `agent`, `repo`, `run_id`, `stage`, `issue_number`, `issue_trace_id`, `pr_number`, `base_sha`, `head_sha`, `merge_commit_sha`, `copilot_session_id`, `fields_json`, and `seq INTEGER` (monotonic ingestion sequence for SSE `Last-Event-ID`; on PostgreSQL, where concurrent transactions assign sequence values before commit visibility, SSE replay/tailing must only advance up to a commit-safe watermark—either by serializing `seq` assignment with a transaction-scoped advisory lock during ingest or by holding back rows whose `xmin` is not strictly older than `pg_snapshot_xmin(pg_current_snapshot())`). Indexed on `(repo, issue_trace_id, ts)`, `(repo, agent, ts)`, `(event, ts)`, `(repo, head_sha)`, and `(repo, merge_commit_sha)`.
 * `telemetry_metrics`: ingested canonical `MetricRecord` samples keyed by `metric_id TEXT PRIMARY KEY` (`name`, `kind`, `value`, `ts`, `repo`, `agent`, `labels_json`) for SQL aggregation when an external Prometheus/OTel backend is not deployed.
 * `agent_fleet_state`: materialized latest snapshot per `(repo, agent)` storing `run_id`, `runner_version`, `host_profile_json`, `reported_state`, `stage`, `stage_started_at`, `issue_number`, `issue_trace_id`, `pr_number`, `model`, `active_issue_count`, `polling_interval_seconds`, `heartbeat_interval_seconds`, `last_error`, `last_seen_at`, and `stopped_at`.
 * `github_timeline_events`: normalized milestones fetched from GitHub deduplicated by `(repo, entity_type, entity_number, github_event_id)` (`event_type`, `actor`, `label_name`, `pr_number`, `merge_commit_sha`, `state_reason`, `occurred_at`).
@@ -88,7 +88,7 @@ Following [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) and 
     telemetry_batch_size: 50         # Max events per HTTP batch POST
     telemetry_flush_interval_ms: 2000
     telemetry_buffer_capacity: 2000  # Bounded in-memory ring buffer; oldest non-milestone events drop on overflow
-    heartbeat_interval_seconds: 30   # Periodic runner.heartbeat interval (0 disables periodic heartbeats)
+    heartbeat_interval_seconds: 30   # Periodic runner.heartbeat interval (>= 5 when telemetry_api_url is set; 0 disables periodic heartbeats only when telemetry_api_url is null)
   ```
 
 * Environment overrides: `FABRICA_TELEMETRY_API_URL` and optional `FABRICA_TELEMETRY_INGEST_TOKEN` (sent as `Authorization: Bearer <token>` and registered with `SecretRedactor`).
@@ -122,14 +122,15 @@ All 15 canonical `fabrica.*` metrics defined in [ADR 0003](./0003-stage-prompts-
 
 `crates/fabrica-telemetry` computes effective liveness deterministically at query time from `agent_fleet_state` and current server time `now`:
 
-| Computed status | Condition                                                                                                                |
-|-----------------|--------------------------------------------------------------------------------------------------------------------------|
-| `active`        | `stopped_at IS NULL`, `reported_state == "active"`, and `now - last_seen_at <= stale_threshold`                          |
-| `idle`          | `stopped_at IS NULL`, `reported_state IN ("idle", "draining")`, and `now - last_seen_at <= stale_threshold`              |
-| `stale`         | `stopped_at IS NULL` and `stale_threshold < now - last_seen_at <= offline_threshold`                                     |
-| `offline`       | `stopped_at IS NOT NULL` or `now - last_seen_at > offline_threshold`                                                     |
+| Computed status | Condition                                                                                                                                     |
+|-----------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
+| `active`        | `stopped_at IS NULL`, `heartbeat_interval_seconds > 0`, `reported_state == "active"`, and `now - last_seen_at <= stale_threshold`             |
+| `idle`          | `stopped_at IS NULL`, `heartbeat_interval_seconds > 0`, `reported_state IN ("idle", "draining")`, and `now - last_seen_at <= stale_threshold` |
+| `stale`         | `stopped_at IS NULL`, `heartbeat_interval_seconds > 0`, and `stale_threshold < now - last_seen_at <= offline_threshold`                       |
+| `offline`       | `stopped_at IS NOT NULL`, or (`heartbeat_interval_seconds > 0` and `now - last_seen_at > offline_threshold`)                                  |
+| `unmonitored`   | `stopped_at IS NULL` and `heartbeat_interval_seconds == 0` (defensive fallback so agents without periodic heartbeats never false-alert)       |
 
-Default thresholds: `stale_threshold = max(3 * heartbeat_interval_seconds, 90s)` and `offline_threshold = max(10 * heartbeat_interval_seconds, 300s)`. Because rows are keyed by `(repo, agent)` and track `run_id`, restarting a container with a new `run_id` immediately replaces stale state without leaving duplicate ghost agents.
+Default thresholds: `stale_threshold = max(3 * heartbeat_interval_seconds, 90s)` and `offline_threshold = max(10 * heartbeat_interval_seconds, 300s)`. `fabrica-runner` rejects `heartbeat_interval_seconds == 0` at startup (`fatal_config_error`) whenever `observability.telemetry_api_url` (or `FABRICA_TELEMETRY_API_URL`) is configured, requiring an interval of at least `5` seconds; the `unmonitored` status provides a defensive server-side fallback if a row with `heartbeat_interval_seconds == 0` is ever ingested. Because rows are keyed by `(repo, agent)` and track `run_id`, restarting a container with a new `run_id` immediately replaces stale state without leaving duplicate ghost agents.
 
 ### 3. Optional central state ledger (Phase 2)
 
@@ -148,7 +149,7 @@ When `ledger.mode: api` is active, automated GitHub mutations use a durable tran
   * `idempotency_key TEXT UNIQUE` (deterministic key such as `v1:<repo>:<action>:<entity>:<sha_or_round>`).
   * `actor_agent`: the originating agent login (`<slug>[bot]` or machine user).
   * `payload_json`, `status` (`pending | in_flight | succeeded | failed_permanent`), `attempt_count`, `next_attempt_at`, and `last_error`.
-* **Per-repo serialized dispatcher with per-agent identity:** A single worker per repository drains `github_outbox` in FIFO/priority order while respecting GitHub primary and secondary rate limits (`Retry-After`, `X-RateLimit-Remaining`). To preserve [ADR 0002](./0002-issue-agent-lifecycle.md) and [ADR 0006](./0006-github-app-agent-identities.md) non-self-approval rules, mutations execute with the originating `actor_agent` identity (either via agent-delegated short-lived tokens or a service-side per-agent GitHub App token provider).
+* **Per-repo serialized dispatcher with per-agent identity:** A single worker per repository drains `github_outbox` in FIFO/priority order while respecting GitHub primary and secondary rate limits (`Retry-After`, `X-RateLimit-Remaining`). To preserve [ADR 0002](./0002-issue-agent-lifecycle.md) and [ADR 0006](./0006-github-app-agent-identities.md) non-self-approval rules, the dispatcher invokes the `fabrica-core` `GitHubOutboxClient` / per-agent token-provider ports (backed by concrete `fabrica-github` adapters injected by `fabrica-telemetry-api`) so mutations execute with the originating `actor_agent` identity (either via agent-delegated short-lived tokens or a service-side per-agent GitHub App token provider).
 * **Canonical idempotency markers on GitHub artifacts:** Every outbox-created PR body, issue/PR conversation comment, and PR review body embeds a single-line HTML marker:
 
   ```html
@@ -163,7 +164,7 @@ When `ledger.mode: api` is active, automated GitHub mutations use a durable tran
 #### Multi-agent trace join and read-only GitHub reconciler (Phase 1)
 
 * Every runner event for an issue carries the deterministic `issue_trace_id` defined in [ADR 0003](./0003-stage-prompts-contracts-observability.md), joining Stage 1–3 authoring, Stage 4 peer review(s), Stage 5 convergence, Stage 6 merge/handoff, and Stage 7 cleanup across all agents and restarts without shared runner state.
-* `crates/fabrica-telemetry` runs a lightweight read-only GitHub timeline reconciler using the shared read-only GitHub App credential (`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`, or read-only `GH_TOKEN`) with conditional `ETag` polling (default 60s for active/handoff issues, 300s sweep for recently updated issues).
+* `crates/fabrica-telemetry` runs a lightweight read-only GitHub timeline reconciler programmed against `crates/fabrica-core`'s `GitHubTimelineClient` port trait; `crates/fabrica-telemetry-api` injects the concrete `crates/fabrica-github` adapter backed by the shared read-only GitHub App credential (`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`, or read-only `GH_TOKEN`) with conditional `ETag` polling (default 60s for active/handoff issues, 300s sweep for recently updated issues).
 * The reconciler ingests authoritative GitHub timestamps that no runner observes directly: `issue.created_at`, `labeled`/`unlabeled` transitions for `needs-triage`, `needs-clarification`, `needs-human`, and `needs-review`, linked PR `merged_at`/`merged_by`, and `issue.closed_at`/`state_reason`.
 * **Human-merge close-out:** When Stage 6 emits `pr.handoff_human_merge` (reserved-path gate), `issue_lifecycles.status` transitions to `awaiting_human_merge`. When the reconciler observes `pr.merged_at != null` on GitHub, it records a synthetic `pr.merged_reconciled` milestone stamped with GitHub's `merged_at` and `merged_by` (and `issue.completed_reconciled` when closed), finalizing `lead_time_ms`, `cycle_time_ms`, and `human_wait_ms` accurately even though no runner executed `gh pr merge`.
 
@@ -203,12 +204,12 @@ All analytical endpoints accept `?repo=<owner/name>&from=<rfc3339>&to=<rfc3339>`
 #### Live-update stream (SSE)
 
 * `GET /v1/stream/events?repo=<owner/name>&topics=fleet,lifecycle,events` returns a standard `text/event-stream` Server-Sent Events stream with `id: <seq>` and typed event names (`fleet.updated`, `lifecycle.updated`, `telemetry.event`, `stream.heartbeat`).
-* Supports standard `Last-Event-ID` reconnection replay from `telemetry_events` (bounded by a configurable replay window, e.g., 1,000 events, emitting a `stream.resync_required` event if the client fell too far behind) and emits keep-alive comments every 15 seconds so reverse proxies do not drop idle connections.
+* Supports standard `Last-Event-ID` reconnection replay from `telemetry_events` (bounded by a configurable replay window, e.g., 1,000 events, emitting a `stream.resync_required` event if the client fell too far behind) and emits keep-alive comments every 15 seconds so reverse proxies do not drop idle connections. On PostgreSQL, replay and live tailing advance only up to a commit-safe `seq` watermark (via serialized `seq` assignment or `pg_snapshot_xmin` gating) so concurrent transactions committing out of sequence order are never skipped by a reconnecting client.
 
 #### Ingestion and auth boundaries
 
 * `POST /v1/ingest/events`, `POST /v1/ingest/metrics`, and `POST /v1/ingest/ndjson` accept telemetry from runners or log collectors.
-* Default bind address is `127.0.0.1:8080`. When bound to a non-loopback interface, `fabrica-telemetry-api` requires `FABRICA_TELEMETRY_INGEST_TOKEN` for `/v1/ingest/*` (and refuses to start unauthenticated unless `--allow-insecure-no-auth` is explicitly passed for isolated private networks). Read-only `/v1/*` query and SSE routes are strictly read-only and never hold write-capable GitHub credentials in Phase 1.
+* Default bind address is `127.0.0.1:8080`. When bound to a non-loopback interface, `fabrica-telemetry-api` requires bearer-token authentication on both `/v1/ingest/*` (`FABRICA_TELEMETRY_INGEST_TOKEN`) and read-only `/v1/*` query and SSE routes (`FABRICA_TELEMETRY_READ_TOKEN`, falling back to `FABRICA_TELEMETRY_INGEST_TOKEN` when a distinct read token is not set), refusing to start unauthenticated unless `--allow-insecure-no-auth` is explicitly passed for isolated private networks. `GET /v1/health` remains unauthenticated (returning only coarse health, backend, and migration status without repository telemetry) for container health checks. Browser dashboards (#39) using `EventSource` should inject the read token server-side via a reverse proxy or BFF rather than passing long-lived tokens in URL query parameters. Read-only `/v1/*` query and SSE routes are strictly read-only and never hold write-capable GitHub credentials in Phase 1.
 
 ### 7. Phased delivery boundary (Phase 1 observability vs. Phase 2 state ledger and outbox)
 
@@ -254,18 +255,18 @@ WebSockets add bidirectional framing, proxy upgrade configuration, and custom re
 ### Phase 1 implementation stories (Passive Observability — unblocks #39 and #22)
 
 1. **Runner telemetry shipping, heartbeats, and `agent` metric labeling (`fabrica-core`, `fabrica-observability`, `fabrica-agent`, `fabrica-runner`):**
-   * Add `runner.heartbeat` and `runner.stopped` event types, ingestion batch DTOs, query DTOs, and pure timeline phase-decomposition + rolling-baseline calculations to `crates/fabrica-core`.
+   * Add `runner.heartbeat` and `runner.stopped` event types, ingestion batch DTOs, query DTOs, `TelemetryStore` and `GitHubTimelineClient` port traits, and pure timeline phase-decomposition + rolling-baseline calculations to `crates/fabrica-core`.
    * Attach the `agent` label to all 15 canonical `fabrica.*` metrics in `crates/fabrica-observability` / `crates/fabrica-agent`.
-   * Add `observability.telemetry_api_url`, batching, buffer, and `heartbeat_interval_seconds` config fields plus `FABRICA_TELEMETRY_API_URL` / `FABRICA_TELEMETRY_INGEST_TOKEN` env overrides.
+   * Add `observability.telemetry_api_url`, batching, buffer, and `heartbeat_interval_seconds` config fields (rejecting `0` when `telemetry_api_url` is set) plus `FABRICA_TELEMETRY_API_URL` / `FABRICA_TELEMETRY_INGEST_TOKEN` env overrides.
    * Implement the non-blocking bounded-ring-buffer HTTP batch shipper and periodic heartbeat task in `fabrica-observability` / `fabrica-runner` with strict failure isolation and unit tests.
 2. **Telemetry storage, migrations, and ingestion service (`crates/fabrica-telemetry`):**
-   * Scaffold `crates/fabrica-telemetry` (Implementation lib) implementing `TelemetryStore` for SQLite (WAL) and PostgreSQL 16+ with embedded forward-only migrations (`0001_init.sql`).
-   * Implement idempotent `event_id` event/metric/NDJSON ingestion, 64 KiB payload bounds, defensive secret scrubbing, live `agent_fleet_state` projection (`active`/`idle`/`stale`/`offline`), and `execution_baselines` projection.
-3. **Read-only GitHub timeline reconciler and human-merge close-out (`crates/fabrica-telemetry`):**
-   * Implement the background conditional-`ETag` GitHub reconciler using the shared read-only GitHub App credential to ingest issue/PR timeline milestones, close out `pr.handoff_human_merge` lifecycles upon human merge, and materialize `issue_lifecycles` using `fabrica-core`'s phase-decomposition calculator.
+   * Scaffold `crates/fabrica-telemetry` (Implementation lib) implementing `TelemetryStore` for SQLite (WAL) and PostgreSQL 16+ with embedded forward-only migrations (`0001_init.sql`) and commit-safe `seq` watermark support for PostgreSQL SSE replay.
+   * Implement idempotent `event_id` event/metric/NDJSON ingestion, 64 KiB payload bounds, defensive secret scrubbing, live `agent_fleet_state` projection (`active`/`idle`/`stale`/`offline`/`unmonitored`), and `execution_baselines` projection.
+3. **Read-only GitHub timeline reconciler and human-merge close-out (`crates/fabrica-github`, `crates/fabrica-telemetry`):**
+   * Implement the `GitHubTimelineClient` adapter in `crates/fabrica-github` using the shared read-only GitHub App credential and conditional `ETag` polling, and wire the background reconciler in `crates/fabrica-telemetry` to ingest issue/PR timeline milestones, close out `pr.handoff_human_merge` lifecycles upon human merge, and materialize `issue_lifecycles` using `fabrica-core`'s phase-decomposition calculator.
 4. **Telemetry API binary, query contracts, SSE stream, and container packaging (`crates/fabrica-telemetry-api`, `deploy/`):**
-   * Scaffold `crates/fabrica-telemetry-api` (Binary) wiring CLI/env config, database migrations, `/v1/health`, `/v1/ingest/*`, read-only `/v1/*` analytical/live query endpoints, and `GET /v1/stream/events` SSE with `Last-Event-ID` replay.
-   * Enforce `127.0.0.1:8080` default bind and bearer-token auth for non-loopback ingestion; add container target / `deploy/compose.example.yml` service profile and integration tests.
+   * Scaffold `crates/fabrica-telemetry-api` (Binary) wiring CLI/env config, database migrations, concrete `fabrica-github` adapters, `/v1/health`, `/v1/ingest/*`, read-only `/v1/*` analytical/live query endpoints, and `GET /v1/stream/events` SSE with `Last-Event-ID` replay.
+   * Enforce `127.0.0.1:8080` default bind and bearer-token auth for non-loopback ingestion (`FABRICA_TELEMETRY_INGEST_TOKEN`) and read/SSE routes (`FABRICA_TELEMETRY_READ_TOKEN`, fallback to ingest token); add container target / `deploy/compose.example.yml` service profile and integration tests.
 
 ### Phase 2 implementation stories (Opt-In Central State Ledger and Outbox — decoupled from Phase 1)
 
