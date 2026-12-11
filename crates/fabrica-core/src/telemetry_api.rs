@@ -30,6 +30,14 @@ pub struct IngestResponse {
     pub rejected: usize,
 }
 
+/// Result of persisting a validated event batch into [`TelemetryStore`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestEventsOutcome {
+    pub response: IngestResponse,
+    /// `event_id`s of records newly inserted (non-duplicate) by this call.
+    pub accepted_event_ids: Vec<String>,
+}
+
 // ---------- Fleet liveness model (ADR 0007 Section 2) ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1149,7 +1157,7 @@ pub trait TelemetryStore: Send + Sync {
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>>;
 
     fn ingest_metrics<'a>(
         &'a self,
@@ -1160,6 +1168,17 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         events: &'a [StoredGitHubTimelineEvent],
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>>;
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
     fn list_fleet_agents<'a>(
         &'a self,
@@ -1195,6 +1214,11 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
 
     fn query_execution_baselines<'a>(
         &'a self,

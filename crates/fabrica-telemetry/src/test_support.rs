@@ -1,5 +1,3 @@
-use crate::baselines::project_execution_baseline;
-use crate::fleet::project_fleet_event;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
@@ -10,7 +8,7 @@ use fabrica_core::telemetry::{
     fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, BoxFuture, ExecutionBaselineRecord, IngestResponse,
+    AgentFleetStateRecord, BoxFuture, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
     IssueLifecycleSummary, IssuesListResponse, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
@@ -64,11 +62,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
             let mut accepted = 0usize;
             let mut duplicates = 0usize;
+            let mut accepted_event_ids = Vec::new();
 
             for record in events {
                 if !state.event_ids.insert(record.event_id.clone()) {
@@ -81,24 +80,17 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     seq,
                     record: record.clone(),
                 });
-
-                let key = (record.repo.clone(), record.agent.clone());
-                let existing = state.fleet_state.get(&key);
-                if let Some(updated) = project_fleet_event(existing, record) {
-                    state.fleet_state.insert(key, updated);
-                }
-
-                if let Some(baseline) = project_execution_baseline(record) {
-                    state.baselines.push(baseline);
-                }
-
+                accepted_event_ids.push(record.event_id.clone());
                 accepted += 1;
             }
 
-            Ok(IngestResponse {
-                accepted,
-                duplicates,
-                rejected: 0,
+            Ok(IngestEventsOutcome {
+                response: IngestResponse {
+                    accepted,
+                    duplicates,
+                    rejected: 0,
+                },
+                accepted_event_ids,
             })
         })
     }
@@ -149,6 +141,33 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 }
             }
             Ok(inserted)
+        })
+    }
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .fleet_state
+                .get(&(repo.to_string(), agent.to_string()))
+                .cloned())
+        })
+    }
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        record: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            state
+                .fleet_state
+                .insert((record.repo.clone(), record.agent.clone()), record.clone());
+            Ok(())
         })
     }
 
@@ -258,6 +277,17 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 summary.clone(),
             );
             Ok(())
+        })
+    }
+
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            state.baselines.extend(baselines.iter().cloned());
+            Ok(baselines.len())
         })
     }
 

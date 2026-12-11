@@ -44,10 +44,16 @@ fn project_heartbeat(
     existing: Option<&AgentFleetStateRecord>,
     record: &LogRecord,
 ) -> Option<AgentFleetStateRecord> {
-    if let Some(prev) = existing
-        && record.ts < prev.last_seen_at
-    {
-        return None;
+    if let Some(prev) = existing {
+        if record.ts < prev.last_seen_at {
+            return None;
+        }
+        if let Some(stopped_at) = prev.stopped_at
+            && record.run_id == prev.run_id
+            && record.ts <= stopped_at
+        {
+            return None;
+        }
     }
 
     let hb: RunnerHeartbeatFields =
@@ -368,6 +374,53 @@ mod tests {
         assert_eq!(states[0].stopped_at, None);
         assert_eq!(
             classify_fleet_liveness(&states[0], t3 + ChronoDuration::seconds(10)),
+            FleetAgentStatus::Idle
+        );
+    }
+
+    #[test]
+    fn same_timestamp_heartbeat_after_stop_for_same_run_does_not_resurrect_agent() {
+        let t = dt("2026-12-11T12:01:00Z");
+
+        let stop = sample_stopped_event("stop-1", "octo/demo", "agent-a[bot]", "run-1", t);
+        let same_ts_hb = sample_heartbeat_event(
+            "hb-same-ts",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(t),
+            30,
+            t,
+        );
+
+        let states = project_fleet_states(&[stop.clone(), same_ts_hb]);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].stopped_at, Some(t));
+        assert_eq!(
+            classify_fleet_liveness(&states[0], t + ChronoDuration::seconds(5)),
+            FleetAgentStatus::Offline
+        );
+
+        // A distinct restarted run_id at the same timestamp still clears stopped_at.
+        let restarted_hb = sample_heartbeat_event(
+            "hb-restarted",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-2",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t,
+        );
+        let restarted = project_fleet_states(&[stop, restarted_hb]);
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted[0].run_id, "run-2");
+        assert_eq!(restarted[0].stopped_at, None);
+        assert_eq!(
+            classify_fleet_liveness(&restarted[0], t + ChronoDuration::seconds(5)),
             FleetAgentStatus::Idle
         );
     }

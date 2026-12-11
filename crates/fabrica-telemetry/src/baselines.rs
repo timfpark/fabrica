@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Default maximum number of recent samples returned per baseline group.
 pub const DEFAULT_MAX_RECENT_SAMPLES: usize = 20;
 
-/// Computes a deterministic 16-hex comparability key for a [`HostProfile`].
+/// Computes a deterministic `host:<16-hex>` comparability key for a [`HostProfile`].
 pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
     let canonical = format!(
         "{}|{}|{}|{}",
@@ -320,18 +320,24 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
     }
 
     /// Queries persisted CI baselines grouped by `(check_name, runner_label, branch_context)`.
+    ///
+    /// Defaults to `source = "ci_check"` so aggregate CI wait-time rows (`source = "ci_run"`)
+    /// are excluded from per-check duration baselines unless explicitly requested via
+    /// `filter.source`.
     pub async fn query_ci_baselines(
         &self,
         range: &TimeRangeQuery,
         filter: &CiBaselineFilter,
         max_recent_samples: usize,
     ) -> Result<CiBaselinesResponse, TelemetryStoreError> {
+        let source = filter.source.as_deref().unwrap_or("ci_check");
         let raw = self
             .store
-            .query_execution_baselines(filter.source.as_deref(), range)
+            .query_execution_baselines(Some(source), range)
             .await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
+            .filter(|rec| rec.source == source)
             .filter(|rec| rec.check_name.is_some())
             .filter(|rec| {
                 filter
@@ -519,30 +525,49 @@ mod tests {
         assert_eq!(group_a.recent_samples.len(), 2);
         assert_eq!(group_a.recent_samples[0].duration_ms, 3_000);
 
-        // CI baselines filtered by check_name
-        let ci_resp = baselines
+        // Default CI baseline query excludes ci_run wait-time rows and returns only ci_check groups
+        let default_ci_resp = baselines
+            .query_ci_baselines(
+                &range,
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_ci_resp.groups.len(), 2);
+        assert!(
+            default_ci_resp
+                .groups
+                .iter()
+                .all(|g| g.check_name == "rust-test")
+        );
+        assert!(
+            default_ci_resp
+                .groups
+                .iter()
+                .any(|g| g.branch_context == "pr" && g.distribution.p50_ms == Some(20_000.0))
+        );
+        assert!(
+            default_ci_resp
+                .groups
+                .iter()
+                .any(|g| g.branch_context == "main" && g.distribution.p50_ms == Some(18_000.0))
+        );
+
+        // Explicit source = "ci_run" returns CI run wait-time baselines
+        let ci_run_resp = baselines
             .query_ci_baselines(
                 &range,
                 &CiBaselineFilter {
-                    check_name: Some("rust-test".to_string()),
+                    source: Some("ci_run".to_string()),
                     ..Default::default()
                 },
                 DEFAULT_MAX_RECENT_SAMPLES,
             )
             .await
             .unwrap();
-        assert_eq!(ci_resp.groups.len(), 2);
-        assert!(
-            ci_resp
-                .groups
-                .iter()
-                .any(|g| g.branch_context == "pr" && g.distribution.p50_ms == Some(20_000.0))
-        );
-        assert!(
-            ci_resp
-                .groups
-                .iter()
-                .any(|g| g.branch_context == "main" && g.distribution.p50_ms == Some(18_000.0))
-        );
+        assert_eq!(ci_run_resp.groups.len(), 1);
+        assert_eq!(ci_run_resp.groups[0].check_name, "ci_run");
+        assert_eq!(ci_run_resp.groups[0].distribution.p50_ms, Some(45_000.0));
     }
 }

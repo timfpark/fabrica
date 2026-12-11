@@ -1,10 +1,15 @@
+use crate::baselines::project_execution_baseline;
+use crate::fleet::project_fleet_event;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::secret::SecretRedactor;
-use fabrica_core::telemetry::{LogRecord, MetricRecord, redact_log_record, redact_metric_record};
-use fabrica_core::telemetry_api::{
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, TelemetryStore, TelemetryStoreError,
+use fabrica_core::telemetry::{
+    LogRecord, MetricRecord, events, redact_log_record, redact_metric_record,
 };
-use std::collections::HashSet;
+use fabrica_core::telemetry_api::{
+    ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest, IngestResponse,
+    TelemetryStore, TelemetryStoreError,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Maximum serialized UTF-8 byte length permitted for a single ingested event or metric
@@ -78,11 +83,75 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
 
         let stored = self.store.ingest_events(&valid).await?;
+
+        if !stored.accepted_event_ids.is_empty() {
+            let accepted_ids: HashSet<&str> = stored
+                .accepted_event_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let accepted_records: Vec<&LogRecord> = valid
+                .iter()
+                .filter(|record| accepted_ids.contains(record.event_id.as_str()))
+                .collect();
+
+            self.project_accepted_events(&accepted_records).await?;
+        }
+
         Ok(IngestResponse {
-            accepted: stored.accepted,
-            duplicates: stored.duplicates.saturating_add(in_batch_duplicates),
-            rejected: stored.rejected.saturating_add(rejected),
+            accepted: stored.response.accepted,
+            duplicates: stored
+                .response
+                .duplicates
+                .saturating_add(in_batch_duplicates),
+            rejected: stored.response.rejected.saturating_add(rejected),
         })
+    }
+
+    async fn project_accepted_events(
+        &self,
+        accepted_records: &[&LogRecord],
+    ) -> Result<(), TelemetryStoreError> {
+        let mut fleet_batches: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
+        let mut baselines: Vec<ExecutionBaselineRecord> = Vec::new();
+
+        for &record in accepted_records {
+            if matches!(
+                record.event.as_str(),
+                events::RUNNER_HEARTBEAT | events::RUNNER_STOPPED
+            ) && !record.repo.trim().is_empty()
+                && !record.agent.trim().is_empty()
+            {
+                fleet_batches
+                    .entry((record.repo.as_str(), record.agent.as_str()))
+                    .or_default()
+                    .push(record);
+            }
+
+            if let Some(baseline) = project_execution_baseline(record) {
+                baselines.push(baseline);
+            }
+        }
+
+        for ((repo, agent), records) in fleet_batches {
+            let mut current = self.store.get_fleet_state(repo, agent).await?;
+            let mut changed = false;
+            for record in records {
+                if let Some(updated) = project_fleet_event(current.as_ref(), record) {
+                    current = Some(updated);
+                    changed = true;
+                }
+            }
+            if changed && let Some(updated) = current {
+                self.store.upsert_fleet_state(&updated).await?;
+            }
+        }
+
+        if !baselines.is_empty() {
+            self.store.insert_execution_baselines(&baselines).await?;
+        }
+
+        Ok(())
     }
 
     /// Validates, defensively scrubs, deduplicates within-batch, and persists a batch of
@@ -410,5 +479,70 @@ mod tests {
             }
         );
         assert_eq!(store.stored_events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn projects_only_newly_accepted_events_so_duplicates_do_not_double_count_baselines() {
+        use crate::baselines::{
+            BaselineProjectorService, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
+        };
+        use crate::test_support::sample_command_event;
+        use fabrica_core::telemetry::HostProfile;
+        use fabrica_core::telemetry_api::TimeRangeQuery;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store);
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+        let cmd = sample_command_event(
+            "cmd-idemp-1",
+            "octo/demo",
+            "cmd:dup123",
+            "warm",
+            &host,
+            "pr",
+            1_500,
+            0,
+            dt("2026-12-11T12:00:00Z"),
+        );
+
+        let r1 = service
+            .ingest_events(IngestEventsRequest {
+                events: vec![cmd.clone()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.accepted, 1);
+
+        let r2 = service
+            .ingest_events(IngestEventsRequest { events: vec![cmd] })
+            .await
+            .unwrap();
+        assert_eq!(r2.accepted, 0);
+        assert_eq!(r2.duplicates, 1);
+
+        let resp = baselines
+            .query_command_baselines(
+                &TimeRangeQuery {
+                    repo: Some("octo/demo".to_string()),
+                    from: None,
+                    to: None,
+                },
+                &CommandBaselineFilter {
+                    command_fingerprint: Some("cmd:dup123".to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.groups.len(), 1);
+        assert_eq!(resp.groups[0].distribution.count, 1);
     }
 }
