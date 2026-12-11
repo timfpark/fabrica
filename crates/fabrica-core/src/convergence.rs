@@ -524,10 +524,20 @@ pub fn are_required_approvals_met(
     false
 }
 
+const BOT_SUFFIX: &[u8; 5] = b"[bot]";
+
+fn has_bot_suffix(login: &str) -> bool {
+    login
+        .trim()
+        .as_bytes()
+        .last_chunk::<5>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(BOT_SUFFIX))
+}
+
 fn strip_bot_suffix(login: &str) -> &str {
     let trimmed = login.trim();
-    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("[bot]") {
-        &trimmed[..trimmed.len() - 5]
+    if has_bot_suffix(trimmed) {
+        &trimmed[..trimmed.len() - BOT_SUFFIX.len()]
     } else {
         trimmed
     }
@@ -543,11 +553,7 @@ fn author_matches_pr_author(comment_author: &str, pr_author: &str) -> bool {
         return true;
     }
     // GitHub GraphQL returns `Bot.login` without the `[bot]` suffix that REST includes.
-    let comment_is_bot = comment_trimmed.len() >= 5
-        && comment_trimmed[comment_trimmed.len() - 5..].eq_ignore_ascii_case("[bot]");
-    let pr_is_bot =
-        pr_trimmed.len() >= 5 && pr_trimmed[pr_trimmed.len() - 5..].eq_ignore_ascii_case("[bot]");
-    (comment_is_bot || pr_is_bot)
+    (has_bot_suffix(comment_trimmed) || has_bot_suffix(pr_trimmed))
         && strip_bot_suffix(comment_trimmed).eq_ignore_ascii_case(strip_bot_suffix(pr_trimmed))
 }
 
