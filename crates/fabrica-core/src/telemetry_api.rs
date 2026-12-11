@@ -1,6 +1,8 @@
 use crate::output::ReviewVerdict;
 use crate::stage::Stage;
-use crate::telemetry::{HostProfile, LogRecord, MetricRecord, RunnerState, event_fields, events};
+use crate::telemetry::{
+    HostProfile, LogRecord, MetricRecord, RunnerState, compute_issue_trace_id, event_fields, events,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -178,6 +180,27 @@ pub struct FleetAgentsResponse {
     pub agents: Vec<FleetAgentView>,
 }
 
+/// Computes a single rolled-up liveness status for an agent running across one or more
+/// repositories, prioritizing active work and actionable staleness over idle/offline rows:
+/// `Active > Stale > Idle > Unmonitored > Offline`.
+pub fn aggregate_fleet_status(statuses: &[FleetAgentStatus]) -> FleetAgentStatus {
+    const fn priority(status: FleetAgentStatus) -> u8 {
+        match status {
+            FleetAgentStatus::Offline => 0,
+            FleetAgentStatus::Unmonitored => 1,
+            FleetAgentStatus::Idle => 2,
+            FleetAgentStatus::Stale => 3,
+            FleetAgentStatus::Active => 4,
+        }
+    }
+
+    statuses
+        .iter()
+        .copied()
+        .max_by_key(|&s| priority(s))
+        .unwrap_or(FleetAgentStatus::Offline)
+}
+
 // ---------- Stored records & query DTOs (ADR 0007 Section 1 & 6) ----------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,9 +208,40 @@ pub struct TimeRangeQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<DateTime<Utc>>,
+}
+
+/// Role an agent played on a tracked issue/PR (`issue_participants` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIssueRole {
+    Author,
+    Reviewer,
+}
+
+/// Query filter for `/v1/issues?agent=<actor>&role=...`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRoleFilter {
+    #[default]
+    Any,
+    Author,
+    Reviewer,
+}
+
+/// Query parameters for `GET /v1/issues`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuesQuery {
+    #[serde(flatten)]
+    pub range: TimeRangeQuery,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<IssueLifecycleStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRoleFilter>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +256,185 @@ pub struct PaginationQuery {
 pub struct StoredTelemetryEvent {
     pub seq: i64,
     pub record: LogRecord,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EventsPageResponse {
+    pub events: Vec<StoredTelemetryEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Persisted participation row in `issue_participants` keyed by `(repo, issue_number, agent, role)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueParticipantRecord {
+    pub repo: String,
+    pub issue_number: u64,
+    pub issue_trace_id: String,
+    pub agent: String,
+    pub role: AgentIssueRole,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Derives an [`IssueParticipantRecord`] (`author` or `reviewer`) from a canonical runner event
+/// when the record attributes work on a specific issue to an agent.
+pub fn derive_issue_participant(record: &LogRecord) -> Option<IssueParticipantRecord> {
+    if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
+        return None;
+    }
+    let issue_number = record.issue_number?;
+
+    if matches!(
+        record.event.as_str(),
+        events::RUNNER_STARTED
+            | events::RUNNER_HEARTBEAT
+            | events::RUNNER_STOPPED
+            | events::TELEMETRY_SHIP_DROPPED
+            | events::LOCK_ACQUIRED
+            | events::LOCK_CONTENTION
+            | events::LOCK_RELEASED
+            | events::LOCK_STALE_DELETED
+            | events::LOCK_OWNERSHIP_LOST
+            | events::LOCK_ACQUIRE_EXHAUSTED
+            | events::BACKLOG_UPDATED
+            | events::BACKLOG_SCHEMA_ERROR
+            | events::BACKLOG_ROW_MALFORMED
+            | events::BACKLOG_PREREQUISITE_ANOMALY
+            | events::BACKLOG_CONFLICT_RETRYING
+            | events::BACKLOG_CONFLICT_ABORTED
+            | events::BACKLOG_VERIFICATION_FAILED
+    ) {
+        return None;
+    }
+
+    let is_pr_claim = record.event == events::WORK_CLAIMED
+        && record
+            .fields
+            .get("target_type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("pr"));
+
+    let role = if record.stage == Some(Stage::Review)
+        || record.event == events::REVIEW_SUBMITTED
+        || is_pr_claim
+    {
+        AgentIssueRole::Reviewer
+    } else if matches!(
+        record.stage,
+        Some(
+            Stage::Readiness
+                | Stage::Implementation
+                | Stage::Feedback
+                | Stage::CiFix
+                | Stage::ConflictResolution
+                | Stage::Followup
+        )
+    ) || matches!(
+        record.event.as_str(),
+        events::WORK_CLAIMED
+            | events::PR_OPENED
+            | events::FEEDBACK_COMPLETED
+            | events::PR_HANDOFF_HUMAN_MERGE
+            | events::PR_MERGED
+            | events::ISSUE_COMPLETED
+    ) {
+        AgentIssueRole::Author
+    } else {
+        return None;
+    };
+
+    let issue_trace_id = record
+        .issue_trace_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| compute_issue_trace_id(&record.repo, issue_number));
+
+    Some(IssueParticipantRecord {
+        repo: record.repo.clone(),
+        issue_number,
+        issue_trace_id,
+        agent: record.agent.clone(),
+        role,
+        first_seen_at: record.ts,
+        last_seen_at: record.ts,
+    })
+}
+
+/// Per-agent roster row returned by `GET /v1/agents` (grouped across one or all repositories).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRosterSummary {
+    pub agent: String,
+    pub overall_status: FleetAgentStatus,
+    pub repos: Vec<String>,
+    pub active_issue_count: u32,
+    pub authored_issues: u64,
+    pub merged_prs: u64,
+    pub reviews_submitted: u64,
+    pub escalations: u64,
+    pub total_ai_credits: f64,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentsSummaryResponse {
+    pub agents: Vec<AgentRosterSummary>,
+}
+
+/// Per-repository activity breakdown for a single agent in `GET /v1/agents/{agent}/activity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRepoActivitySummary {
+    pub repo: String,
+    pub authored_issues: u64,
+    pub merged_prs: u64,
+    pub reviews_submitted: u64,
+    pub escalations: u64,
+    pub active_execution_ms: u64,
+    pub total_ai_credits: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// Aggregate activity totals across matched repositories in `GET /v1/agents/{agent}/activity`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivityTotals {
+    pub authored_issues: u64,
+    pub merged_prs: u64,
+    pub reviews_submitted: u64,
+    pub escalations: u64,
+    pub active_execution_ms: u64,
+    pub total_ai_credits: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+}
+
+/// Cross-repo participated issue/PR row in `GET /v1/agents/{agent}/activity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIssueWorkItem {
+    pub repo: String,
+    pub issue_number: u64,
+    pub issue_trace_id: String,
+    pub roles: Vec<AgentIssueRole>,
+    pub status: IssueLifecycleStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivityResponse {
+    pub agent: String,
+    pub overall_status: FleetAgentStatus,
+    pub fleet_states: Vec<FleetAgentView>,
+    pub repos: Vec<AgentRepoActivitySummary>,
+    pub totals: AgentActivityTotals,
+    pub recent_issues: Vec<AgentIssueWorkItem>,
+    pub recent_events: Vec<StoredTelemetryEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Normalized milestone fetched from GitHub (`github_timeline_events` table).
@@ -1164,14 +1397,22 @@ pub trait TelemetryStore: Send + Sync {
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,
+        agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>;
 
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,
+        agent: Option<&'a str>,
         after_seq: i64,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
+    fn list_agent_events<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>>;
 
     fn get_issue_events<'a>(
         &'a self,
@@ -1187,7 +1428,7 @@ pub trait TelemetryStore: Send + Sync {
 
     fn list_issue_lifecycles<'a>(
         &'a self,
-        query: &'a TimeRangeQuery,
+        query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
 
@@ -1195,6 +1436,17 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>;
 
     fn query_execution_baselines<'a>(
         &'a self,
@@ -1638,5 +1890,100 @@ mod tests {
         assert_eq!(ci_groups[0].check_name, "rust-test");
         assert_eq!(ci_groups[0].runner_label, "ubuntu-latest");
         assert_eq!(ci_groups[0].distribution.p50_ms, Some(45_000.0));
+    }
+
+    #[test]
+    fn aggregate_fleet_status_prioritizes_active_and_stale_across_repos() {
+        assert_eq!(aggregate_fleet_status(&[]), FleetAgentStatus::Offline);
+        assert_eq!(
+            aggregate_fleet_status(&[FleetAgentStatus::Offline, FleetAgentStatus::Unmonitored]),
+            FleetAgentStatus::Unmonitored
+        );
+        assert_eq!(
+            aggregate_fleet_status(&[FleetAgentStatus::Offline, FleetAgentStatus::Idle]),
+            FleetAgentStatus::Idle
+        );
+        assert_eq!(
+            aggregate_fleet_status(&[FleetAgentStatus::Idle, FleetAgentStatus::Stale]),
+            FleetAgentStatus::Stale
+        );
+        assert_eq!(
+            aggregate_fleet_status(&[
+                FleetAgentStatus::Offline,
+                FleetAgentStatus::Stale,
+                FleetAgentStatus::Active,
+            ]),
+            FleetAgentStatus::Active
+        );
+    }
+
+    #[test]
+    fn derive_issue_participant_classifies_author_reviewer_and_ignores_non_work_events() {
+        let ts = dt("2026-12-11T12:00:00Z");
+
+        let author_ctx = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/app-a".to_string(),
+            run_id: "run-1".to_string(),
+            stage: Some(Stage::Implementation),
+            issue_number: Some(12),
+            ..Default::default()
+        };
+        let author_ev = LogRecord::new(
+            LogLevel::Info,
+            events::PR_OPENED,
+            &author_ctx,
+            ts,
+            Map::new(),
+        );
+        let author_p = derive_issue_participant(&author_ev).expect("author participant");
+        assert_eq!(author_p.repo, "octo/app-a");
+        assert_eq!(author_p.issue_number, 12);
+        assert_eq!(author_p.agent, "octo-agent-alejandro[bot]");
+        assert_eq!(author_p.role, AgentIssueRole::Author);
+        assert_eq!(
+            author_p.issue_trace_id,
+            compute_issue_trace_id("octo/app-a", 12)
+        );
+
+        // Stage 4 review claim (`target_type = "pr"`) without stage still classifies as Reviewer
+        let reviewer_ctx = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/app-b".to_string(),
+            run_id: "run-2".to_string(),
+            stage: None,
+            issue_number: Some(77),
+            ..Default::default()
+        };
+        let mut pr_claim_fields = Map::new();
+        pr_claim_fields.insert("target_type".to_string(), json!("pr"));
+        let pr_claim_ev = LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            &reviewer_ctx,
+            ts,
+            pr_claim_fields,
+        );
+        let reviewer_p = derive_issue_participant(&pr_claim_ev).expect("reviewer participant");
+        assert_eq!(reviewer_p.role, AgentIssueRole::Reviewer);
+
+        // Heartbeats and lock events do not generate issue participation rows
+        let heartbeat_ev = LogRecord::new(
+            LogLevel::Debug,
+            events::RUNNER_HEARTBEAT,
+            &author_ctx,
+            ts,
+            Map::new(),
+        );
+        assert!(derive_issue_participant(&heartbeat_ev).is_none());
+
+        let lock_ev = LogRecord::new(
+            LogLevel::Info,
+            events::LOCK_ACQUIRED,
+            &author_ctx,
+            ts,
+            Map::new(),
+        );
+        assert!(derive_issue_participant(&lock_ev).is_none());
     }
 }
