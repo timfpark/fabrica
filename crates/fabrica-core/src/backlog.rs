@@ -1920,9 +1920,7 @@ pub fn patch_backlog_body_with_unblocked(
                     expected_modified_indices.insert(idx);
                     updated_dependent_issues.push(valid.issue_number);
                 } else if previously_unblocked.contains(&valid.issue_number)
-                    && valid.prerequisites.is_empty()
-                    && valid.owner.is_none()
-                    && is_blocked_on_prerequisites(&valid.outcome)
+                    && is_stale_unblocked(valid)
                 {
                     let edits = [(
                         doc.columns.outcome,
@@ -1979,6 +1977,12 @@ fn should_unblock_on_complete(valid: &ValidBacklogRow, completed_issue: u64) -> 
         && is_blocked_on_prerequisites(&valid.outcome)
         && !valid.prerequisites.is_empty()
         && valid.prerequisites.iter().all(|&p| p == completed_issue)
+}
+
+fn is_stale_unblocked(valid: &ValidBacklogRow) -> bool {
+    valid.prerequisites.is_empty()
+        && valid.owner.is_none()
+        && is_blocked_on_prerequisites(&valid.outcome)
 }
 
 fn require_valid_target_row(
@@ -2095,10 +2099,7 @@ pub fn verify_patch_invariants(
                 .filter_map(|&orig_idx| original_doc.rows.get(orig_idx))
                 .filter_map(BacklogRow::as_valid)
                 .filter(|valid| {
-                    should_unblock_on_complete(valid, *issue_number)
-                        || (valid.prerequisites.is_empty()
-                            && valid.owner.is_none()
-                            && is_blocked_on_prerequisites(&valid.outcome))
+                    should_unblock_on_complete(valid, *issue_number) || is_stale_unblocked(valid)
                 })
                 .map(|valid| valid.issue_number)
                 .collect();
@@ -2236,9 +2237,7 @@ pub fn verify_backlog_mutation(
                     };
                 }
                 if expected_unblocked_issues.contains(&valid.issue_number)
-                    && valid.prerequisites.is_empty()
-                    && valid.owner.is_none()
-                    && is_blocked_on_prerequisites(&valid.outcome)
+                    && is_stale_unblocked(valid)
                 {
                     return VerificationOutcome::Failed {
                         details: format!(
