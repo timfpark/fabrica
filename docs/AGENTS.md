@@ -18,6 +18,7 @@ estimated_reading_time: 2
 | Path                                        | Contents                                                                                          | When to read                                                                         |
 |---------------------------------------------|---------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
 | [adrs/](./adrs/README.md)                   | Architecture Decision Records and index capturing accepted design choices and governed subsystems | Before modifying governed subsystems or proposing new architectural changes          |
+| [development.md](./development.md)          | Contributor setup, Dev Container environment, Cargo workspace crate map, and validation workflow  | When contributing to Fabrica itself or setting up a local development environment    |
 | [previous-work/](./previous-work/README.md) | Prior art and production case studies on autonomous coding agents and AI software factories       | When researching orchestration patterns, safety boundaries, review gates, or metrics |
 
 ## Operating conventions

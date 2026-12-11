@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::agent::{AssignmentEventType, IssueAssignmentEvent};
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::http::{
     HttpParseError, RateLimitInfo, compute_rate_limit_backoff, parse_gh_api_include_output,
@@ -156,6 +157,8 @@ pub struct GhIssue {
     pub state: String,
     #[serde(default)]
     pub state_reason: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     pub user: Option<GhUser>,
     #[serde(default)]
     pub labels: Vec<GhLabel>,
@@ -202,6 +205,8 @@ pub struct GhLabel {
 pub struct GhPullRequest {
     pub number: u64,
     pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
     pub state: String,
     pub user: Option<GhUser>,
     pub head: GhGitRef,
@@ -210,6 +215,25 @@ pub struct GhPullRequest {
     pub labels: Vec<GhLabel>,
     #[serde(default)]
     pub assignees: Vec<GhUser>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhIssueComment {
+    pub id: u64,
+    #[serde(default)]
+    pub user: Option<GhUser>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhCreatedPullRequest {
+    pub number: u64,
+    #[serde(default)]
+    pub html_url: String,
+    pub head: GhGitRef,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -237,6 +261,8 @@ struct RawTimelineEvent {
     event: Option<String>,
     #[serde(default)]
     actor: Option<GhUser>,
+    #[serde(default)]
+    assignee: Option<GhUser>,
     #[serde(default)]
     label: Option<GhLabel>,
     #[serde(default)]
@@ -899,6 +925,99 @@ impl<E: GhExecutor> GhClient<E> {
         let body = serde_json::json!({ "body": self.redact(body_markdown) });
         self.api_request("POST", &endpoint, Some(&body), false)
             .await
+    }
+
+    /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional `ETag` polling.
+    pub async fn list_assigned_open_issues(
+        &self,
+        repo: &str,
+        assignee: &str,
+    ) -> Result<(Vec<GhIssue>, GhApiResponse), GhError> {
+        let encoded = url_encode_query_component(assignee);
+        let endpoint = format!("/repos/{repo}/issues?state=open&assignee={encoded}&per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, true).await?;
+        let items: Vec<GhIssue> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let issues_only = items
+            .into_iter()
+            .filter(|item| item.pull_request.is_none())
+            .collect();
+        Ok((issues_only, resp))
+    }
+
+    /// Lists open pull requests in `repo` using conditional `ETag` polling.
+    pub async fn list_open_pull_requests(
+        &self,
+        repo: &str,
+    ) -> Result<(Vec<GhPullRequest>, GhApiResponse), GhError> {
+        let endpoint = format!("/repos/{repo}/pulls?state=open&per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, true).await?;
+        let prs: Vec<GhPullRequest> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok((prs, resp))
+    }
+
+    /// Fetches issue conversation comments in chronological order.
+    pub async fn get_issue_comments(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<GhIssueComment>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments?per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    /// Fetches live uncached `assigned` / `unassigned` timeline events for ADR 0002 claim verification.
+    pub async fn get_issue_assignment_events(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Vec<IssueAssignmentEvent>, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let raw_events: Vec<RawTimelineEvent> = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+        let events = raw_events
+            .into_iter()
+            .filter_map(|ev| {
+                let event_type = match ev.event.as_deref()? {
+                    "assigned" => AssignmentEventType::Assigned,
+                    "unassigned" => AssignmentEventType::Unassigned,
+                    _ => return None,
+                };
+                let assignee = ev.assignee.or(ev.actor)?.login;
+                Some(IssueAssignmentEvent {
+                    event_type,
+                    assignee,
+                    created_at: ev.created_at,
+                })
+            })
+            .collect();
+        Ok(events)
+    }
+
+    /// Opens a pull request via `POST /repos/{owner}/{repo}/pulls` with redacted title and body.
+    pub async fn create_pull_request(
+        &self,
+        repo: &str,
+        title: &str,
+        body_markdown: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<GhCreatedPullRequest, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls");
+        let body = serde_json::json!({
+            "title": self.redact(title),
+            "body": self.redact(body_markdown),
+            "head": head,
+            "base": base,
+        });
+        let resp = self
+            .api_request("POST", &endpoint, Some(&body), false)
+            .await?;
+        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 }
 

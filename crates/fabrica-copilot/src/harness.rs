@@ -4,10 +4,10 @@ use chrono::Utc;
 use fabrica_core::config::{FabricaConfig, LogLevel};
 use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
-    GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals, ReadOnlyCredentialProvider,
-    ReadOnlyTokenLease, StageOutcome, StreamObservation, ThrashingAlert, build_copilot_args,
-    build_copilot_child_env, check_git_post_conditions, classify_nonzero_exit,
-    is_otel_enabled_from_env,
+    GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent,
+    ReadOnlyCredentialProvider, ReadOnlyTokenLease, StageOutcome, StreamObservation,
+    ThrashingAlert, build_copilot_args, build_copilot_child_env, check_git_post_conditions,
+    classify_nonzero_exit, is_otel_enabled_from_env,
 };
 use fabrica_core::output::{
     CiFixStatus, ConflictResolutionStatus, ExtractionSource, FeedbackStatus, ImplementationStatus,
@@ -53,6 +53,9 @@ pub enum HarnessError {
 
     #[error("cumulative issue credit budget exceeded ({spent:.2} > {limit:.2})")]
     IssueBudgetExceeded { spent: f64, limit: f64 },
+
+    #[error("stage execution cancelled by shutdown signal")]
+    Cancelled,
 }
 
 /// Request describing a single Copilot CLI stage execution.
@@ -88,6 +91,8 @@ pub struct StageExecutionResult {
     pub retained_log_dir: Option<PathBuf>,
     pub detail: Option<String>,
     pub issue_budget_exceeded: bool,
+    pub cancelled: bool,
+    pub observed_commands: Vec<ObservedCommandEvent>,
 }
 
 /// Non-interactive Copilot CLI stage invocation harness per ADR 0003.
@@ -150,6 +155,25 @@ impl CopilotStageHarness {
         req: &StageExecutionRequest,
         issue_budget: &mut IssueCreditBudget,
     ) -> Result<StageExecutionResult, HarnessError> {
+        self.execute_stage_with_shutdown(config, req, issue_budget, None)
+            .await
+    }
+
+    /// Executes a complete Copilot CLI stage with graceful shutdown cancellation support.
+    /// If `shutdown` becomes `true`, any active child `copilot` process group is torn down
+    /// cleanly (`SIGTERM` -> grace -> `SIGKILL`), `GH_CONFIG_DIR` is purged, and any minted
+    /// read-only App token is revoked before returning [`HarnessError::Cancelled`].
+    pub async fn execute_stage_with_shutdown(
+        &self,
+        config: &FabricaConfig,
+        req: &StageExecutionRequest,
+        issue_budget: &mut IssueCreditBudget,
+        mut shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<StageExecutionResult, HarnessError> {
+        if shutdown.as_deref().is_some_and(|rx| *rx.borrow()) {
+            return Err(HarnessError::Cancelled);
+        }
+
         let session_id = Uuid::new_v4().to_string();
         let mut corr = req.correlation.clone();
         corr.stage = Some(req.stage);
@@ -237,6 +261,7 @@ impl CopilotStageHarness {
                 &req.host_profile,
                 timeout,
                 config.copilot.max_consecutive_identical_tool_failures,
+                shutdown.as_deref_mut(),
             )
             .await;
 
@@ -247,6 +272,9 @@ impl CopilotStageHarness {
         }
 
         let raw = run_result?;
+        if raw.cancelled {
+            return Err(HarnessError::Cancelled);
+        }
 
         let mut total_usage = read_usage_file(ephemeral.usage_file());
         let mut total_duration_ms = raw.duration_ms;
@@ -300,11 +328,15 @@ impl CopilotStageHarness {
                             assistant_msg,
                             &validation_errors,
                             timeout,
+                            shutdown,
                         )
                         .await;
 
                     match repair_res {
                         Ok(repair_out) => {
+                            if repair_out.cancelled {
+                                return Err(HarnessError::Cancelled);
+                            }
                             total_duration_ms =
                                 total_duration_ms.saturating_add(repair_out.duration_ms);
                             if let Some(ref ru) = repair_out.usage {
@@ -428,9 +460,12 @@ impl CopilotStageHarness {
             retained_log_dir,
             detail,
             issue_budget_exceeded,
+            cancelled: false,
+            observed_commands: raw.observed_commands,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_single_repair_pass(
         &self,
         config: &FabricaConfig,
@@ -439,6 +474,7 @@ impl CopilotStageHarness {
         malformed_response: &str,
         validation_errors: &[String],
         timeout: Duration,
+        shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RepairPassResult, HarnessError> {
         let repair_ephemeral = EphemeralStageDir::create()?;
         let repair_prompt = render_repair_prompt(req.stage, malformed_response, validation_errors);
@@ -467,10 +503,19 @@ impl CopilotStageHarness {
                 &req.host_profile,
                 timeout,
                 config.copilot.max_consecutive_identical_tool_failures,
+                shutdown,
             )
             .await?;
 
         repair_ephemeral.purge_gh_config_dir();
+        if raw.cancelled {
+            return Ok(RepairPassResult {
+                parsed: None,
+                duration_ms: raw.duration_ms,
+                usage: None,
+                cancelled: true,
+            });
+        }
         let usage = read_usage_file(repair_ephemeral.usage_file());
 
         let parsed = if !raw.timed_out && raw.thrashing_alert.is_none() && raw.exit_code == Some(0)
@@ -485,6 +530,7 @@ impl CopilotStageHarness {
             parsed,
             duration_ms: raw.duration_ms,
             usage,
+            cancelled: false,
         })
     }
 
@@ -498,6 +544,7 @@ impl CopilotStageHarness {
         host_profile: &HostProfile,
         timeout: Duration,
         thrashing_threshold: u32,
+        mut shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RawProcessRun, HarnessError> {
         let args = build_copilot_args(spec);
 
@@ -567,11 +614,18 @@ impl CopilotStageHarness {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut timed_out = false;
+        let mut cancelled = false;
         let mut thrashing_alert: Option<ThrashingAlert> = None;
+        let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
 
         loop {
             let read_fut = reader.next_line();
+            let shutdown_fut = wait_for_shutdown(shutdown.as_deref_mut());
             tokio::select! {
+                () = shutdown_fut => {
+                    cancelled = true;
+                    break;
+                }
                 () = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
                     break;
@@ -586,6 +640,7 @@ impl CopilotStageHarness {
                                     StreamObservation::CommandCompleted(ev) => {
                                         self.emit_command_completed(corr, &ev, host_profile);
                                         self.record_command_metric(corr, &ev);
+                                        observed_commands.push(ev);
                                     }
                                     StreamObservation::GithubRead(ev) => {
                                         self.emit_github_read(corr, &ev);
@@ -606,20 +661,27 @@ impl CopilotStageHarness {
             }
         }
 
-        let exit_code = if timed_out || thrashing_alert.is_some() {
+        let exit_code = if cancelled || timed_out || thrashing_alert.is_some() {
             teardown_process_group(child.as_mut(), self.teardown_grace).await;
             None
         } else {
-            // Wait for child exit with remaining timeout budget.
+            // Wait for child exit with remaining timeout budget or shutdown signal.
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Ok(wait_res) =
-                tokio::time::timeout(remaining, std::pin::Pin::from(child.wait())).await
-            {
-                wait_res.ok().and_then(|s| s.code())
-            } else {
-                timed_out = true;
-                teardown_process_group(child.as_mut(), self.teardown_grace).await;
-                None
+            tokio::select! {
+                () = wait_for_shutdown(shutdown) => {
+                    cancelled = true;
+                    teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                    None
+                }
+                wait_res = tokio::time::timeout(remaining, std::pin::Pin::from(child.wait())) => {
+                    if let Ok(status_res) = wait_res {
+                        status_res.ok().and_then(|s| s.code())
+                    } else {
+                        timed_out = true;
+                        teardown_process_group(child.as_mut(), self.teardown_grace).await;
+                        None
+                    }
+                }
             }
         };
 
@@ -634,10 +696,12 @@ impl CopilotStageHarness {
         Ok(RawProcessRun {
             exit_code,
             timed_out,
+            cancelled,
             thrashing_alert,
             final_assistant_message: tracker.final_assistant_message().map(ToString::to_string),
             stream_errors: tracker.stream_errors().to_vec(),
             timing_totals: tracker.timing_totals().clone(),
+            observed_commands,
             stderr: stderr_text,
             duration_ms,
         })
@@ -963,10 +1027,12 @@ impl CopilotStageHarness {
 struct RawProcessRun {
     exit_code: Option<i32>,
     timed_out: bool,
+    cancelled: bool,
     thrashing_alert: Option<ThrashingAlert>,
     final_assistant_message: Option<String>,
     stream_errors: Vec<String>,
     timing_totals: LocalTimingTotals,
+    observed_commands: Vec<ObservedCommandEvent>,
     stderr: String,
     duration_ms: u64,
 }
@@ -975,6 +1041,24 @@ struct RepairPassResult {
     parsed: Option<ParsedStageOutput>,
     duration_ms: u64,
     usage: Option<CopilotUsage>,
+    cancelled: bool,
+}
+
+async fn wait_for_shutdown(rx: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    match rx {
+        None => std::future::pending::<()>().await,
+        Some(watch_rx) => {
+            if *watch_rx.borrow() {
+                return;
+            }
+            while watch_rx.changed().await.is_ok() {
+                if *watch_rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Performs POSIX process-group teardown: `SIGTERM` -> wait `grace` (default 15s) -> `SIGKILL`.

@@ -1,0 +1,68 @@
+---
+title: Fabrica Development Guide
+description: Contributor setup, Dev Container environment, Cargo workspace crate architecture, and validation workflow for developing Fabrica
+author: Tim Park
+ms.date: 2026-12-10
+ms.topic: how-to
+keywords:
+  - development
+  - devcontainer
+  - cargo workspace
+  - contributing
+  - validation
+estimated_reading_time: 3
+---
+
+## Repository and crate layout
+
+| Path                                                              | Purpose                                                                                                                                                                        |
+|-------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [Cargo.toml](../Cargo.toml)                                       | Unified Rust Cargo workspace (`fabrica-core`, `fabrica-git`, `fabrica-github`, `fabrica-observability`, `fabrica-copilot`, `fabrica-agent`, `fabrica-runner`)                  |
+| [crates/fabrica-core/](../crates/fabrica-core/)                   | **Contract** crate (lib): pure, I/O-free config loader, domain types, prompt templates/renderer, output schemas, attempt markers, redactor, telemetry, agent/Copilot contracts |
+| [crates/fabrica-git/](../crates/fabrica-git/)                     | **Implementation** crate (lib): Git worktree lifecycle utilities, `origin/main` config/prompt/guide reads, post-exit Git invariant verifier, RAII cleanup guards               |
+| [crates/fabrica-github/](../crates/fabrica-github/)               | **Implementation** crate (lib): deterministic `gh` CLI wrapper (`ETag`/backoff/`Date`), read-only App token minting/revocation, issue routing, backlog coordinator             |
+| [crates/fabrica-observability/](../crates/fabrica-observability/) | **Implementation** crate (lib): four-layer redacting NDJSON/pretty logger, host profiler, and pluggable metrics sinks (`none`, `jsonl`, `otlp`)                                |
+| [crates/fabrica-copilot/](../crates/fabrica-copilot/)             | **Implementation** crate (lib): non-interactive Copilot CLI harness (`setsid`, timeouts, tool-thrashing, RAII ephemeral dirs, `GH_CONFIG_DIR`, repair pass, log retention)     |
+| [crates/fabrica-agent/](../crates/fabrica-agent/)                 | **Implementation** crate (lib): deterministic Stage 1–3 Issue Agent polling loop, CONWIP/claim orchestration, readiness/implementation/local-gate verification, escalation     |
+| [crates/fabrica-runner/](../crates/fabrica-runner/)               | **Binary** crate (bin): `fabrica` CLI (`run`, `init`, `doctor`, `render-prompt`, `version`), config composition, signal setup, and startup diagnostics                         |
+| [docs/adrs/](../docs/adrs/README.md)                              | Architecture Decision Records and decision index                                                                                                                               |
+| [tools/](../tools/README.md)                                      | Repository provisioning, validation, CLI wrapper, lock helper, and PR scripts                                                                                                  |
+| [.github/workflows/](../.github/workflows/ci.yml)                 | GitHub Actions CI workflow validating pull requests and pushes to `main`                                                                                                       |
+| [.devcontainer/](../.devcontainer/devcontainer.json)              | Reproducible development container definition                                                                                                                                  |
+| [AGENTS.md](../AGENTS.md)                                         | Repository map and working conventions for coding agents                                                                                                                       |
+
+## Development container setup
+
+Open this repository in a Dev Container (VS Code Dev Containers, GitHub Codespaces, or the Dev Container CLI) to launch an environment pre-installed with `git`, `gh`, `copilot`, Node.js LTS, the pinned Rust toolchain (`rustfmt`, `clippy`), `sccache`, `jq`, `ripgrep`, and `shellcheck`.
+
+The container configures npm globally via `/etc/npmrc` (`NPM_CONFIG_GLOBALCONFIG=/etc/npmrc`) to use the `https://packagefeedproxy.microsoft.io/npm/` registry proxy during feature installation and across every shell and Node.js version in the container, and sets `RUSTC_WRAPPER=sccache` (`SCCACHE_DIR=/var/cache/sccache`) for fast multi-worktree incremental Rust builds.
+
+Verify the core tools, registry configuration, and local runner wrapper after the container finishes building:
+
+```bash
+git --version
+gh --version
+copilot --version
+rustc --version
+cargo --version
+sccache --version
+npm config get registry
+./tools/cli version
+./tools/cli doctor --log-format pretty
+```
+
+`./tools/cli` builds and runs the workspace `fabrica` binary directly from source (`cargo run --bin fabrica -- ...`) without installing it globally.
+
+## Validating and submitting changes
+
+Always implement changes on a dedicated feature branch, run `./tools/check` to validate your branch, Conventional Commits, Markdown frontmatter/linting, and locked Rust workspace checks (`cargo fmt`, `cargo build`, `cargo clippy`, and `cargo test`), and then create a Conventional Commit and pull request (or use `./tools/pr` to automate those steps):
+
+```bash
+git checkout -b feat/short-description
+./tools/check
+./tools/pr --all -m "feat: describe your change"
+```
+
+Pull requests targeting `main` and pushes to `main` automatically run `./tools/check --skip-rust` alongside parallel cached Rust formatting, Clippy, build, and test jobs in GitHub Actions via [.github/workflows/ci.yml](../.github/workflows/ci.yml).
+
+For Rust crate architecture rules (Contract, Implementation, Kit, and Binary dependency boundaries), see [.github/instructions/rust.instructions.md](../.github/instructions/rust.instructions.md). For backlog locking and script usage, see [tools/AGENTS.md](../tools/AGENTS.md).

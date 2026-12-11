@@ -6,6 +6,7 @@ members = [
     "crates/fabrica-github",
     "crates/fabrica-observability",
     "crates/fabrica-copilot",
+    "crates/fabrica-agent",
     "crates/fabrica-runner",
 ]
 
@@ -34,6 +35,7 @@ struct_field_names = "allow"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+fabrica-agent = { path = "crates/fabrica-agent" }
 fabrica-copilot = { path = "crates/fabrica-copilot" }
 fabrica-core = { path = "crates/fabrica-core" }
 fabrica-git = { path = "crates/fabrica-git" }

@@ -268,6 +268,19 @@ pub fn build_copilot_child_env(
     );
     overrides.insert("GIT_CONFIG_VALUE_0".to_string(), String::new());
 
+    // Because global/system Git config is disabled to isolate credential helpers,
+    // supply deterministic commit author/committer identity from the agent actor.
+    if let Some(agent) = otel_ctx
+        .map(|ctx| ctx.agent.trim())
+        .filter(|a| !a.is_empty())
+    {
+        let email = format!("{agent}@users.noreply.github.com");
+        overrides.insert("GIT_AUTHOR_NAME".to_string(), agent.to_string());
+        overrides.insert("GIT_AUTHOR_EMAIL".to_string(), email.clone());
+        overrides.insert("GIT_COMMITTER_NAME".to_string(), agent.to_string());
+        overrides.insert("GIT_COMMITTER_EMAIL".to_string(), email);
+    }
+
     if has_read_only_gh_credential {
         if let Some(repo_name) = repo
             && !repo_name.is_empty()
@@ -976,6 +989,23 @@ mod tests {
             Some("service.name=fabrica"),
             Some(&otel_ctx),
             Some("0123456789abcdef"),
+        );
+
+        assert_eq!(
+            env.overrides.get("GIT_AUTHOR_NAME").map(String::as_str),
+            Some("adam")
+        );
+        assert_eq!(
+            env.overrides.get("GIT_AUTHOR_EMAIL").map(String::as_str),
+            Some("adam@users.noreply.github.com")
+        );
+        assert_eq!(
+            env.overrides.get("GIT_COMMITTER_NAME").map(String::as_str),
+            Some("adam")
+        );
+        assert_eq!(
+            env.overrides.get("GIT_COMMITTER_EMAIL").map(String::as_str),
+            Some("adam@users.noreply.github.com")
         );
 
         for scrubbed in [
