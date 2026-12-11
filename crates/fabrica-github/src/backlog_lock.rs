@@ -531,6 +531,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
 
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), self.repo.clone());
+        labels.insert("agent".to_string(), self.holder.clone());
         labels.insert("lock_ref".to_string(), lease.lock_ref.clone());
         labels.insert("purpose".to_string(), lease.purpose.as_str().to_string());
         #[allow(clippy::cast_precision_loss)]
@@ -650,6 +651,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogLockClient<'a, E, R> {
 
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), self.repo.clone());
+        labels.insert("agent".to_string(), self.holder.clone());
         labels.insert("lock_ref".to_string(), lease.lock_ref.clone());
         labels.insert("purpose".to_string(), lease.purpose.as_str().to_string());
         labels.insert("verified".to_string(), verified.to_string());

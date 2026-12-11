@@ -517,6 +517,11 @@ pub struct ObservabilityConfig {
     pub metrics_file: Option<String>,
     pub extra_secret_env_vars: Vec<String>,
     pub command_patterns: CommandPatternsConfig,
+    pub telemetry_api_url: Option<String>,
+    pub telemetry_batch_size: usize,
+    pub telemetry_flush_interval_ms: u64,
+    pub telemetry_buffer_capacity: usize,
+    pub heartbeat_interval_seconds: u64,
 }
 
 impl Default for ObservabilityConfig {
@@ -530,6 +535,11 @@ impl Default for ObservabilityConfig {
             metrics_file: None,
             extra_secret_env_vars: Vec::new(),
             command_patterns: CommandPatternsConfig::default(),
+            telemetry_api_url: None,
+            telemetry_batch_size: 50,
+            telemetry_flush_interval_ms: 2000,
+            telemetry_buffer_capacity: 2000,
+            heartbeat_interval_seconds: 30,
         }
     }
 }
@@ -761,9 +771,15 @@ struct RawObservabilityConfig {
     metrics_file: Nullable<String>,
     extra_secret_env_vars: Option<Vec<String>>,
     command_patterns: Option<RawCommandPatternsConfig>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    telemetry_api_url: Nullable<String>,
+    telemetry_batch_size: Option<usize>,
+    telemetry_flush_interval_ms: Option<u64>,
+    telemetry_buffer_capacity: Option<usize>,
+    heartbeat_interval_seconds: Option<u64>,
 }
 
-/// Environment overrides defined by ADRs 0002, 0003, and Issue #8.
+/// Environment overrides defined by ADRs 0002, 0003, 0007, and Issue #8.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EnvOverrides {
     pub repo: Option<String>,
@@ -774,6 +790,7 @@ pub struct EnvOverrides {
     pub max_ai_credits: Option<f64>,
     pub max_credits_per_issue: Option<f64>,
     pub log_format: Option<LogFormat>,
+    pub telemetry_api_url: Option<String>,
 }
 
 impl EnvOverrides {
@@ -831,6 +848,9 @@ impl EnvOverrides {
                 field: "FABRICA_LOG_FORMAT".to_string(),
                 message: format!("invalid log format '{val}' (expected 'json' or 'pretty')"),
             })?);
+        }
+        if let Some(val) = non_empty(lookup("FABRICA_TELEMETRY_API_URL")) {
+            overrides.telemetry_api_url = Some(val);
         }
 
         Ok(overrides)
@@ -1173,6 +1193,22 @@ impl FabricaConfig {
                     self.observability.command_patterns.check = v;
                 }
             }
+            obs.telemetry_api_url
+                .apply_with(&mut self.observability.telemetry_api_url, |s| {
+                    non_empty(Some(s))
+                });
+            if let Some(v) = obs.telemetry_batch_size {
+                self.observability.telemetry_batch_size = v;
+            }
+            if let Some(v) = obs.telemetry_flush_interval_ms {
+                self.observability.telemetry_flush_interval_ms = v;
+            }
+            if let Some(v) = obs.telemetry_buffer_capacity {
+                self.observability.telemetry_buffer_capacity = v;
+            }
+            if let Some(v) = obs.heartbeat_interval_seconds {
+                self.observability.heartbeat_interval_seconds = v;
+            }
         }
 
         Ok(())
@@ -1215,6 +1251,9 @@ impl FabricaConfig {
         }
         if let Some(v) = env.log_format {
             self.observability.log_format = v;
+        }
+        if let Some(url) = &env.telemetry_api_url {
+            self.observability.telemetry_api_url = Some(url.clone());
         }
     }
 
@@ -1424,6 +1463,47 @@ impl FabricaConfig {
                     field: format!("observability.command_patterns.{category}"),
                     message: format!("invalid regex '{pat}': {e}"),
                 })?;
+            }
+        }
+
+        if self.observability.telemetry_batch_size == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "observability.telemetry_batch_size".to_string(),
+                message: "must be greater than 0".to_string(),
+            });
+        }
+        require_positive_u64(
+            "observability.telemetry_flush_interval_ms",
+            self.observability.telemetry_flush_interval_ms,
+        )?;
+        if self.observability.telemetry_buffer_capacity == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "observability.telemetry_buffer_capacity".to_string(),
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        if let Some(api_url) = &self.observability.telemetry_api_url {
+            let parsed = url::Url::parse(api_url).map_err(|e| ConfigError::InvalidValue {
+                field: "observability.telemetry_api_url".to_string(),
+                message: format!("invalid URL '{api_url}': {e}"),
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(ConfigError::InvalidValue {
+                    field: "observability.telemetry_api_url".to_string(),
+                    message: format!(
+                        "must be an absolute http:// or https:// URL, got '{api_url}'"
+                    ),
+                });
+            }
+            if self.observability.heartbeat_interval_seconds < 5 {
+                return Err(ConfigError::InvalidValue {
+                    field: "observability.heartbeat_interval_seconds".to_string(),
+                    message: format!(
+                        "must be >= 5 seconds when observability.telemetry_api_url is configured (got {})",
+                        self.observability.heartbeat_interval_seconds
+                    ),
+                });
             }
         }
 
@@ -1785,5 +1865,82 @@ models:
 
         let warn = cfg.check_model_diversity().expect("same claude family");
         assert_eq!(warn.family, "claude");
+    }
+
+    #[test]
+    fn telemetry_api_config_validates_heartbeat_and_url_and_env_override() {
+        // Default config has telemetry_api_url = None and allows heartbeat_interval_seconds = 0
+        let disabled_hb_yaml = "
+version: 1
+observability:
+  telemetry_api_url: null
+  heartbeat_interval_seconds: 0
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(disabled_hb_yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.observability.telemetry_api_url, None);
+        assert_eq!(cfg.observability.heartbeat_interval_seconds, 0);
+
+        // Rejects heartbeat_interval_seconds == 0 or < 5 when telemetry_api_url is configured
+        for bad_hb in [0u64, 4u64] {
+            let yaml = format!(
+                "version: 1\nobservability:\n  telemetry_api_url: http://127.0.0.1:8080\n  heartbeat_interval_seconds: {bad_hb}\n"
+            );
+            let err = FabricaConfig::load_from_yaml_str(
+                Some(&yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "observability.heartbeat_interval_seconds"),
+                "expected heartbeat_interval_seconds error for {bad_hb}, got {err:?}"
+            );
+        }
+
+        // Also rejects heartbeat_interval_seconds == 0 when FABRICA_TELEMETRY_API_URL env sets the URL
+        let env = EnvOverrides::from_lookup(|k| match k {
+            "FABRICA_TELEMETRY_API_URL" => Some("http://telemetry-api:8080".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let err = FabricaConfig::load_from_yaml_str(
+            Some(disabled_hb_yaml),
+            &env,
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "observability.heartbeat_interval_seconds")
+        );
+
+        // Accepts valid URL with heartbeat_interval_seconds >= 5
+        let valid_yaml = "
+version: 1
+observability:
+  telemetry_api_url: https://telemetry.internal.example
+  telemetry_batch_size: 25
+  telemetry_flush_interval_ms: 1500
+  telemetry_buffer_capacity: 500
+  heartbeat_interval_seconds: 5
+";
+        let valid = FabricaConfig::load_from_yaml_str(
+            Some(valid_yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            valid.observability.telemetry_api_url.as_deref(),
+            Some("https://telemetry.internal.example")
+        );
+        assert_eq!(valid.observability.telemetry_batch_size, 25);
+        assert_eq!(valid.observability.telemetry_flush_interval_ms, 1500);
+        assert_eq!(valid.observability.telemetry_buffer_capacity, 500);
+        assert_eq!(valid.observability.heartbeat_interval_seconds, 5);
     }
 }

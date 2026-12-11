@@ -56,6 +56,45 @@ fn doctor_fails_fast_on_unsupported_config_version_and_redacts_secrets() {
 }
 
 #[test]
+fn doctor_rejects_disabled_heartbeat_when_telemetry_api_url_configured_and_redacts_ingest_token() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("bad-telemetry.yml");
+    std::fs::write(
+        &cfg_path,
+        "version: 1\nobservability:\n  telemetry_api_url: https://telemetry.example.com\n  heartbeat_interval_seconds: 0\n",
+    )
+    .unwrap();
+
+    let synthetic_ingest = "fabrica_ingest_secret_never_leak_99999";
+    let output = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ])
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", synthetic_ingest)
+        .output()
+        .expect("run fabrica doctor");
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains(synthetic_ingest));
+    assert!(!stderr.contains(synthetic_ingest));
+
+    let parsed: Value = serde_json::from_str(&stdout).expect("valid doctor JSON");
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "config"
+            && c["status"] == "fail"
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("heartbeat_interval_seconds"))
+    }));
+}
+
+#[test]
 fn init_skip_github_dry_run_and_idempotent_scaffolding_work_without_clobbering() {
     let dir = tempdir().unwrap();
 

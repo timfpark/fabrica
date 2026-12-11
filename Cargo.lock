@@ -381,6 +381,7 @@ dependencies = [
  "chrono",
  "fabrica-core",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

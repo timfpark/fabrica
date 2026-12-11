@@ -403,6 +403,7 @@ impl IssueAgentRunner {
             if count > 0 {
                 let mut labels = BTreeMap::new();
                 labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("agent".to_string(), corr.agent.clone());
                 labels.insert("severity".to_string(), severity.to_string());
                 labels.insert("verdict".to_string(), verdict_str.to_string());
                 #[allow(clippy::cast_precision_loss)]

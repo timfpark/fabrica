@@ -956,6 +956,7 @@ impl CopilotStageHarness {
     ) {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
+        labels.insert("agent".to_string(), corr.agent.clone());
         if let Some(stage) = corr.stage {
             labels.insert("stage".to_string(), stage.as_str().to_string());
         }
@@ -987,6 +988,7 @@ impl CopilotStageHarness {
 
         let mut dur_labels = BTreeMap::new();
         dur_labels.insert("repo".to_string(), corr.repo.clone());
+        dur_labels.insert("agent".to_string(), corr.agent.clone());
         dur_labels.insert("stage".to_string(), stage_str.clone());
         dur_labels.insert("outcome".to_string(), outcome.as_str().to_string());
         #[allow(clippy::cast_precision_loss)]
@@ -1010,6 +1012,7 @@ impl CopilotStageHarness {
                 if let Some(v) = val_opt {
                     let mut labels = BTreeMap::new();
                     labels.insert("repo".to_string(), corr.repo.clone());
+                    labels.insert("agent".to_string(), corr.agent.clone());
                     labels.insert("stage".to_string(), stage_str.clone());
                     labels.insert("model".to_string(), model.to_string());
                     labels.insert("token_type".to_string(), token_type.to_string());
@@ -1026,6 +1029,7 @@ impl CopilotStageHarness {
             if let Some(credits) = u.ai_credits {
                 let mut labels = BTreeMap::new();
                 labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("agent".to_string(), corr.agent.clone());
                 labels.insert("stage".to_string(), stage_str);
                 labels.insert("model".to_string(), model.to_string());
                 self.metrics.record(MetricRecord::counter(

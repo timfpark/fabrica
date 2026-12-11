@@ -21,7 +21,9 @@ use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
-use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, MetricsSinkPort, RunnerStopReason, TelemetrySink, events,
+};
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
@@ -29,13 +31,18 @@ use fabrica_git::worktree::{self, read_file_from_origin_main};
 use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
 use fabrica_github::app::{AgentAppTokenProvider, GitHubReadOnlyCredentialProvider};
 use fabrica_github::gh::GhClient;
+use fabrica_observability::heartbeat::HeartbeatReporter;
 use fabrica_observability::host::detect_host_profile;
 use fabrica_observability::logger::StructuredLogger;
 use fabrica_observability::metrics::build_metrics_sink;
+use fabrica_observability::shipper::{
+    FanoutMetricsSink, FanoutTelemetrySink, TelemetryShipper, TelemetryShipperConfig,
+};
 use serde::Serialize;
 use serde_json::{Map, json};
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -339,12 +346,22 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
     let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
     let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
-    let logger = Arc::new(StructuredLogger::stderr(
+    let run_id = Uuid::new_v4().to_string();
+    let host_profile = detect_host_profile();
+    let started_at = std::time::Instant::now();
+    let corr = CorrelationContext {
+        agent: actor_login.clone(),
+        repo: target_repo.clone(),
+        run_id: run_id.clone(),
+        ..Default::default()
+    };
+
+    let base_logger: Arc<dyn TelemetrySink> = Arc::new(StructuredLogger::stderr(
         log_format,
         config.observability.log_level,
         shared_redactor.clone(),
     ));
-    let metrics = match build_metrics_sink(
+    let base_metrics: Arc<dyn MetricsSinkPort> = match build_metrics_sink(
         &config.observability,
         std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
         std::env::var("OTEL_EXPORTER_OTLP_HEADERS").ok().as_deref(),
@@ -358,6 +375,41 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
+    };
+
+    let ingest_token = std::env::var("FABRICA_TELEMETRY_INGEST_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(SecretString::new);
+    let (shipper, logger, metrics) = if let Some(shipper_cfg) =
+        TelemetryShipperConfig::from_observability(&config.observability, ingest_token)
+    {
+        match TelemetryShipper::start(
+            &shipper_cfg,
+            shared_redactor.clone(),
+            base_logger.clone(),
+            corr.clone(),
+        ) {
+            Ok(s) => {
+                let fanout_logger: Arc<dyn TelemetrySink> = Arc::new(FanoutTelemetrySink::new(
+                    base_logger,
+                    Some(s.clone()),
+                    config.observability.log_level,
+                ));
+                let fanout_metrics: Arc<dyn MetricsSinkPort> =
+                    Arc::new(FanoutMetricsSink::new(base_metrics, Some(s.clone())));
+                (Some(s), fanout_logger, fanout_metrics)
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    outcome.redactor.redact(&format!("fatal_config_error: {e}"))
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        (None, base_logger, base_metrics)
     };
     let cred_provider = match GitHubReadOnlyCredentialProvider::from_env(
         |k| std::env::var(k).ok(),
@@ -411,14 +463,6 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
 
     let copilot_home = resolve_copilot_home();
 
-    let run_id = Uuid::new_v4().to_string();
-    let host_profile = detect_host_profile();
-    let corr = CorrelationContext {
-        agent: actor_login.clone(),
-        repo: target_repo.clone(),
-        run_id: run_id.clone(),
-        ..Default::default()
-    };
     let mut fields = Map::new();
     fields.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
     fields.insert(
@@ -444,6 +488,20 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         Utc::now(),
         fields,
     ));
+
+    let heartbeat_reporter = Arc::new(HeartbeatReporter::new(
+        logger.clone(),
+        shared_redactor.clone(),
+        corr.clone(),
+        env!("CARGO_PKG_VERSION"),
+        host_profile.clone(),
+        config.polling.interval_seconds,
+        config.observability.heartbeat_interval_seconds,
+    ));
+    heartbeat_reporter.emit_periodic_tick(Utc::now());
+
+    let (heartbeat_stop_tx, heartbeat_stop_rx) = watch::channel(false);
+    let heartbeat_handle = heartbeat_reporter.spawn_periodic_task(heartbeat_stop_rx);
 
     let runner_ctx = RunnerContext {
         repo: target_repo,
@@ -475,18 +533,37 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             shared_redactor.clone(),
             shutdown_rx.clone(),
         )),
-        runtime: Arc::new(SystemAgentRuntime::new(shutdown_rx)),
+        runtime: Arc::new(SystemAgentRuntime::new(shutdown_rx.clone())),
         telemetry: logger,
         metrics,
         redactor: shared_redactor,
     };
 
-    let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports);
+    let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
+        .with_heartbeat(heartbeat_reporter.clone());
     let run_result = if args.once {
         runner.run_once().await.map(|_| ())
     } else {
         runner.run_loop().await.map(|_| ())
     };
+
+    let _ = heartbeat_stop_tx.send(true);
+    if let Some(handle) = heartbeat_handle {
+        let _ = handle.await;
+    }
+
+    let (stop_reason, exit_code) = match &run_result {
+        Err(_) => (RunnerStopReason::FatalError, 1),
+        Ok(()) if *shutdown_rx.borrow() => (RunnerStopReason::Signal, 0),
+        Ok(()) if args.once => (RunnerStopReason::CompletedOnce, 0),
+        Ok(()) => (RunnerStopReason::Signal, 0),
+    };
+    let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    heartbeat_reporter.emit_stopped(stop_reason, exit_code, uptime_ms, Utc::now());
+
+    if let Some(shipper) = shipper {
+        shipper.shutdown_and_flush(Duration::from_secs(5)).await;
+    }
 
     match run_result {
         Ok(()) => ExitCode::SUCCESS,
