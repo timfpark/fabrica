@@ -19,7 +19,7 @@ use fabrica_core::prompt::{CommentEntry, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_REVIEW_FINDINGS_COUNT, MetricRecord,
-    compute_issue_trace_id, events,
+    compute_issue_trace_id, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -373,15 +373,12 @@ impl IssueAgentRunner {
             .iter()
             .filter(|f| f.severity == FindingSeverity::NonBlocking)
             .count();
-        let verdict_str = match review_output.verdict {
-            ReviewVerdict::Approve => "approve",
-            ReviewVerdict::RequestChanges => "request_changes",
-        };
+        let verdict_str = review_output.verdict.as_str();
         let model = self.config.resolved_model(Stage::Review).to_string();
         let now = self.ports.runtime.now_utc();
 
         let mut fields = Map::new();
-        fields.insert("verdict".to_string(), json!(verdict_str));
+        fields.insert(event_fields::VERDICT.to_string(), json!(verdict_str));
         fields.insert("blocking_count".to_string(), json!(blocking_count));
         fields.insert("non_blocking_count".to_string(), json!(non_blocking_count));
         fields.insert("model".to_string(), json!(model));
@@ -403,6 +400,7 @@ impl IssueAgentRunner {
             if count > 0 {
                 let mut labels = BTreeMap::new();
                 labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("agent".to_string(), corr.agent.clone());
                 labels.insert("severity".to_string(), severity.to_string());
                 labels.insert("verdict".to_string(), verdict_str.to_string());
                 #[allow(clippy::cast_precision_loss)]

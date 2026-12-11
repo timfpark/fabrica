@@ -120,7 +120,7 @@ impl SecretRedactor {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        const STANDARD_VARS: [&str; 7] = [
+        const STANDARD_VARS: [&str; 8] = [
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "COPILOT_GITHUB_TOKEN",
@@ -128,6 +128,7 @@ impl SecretRedactor {
             "COPILOT_PROVIDER_BEARER_TOKEN",
             "OTEL_EXPORTER_OTLP_HEADERS",
             "FABRICA_GITHUB_READ_TOKEN",
+            "FABRICA_TELEMETRY_INGEST_TOKEN",
         ];
 
         for var in STANDARD_VARS {
@@ -221,5 +222,17 @@ mod tests {
         assert!(!cleaned.contains("BEGIN RSA PRIVATE KEY"));
         assert!(cleaned.contains("Authorization: Bearer [REDACTED]"));
         assert!(cleaned.contains("x-access-token:[REDACTED]@github.com"));
+    }
+
+    #[test]
+    fn register_from_env_includes_telemetry_ingest_token() {
+        let mut redactor = SecretRedactor::new();
+        redactor.register_from_env(&[], |key| match key {
+            "FABRICA_TELEMETRY_INGEST_TOKEN" => Some("ingest-secret-token-xyz".to_string()),
+            _ => None,
+        });
+        let cleaned = redactor.redact("leaked ingest-secret-token-xyz in error");
+        assert!(!cleaned.contains("ingest-secret-token-xyz"));
+        assert!(cleaned.contains(REDACTED));
     }
 }

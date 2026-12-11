@@ -20,7 +20,7 @@ use fabrica_core::telemetry::{
     CommandClassifier, CommandSource, CopilotUsage, CorrelationContext, HostProfile, LogRecord,
     METRIC_COMMAND_DURATION_MS, METRIC_COPILOT_CREDITS, METRIC_COPILOT_TOKENS,
     METRIC_STAGE_DURATION_MS, MetricRecord, MetricsSinkPort, OtelCorrelationContext, TelemetrySink,
-    compute_issue_trace_id, events, new_span_id_hex,
+    compute_issue_trace_id, event_fields, events, new_span_id_hex,
 };
 #[cfg(unix)]
 use process_wrap::tokio::ProcessSession;
@@ -913,10 +913,19 @@ impl CopilotStageHarness {
         fields.insert("model".to_string(), json!(model));
         fields.insert("outcome".to_string(), json!(outcome.as_str()));
         fields.insert("exit_code".to_string(), json!(exit_code));
-        fields.insert("duration_ms".to_string(), json!(duration_ms));
-        fields.insert("local_build_ms".to_string(), json!(totals.local_build_ms));
-        fields.insert("local_test_ms".to_string(), json!(totals.local_test_ms));
-        fields.insert("local_check_ms".to_string(), json!(totals.local_check_ms));
+        fields.insert(event_fields::DURATION_MS.to_string(), json!(duration_ms));
+        fields.insert(
+            event_fields::LOCAL_BUILD_MS.to_string(),
+            json!(totals.local_build_ms),
+        );
+        fields.insert(
+            event_fields::LOCAL_TEST_MS.to_string(),
+            json!(totals.local_test_ms),
+        );
+        fields.insert(
+            event_fields::LOCAL_CHECK_MS.to_string(),
+            json!(totals.local_check_ms),
+        );
         if let Some(u) = usage {
             if let Some(v) = u.input_tokens {
                 fields.insert("input_tokens".to_string(), json!(v));
@@ -956,6 +965,7 @@ impl CopilotStageHarness {
     ) {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
+        labels.insert("agent".to_string(), corr.agent.clone());
         if let Some(stage) = corr.stage {
             labels.insert("stage".to_string(), stage.as_str().to_string());
         }
@@ -987,6 +997,7 @@ impl CopilotStageHarness {
 
         let mut dur_labels = BTreeMap::new();
         dur_labels.insert("repo".to_string(), corr.repo.clone());
+        dur_labels.insert("agent".to_string(), corr.agent.clone());
         dur_labels.insert("stage".to_string(), stage_str.clone());
         dur_labels.insert("outcome".to_string(), outcome.as_str().to_string());
         #[allow(clippy::cast_precision_loss)]
@@ -1010,6 +1021,7 @@ impl CopilotStageHarness {
                 if let Some(v) = val_opt {
                     let mut labels = BTreeMap::new();
                     labels.insert("repo".to_string(), corr.repo.clone());
+                    labels.insert("agent".to_string(), corr.agent.clone());
                     labels.insert("stage".to_string(), stage_str.clone());
                     labels.insert("model".to_string(), model.to_string());
                     labels.insert("token_type".to_string(), token_type.to_string());
@@ -1026,6 +1038,7 @@ impl CopilotStageHarness {
             if let Some(credits) = u.ai_credits {
                 let mut labels = BTreeMap::new();
                 labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("agent".to_string(), corr.agent.clone());
                 labels.insert("stage".to_string(), stage_str);
                 labels.insert("model".to_string(), model.to_string());
                 self.metrics.record(MetricRecord::counter(

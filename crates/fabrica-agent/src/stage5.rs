@@ -27,7 +27,7 @@ use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS,
-    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, events,
+    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -538,6 +538,7 @@ impl IssueAgentRunner {
                     if count > 0 {
                         let mut labels = BTreeMap::new();
                         labels.insert("repo".to_string(), fb_corr.repo.clone());
+                        labels.insert("agent".to_string(), fb_corr.agent.clone());
                         labels.insert("action".to_string(), action.to_string());
                         #[allow(clippy::cast_precision_loss)]
                         self.ports.metrics.record(MetricRecord::counter(
@@ -1592,7 +1593,7 @@ impl IssueAgentRunner {
                 let mut fields = Map::new();
                 fields.insert("branch_context".to_string(), json!("pr"));
                 fields.insert("outcome".to_string(), json!(outcome_str));
-                fields.insert("wait_ms".to_string(), json!(wait_ms));
+                fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
                 fields.insert("check_count".to_string(), json!(summary.total_checks));
                 fields.insert(
                     "failed_count".to_string(),
@@ -1608,6 +1609,7 @@ impl IssueAgentRunner {
 
                 let mut labels = BTreeMap::new();
                 labels.insert("repo".to_string(), corr.repo.clone());
+                labels.insert("agent".to_string(), corr.agent.clone());
                 labels.insert("branch_context".to_string(), "pr".to_string());
                 labels.insert("outcome".to_string(), outcome_str.to_string());
                 #[allow(clippy::cast_precision_loss)]
@@ -1672,6 +1674,7 @@ impl IssueAgentRunner {
         if let Some(ms) = duration_ms {
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), corr.repo.clone());
+            labels.insert("agent".to_string(), corr.agent.clone());
             labels.insert("check_name".to_string(), check.name.clone());
             labels.insert("branch_context".to_string(), branch_context.to_string());
             labels.insert("conclusion".to_string(), conclusion.to_string());

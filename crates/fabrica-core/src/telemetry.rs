@@ -507,9 +507,12 @@ pub fn fields_from_serialize<T: Serialize>(payload: &T) -> Map<String, Value> {
     }
 }
 
-/// Canonical ADR 0003 event catalog names.
+/// Canonical ADR 0003 & ADR 0007 event catalog names.
 pub mod events {
     pub const RUNNER_STARTED: &str = "runner.started";
+    pub const RUNNER_HEARTBEAT: &str = "runner.heartbeat";
+    pub const RUNNER_STOPPED: &str = "runner.stopped";
+    pub const TELEMETRY_SHIP_DROPPED: &str = "telemetry.ship_dropped";
     pub const STAGE_TRANSITION: &str = "stage.transition";
     pub const WORK_CLAIMED: &str = "work.claimed";
     pub const PROMPT_RENDERED: &str = "prompt.rendered";
@@ -546,6 +549,221 @@ pub mod events {
     pub const LOCK_STALE_DELETED: &str = "lock.stale_deleted";
     pub const LOCK_OWNERSHIP_LOST: &str = "lock.ownership_lost";
     pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
+}
+
+/// Canonical field names shared between telemetry event producers (`fabrica-agent`,
+/// `fabrica-copilot`) and timeline/analytics consumers (`fabrica-core`).
+pub mod event_fields {
+    pub const DURATION_MS: &str = "duration_ms";
+    pub const LOCAL_BUILD_MS: &str = "local_build_ms";
+    pub const LOCAL_TEST_MS: &str = "local_test_ms";
+    pub const LOCAL_CHECK_MS: &str = "local_check_ms";
+    pub const COPILOT_LLM_MS: &str = "copilot_llm_ms";
+    pub const WAIT_MS: &str = "wait_ms";
+    pub const QUEUE_WAIT_MS: &str = "queue_wait_ms";
+    pub const VERDICT: &str = "verdict";
+    pub const SOURCE: &str = "source";
+}
+
+/// Returns `true` if `event` is one of the ADR 0007 milestone events preserved
+/// ahead of non-milestone events when the runner telemetry ring buffer overflows.
+pub fn is_milestone_event(event: &str) -> bool {
+    matches!(
+        event,
+        events::WORK_CLAIMED
+            | events::PR_OPENED
+            | events::REVIEW_SUBMITTED
+            | events::PR_HANDOFF_HUMAN_MERGE
+            | events::PR_MERGED
+            | events::ISSUE_COMPLETED
+            | events::ESCALATION_TRIGGERED
+    )
+}
+
+/// Maximum UTF-8 byte length for `runner.heartbeat` `last_error` summaries per ADR 0007.
+pub const MAX_HEARTBEAT_ERROR_BYTES: usize = 256;
+
+/// Truncates a heartbeat error summary cleanly to at most [`MAX_HEARTBEAT_ERROR_BYTES`] bytes.
+pub fn truncate_error_for_heartbeat(raw: &str) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.len() <= MAX_HEARTBEAT_ERROR_BYTES {
+        return single_line;
+    }
+    let mut end = MAX_HEARTBEAT_ERROR_BYTES.saturating_sub(3);
+    while end > 0 && !single_line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &single_line[..end])
+}
+
+/// Live runner state reported in `runner.heartbeat` events (ADR 0007 Section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerState {
+    Idle,
+    Active,
+    Draining,
+}
+
+impl RunnerState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::Draining => "draining",
+        }
+    }
+}
+
+/// Structured payload for `runner.heartbeat` events (ADR 0007 Section 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerHeartbeatFields {
+    pub state: RunnerState,
+    pub runner_version: String,
+    pub host_profile: HostProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub active_issue_count: u32,
+    pub polling_interval_seconds: u64,
+    pub heartbeat_interval_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Reason a runner process exited, recorded in `runner.stopped` events (ADR 0007 Section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerStopReason {
+    Signal,
+    CompletedOnce,
+    FatalError,
+}
+
+/// Structured payload for `runner.stopped` events (ADR 0007 Section 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerStoppedFields {
+    pub reason: RunnerStopReason,
+    pub exit_code: i32,
+    pub uptime_ms: u64,
+}
+
+/// Mutable live state snapshot shared between `fabrica-agent` and the heartbeat reporter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerLiveSnapshot {
+    pub state: RunnerState,
+    pub stage: Option<Stage>,
+    pub stage_started_at: Option<DateTime<Utc>>,
+    pub issue_number: Option<u64>,
+    pub issue_trace_id: Option<String>,
+    pub pr_number: Option<u64>,
+    pub model: Option<String>,
+    pub active_issue_count: u32,
+    pub last_error: Option<String>,
+}
+
+impl Default for RunnerLiveSnapshot {
+    fn default() -> Self {
+        Self {
+            state: RunnerState::Idle,
+            stage: None,
+            stage_started_at: None,
+            issue_number: None,
+            issue_trace_id: None,
+            pr_number: None,
+            model: None,
+            active_issue_count: 0,
+            last_error: None,
+        }
+    }
+}
+
+/// Outbound port allowing `fabrica-agent` to publish live stage/liveness transitions
+/// to `fabrica-observability`'s heartbeat reporter without crate coupling.
+pub trait HeartbeatStatePort: Send + Sync {
+    fn update(&self, snapshot: RunnerLiveSnapshot);
+    fn set_last_error(&self, error: Option<String>);
+    fn snapshot(&self) -> RunnerLiveSnapshot;
+}
+
+/// No-op heartbeat state port for unit tests or unwired callers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopHeartbeatStatePort;
+
+impl HeartbeatStatePort for NoopHeartbeatStatePort {
+    fn update(&self, _snapshot: RunnerLiveSnapshot) {}
+    fn set_last_error(&self, _error: Option<String>) {}
+    fn snapshot(&self) -> RunnerLiveSnapshot {
+        RunnerLiveSnapshot::default()
+    }
+}
+
+fn redact_json_value(value: &Value, redactor: &SecretRedactor) -> Value {
+    match value {
+        Value::String(s) => Value::String(redactor.redact(s)),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|v| redact_json_value(v, redactor)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (redactor.redact(k), redact_json_value(v, redactor)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Returns a cloned [`LogRecord`] with all string fields and nested JSON values scrubbed
+/// through [`SecretRedactor`], preserving valid structured JSON for HTTP batch shipping.
+pub fn redact_log_record(record: &LogRecord, redactor: &SecretRedactor) -> LogRecord {
+    LogRecord {
+        telemetry_schema_version: record.telemetry_schema_version,
+        event_id: record.event_id.clone(),
+        ts: record.ts,
+        level: record.level,
+        event: redactor.redact(&record.event),
+        agent: redactor.redact(&record.agent),
+        repo: redactor.redact(&record.repo),
+        run_id: redactor.redact(&record.run_id),
+        stage: record.stage,
+        issue_number: record.issue_number,
+        issue_trace_id: record.issue_trace_id.as_deref().map(|s| redactor.redact(s)),
+        pr_number: record.pr_number,
+        base_sha: record.base_sha.as_deref().map(|s| redactor.redact(s)),
+        head_sha: record.head_sha.as_deref().map(|s| redactor.redact(s)),
+        merge_commit_sha: record
+            .merge_commit_sha
+            .as_deref()
+            .map(|s| redactor.redact(s)),
+        copilot_session_id: record
+            .copilot_session_id
+            .as_deref()
+            .map(|s| redactor.redact(s)),
+        fields: record
+            .fields
+            .iter()
+            .map(|(k, v)| (redactor.redact(k), redact_json_value(v, redactor)))
+            .collect(),
+    }
+}
+
+/// Returns a cloned [`MetricRecord`] with all string names and label keys/values scrubbed
+/// through [`SecretRedactor`].
+pub fn redact_metric_record(metric: &MetricRecord, redactor: &SecretRedactor) -> MetricRecord {
+    MetricRecord {
+        telemetry_schema_version: metric.telemetry_schema_version,
+        event_id: metric.event_id.clone(),
+        ts: metric.ts,
+        name: redactor.redact(&metric.name),
+        kind: metric.kind,
+        value: metric.value,
+        labels: metric
+            .labels
+            .iter()
+            .map(|(k, v)| (redactor.redact(k), redactor.redact(v)))
+            .collect(),
+    }
 }
 
 // ---------- Metrics records & port traits ----------

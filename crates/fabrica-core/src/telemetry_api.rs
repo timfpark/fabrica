@@ -1,0 +1,1642 @@
+use crate::output::ReviewVerdict;
+use crate::stage::Stage;
+use crate::telemetry::{HostProfile, LogRecord, MetricRecord, RunnerState, event_fields, events};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+
+/// Type alias for boxed async port futures in `fabrica-core` (keeps the contract crate
+/// free of Tokio runtime dependencies).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// ---------- Ingestion batch DTOs (ADR 0007 Section 1 & 6) ----------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IngestEventsRequest {
+    pub events: Vec<LogRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IngestMetricsRequest {
+    pub metrics: Vec<MetricRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+}
+
+// ---------- Fleet liveness model (ADR 0007 Section 2) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetAgentStatus {
+    Active,
+    Idle,
+    Stale,
+    Offline,
+    Unmonitored,
+}
+
+/// Persisted snapshot row in `agent_fleet_state` keyed by `(repo, agent)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFleetStateRecord {
+    pub repo: String,
+    pub agent: String,
+    pub run_id: String,
+    pub runner_version: String,
+    pub host_profile: HostProfile,
+    pub reported_state: RunnerState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub active_issue_count: u32,
+    pub polling_interval_seconds: u64,
+    pub heartbeat_interval_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub last_seen_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<DateTime<Utc>>,
+}
+
+/// Computes effective fleet liveness deterministically from `agent_fleet_state`
+/// and server time `now` per ADR 0007 Section 2:
+/// - `stale_threshold = max(3 * heartbeat_interval_seconds, 90s)`
+/// - `offline_threshold = max(10 * heartbeat_interval_seconds, 300s)`
+pub fn compute_fleet_liveness(
+    state: &AgentFleetStateRecord,
+    now: DateTime<Utc>,
+) -> FleetAgentStatus {
+    if state.stopped_at.is_some() {
+        return FleetAgentStatus::Offline;
+    }
+    if state.heartbeat_interval_seconds == 0 {
+        return FleetAgentStatus::Unmonitored;
+    }
+
+    let stale_threshold_secs = state.heartbeat_interval_seconds.saturating_mul(3).max(90);
+    let offline_threshold_secs = state.heartbeat_interval_seconds.saturating_mul(10).max(300);
+
+    let elapsed_secs = now
+        .signed_duration_since(state.last_seen_at)
+        .num_seconds()
+        .max(0)
+        .cast_unsigned();
+
+    if elapsed_secs > offline_threshold_secs {
+        FleetAgentStatus::Offline
+    } else if elapsed_secs > stale_threshold_secs {
+        FleetAgentStatus::Stale
+    } else {
+        match state.reported_state {
+            RunnerState::Active => FleetAgentStatus::Active,
+            RunnerState::Idle | RunnerState::Draining => FleetAgentStatus::Idle,
+        }
+    }
+}
+
+/// Query view returned by `GET /v1/fleet/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAgentView {
+    pub repo: String,
+    pub agent: String,
+    pub run_id: String,
+    pub runner_version: String,
+    pub status: FleetAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_stage_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub active_issue_count: u32,
+    pub host_profile: HostProfile,
+    pub last_seen_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl FleetAgentView {
+    pub fn from_state(state: &AgentFleetStateRecord, now: DateTime<Utc>) -> Self {
+        let status = compute_fleet_liveness(state, now);
+        let elapsed_stage_ms = if status == FleetAgentStatus::Active {
+            state.stage_started_at.map(|started| {
+                now.signed_duration_since(started)
+                    .num_milliseconds()
+                    .max(0)
+                    .cast_unsigned()
+            })
+        } else {
+            None
+        };
+
+        Self {
+            repo: state.repo.clone(),
+            agent: state.agent.clone(),
+            run_id: state.run_id.clone(),
+            runner_version: state.runner_version.clone(),
+            status,
+            stage: state.stage,
+            stage_started_at: state.stage_started_at,
+            elapsed_stage_ms,
+            issue_number: state.issue_number,
+            issue_trace_id: state.issue_trace_id.clone(),
+            pr_number: state.pr_number,
+            model: state.model.clone(),
+            active_issue_count: state.active_issue_count,
+            host_profile: state.host_profile.clone(),
+            last_seen_at: state.last_seen_at,
+            last_error: state.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAgentsResponse {
+    pub agents: Vec<FleetAgentView>,
+}
+
+// ---------- Stored records & query DTOs (ADR 0007 Section 1 & 6) ----------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRangeQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaginationQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredTelemetryEvent {
+    pub seq: i64,
+    pub record: LogRecord,
+}
+
+/// Normalized milestone fetched from GitHub (`github_timeline_events` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGitHubTimelineEvent {
+    pub repo: String,
+    pub entity_type: String,
+    pub entity_number: u64,
+    pub github_event_id: String,
+    pub event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionBaselineRecord {
+    pub repo: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_profile_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSyncStatus {
+    pub repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub storage_backend: String,
+    pub schema_version: u32,
+    pub repo_sync: Vec<RepoSyncStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DurationDistribution {
+    pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p90_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseBreakdownSummary {
+    pub pre_claim_triage_wait_ms: DurationDistribution,
+    pub pre_claim_backlog_wait_ms: DurationDistribution,
+    pub active_agent_execution_ms: DurationDistribution,
+    pub remote_ci_wait_ms: DurationDistribution,
+    pub peer_review_queue_wait_ms: DurationDistribution,
+    pub human_wait_ms: DurationDistribution,
+    pub unattributed_gap_ms: DurationDistribution,
+    pub rework_ms: DurationDistribution,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KpisSummaryResponse {
+    pub merged_prs: u64,
+    pub human_merged_prs: u64,
+    pub lead_time_ms: DurationDistribution,
+    pub cycle_time_ms: DurationDistribution,
+    pub phase_breakdown: PhaseBreakdownSummary,
+    pub escalations_by_reason: BTreeMap<String, u64>,
+    pub total_ai_credits: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits_per_merge: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_merge: Option<f64>,
+    pub active_conwip: u64,
+    pub backlog_row_malformed_count: u64,
+    pub backlog_prerequisite_anomaly_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueLifecycleStatus {
+    Open,
+    InProgress,
+    AwaitingReview,
+    AwaitingHumanMerge,
+    Merged,
+    Closed,
+    Escalated,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IssueLifecycleSummary {
+    pub repo: String,
+    pub issue_number: u64,
+    pub issue_trace_id: String,
+    pub status: IssueLifecycleStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_created_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triage_completed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_claimed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_opened_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_time_ms: Option<u64>,
+    pub pre_claim_triage_wait_ms: u64,
+    pub pre_claim_backlog_wait_ms: u64,
+    pub active_agent_execution_ms: u64,
+    pub remote_ci_wait_ms: u64,
+    pub peer_review_queue_wait_ms: u64,
+    pub human_wait_ms: u64,
+    pub unattributed_gap_ms: u64,
+    pub rework_ms: u64,
+    pub rework_rounds: u32,
+    pub review_rounds: u32,
+    pub escalation_count: u32,
+    pub total_ai_credits: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IssuesListResponse {
+    pub issues: Vec<IssueLifecycleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseBucket {
+    PreClaimTriageWait,
+    PreClaimBacklogWait,
+    ActiveAgentExecution,
+    RemoteCiWait,
+    PeerReviewQueueWait,
+    HumanWait,
+    UnattributedGap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseSpan {
+    pub bucket: PhaseBucket,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineEntrySource {
+    Runner,
+    GitHub,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub source: TimelineEntrySource,
+    pub ts: DateTime<Utc>,
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_or_actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    pub details: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageBreakdownItem {
+    pub stage: Stage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub invocations: u64,
+    pub total_duration_ms: u64,
+    pub total_ai_credits: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IssueTimelineResponse {
+    pub summary: IssueLifecycleSummary,
+    pub entries: Vec<TimelineEntry>,
+    pub phase_spans: Vec<PhaseSpan>,
+    pub stage_breakdown: Vec<StageBreakdownItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewEffectivenessGroup {
+    pub author_model: String,
+    pub reviewer_model: String,
+    pub review_count: u64,
+    pub blocking_findings: u64,
+    pub non_blocking_findings: u64,
+    pub fixed_count: u64,
+    pub disputed_count: u64,
+    pub deferred_count: u64,
+    pub first_pass_approval_rate: f64,
+    pub mean_rework_rounds: f64,
+    pub review_queue_wait_ms: DurationDistribution,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewsEffectivenessResponse {
+    pub groups: Vec<ReviewEffectivenessGroup>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocksHealthResponse {
+    pub acquisitions: u64,
+    pub contention_events: u64,
+    pub contention_rate: f64,
+    pub stale_locks_deleted: u64,
+    pub acquire_exhausted_count: u64,
+    pub conflict_retries: u64,
+    pub lock_wait_ms: DurationDistribution,
+    pub lock_hold_ms: DurationDistribution,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandBaselineSample {
+    pub ts: DateTime<Utc>,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandBaselineGroup {
+    pub command_fingerprint: String,
+    pub cache_state: String,
+    pub host_profile_hash: String,
+    pub branch_context: String,
+    pub distribution: DurationDistribution,
+    pub recent_samples: Vec<CommandBaselineSample>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandBaselinesResponse {
+    pub groups: Vec<CommandBaselineGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiBaselineSample {
+    pub ts: DateTime<Utc>,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CiBaselineGroup {
+    pub check_name: String,
+    pub runner_label: String,
+    pub branch_context: String,
+    pub distribution: DurationDistribution,
+    pub recent_samples: Vec<CiBaselineSample>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CiBaselinesResponse {
+    pub groups: Vec<CiBaselineGroup>,
+}
+
+// ---------- Pure timeline phase-decomposition calculator (ADR 0007 Section 5) ----------
+
+/// Input bundle for pure wall-clock issue timeline decomposition.
+#[derive(Debug, Clone)]
+pub struct TimelineDecompositionInput {
+    pub issue_created_at: DateTime<Utc>,
+    pub triage_completed_at: Option<DateTime<Utc>>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+    /// Optional reference timestamp for still-open issues.
+    pub as_of: Option<DateTime<Utc>>,
+    pub runner_events: Vec<LogRecord>,
+    pub github_events: Vec<StoredGitHubTimelineEvent>,
+}
+
+/// Deterministic wall-clock decomposition of an issue's lifecycle.
+/// When `lead_time_ms` is `Some(lt)`, the 7 phase buckets are non-overlapping and sum to `lt`,
+/// and the 5 post-claim buckets sum to `cycle_time_ms` when `cycle_time_ms` is `Some(ct)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelinePhaseBreakdown {
+    pub lead_time_ms: Option<u64>,
+    pub cycle_time_ms: Option<u64>,
+    pub pre_claim_triage_wait_ms: u64,
+    pub pre_claim_backlog_wait_ms: u64,
+    pub active_agent_execution_ms: u64,
+    pub remote_ci_wait_ms: u64,
+    pub peer_review_queue_wait_ms: u64,
+    pub human_wait_ms: u64,
+    pub unattributed_gap_ms: u64,
+    pub copilot_llm_ms: u64,
+    pub local_checks_ms: u64,
+    pub rework_ms: u64,
+    pub rework_rounds: u32,
+    pub spans: Vec<PhaseSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Interval {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl Interval {
+    fn new(start_ms: i64, end_ms: i64) -> Option<Self> {
+        if end_ms > start_ms {
+            Some(Self { start_ms, end_ms })
+        } else {
+            None
+        }
+    }
+
+    fn clamp(self, min_ms: i64, max_ms: i64) -> Option<Self> {
+        Self::new(self.start_ms.max(min_ms), self.end_ms.min(max_ms))
+    }
+
+    const fn duration_ms(self) -> u64 {
+        (self.end_ms - self.start_ms).cast_unsigned()
+    }
+}
+
+fn merge_intervals(mut intervals: Vec<Interval>) -> Vec<Interval> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_by_key(|iv| (iv.start_ms, iv.end_ms));
+    let mut merged: Vec<Interval> = Vec::with_capacity(intervals.len());
+    for iv in intervals {
+        if let Some(last) = merged.last_mut()
+            && iv.start_ms <= last.end_ms
+        {
+            last.end_ms = last.end_ms.max(iv.end_ms);
+            continue;
+        }
+        merged.push(iv);
+    }
+    merged
+}
+
+/// Subtracts sorted, non-overlapping `subtract` intervals from sorted, non-overlapping `source`.
+fn subtract_intervals(source: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
+    let mut result = Vec::new();
+    for &src in source {
+        let mut cur_start = src.start_ms;
+        for &sub in subtract {
+            if sub.end_ms <= cur_start {
+                continue;
+            }
+            if sub.start_ms >= src.end_ms {
+                break;
+            }
+            if sub.start_ms > cur_start {
+                result.push(Interval {
+                    start_ms: cur_start,
+                    end_ms: sub.start_ms,
+                });
+            }
+            cur_start = cur_start.max(sub.end_ms);
+            if cur_start >= src.end_ms {
+                break;
+            }
+        }
+        if cur_start < src.end_ms {
+            result.push(Interval {
+                start_ms: cur_start,
+                end_ms: src.end_ms,
+            });
+        }
+    }
+    result
+}
+
+fn sum_intervals_ms(intervals: &[Interval]) -> u64 {
+    intervals
+        .iter()
+        .fold(0u64, |acc, iv| acc.saturating_add(iv.duration_ms()))
+}
+
+fn ms_to_dt(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+}
+
+/// Decomposes sorted runner events and GitHub timeline milestones for an `issue_trace_id`
+/// into non-overlapping wall-clock phase buckets plus orthogonal rework attribution.
+pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelinePhaseBreakdown {
+    let mut breakdown = TimelinePhaseBreakdown::default();
+
+    let created_ms = input.issue_created_at.timestamp_millis();
+    let terminal_at = input.merged_at.or(input.closed_at);
+    let window_end_at = terminal_at.or(input.as_of);
+
+    let mut runner_events = input.runner_events.clone();
+    runner_events.sort_by_key(|e| e.ts);
+
+    let mut github_events = input.github_events.clone();
+    github_events.sort_by_key(|e| e.occurred_at);
+
+    let first_claimed_ms = runner_events
+        .iter()
+        .find(|e| e.event == events::WORK_CLAIMED)
+        .map(|e| e.ts.timestamp_millis().max(created_ms));
+
+    if let Some(end_at) = terminal_at {
+        let end_ms = end_at.timestamp_millis().max(created_ms);
+        breakdown.lead_time_ms = Some((end_ms - created_ms).cast_unsigned());
+        if let Some(claim_ms) = first_claimed_ms {
+            breakdown.cycle_time_ms = Some((end_ms.max(claim_ms) - claim_ms).cast_unsigned());
+        }
+    }
+
+    let Some(end_at) = window_end_at else {
+        return breakdown;
+    };
+    let end_ms = end_at.timestamp_millis().max(created_ms);
+
+    // 1. Pre-claim triage wait (`needs-triage` removal)
+    let inferred_triage_end_ms = input
+        .triage_completed_at
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| {
+            github_events
+                .iter()
+                .find(|ev| {
+                    ev.event_type.eq_ignore_ascii_case("unlabeled")
+                        && ev
+                            .label_name
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case("needs-triage"))
+                })
+                .map(|ev| ev.occurred_at.timestamp_millis())
+        });
+
+    let pre_claim_limit_ms = first_claimed_ms.unwrap_or(end_ms).min(end_ms);
+    let triage_end_ms =
+        inferred_triage_end_ms.map_or(created_ms, |t| t.clamp(created_ms, pre_claim_limit_ms));
+
+    if let Some(iv) = Interval::new(created_ms, triage_end_ms) {
+        breakdown.pre_claim_triage_wait_ms = iv.duration_ms();
+        breakdown.spans.push(PhaseSpan {
+            bucket: PhaseBucket::PreClaimTriageWait,
+            start_at: ms_to_dt(iv.start_ms),
+            end_at: ms_to_dt(iv.end_ms),
+            duration_ms: iv.duration_ms(),
+        });
+    }
+
+    // 2. Pre-claim backlog wait
+    if let Some(iv) = Interval::new(triage_end_ms, pre_claim_limit_ms) {
+        breakdown.pre_claim_backlog_wait_ms = iv.duration_ms();
+        breakdown.spans.push(PhaseSpan {
+            bucket: PhaseBucket::PreClaimBacklogWait,
+            start_at: ms_to_dt(iv.start_ms),
+            end_at: ms_to_dt(iv.end_ms),
+            duration_ms: iv.duration_ms(),
+        });
+    }
+
+    // If never claimed yet, all time before `end_ms` is accounted for in pre-claim buckets.
+    let Some(cycle_start_ms) = first_claimed_ms else {
+        return breakdown;
+    };
+    if end_ms <= cycle_start_ms {
+        return breakdown;
+    }
+
+    // 3. Collect raw post-claim intervals
+    let mut raw_active = Vec::new();
+    let mut raw_ci = Vec::new();
+    let mut raw_review_queue = Vec::new();
+    let mut raw_human = Vec::new();
+
+    let mut first_rework_ms: Option<i64> = None;
+    let mut rework_rounds: u32 = 0;
+
+    for ev in &runner_events {
+        let ev_ms = ev.ts.timestamp_millis();
+        match ev.event.as_str() {
+            events::COPILOT_COMPLETED => {
+                if let Some(dur) = ev
+                    .fields
+                    .get(event_fields::DURATION_MS)
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
+                    let start = ev_ms.saturating_sub(dur_i64);
+                    if let Some(iv) =
+                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    {
+                        raw_active.push(iv);
+                    }
+                    let llm_ms = ev
+                        .fields
+                        .get(event_fields::COPILOT_LLM_MS)
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_else(|| {
+                            let local_build = ev
+                                .fields
+                                .get(event_fields::LOCAL_BUILD_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_test = ev
+                                .fields
+                                .get(event_fields::LOCAL_TEST_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_check = ev
+                                .fields
+                                .get(event_fields::LOCAL_CHECK_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_total = local_build
+                                .saturating_add(local_test)
+                                .saturating_add(local_check);
+                            dur.saturating_sub(local_total)
+                        });
+                    breakdown.copilot_llm_ms = breakdown.copilot_llm_ms.saturating_add(llm_ms);
+                }
+                if matches!(
+                    ev.stage,
+                    Some(Stage::CiFix | Stage::ConflictResolution | Stage::Feedback)
+                ) {
+                    first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
+                }
+            }
+            events::COMMAND_COMPLETED => {
+                if let Some(dur) = ev
+                    .fields
+                    .get(event_fields::DURATION_MS)
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    breakdown.local_checks_ms = breakdown.local_checks_ms.saturating_add(dur);
+                    let source = ev
+                        .fields
+                        .get(event_fields::SOURCE)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if source == "runner_gate" {
+                        let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
+                        let start = ev_ms.saturating_sub(dur_i64);
+                        if let Some(iv) = Interval::new(start, ev_ms)
+                            .and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                        {
+                            raw_active.push(iv);
+                        }
+                    }
+                }
+            }
+            events::CI_RUN_COMPLETED => {
+                // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks for
+                // legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
+                let wait = ev
+                    .fields
+                    .get(event_fields::WAIT_MS)
+                    .or_else(|| ev.fields.get("ci_wait_ms"))
+                    .or_else(|| ev.fields.get(event_fields::DURATION_MS))
+                    .and_then(serde_json::Value::as_u64);
+                if let Some(wait_ms) = wait {
+                    let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
+                    let start = ev_ms.saturating_sub(wait_i64);
+                    if let Some(iv) =
+                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    {
+                        raw_ci.push(iv);
+                    }
+                }
+            }
+            events::WORK_CLAIMED => {
+                if let Some(wait_ms) = ev
+                    .fields
+                    .get(event_fields::QUEUE_WAIT_MS)
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
+                    let start = ev_ms.saturating_sub(wait_i64);
+                    if let Some(iv) =
+                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    {
+                        raw_review_queue.push(iv);
+                    }
+                }
+            }
+            events::PR_HANDOFF_HUMAN_MERGE => {
+                let merge_end = input
+                    .merged_at
+                    .map_or(end_ms, |dt| dt.timestamp_millis().min(end_ms));
+                if let Some(iv) =
+                    Interval::new(ev_ms, merge_end).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                {
+                    raw_human.push(iv);
+                }
+            }
+            events::REVIEW_SUBMITTED => {
+                if ev
+                    .fields
+                    .get(event_fields::VERDICT)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| {
+                        v.eq_ignore_ascii_case(ReviewVerdict::RequestChanges.as_str())
+                            || v.eq_ignore_ascii_case("changes_requested")
+                    })
+                {
+                    rework_rounds = rework_rounds.saturating_add(1);
+                    first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
+                }
+            }
+            events::STAGE_TRANSITION
+                if ev
+                    .fields
+                    .get("to")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| matches!(s, "ci_fix" | "conflict_resolution")) =>
+            {
+                rework_rounds = rework_rounds.saturating_add(1);
+                first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
+            }
+            _ => {}
+        }
+    }
+
+    // Human-wait label intervals from GitHub timeline (`needs-clarification`, `needs-human`)
+    let mut open_human_labels: BTreeMap<String, i64> = BTreeMap::new();
+    for ev in &github_events {
+        let Some(label) = ev.label_name.as_deref() else {
+            continue;
+        };
+        let lower = label.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "needs-clarification" | "needs-human") {
+            continue;
+        }
+        let ts_ms = ev.occurred_at.timestamp_millis();
+        if ev.event_type.eq_ignore_ascii_case("labeled") {
+            open_human_labels.entry(lower).or_insert(ts_ms);
+        } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
+            && let Some(start_ms) = open_human_labels.remove(&lower)
+            && let Some(iv) =
+                Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+        {
+            raw_human.push(iv);
+        }
+    }
+    for start_ms in open_human_labels.into_values() {
+        if let Some(iv) =
+            Interval::new(start_ms, end_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+        {
+            raw_human.push(iv);
+        }
+    }
+
+    // 4. Merge & enforce non-overlapping precedence:
+    //    active_agent_execution > human_wait > remote_ci_wait > peer_review_queue_wait > unattributed_gap
+    let active = merge_intervals(raw_active);
+    let human = subtract_intervals(&merge_intervals(raw_human), &active);
+
+    let mut claimed = merge_intervals([active.as_slice(), human.as_slice()].concat());
+    let ci = subtract_intervals(&merge_intervals(raw_ci), &claimed);
+
+    claimed = merge_intervals([claimed.as_slice(), ci.as_slice()].concat());
+    let review_queue = subtract_intervals(&merge_intervals(raw_review_queue), &claimed);
+
+    claimed = merge_intervals([claimed.as_slice(), review_queue.as_slice()].concat());
+    let full_cycle = vec![Interval {
+        start_ms: cycle_start_ms,
+        end_ms,
+    }];
+    let unattributed = subtract_intervals(&full_cycle, &claimed);
+
+    breakdown.active_agent_execution_ms = sum_intervals_ms(&active);
+    breakdown.human_wait_ms = sum_intervals_ms(&human);
+    breakdown.remote_ci_wait_ms = sum_intervals_ms(&ci);
+    breakdown.peer_review_queue_wait_ms = sum_intervals_ms(&review_queue);
+    breakdown.unattributed_gap_ms = sum_intervals_ms(&unattributed);
+
+    let mut all_spans = breakdown.spans;
+    for (bucket, list) in [
+        (PhaseBucket::ActiveAgentExecution, &active),
+        (PhaseBucket::HumanWait, &human),
+        (PhaseBucket::RemoteCiWait, &ci),
+        (PhaseBucket::PeerReviewQueueWait, &review_queue),
+        (PhaseBucket::UnattributedGap, &unattributed),
+    ] {
+        for iv in list {
+            all_spans.push(PhaseSpan {
+                bucket,
+                start_at: ms_to_dt(iv.start_ms),
+                end_at: ms_to_dt(iv.end_ms),
+                duration_ms: iv.duration_ms(),
+            });
+        }
+    }
+    all_spans.sort_by_key(|s| (s.start_at, s.end_at));
+    breakdown.spans = all_spans;
+
+    // 5. Orthogonal rework attribution slice
+    breakdown.rework_rounds = rework_rounds;
+    if let Some(rework_start) = first_rework_ms {
+        let rework_clamped: Vec<Interval> =
+            [active.as_slice(), ci.as_slice(), review_queue.as_slice()]
+                .concat()
+                .into_iter()
+                .filter_map(|iv| iv.clamp(rework_start, end_ms))
+                .collect();
+        breakdown.rework_ms = sum_intervals_ms(&merge_intervals(rework_clamped));
+    }
+
+    breakdown
+}
+
+// ---------- Pure rolling-baseline & percentile calculators (ADR 0007 Section 6) ----------
+
+/// Computes count, mean, p50, p90, and p95 (nearest-rank percentile) over duration samples in ms.
+pub fn compute_duration_distribution(durations_ms: &[u64]) -> DurationDistribution {
+    if durations_ms.is_empty() {
+        return DurationDistribution::default();
+    }
+
+    let mut sorted = durations_ms.to_vec();
+    sorted.sort_unstable();
+
+    let count = sorted.len() as u64;
+    let sum: u128 = sorted.iter().map(|&v| u128::from(v)).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let mean_ms = (sum as f64) / (count as f64);
+
+    DurationDistribution {
+        count,
+        mean_ms: Some(mean_ms),
+        p50_ms: Some(percentile_nearest_rank(&sorted, 50)),
+        p90_ms: Some(percentile_nearest_rank(&sorted, 90)),
+        p95_ms: Some(percentile_nearest_rank(&sorted, 95)),
+    }
+}
+
+fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
+    let n = sorted.len();
+    debug_assert!(n > 0);
+    // Nearest-rank index: ceil(pct / 100 * n) - 1
+    let rank = (pct * n).div_ceil(100);
+    let idx = rank.saturating_sub(1).min(n - 1);
+    #[allow(clippy::cast_precision_loss)]
+    {
+        sorted[idx] as f64
+    }
+}
+
+/// Groups command baseline records by `(command_fingerprint, cache_state, host_profile_hash, branch_context)`
+/// and computes rolling duration distributions and most-recent samples.
+pub fn compute_command_baselines(
+    records: &[ExecutionBaselineRecord],
+    max_recent_samples: usize,
+) -> Vec<CommandBaselineGroup> {
+    let mut grouped: BTreeMap<(String, String, String, String), Vec<&ExecutionBaselineRecord>> =
+        BTreeMap::new();
+
+    for rec in records {
+        let Some(fp) = rec.command_fingerprint.as_deref() else {
+            continue;
+        };
+        let key = (
+            fp.to_string(),
+            rec.cache_state
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            rec.host_profile_hash
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            rec.branch_context
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+        );
+        grouped.entry(key).or_default().push(rec);
+    }
+
+    grouped
+        .into_iter()
+        .map(
+            |((command_fingerprint, cache_state, host_profile_hash, branch_context), mut items)| {
+                items.sort_by_key(|r| std::cmp::Reverse(r.ts));
+                let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
+                let distribution = compute_duration_distribution(&durations);
+                let recent_samples = items
+                    .into_iter()
+                    .take(max_recent_samples)
+                    .map(|r| CommandBaselineSample {
+                        ts: r.ts,
+                        duration_ms: r.duration_ms,
+                        head_sha: r.head_sha.clone(),
+                        merge_commit_sha: r.merge_commit_sha.clone(),
+                        exit_code: r.exit_code,
+                    })
+                    .collect();
+                CommandBaselineGroup {
+                    command_fingerprint,
+                    cache_state,
+                    host_profile_hash,
+                    branch_context,
+                    distribution,
+                    recent_samples,
+                }
+            },
+        )
+        .collect()
+}
+
+/// Groups CI baseline records by `(check_name, runner_label, branch_context)`
+/// and computes rolling duration distributions and most-recent samples.
+pub fn compute_ci_baselines(
+    records: &[ExecutionBaselineRecord],
+    max_recent_samples: usize,
+) -> Vec<CiBaselineGroup> {
+    let mut grouped: BTreeMap<(String, String, String), Vec<&ExecutionBaselineRecord>> =
+        BTreeMap::new();
+
+    for rec in records {
+        let Some(check_name) = rec.check_name.as_deref() else {
+            continue;
+        };
+        let key = (
+            check_name.to_string(),
+            rec.runner_label
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            rec.branch_context
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+        );
+        grouped.entry(key).or_default().push(rec);
+    }
+
+    grouped
+        .into_iter()
+        .map(|((check_name, runner_label, branch_context), mut items)| {
+            items.sort_by_key(|r| std::cmp::Reverse(r.ts));
+            let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
+            let distribution = compute_duration_distribution(&durations);
+            let recent_samples = items
+                .into_iter()
+                .take(max_recent_samples)
+                .map(|r| CiBaselineSample {
+                    ts: r.ts,
+                    duration_ms: r.duration_ms,
+                    head_sha: r.head_sha.clone(),
+                    merge_commit_sha: r.merge_commit_sha.clone(),
+                    conclusion: r.conclusion.clone(),
+                })
+                .collect();
+            CiBaselineGroup {
+                check_name,
+                runner_label,
+                branch_context,
+                distribution,
+                recent_samples,
+            }
+        })
+        .collect()
+}
+
+// ---------- Outbound port traits (ADR 0007 Section 1 & 5) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TelemetryStoreError {
+    #[error("telemetry storage connection error: {0}")]
+    Connection(String),
+
+    #[error("telemetry schema migration error: {0}")]
+    Migration(String),
+
+    #[error("telemetry query error: {0}")]
+    Query(String),
+
+    #[error("invalid telemetry payload: {0}")]
+    Validation(String),
+}
+
+/// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in `fabrica-telemetry`.
+pub trait TelemetryStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>>;
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>;
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
+    fn get_issue_events<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>;
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<&'a str>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GitHubTimelineClientError {
+    #[error("GitHub timeline authentication failed: {0}")]
+    Auth(String),
+
+    #[error("GitHub timeline rate limited: {0}")]
+    RateLimited(String),
+
+    #[error("GitHub timeline request failed: {0}")]
+    Request(String),
+}
+
+/// Conditional `ETag` response wrapper for read-only GitHub timeline polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalResponse<T> {
+    NotModified,
+    Modified { value: T, etag: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubIssueSnapshot {
+    pub number: u64,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    pub labels: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubPrSnapshot {
+    pub number: u64,
+    pub state: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Read-only GitHub timeline/ETag port trait implemented by `fabrica-github`
+/// and injected into `fabrica-telemetry` by `fabrica-telemetry-api`.
+pub trait GitHubTimelineClient: Send + Sync {
+    fn fetch_issue_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+    >;
+
+    fn fetch_issue_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>>;
+
+    fn fetch_pr_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>;
+
+    fn list_recently_updated_issues<'a>(
+        &'a self,
+        repo: &'a str,
+        since: DateTime<Utc>,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+    >;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LogLevel;
+    use crate::telemetry::CorrelationContext;
+    use chrono::Duration as ChronoDuration;
+    use serde_json::{Map, json};
+
+    fn dt(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn sample_fleet_state(
+        reported_state: RunnerState,
+        heartbeat_interval_seconds: u64,
+        last_seen_at: DateTime<Utc>,
+        stopped_at: Option<DateTime<Utc>>,
+    ) -> AgentFleetStateRecord {
+        AgentFleetStateRecord {
+            repo: "octo/demo".to_string(),
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            run_id: "run-1".to_string(),
+            runner_version: "0.1.0".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            reported_state,
+            stage: Some(Stage::Implementation),
+            stage_started_at: Some(last_seen_at - ChronoDuration::seconds(15)),
+            issue_number: Some(43),
+            issue_trace_id: Some("trace-43".to_string()),
+            pr_number: None,
+            model: Some("gemini-4-neon".to_string()),
+            active_issue_count: 1,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds,
+            last_error: None,
+            last_seen_at,
+            stopped_at,
+        }
+    }
+
+    #[test]
+    fn fleet_liveness_classifies_all_five_statuses_and_thresholds() {
+        let now = dt("2026-12-11T12:00:00Z");
+
+        // Active within stale_threshold (max(3*30, 90) = 90s)
+        let active = sample_fleet_state(
+            RunnerState::Active,
+            30,
+            now - ChronoDuration::seconds(90),
+            None,
+        );
+        assert_eq!(
+            compute_fleet_liveness(&active, now),
+            FleetAgentStatus::Active
+        );
+
+        // Idle & draining within stale_threshold -> Idle
+        let idle = sample_fleet_state(
+            RunnerState::Draining,
+            30,
+            now - ChronoDuration::seconds(10),
+            None,
+        );
+        assert_eq!(compute_fleet_liveness(&idle, now), FleetAgentStatus::Idle);
+
+        // Past stale_threshold (91s), within offline_threshold (300s) -> Stale
+        let stale = sample_fleet_state(
+            RunnerState::Active,
+            30,
+            now - ChronoDuration::seconds(91),
+            None,
+        );
+        assert_eq!(compute_fleet_liveness(&stale, now), FleetAgentStatus::Stale);
+
+        // Past offline_threshold (301s) -> Offline
+        let offline_timeout = sample_fleet_state(
+            RunnerState::Active,
+            30,
+            now - ChronoDuration::seconds(301),
+            None,
+        );
+        assert_eq!(
+            compute_fleet_liveness(&offline_timeout, now),
+            FleetAgentStatus::Offline
+        );
+
+        // Explicit stopped_at -> Offline even if recently seen
+        let stopped = sample_fleet_state(
+            RunnerState::Idle,
+            30,
+            now - ChronoDuration::seconds(5),
+            Some(now - ChronoDuration::seconds(2)),
+        );
+        assert_eq!(
+            compute_fleet_liveness(&stopped, now),
+            FleetAgentStatus::Offline
+        );
+
+        // Defensive unmonitored when heartbeat_interval_seconds == 0 and not stopped
+        let unmonitored = sample_fleet_state(
+            RunnerState::Idle,
+            0,
+            now - ChronoDuration::seconds(9999),
+            None,
+        );
+        assert_eq!(
+            compute_fleet_liveness(&unmonitored, now),
+            FleetAgentStatus::Unmonitored
+        );
+    }
+
+    #[test]
+    fn timeline_decomposition_sums_cleanly_to_lead_and_cycle_time_with_rework() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let triage_done = dt("2026-12-11T10:05:00Z"); // 300_000 ms triage
+        let claimed = dt("2026-12-11T10:15:00Z"); // 600_000 ms backlog wait
+        let merged = dt("2026-12-11T11:15:00Z"); // 3_600_000 ms cycle, 4_500_000 ms lead
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-1".to_string(),
+            stage: Some(Stage::Implementation),
+            issue_number: Some(43),
+            ..Default::default()
+        };
+
+        let mut impl_fields = Map::new();
+        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(600_000u64));
+        impl_fields.insert(event_fields::LOCAL_BUILD_MS.to_string(), json!(40_000u64));
+        impl_fields.insert(event_fields::LOCAL_TEST_MS.to_string(), json!(50_000u64));
+        impl_fields.insert(event_fields::LOCAL_CHECK_MS.to_string(), json!(10_000u64));
+
+        let mut ci_fields = Map::new();
+        ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(300_000u64));
+
+        let mut review_claim_fields = Map::new();
+        review_claim_fields.insert("target_type".to_string(), json!("pr"));
+        review_claim_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(180_000u64));
+
+        let mut review_changes_fields = Map::new();
+        review_changes_fields.insert(
+            event_fields::VERDICT.to_string(),
+            json!(ReviewVerdict::RequestChanges.as_str()),
+        );
+
+        let mut feedback_corr = corr.clone();
+        feedback_corr.stage = Some(Stage::Feedback);
+        let mut feedback_fields = Map::new();
+        feedback_fields.insert(event_fields::DURATION_MS.to_string(), json!(240_000u64));
+        feedback_fields.insert(event_fields::LOCAL_BUILD_MS.to_string(), json!(0u64));
+        feedback_fields.insert(event_fields::LOCAL_TEST_MS.to_string(), json!(0u64));
+        feedback_fields.insert(event_fields::LOCAL_CHECK_MS.to_string(), json!(0u64));
+
+        let runner_events = vec![
+            LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &corr,
+                claimed,
+                Map::new(),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::COPILOT_COMPLETED,
+                &corr,
+                dt("2026-12-11T10:25:00Z"),
+                impl_fields,
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::CI_RUN_COMPLETED,
+                &corr,
+                dt("2026-12-11T10:30:00Z"),
+                ci_fields,
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &corr,
+                dt("2026-12-11T10:33:00Z"),
+                review_claim_fields,
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::REVIEW_SUBMITTED,
+                &corr,
+                dt("2026-12-11T10:35:00Z"),
+                review_changes_fields,
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::COPILOT_COMPLETED,
+                &feedback_corr,
+                dt("2026-12-11T10:40:00Z"),
+                feedback_fields,
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::PR_HANDOFF_HUMAN_MERGE,
+                &corr,
+                dt("2026-12-11T10:55:00Z"),
+                Map::new(),
+            ),
+        ];
+
+        let github_events = vec![StoredGitHubTimelineEvent {
+            repo: "octo/demo".to_string(),
+            entity_type: "issue".to_string(),
+            entity_number: 43,
+            github_event_id: "ev-1".to_string(),
+            event_type: "unlabeled".to_string(),
+            actor: Some("maintainer".to_string()),
+            label_name: Some("needs-triage".to_string()),
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: triage_done,
+        }];
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events,
+            github_events,
+        });
+
+        assert_eq!(result.lead_time_ms, Some(4_500_000));
+        assert_eq!(result.cycle_time_ms, Some(3_600_000));
+        assert_eq!(result.pre_claim_triage_wait_ms, 300_000);
+        assert_eq!(result.pre_claim_backlog_wait_ms, 600_000);
+        assert_eq!(result.active_agent_execution_ms, 840_000);
+        assert_eq!(result.remote_ci_wait_ms, 300_000);
+        assert_eq!(result.peer_review_queue_wait_ms, 180_000);
+        assert_eq!(result.human_wait_ms, 1_200_000); // 10:55 -> 11:15
+
+        let post_claim_sum = result.active_agent_execution_ms
+            + result.remote_ci_wait_ms
+            + result.peer_review_queue_wait_ms
+            + result.human_wait_ms
+            + result.unattributed_gap_ms;
+        assert_eq!(post_claim_sum, 3_600_000);
+
+        let total_sum =
+            result.pre_claim_triage_wait_ms + result.pre_claim_backlog_wait_ms + post_claim_sum;
+        assert_eq!(total_sum, 4_500_000);
+
+        assert_eq!(result.rework_rounds, 1);
+        assert_eq!(result.rework_ms, 240_000);
+        // 600_000 - (40_000 + 50_000 + 10_000) = 500_000 from impl + 240_000 from feedback
+        assert_eq!(result.copilot_llm_ms, 740_000);
+    }
+
+    #[test]
+    fn duration_distribution_and_rolling_baselines_group_and_sort_correctly() {
+        let dist =
+            compute_duration_distribution(&[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]);
+        assert_eq!(dist.count, 10);
+        assert_eq!(dist.mean_ms, Some(550.0));
+        assert_eq!(dist.p50_ms, Some(500.0));
+        assert_eq!(dist.p90_ms, Some(900.0));
+        assert_eq!(dist.p95_ms, Some(1000.0));
+
+        let empty = compute_duration_distribution(&[]);
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.p50_ms, None);
+
+        let records = vec![
+            ExecutionBaselineRecord {
+                repo: "octo/demo".to_string(),
+                source: "runner_gate".to_string(),
+                category: Some("check".to_string()),
+                command_fingerprint: Some("cmd:abc".to_string()),
+                check_name: None,
+                cache_state: Some("warm".to_string()),
+                host_profile_hash: Some("host-1".to_string()),
+                runner_label: None,
+                branch_context: Some("pr".to_string()),
+                base_sha: None,
+                head_sha: Some("sha-1".to_string()),
+                merge_commit_sha: None,
+                duration_ms: 1200,
+                exit_code: Some(0),
+                conclusion: None,
+                ts: dt("2026-12-11T10:00:00Z"),
+            },
+            ExecutionBaselineRecord {
+                repo: "octo/demo".to_string(),
+                source: "runner_gate".to_string(),
+                category: Some("check".to_string()),
+                command_fingerprint: Some("cmd:abc".to_string()),
+                check_name: None,
+                cache_state: Some("warm".to_string()),
+                host_profile_hash: Some("host-1".to_string()),
+                runner_label: None,
+                branch_context: Some("pr".to_string()),
+                base_sha: None,
+                head_sha: Some("sha-2".to_string()),
+                merge_commit_sha: None,
+                duration_ms: 800,
+                exit_code: Some(0),
+                conclusion: None,
+                ts: dt("2026-12-11T11:00:00Z"),
+            },
+            ExecutionBaselineRecord {
+                repo: "octo/demo".to_string(),
+                source: "ci_check".to_string(),
+                category: None,
+                command_fingerprint: None,
+                check_name: Some("rust-test".to_string()),
+                cache_state: None,
+                host_profile_hash: None,
+                runner_label: Some("ubuntu-latest".to_string()),
+                branch_context: Some("main".to_string()),
+                base_sha: None,
+                head_sha: None,
+                merge_commit_sha: Some("merge-1".to_string()),
+                duration_ms: 45_000,
+                exit_code: None,
+                conclusion: Some("success".to_string()),
+                ts: dt("2026-12-11T12:00:00Z"),
+            },
+        ];
+
+        let cmd_groups = compute_command_baselines(&records, 1);
+        assert_eq!(cmd_groups.len(), 1);
+        assert_eq!(cmd_groups[0].distribution.count, 2);
+        assert_eq!(cmd_groups[0].distribution.mean_ms, Some(1000.0));
+        assert_eq!(cmd_groups[0].recent_samples.len(), 1);
+        assert_eq!(
+            cmd_groups[0].recent_samples[0].head_sha.as_deref(),
+            Some("sha-2")
+        );
+
+        let ci_groups = compute_ci_baselines(&records, 5);
+        assert_eq!(ci_groups.len(), 1);
+        assert_eq!(ci_groups[0].check_name, "rust-test");
+        assert_eq!(ci_groups[0].runner_label, "ubuntu-latest");
+        assert_eq!(ci_groups[0].distribution.p50_ms, Some(45_000.0));
+    }
+}

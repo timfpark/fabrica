@@ -316,6 +316,7 @@ impl IssueAgentRunner {
 
         let mut merge_metric_labels = BTreeMap::new();
         merge_metric_labels.insert("repo".to_string(), self.ctx.repo.clone());
+        merge_metric_labels.insert("agent".to_string(), self.ctx.agent_login.clone());
         merge_metric_labels.insert(
             "strategy".to_string(),
             match self.config.merge.strategy {
@@ -516,6 +517,7 @@ impl IssueAgentRunner {
         if let Some(lead_ms) = durations.lead_time_ms {
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), self.ctx.repo.clone());
+            labels.insert("agent".to_string(), self.ctx.agent_login.clone());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(
                 METRIC_ISSUE_LEAD_TIME_MS,
@@ -527,6 +529,7 @@ impl IssueAgentRunner {
         if let Some(cycle_ms) = durations.cycle_time_ms {
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), self.ctx.repo.clone());
+            labels.insert("agent".to_string(), self.ctx.agent_login.clone());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(
                 METRIC_ISSUE_CYCLE_TIME_MS,

@@ -31,9 +31,10 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CacheState, CommandSource, CorrelationContext, HostProfile, LogRecord,
+    CacheState, CommandSource, CorrelationContext, HeartbeatStatePort, HostProfile, LogRecord,
     METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord,
-    MetricsSinkPort, TelemetrySink, bound_command_for_log, compute_issue_trace_id, events,
+    MetricsSinkPort, NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink,
+    bound_command_for_log, compute_issue_trace_id, events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -173,6 +174,7 @@ pub struct IssueAgentRunner {
     pub(crate) config: FabricaConfig,
     pub(crate) ctx: RunnerContext,
     pub(crate) ports: RunnerPorts,
+    heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
 }
 
@@ -182,8 +184,15 @@ impl IssueAgentRunner {
             config,
             ctx,
             ports,
+            heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
         }
+    }
+
+    #[must_use]
+    pub fn with_heartbeat(mut self, heartbeat: Arc<dyn HeartbeatStatePort>) -> Self {
+        self.heartbeat = heartbeat;
+        self
     }
 
     #[must_use]
@@ -201,6 +210,7 @@ impl IssueAgentRunner {
         let mut cycles_executed = 0u64;
         loop {
             if self.ports.runtime.is_shutdown() {
+                self.set_heartbeat_state(RunnerState::Draining);
                 return Ok(AgentRunSummary {
                     cycles_executed,
                     last_outcome: CycleOutcome::Shutdown,
@@ -211,6 +221,7 @@ impl IssueAgentRunner {
             cycles_executed = cycles_executed.saturating_add(1);
 
             if outcome == CycleOutcome::Shutdown {
+                self.set_heartbeat_state(RunnerState::Draining);
                 return Ok(AgentRunSummary {
                     cycles_executed,
                     last_outcome: CycleOutcome::Shutdown,
@@ -220,6 +231,7 @@ impl IssueAgentRunner {
             if outcome == CycleOutcome::Idle {
                 let poll_delay = Duration::from_secs(self.config.polling.interval_seconds);
                 if self.ports.runtime.sleep_or_shutdown(poll_delay).await {
+                    self.set_heartbeat_state(RunnerState::Draining);
                     return Ok(AgentRunSummary {
                         cycles_executed,
                         last_outcome: CycleOutcome::Shutdown,
@@ -231,8 +243,36 @@ impl IssueAgentRunner {
 
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
-    #[allow(clippy::too_many_lines)]
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
+        let result = self.run_once_inner().await;
+        match &result {
+            Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
+            Ok(_) => self.set_heartbeat_state(RunnerState::Idle),
+            Err(err) => {
+                self.heartbeat.set_last_error(Some(err.to_string()));
+                self.set_heartbeat_state(RunnerState::Idle);
+            }
+        }
+        result
+    }
+
+    fn set_heartbeat_state(&self, state: RunnerState) {
+        let prev = self.heartbeat.snapshot();
+        self.heartbeat.update(RunnerLiveSnapshot {
+            state,
+            stage: None,
+            stage_started_at: None,
+            issue_number: None,
+            issue_trace_id: None,
+            pr_number: None,
+            model: None,
+            active_issue_count: prev.active_issue_count,
+            last_error: prev.last_error,
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_once_inner(&mut self) -> Result<CycleOutcome, AgentError> {
         if self.ports.runtime.is_shutdown() {
             return Ok(CycleOutcome::Shutdown);
         }
@@ -268,6 +308,10 @@ impl IssueAgentRunner {
                 .list_assigned_open_issues(&self.ctx.repo, &self.ctx.agent_login)
                 .await?
         };
+        let active_count = u32::try_from(owned_issues.len()).unwrap_or(u32::MAX);
+        let mut hb = self.heartbeat.snapshot();
+        hb.active_issue_count = active_count;
+        self.heartbeat.update(hb);
         let open_prs = self.ports.github.list_open_prs(&self.ctx.repo).await?;
         let claim_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
 
@@ -1961,6 +2005,7 @@ impl IssueAgentRunner {
         from: Option<Stage>,
         to: Stage,
     ) {
+        let now = self.ports.runtime.now_utc();
         let mut fields = Map::new();
         fields.insert(
             "from".to_string(),
@@ -1971,9 +2016,22 @@ impl IssueAgentRunner {
             LogLevel::Info,
             events::STAGE_TRANSITION,
             corr,
-            self.ports.runtime.now_utc(),
+            now,
             fields,
         ));
+
+        let prev = self.heartbeat.snapshot();
+        self.heartbeat.update(RunnerLiveSnapshot {
+            state: RunnerState::Active,
+            stage: Some(to),
+            stage_started_at: Some(now),
+            issue_number: corr.issue_number,
+            issue_trace_id: corr.issue_trace_id.clone(),
+            pr_number: corr.pr_number,
+            model: Some(self.config.resolved_model(to).to_string()),
+            active_issue_count: prev.active_issue_count,
+            last_error: prev.last_error,
+        });
     }
 
     pub(crate) fn emit_work_claimed_pr(
@@ -1992,6 +2050,7 @@ impl IssueAgentRunner {
             fields.insert("queue_wait_ms".to_string(), json!(wait_ms));
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), corr.repo.clone());
+            labels.insert("agent".to_string(), corr.agent.clone());
             labels.insert("tier".to_string(), tier.to_string());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(
@@ -2094,6 +2153,7 @@ impl IssueAgentRunner {
 
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
+        labels.insert("agent".to_string(), corr.agent.clone());
         if let Some(stage) = corr.stage {
             labels.insert("stage".to_string(), stage.as_str().to_string());
         }
@@ -2157,6 +2217,7 @@ impl IssueAgentRunner {
 
         let mut metric_labels = BTreeMap::new();
         metric_labels.insert("repo".to_string(), corr.repo.clone());
+        metric_labels.insert("agent".to_string(), corr.agent.clone());
         metric_labels.insert("label".to_string(), label.to_string());
         metric_labels.insert("reason_code".to_string(), reason_code.to_string());
         self.ports.metrics.record(MetricRecord::counter(
@@ -2201,20 +2262,49 @@ mod tests {
 
     // ---------- Contract test doubles ----------
 
-    struct RecordingTelemetry(Mutex<Vec<LogRecord>>);
+    struct RecordingTelemetry {
+        events: Mutex<Vec<LogRecord>>,
+        metrics: Mutex<Vec<MetricRecord>>,
+    }
 
     impl RecordingTelemetry {
         fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(Vec::new())))
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+                metrics: Mutex::new(Vec::new()),
+            })
         }
         fn events(&self) -> Vec<LogRecord> {
-            self.0.lock().unwrap().clone()
+            self.events.lock().unwrap().clone()
         }
     }
 
     impl TelemetrySink for RecordingTelemetry {
         fn emit(&self, record: LogRecord) {
-            self.0.lock().unwrap().push(record);
+            self.events.lock().unwrap().push(record);
+        }
+    }
+
+    impl MetricsSinkPort for RecordingTelemetry {
+        fn record(&self, metric: MetricRecord) {
+            self.metrics.lock().unwrap().push(metric);
+        }
+    }
+
+    struct RecordingHeartbeat(Mutex<Vec<RunnerLiveSnapshot>>);
+
+    impl HeartbeatStatePort for RecordingHeartbeat {
+        fn update(&self, snapshot: RunnerLiveSnapshot) {
+            self.0.lock().unwrap().push(snapshot);
+        }
+        fn set_last_error(&self, error: Option<String>) {
+            let mut guard = self.0.lock().unwrap();
+            let mut next = guard.last().cloned().unwrap_or_default();
+            next.last_error = error;
+            guard.push(next);
+        }
+        fn snapshot(&self) -> RunnerLiveSnapshot {
+            self.0.lock().unwrap().last().cloned().unwrap_or_default()
         }
     }
 
@@ -3357,8 +3447,8 @@ mod tests {
             stage_runner,
             local_checks,
             runtime,
+            metrics: telemetry.clone(),
             telemetry,
-            metrics: Arc::new(NoopMetricsSinkPort),
             redactor: Arc::new(RwLock::new(SecretRedactor::new())),
         };
         IssueAgentRunner::new(config, ctx, ports)
@@ -3444,6 +3534,7 @@ mod tests {
         let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "all checks passed")]);
         let runtime = FakeRuntime::new();
         let telemetry = RecordingTelemetry::new();
+        let hb = Arc::new(RecordingHeartbeat(Mutex::new(Vec::new())));
 
         let mut runner = make_runner(
             FabricaConfig::default(),
@@ -3454,7 +3545,8 @@ mod tests {
             checks,
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_heartbeat(hb.clone());
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -3512,6 +3604,30 @@ mod tests {
             e.event == events::COMMAND_COMPLETED && e.fields["source"] == json!("runner_gate")
         }));
         assert!(evs.iter().any(|e| e.event == events::PR_OPENED));
+
+        // All emitted canonical metrics carry the `agent` label (ADR 0007 Section 6).
+        let recorded_metrics = telemetry.metrics.lock().unwrap();
+        assert!(!recorded_metrics.is_empty());
+        assert!(
+            recorded_metrics
+                .iter()
+                .all(|m| m.labels.get("agent").map(String::as_str) == Some("agent-alpha")),
+            "every metric must carry agent=agent-alpha: {recorded_metrics:?}"
+        );
+
+        // Heartbeat port observes stage transitions and returns to Idle after cycle completion.
+        let hb_snaps = hb.0.lock().unwrap();
+        assert!(hb_snaps.iter().any(|s| {
+            s.state == RunnerState::Active
+                && s.stage == Some(Stage::Readiness)
+                && s.issue_number == Some(11)
+        }));
+        assert!(hb_snaps.iter().any(|s| {
+            s.state == RunnerState::Active
+                && s.stage == Some(Stage::Implementation)
+                && s.issue_number == Some(11)
+        }));
+        assert_eq!(hb_snaps.last().unwrap().state, RunnerState::Idle);
     }
 
     #[tokio::test]
