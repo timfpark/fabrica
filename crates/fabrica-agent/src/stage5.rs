@@ -26,7 +26,7 @@ use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS,
-    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, events,
+    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1574,7 +1574,7 @@ impl IssueAgentRunner {
                 let mut fields = Map::new();
                 fields.insert("branch_context".to_string(), json!("pr"));
                 fields.insert("outcome".to_string(), json!(outcome_str));
-                fields.insert("wait_ms".to_string(), json!(wait_ms));
+                fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
                 fields.insert("check_count".to_string(), json!(summary.total_checks));
                 fields.insert(
                     "failed_count".to_string(),

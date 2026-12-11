@@ -183,6 +183,16 @@ pub enum ReviewVerdict {
     RequestChanges,
 }
 
+impl ReviewVerdict {
+    /// Canonical lowercase string matching serde serialization and `review.submitted` telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingSeverity {

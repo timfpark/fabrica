@@ -551,6 +551,20 @@ pub mod events {
     pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
 }
 
+/// Canonical field names shared between telemetry event producers (`fabrica-agent`,
+/// `fabrica-copilot`) and timeline/analytics consumers (`fabrica-core`).
+pub mod event_fields {
+    pub const DURATION_MS: &str = "duration_ms";
+    pub const LOCAL_BUILD_MS: &str = "local_build_ms";
+    pub const LOCAL_TEST_MS: &str = "local_test_ms";
+    pub const LOCAL_CHECK_MS: &str = "local_check_ms";
+    pub const COPILOT_LLM_MS: &str = "copilot_llm_ms";
+    pub const WAIT_MS: &str = "wait_ms";
+    pub const QUEUE_WAIT_MS: &str = "queue_wait_ms";
+    pub const VERDICT: &str = "verdict";
+    pub const SOURCE: &str = "source";
+}
+
 /// Returns `true` if `event` is one of the ADR 0007 milestone events preserved
 /// ahead of non-milestone events when the runner telemetry ring buffer overflows.
 pub fn is_milestone_event(event: &str) -> bool {

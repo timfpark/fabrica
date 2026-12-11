@@ -1,5 +1,6 @@
+use crate::output::ReviewVerdict;
 use crate::stage::Stage;
-use crate::telemetry::{HostProfile, LogRecord, MetricRecord, RunnerState, events};
+use crate::telemetry::{HostProfile, LogRecord, MetricRecord, RunnerState, event_fields, events};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -746,7 +747,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             events::COPILOT_COMPLETED => {
                 if let Some(dur) = ev
                     .fields
-                    .get("duration_ms")
+                    .get(event_fields::DURATION_MS)
                     .and_then(serde_json::Value::as_u64)
                 {
                     let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
@@ -758,9 +759,29 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     }
                     let llm_ms = ev
                         .fields
-                        .get("copilot_llm_ms")
+                        .get(event_fields::COPILOT_LLM_MS)
                         .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(dur);
+                        .unwrap_or_else(|| {
+                            let local_build = ev
+                                .fields
+                                .get(event_fields::LOCAL_BUILD_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_test = ev
+                                .fields
+                                .get(event_fields::LOCAL_TEST_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_check = ev
+                                .fields
+                                .get(event_fields::LOCAL_CHECK_MS)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let local_total = local_build
+                                .saturating_add(local_test)
+                                .saturating_add(local_check);
+                            dur.saturating_sub(local_total)
+                        });
                     breakdown.copilot_llm_ms = breakdown.copilot_llm_ms.saturating_add(llm_ms);
                 }
                 if matches!(
@@ -773,13 +794,13 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             events::COMMAND_COMPLETED => {
                 if let Some(dur) = ev
                     .fields
-                    .get("duration_ms")
+                    .get(event_fields::DURATION_MS)
                     .and_then(serde_json::Value::as_u64)
                 {
                     breakdown.local_checks_ms = breakdown.local_checks_ms.saturating_add(dur);
                     let source = ev
                         .fields
-                        .get("source")
+                        .get(event_fields::SOURCE)
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("");
                     if source == "runner_gate" {
@@ -794,10 +815,13 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 }
             }
             events::CI_RUN_COMPLETED => {
+                // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks for
+                // legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
                 let wait = ev
                     .fields
-                    .get("ci_wait_ms")
-                    .or_else(|| ev.fields.get("duration_ms"))
+                    .get(event_fields::WAIT_MS)
+                    .or_else(|| ev.fields.get("ci_wait_ms"))
+                    .or_else(|| ev.fields.get(event_fields::DURATION_MS))
                     .and_then(serde_json::Value::as_u64);
                 if let Some(wait_ms) = wait {
                     let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
@@ -812,7 +836,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             events::WORK_CLAIMED => {
                 if let Some(wait_ms) = ev
                     .fields
-                    .get("queue_wait_ms")
+                    .get(event_fields::QUEUE_WAIT_MS)
                     .and_then(serde_json::Value::as_u64)
                 {
                     let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
@@ -837,9 +861,12 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             events::REVIEW_SUBMITTED => {
                 if ev
                     .fields
-                    .get("verdict")
+                    .get(event_fields::VERDICT)
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("changes_requested"))
+                    .is_some_and(|v| {
+                        v.eq_ignore_ascii_case(ReviewVerdict::RequestChanges.as_str())
+                            || v.eq_ignore_ascii_case("changes_requested")
+                    })
                 {
                     rework_rounds = rework_rounds.saturating_add(1);
                     first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
@@ -1397,23 +1424,31 @@ mod tests {
         };
 
         let mut impl_fields = Map::new();
-        impl_fields.insert("duration_ms".to_string(), json!(600_000u64));
-        impl_fields.insert("copilot_llm_ms".to_string(), json!(500_000u64));
+        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(600_000u64));
+        impl_fields.insert(event_fields::LOCAL_BUILD_MS.to_string(), json!(40_000u64));
+        impl_fields.insert(event_fields::LOCAL_TEST_MS.to_string(), json!(50_000u64));
+        impl_fields.insert(event_fields::LOCAL_CHECK_MS.to_string(), json!(10_000u64));
 
         let mut ci_fields = Map::new();
-        ci_fields.insert("ci_wait_ms".to_string(), json!(300_000u64));
+        ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(300_000u64));
 
         let mut review_claim_fields = Map::new();
         review_claim_fields.insert("target_type".to_string(), json!("pr"));
-        review_claim_fields.insert("queue_wait_ms".to_string(), json!(180_000u64));
+        review_claim_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(180_000u64));
 
         let mut review_changes_fields = Map::new();
-        review_changes_fields.insert("verdict".to_string(), json!("changes_requested"));
+        review_changes_fields.insert(
+            event_fields::VERDICT.to_string(),
+            json!(ReviewVerdict::RequestChanges.as_str()),
+        );
 
         let mut feedback_corr = corr.clone();
         feedback_corr.stage = Some(Stage::Feedback);
         let mut feedback_fields = Map::new();
-        feedback_fields.insert("duration_ms".to_string(), json!(240_000u64));
+        feedback_fields.insert(event_fields::DURATION_MS.to_string(), json!(240_000u64));
+        feedback_fields.insert(event_fields::LOCAL_BUILD_MS.to_string(), json!(0u64));
+        feedback_fields.insert(event_fields::LOCAL_TEST_MS.to_string(), json!(0u64));
+        feedback_fields.insert(event_fields::LOCAL_CHECK_MS.to_string(), json!(0u64));
 
         let runner_events = vec![
             LogRecord::new(
@@ -1513,6 +1548,8 @@ mod tests {
 
         assert_eq!(result.rework_rounds, 1);
         assert_eq!(result.rework_ms, 240_000);
+        // 600_000 - (40_000 + 50_000 + 10_000) = 500_000 from impl + 240_000 from feedback
+        assert_eq!(result.copilot_llm_ms, 740_000);
     }
 
     #[test]

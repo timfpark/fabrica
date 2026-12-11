@@ -441,6 +441,8 @@ async fn run_shipper_loop(
             tokio::select! {
                 () = tokio::time::sleep(sleep_for) => {}
                 _ = shutdown_rx.changed() => {
+                    // Best-effort final flush on shutdown even when waking from backoff.
+                    let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
                     return;
                 }
             }
@@ -848,5 +850,87 @@ mod tests {
                 .any(|r| r.event == events::TELEMETRY_SHIP_DROPPED),
             "expected telemetry.ship_dropped warning on overflow"
         );
+    }
+
+    #[tokio::test]
+    async fn shipper_performs_final_flush_when_shutdown_arrives_during_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let first_attempt_done = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_done_srv = first_attempt_done.clone();
+        let received_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_bodies_srv = received_bodies.clone();
+
+        let server = tokio::spawn(async move {
+            // 1. First attempt fails with 503 so the shipper enters backoff sleep.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            drop(socket);
+            first_attempt_done_srv.notify_one();
+
+            // 2. API recovers: accept the shutdown best-effort final flush.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            received_bodies_srv.lock().unwrap().push(req);
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":2,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await;
+        });
+
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            // Very long backoff so the only way the second request arrives within the test timeout
+            // is via the shutdown final flush.
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            drop_warning_interval: Duration::from_secs(60),
+        };
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        shipper.enqueue_event(&make_record(LogLevel::Info, events::WORK_CLAIMED, "m1"));
+
+        // Wait until the initial flush fails and the worker is about to enter/is in backoff.
+        tokio::time::timeout(Duration::from_secs(2), first_attempt_done.notified())
+            .await
+            .expect("first flush attempt should occur");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Enqueue final runner.stopped and trigger shutdown while sleeping in backoff.
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::RUNNER_STOPPED,
+            "shutdown",
+        ));
+        shipper.shutdown_and_flush(Duration::from_secs(2)).await;
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server should receive final flush during shutdown")
+            .unwrap();
+
+        let bodies = received_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("\"work.claimed\""));
+        assert!(bodies[0].contains("\"runner.stopped\""));
     }
 }
