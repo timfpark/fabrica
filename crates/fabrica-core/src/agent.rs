@@ -1070,6 +1070,11 @@ pub trait GitWorkspacePort: Send + Sync {
     /// Refreshes `origin/main` and returns raw `.fabrica/config.yml` contents if present on `origin/main`.
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError>;
 
+    /// Fetches `origin/main` and returns its commit SHA for optional update-boundary checks.
+    fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
+        Ok(None)
+    }
+
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,

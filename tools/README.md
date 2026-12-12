@@ -27,6 +27,7 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 | [agent-pool](./agent-pool)     | Provisions and manages per-agent GitHub App identities with Spanish A–Z names     |
 | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
 | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
+| [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances  |
 | [check](./check)               | Runs deterministic validation checks across the repository                        |
 | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
 
@@ -158,6 +159,38 @@ GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
 # Inspect CLI version or subcommand help
 ./tools/cli version
 ./tools/cli --help
+```
+
+## `tools/run-agent`
+
+`tools/run-agent` is a self-contained development-time supervisor script for running local Fabrica Issue Agents directly from `main` prior to adopting versioned releases:
+
+1. Launches `fabrica run --exit-on-main-update` so the running agent checks `origin/main` at each safe phase or idle boundary without interrupting active work.
+2. When `origin/main` has not moved, the agent stays running continuously with zero restart overhead.
+3. When `origin/main` advances, the agent finishes its current phase, exits with code `75`, and `tools/run-agent` acquires a local atomic update lock (`<git-common-dir>/fabrica-run-agent-update.lock`), fast-forward pulls `main` (skipping safely if the checkout is dirty or on a feature branch), builds and caches an immutable per-SHA release binary (`target/fabrica-agent-bins/fabrica-<sha>`), and restarts cleanly.
+4. Multiple concurrent local agents (for example Alejandro and Beatriz) can safely share the same checkout without `git pull` races or overwriting each other's running binaries.
+5. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
+
+### Run-agent prerequisites
+
+* `bash`, `git`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
+* Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to `tools/agent-pool env`)
+
+### Run-agent usage
+
+```bash
+# Load a pooled agent identity and run with automatic main updates between phases
+./tools/run-agent --agent beatriz --log-format pretty
+
+# Run using credentials already exported in the current shell
+eval "$(./tools/agent-pool env --name alejandro)"
+./tools/run-agent --log-format pretty
+
+# Forward additional flags to `fabrica run`
+./tools/run-agent --agent beatriz -- --repo owner/name --log-format json
+
+# Run without pulling main (disables update restarts)
+./tools/run-agent --agent beatriz --no-pull --log-format pretty
 ```
 
 ## `tools/check`

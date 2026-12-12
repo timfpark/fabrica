@@ -88,6 +88,20 @@ pub struct RunArgs {
     /// Run a single poll/preflight cycle and exit.
     #[arg(long)]
     pub once: bool,
+
+    /// Check `origin/main` at each safe phase/idle boundary and exit with code 75 when
+    /// `origin/main` advances ahead of the running binary's baseline commit (used by `tools/run-agent`).
+    #[arg(long, conflicts_with = "once")]
+    pub exit_on_main_update: bool,
+
+    /// Baseline commit SHA to compare `origin/main` against when `--exit-on-main-update` is set.
+    #[arg(long, requires = "exit_on_main_update", hide = true)]
+    pub update_baseline_sha: Option<String>,
+
+    /// Git repository root to fetch `origin/main` from when `--exit-on-main-update` is set
+    /// (defaults to the target repository root).
+    #[arg(long, requires = "exit_on_main_update", hide = true)]
+    pub update_repo_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
