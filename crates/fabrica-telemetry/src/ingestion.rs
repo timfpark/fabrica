@@ -21,8 +21,39 @@ pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 /// same-instance retry recovery before oldest entries are evicted.
 pub const MAX_PENDING_PROJECTION_IDS: usize = 10_000;
 
+/// Multiplier applied to `max_event_bytes` for the cheap pre-parse NDJSON line-length guard.
+///
+/// Allows lines with insignificant JSON whitespace or verbose escaping whose normalized
+/// serialized [`LogRecord`] still fits within `max_event_bytes` to reach deserialization,
+/// while rejecting pathologically huge lines before invoking `serde_json`. Exact payload
+/// enforcement happens on the serialized [`LogRecord`] inside `validate_and_scrub_event`.
+const NDJSON_PREPARSE_LIMIT_MULTIPLIER: usize = 2;
+
 type AgentKey = (String, String);
 type AgentLockMap = StdMutex<HashMap<AgentKey, Arc<AsyncMutex<()>>>>;
+
+/// RAII handle to a per-`(repo, agent)` projection lock entry that prunes the entry from
+/// [`AgentLockMap`] on drop when no other task holds a reference.
+struct AgentLockEntryGuard<'a> {
+    locks: &'a AgentLockMap,
+    key: AgentKey,
+    lock: Arc<AsyncMutex<()>>,
+}
+
+impl Drop for AgentLockEntryGuard<'_> {
+    fn drop(&mut self) {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = locks.get(&self.key)
+            && Arc::ptr_eq(existing, &self.lock)
+            && Arc::strong_count(existing) == 2
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
 
 /// FIFO-bounded set of pending projection `event_id`s so abandoned retries cannot grow
 /// process memory without bound.
@@ -254,16 +285,29 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         pending.extend(ids);
     }
 
-    fn agent_lock(&self, repo: &str, agent: &str) -> Arc<AsyncMutex<()>> {
+    /// Acquires a per-`(repo, agent)` lock handle to serialize read-modify-write fleet
+    /// projection within this service instance.
+    ///
+    /// Note that this lock is process-local only; across multiple API replicas (for example,
+    /// multi-host PostgreSQL deployments), [`TelemetryStore::upsert_fleet_state`]'s monotonic
+    /// `last_seen_at` rule is what prevents an older snapshot from overwriting a newer one.
+    /// Idle entries are removed automatically when the returned guard is dropped.
+    fn acquire_agent_lock_entry(&self, repo: &str, agent: &str) -> AgentLockEntryGuard<'_> {
+        let key = (repo.to_string(), agent.to_string());
         let mut locks = self
             .agent_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
+        let lock = Arc::clone(
             locks
-                .entry((repo.to_string(), agent.to_string()))
+                .entry(key.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        );
+        AgentLockEntryGuard {
+            locks: &self.agent_locks,
+            key,
+            lock,
+        }
     }
 
     async fn project_accepted_events(
@@ -292,8 +336,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
 
         for ((repo, agent), records) in fleet_batches {
-            let lock = self.agent_lock(repo, agent);
-            let _guard = lock.lock().await;
+            let lock_entry = self.acquire_agent_lock_entry(repo, agent);
+            let _guard = lock_entry.lock.lock().await;
             let mut current = self.store.get_fleet_state(repo, agent).await?;
             let mut changed = false;
             for record in records {
@@ -355,7 +399,15 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
     /// Parses and ingests a raw newline-delimited JSON (`stderr` NDJSON) stream, rejecting
     /// oversized or malformed lines individually without aborting valid records.
+    ///
+    /// Applies a cheap pre-parse line-length guard at `2x` the configured `max_event_bytes`
+    /// so pathologically huge lines are dropped before JSON parsing while lines padded with
+    /// insignificant whitespace or escaping can still be normalized and validated against the
+    /// exact serialized `max_event_bytes` limit.
     pub async fn ingest_ndjson(&self, ndjson: &str) -> Result<IngestResponse, TelemetryStoreError> {
+        let max_raw_line_bytes = self
+            .max_event_bytes
+            .saturating_mul(NDJSON_PREPARSE_LIMIT_MULTIPLIER);
         let mut parsed = Vec::new();
         let mut line_rejected: usize = 0;
 
@@ -364,7 +416,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.len() > self.max_event_bytes {
+            if trimmed.len() > max_raw_line_bytes {
                 line_rejected += 1;
                 continue;
             }
@@ -1299,5 +1351,90 @@ mod tests {
         assert!(!pending.contains("e3"));
         assert!(pending.contains("e2"));
         assert!(pending.contains("e4"));
+    }
+
+    #[tokio::test]
+    async fn agent_locks_prunes_idle_entries_after_projection_and_on_error() {
+        use crate::test_support::sample_heartbeat_event;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+
+        let store = Arc::new(FaultyProjectionStore::failing_once());
+        let service = TelemetryIngestionService::new(store);
+
+        let hb1 = sample_heartbeat_event(
+            "hb-prune-1",
+            "octo/demo",
+            "agent-ephemeral",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(dt("2026-12-11T12:00:00Z")),
+            30,
+            dt("2026-12-11T12:00:10Z"),
+        );
+
+        // First call fails during upsert_fleet_state; guard must still prune the idle entry.
+        assert!(
+            service
+                .ingest_events(IngestEventsRequest {
+                    events: vec![hb1.clone()],
+                })
+                .await
+                .is_err()
+        );
+        assert!(service.agent_locks.lock().unwrap().is_empty());
+
+        // Second call succeeds; entry is pruned once projection finishes.
+        service
+            .ingest_events(IngestEventsRequest { events: vec![hb1] })
+            .await
+            .unwrap();
+        assert!(service.agent_locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingest_ndjson_allows_whitespace_padded_line_within_serialized_limit_and_rejects_oversized()
+     {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let rec = sample_log_record("nd-pad", events::WORK_CLAIMED, dt("2026-12-11T12:00:00Z"));
+        let compact = serde_json::to_string(&rec).unwrap();
+        let limit = compact.len() + 16;
+
+        // Add insignificant whitespace inside the JSON object so raw length exceeds `limit`
+        // (but stays under 2x `limit`) while the re-serialized LogRecord fits within `limit`.
+        let padded = compact.replacen('{', &format!("{{{}", " ".repeat(64)), 1);
+        assert!(padded.len() > limit);
+        assert!(padded.len() <= limit * NDJSON_PREPARSE_LIMIT_MULTIPLIER);
+
+        // A valid LogRecord whose normalized serialized form exceeds `limit` (but is < 2x `limit`).
+        let mut over_serialized =
+            sample_log_record("nd-over", events::WORK_CLAIMED, dt("2026-12-11T12:00:01Z"));
+        over_serialized
+            .fields
+            .insert("blob".to_string(), json!("x".repeat(64)));
+        let over_serialized_line = serde_json::to_string(&over_serialized).unwrap();
+        assert!(over_serialized_line.len() > limit);
+        assert!(over_serialized_line.len() <= limit * NDJSON_PREPARSE_LIMIT_MULTIPLIER);
+
+        // A line exceeding the 2x pre-parse guard.
+        let huge_line = format!(
+            "{{\"pad\":\"{}\"}}",
+            "a".repeat(limit * NDJSON_PREPARSE_LIMIT_MULTIPLIER)
+        );
+
+        let service = TelemetryIngestionService::new(store.clone()).with_max_event_bytes(limit);
+        let ndjson = format!("{padded}\n{over_serialized_line}\n{huge_line}\n");
+        let res = service.ingest_ndjson(&ndjson).await.unwrap();
+        assert_eq!(
+            res,
+            IngestResponse {
+                accepted: 1,
+                duplicates: 0,
+                rejected: 2,
+            }
+        );
+        assert_eq!(store.stored_events().len(), 1);
+        assert_eq!(store.stored_events()[0].record.event_id, "nd-pad");
     }
 }
