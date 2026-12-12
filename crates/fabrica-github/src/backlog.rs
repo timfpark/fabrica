@@ -713,7 +713,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 }
                 Ok(BacklogMutationOutcome::AcquireExhaustedClaimRolledBack)
             }
-            BacklogMutation::UpdateOutcome { .. } => {
+            BacklogMutation::UpdateOutcome { .. } | BacklogMutation::ReconcileComplete { .. } => {
                 Ok(BacklogMutationOutcome::AcquireExhaustedProceeded)
             }
             BacklogMutation::Release { issue_number, .. } => {
@@ -735,9 +735,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     .comment_issue(&self.repo, *issue_number, &note)
                     .await?;
                 Ok(BacklogMutationOutcome::AcquireExhaustedNotedOnIssue)
-            }
-            BacklogMutation::ReconcileComplete { .. } => {
-                Ok(BacklogMutationOutcome::AcquireExhaustedProceeded)
             }
         }
     }
