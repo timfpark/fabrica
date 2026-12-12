@@ -827,3 +827,208 @@ async fn graceful_shutdown_tears_down_active_copilot_process_group_and_cleans_wo
         "shutdown should not post escalation comments"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn two_runners_sharing_clone_failed_setup_preserves_peer_worktree_and_escalates_with_owner() {
+    let (_repo_tmp, _origin, clone) = seed_repo_with_local_check();
+    let wt_root = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    // Fake `copilot` CLI returning `ready` for Stage 2 so Stage 3 triggers `create_feature_worktree`.
+    let fake_copilot = write_exec_script(
+        bin_tmp.path(),
+        "readiness-only-copilot",
+        r#"#!/bin/sh
+USAGE_FILE=""
+EPHEMERAL_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    --add-dir) EPHEMERAL_DIR="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+
+PROMPT_FILE="$EPHEMERAL_DIR/prompt.md"
+printf '{"input_tokens":50,"output_tokens":20,"ai_credits":0.2}\n' > "$USAGE_FILE"
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  printf '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\\n```json\\n{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Ready.\\",\\"verdict\\":\\"ready\\",\\"questions\\":[],\\"resolution_evidence\\":[],\\"complexity_rationale\\":null,\\"suggested_subtasks\\":[],\\"acceptance_criteria_checked\\":[\\"AC1\\"],\\"assumptions\\":[]}\\n```\\n<!-- fabrica:output:end -->"}}\n'
+  exit 0
+fi
+
+echo "unexpected stage invocation" >&2
+exit 1
+"#,
+    );
+
+    // Runner 1 (Beatriz) holds a live feature worktree for issue #45 on the shared clone.
+    let beatriz_base =
+        fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-beatriz[bot]");
+    let beatriz_mgr = WorktreeManager::new(&clone, &beatriz_base, &[])
+        .unwrap()
+        .with_holder(fabrica_core::worktree::WorktreeHolder {
+            agent_login: "agent-beatriz[bot]".to_string(),
+            run_id: "beatriz-run-45".to_string(),
+            pid: 4545,
+        });
+    let beatriz_wt = beatriz_mgr
+        .create_feature_worktree(45, "Implement read-only GitHub timeline reconciler")
+        .unwrap();
+    let beatriz_path = beatriz_wt.path().to_path_buf();
+    let beatriz_branch = beatriz_wt.branch().unwrap().to_string();
+    let beatriz_wip = beatriz_path.join("reconciler.rs");
+    std::fs::write(&beatriz_wip, "// beatriz live implementation\n").unwrap();
+
+    // Runner 2 (Alejandro) shares the same clone with its own per-agent worktree root.
+    let alejandro_base =
+        fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alejandro[bot]");
+    let alejandro_mgr = WorktreeManager::new(&clone, &alejandro_base, &[])
+        .unwrap()
+        .with_holder(fabrica_core::worktree::WorktreeHolder {
+            agent_login: "agent-alejandro[bot]".to_string(),
+            run_id: "alejandro-run-45".to_string(),
+            pid: 4646,
+        });
+
+    let mut api_state = MockGitHubApiState {
+        backlog_body: "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Implement read-only GitHub timeline reconciler | `agent` | `@agent-alejandro[bot]` | In progress | None |
+"
+        .to_string(),
+        ..Default::default()
+    };
+    api_state.issues.insert(
+        45,
+        json!({
+            "number": 45,
+            "title": "Implement read-only GitHub timeline reconciler",
+            "body": "Implement reconciler.",
+            "state": "open",
+            "user": {"login": "maintainer-alice", "type": "User"},
+            "labels": [],
+            "assignees": []
+        }),
+    );
+
+    let shared_api_state = Arc::new(Mutex::new(api_state));
+    let gh_exec = MockGitHubApiExecutor {
+        state: shared_api_state.clone(),
+    };
+    let gh_client =
+        Arc::new(GhClient::with_executor(gh_exec, None, SecretRedactor::new()).without_sleep());
+
+    let shared_redactor = Arc::new(RwLock::new(SecretRedactor::new()));
+    let logger = Arc::new(StructuredLogger::with_writer(
+        LogFormat::Json,
+        LogLevel::Info,
+        shared_redactor.clone(),
+        Box::new(SharedBuffer::default()),
+    ));
+    let metrics = Arc::new(NoopMetricsSink);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let harness = Arc::new(
+        CopilotStageHarness::new(
+            shared_redactor.clone(),
+            logger.clone(),
+            metrics.clone(),
+            Arc::new(NoReadOnlyCredentialProvider),
+            Arc::new(GitWorktreeVerifier),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh"),
+    );
+
+    let mut config = FabricaConfig::default();
+    config.copilot.sandbox = false;
+
+    let ctx = RunnerContext {
+        repo: "example-org/example-repo".to_string(),
+        default_branch: "main".to_string(),
+        backlog_issue_number: 1,
+        agent_login: "agent-alejandro[bot]".to_string(),
+        run_id: "alejandro-run-45".to_string(),
+        host_profile: detect_host_profile(),
+        copilot_home: None,
+        gh_token: None,
+        explicit_config_path: None,
+        cli_overrides: CliOverrides::default(),
+        env_overrides: EnvOverrides::default(),
+    };
+    let ports = RunnerPorts {
+        github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
+        backlog: Arc::new(GitHubBacklogAdapter::with_runtime(
+            gh_client,
+            logger.clone(),
+            metrics.clone(),
+            "agent-alejandro[bot]",
+            "alejandro-run-45",
+            Some("main".to_string()),
+            InstantLockRuntime,
+        )),
+        git: Arc::new(GitWorkspaceAdapter::new(&clone, alejandro_mgr)),
+        stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
+        local_checks: Arc::new(SystemLocalCheckRunner::new(
+            shared_redactor.clone(),
+            shutdown_rx.clone(),
+        )),
+        runtime: Arc::new(SystemAgentRuntime::new(shutdown_rx)),
+        telemetry: logger,
+        metrics,
+        redactor: shared_redactor,
+    };
+
+    let mut runner = IssueAgentRunner::new(config, ctx, ports);
+    let outcome = runner.run_once().await.unwrap();
+
+    assert_eq!(
+        outcome,
+        CycleOutcome::Escalated {
+            issue_number: 45,
+            reason_code: "worktree_setup_failed".to_string(),
+        }
+    );
+
+    // 1. Escalation diagnostics record Beatriz's owner metadata and worktree path.
+    let final_api = shared_api_state.lock().unwrap();
+    let (_, comment) = final_api
+        .posted_comments
+        .iter()
+        .find(|(num, _)| *num == 45)
+        .expect("escalation comment should be posted on issue #45");
+    assert!(comment.contains("`worktree_setup_failed`"));
+    assert!(comment.contains("@agent-beatriz[bot]"));
+    assert!(comment.contains("beatriz-run-45"));
+    assert!(comment.contains(&beatriz_path.display().to_string()));
+    assert!(comment.contains("No pre-existing local worktree or branch was modified."));
+    drop(final_api);
+
+    // 2. Alejandro's own per-agent worktree directory has no leftover worktrees.
+    let alejandro_entries: Vec<_> = std::fs::read_dir(&alejandro_base)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        alejandro_entries.is_empty(),
+        "expected Alejandro's worktree dir clean, found: {alejandro_entries:?}"
+    );
+
+    // 3. Beatriz's live worktree, uncommitted file, and branch all survive untouched.
+    assert!(
+        beatriz_path.exists(),
+        "Beatriz's live worktree must survive Alejandro's setup failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&beatriz_wip).unwrap(),
+        "// beatriz live implementation\n"
+    );
+    assert!(
+        !run_git(&clone, &["branch", "--list", &beatriz_branch]).is_empty(),
+        "Beatriz's local branch must survive"
+    );
+
+    beatriz_wt.cleanup().unwrap();
+}

@@ -316,13 +316,21 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         }
     };
 
-    // Validate worktree directory placement early (ADR 0003).
-    let worktree_base = args
-        .workdir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("fabrica-worktrees"));
+    let run_id = Uuid::new_v4().to_string();
+
+    // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
+    let worktree_base = args.workdir.clone().unwrap_or_else(|| {
+        fabrica_core::worktree::agent_worktree_base_dir(
+            &std::env::temp_dir().join("fabrica-worktrees"),
+            &actor_login,
+        )
+    });
     let worktree_manager = match worktree::WorktreeManager::new(&repo_root, &worktree_base, &[]) {
-        Ok(mgr) => mgr,
+        Ok(mgr) => mgr.with_holder(fabrica_core::worktree::WorktreeHolder {
+            agent_login: actor_login.clone(),
+            run_id: run_id.clone(),
+            pid: std::process::id(),
+        }),
         Err(e) => {
             eprintln!(
                 "{}",
@@ -350,7 +358,6 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
     let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
     let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
-    let run_id = Uuid::new_v4().to_string();
     let host_profile = detect_host_profile();
     let started_at = std::time::Instant::now();
     let corr = CorrelationContext {
