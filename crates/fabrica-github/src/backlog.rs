@@ -6,7 +6,7 @@ use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ConflictPrecondition,
     RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition, patch_backlog_body,
-    patch_backlog_body_for_retry, verify_backlog_mutation,
+    patch_backlog_body_for_retry, verify_backlog_mutation, verify_complete_mutation,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::telemetry::{
@@ -313,12 +313,17 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     .await?;
                 let fresh_body = fresh_issue.body.unwrap_or_default();
 
-                match verify_backlog_mutation(
-                    &fresh_body,
-                    Some(&self.repo),
-                    mutation,
-                    &unblocked_issues,
-                ) {
+                let verification = match mutation {
+                    BacklogMutation::Complete { issue_number } => verify_complete_mutation(
+                        &fresh_body,
+                        Some(&self.repo),
+                        *issue_number,
+                        &unblocked_issues,
+                    ),
+                    _ => verify_backlog_mutation(&fresh_body, Some(&self.repo), mutation),
+                };
+
+                match verification {
                     VerificationOutcome::Verified => {
                         self.emit_backlog_updated(mutation, verify_attempt);
                         return Ok(BacklogMutationOutcome::Updated {
