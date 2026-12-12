@@ -3,10 +3,12 @@ use crate::backlog_lock::{
 };
 use crate::gh::{GhClient, GhError, GhExecutor};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
+use fabrica_core::agent::check_issue_eligible_for_in_lock_claim;
 use fabrica_core::backlog::{
-    BacklogMutation, BacklogPatchError, BacklogSchemaError, ConflictPrecondition,
-    RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition, patch_backlog_body,
-    patch_backlog_body_for_retry, verify_backlog_mutation, verify_complete_mutation,
+    BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, ConflictPrecondition,
+    RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition_with_conwip,
+    patch_backlog_body_for_retry_with_conwip, patch_backlog_body_with_conwip,
+    verify_backlog_mutation, verify_complete_mutation,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::telemetry::{
@@ -43,6 +45,27 @@ pub enum BacklogMutationOutcome {
     },
     /// Target row was not present in the backlog table (for non-idempotent actions).
     AbortedRowNotFound { issue_number: u64 },
+    /// Stage 1 claim aborted because the target row is already owned by a different actor.
+    AbortedAlreadyClaimed {
+        current_owner: String,
+        claim_rolled_back: bool,
+    },
+    /// Stage 1 claim aborted because the live individual issue failed in-lock eligibility checks.
+    AbortedIneligible {
+        reason: String,
+        claim_rolled_back: bool,
+    },
+    /// Stage 1 claim aborted because the repo-wide CONWIP cap was reached inside the lock.
+    AbortedConwipCapReached {
+        active: usize,
+        max: usize,
+        claim_rolled_back: bool,
+    },
+    /// Non-claim row mutation (`Release` / `UpdateOutcome`) aborted because `Owner` is not the mutating agent.
+    AbortedNotOwned {
+        issue_number: u64,
+        current_owner: Option<String>,
+    },
     /// Concurrent human edit superseded the row (`human_superseded`); claim rolled back if Stage 1.
     ConflictAbortedHumanSuperseded {
         details: String,
@@ -70,6 +93,7 @@ pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRunt
     lock_client: BacklogLockClient<'a, E, R>,
     telemetry: &'a dyn TelemetrySink,
     corr: CorrelationContext,
+    claim_conwip_limit: Option<ClaimConwipLimit>,
 }
 
 impl<'a, E: GhExecutor> BacklogCoordinator<'a, E, SystemLockRuntime> {
@@ -137,7 +161,16 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             lock_client,
             telemetry,
             corr,
+            claim_conwip_limit: None,
         }
+    }
+
+    /// Configures the repo-wide CONWIP limit enforced atomically inside `refs/fabrica/locks/backlog`
+    /// for `BacklogMutation::Claim`.
+    #[must_use]
+    pub const fn with_claim_conwip(mut self, limit: ClaimConwipLimit) -> Self {
+        self.claim_conwip_limit = Some(limit);
+        self
     }
 
     pub const fn lock_client(&self) -> &BacklogLockClient<'a, E, R> {
@@ -220,7 +253,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 .await?;
             let current_body = backlog_issue.body.unwrap_or_default();
 
-            let patched = match patch_backlog_body(&current_body, Some(&self.repo), mutation) {
+            let patched = match patch_backlog_body_with_conwip(
+                &current_body,
+                Some(&self.repo),
+                mutation,
+                self.claim_conwip_limit,
+            ) {
                 Ok(p) => p,
                 Err(BacklogPatchError::SchemaError(err)) => {
                     self.emit_schema_error(&err, Some(mutation.issue_number()));
@@ -241,8 +279,54 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 Err(BacklogPatchError::RowNotFound { issue_number }) => {
                     return Ok(BacklogMutationOutcome::AbortedRowNotFound { issue_number });
                 }
+                Err(BacklogPatchError::AlreadyClaimed { current_owner, .. }) => {
+                    let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
+                    return Ok(BacklogMutationOutcome::AbortedAlreadyClaimed {
+                        current_owner,
+                        claim_rolled_back,
+                    });
+                }
+                Err(BacklogPatchError::ConwipCapReached { active, max }) => {
+                    let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
+                    return Ok(BacklogMutationOutcome::AbortedConwipCapReached {
+                        active,
+                        max,
+                        claim_rolled_back,
+                    });
+                }
+                Err(BacklogPatchError::NotOwnedByAgent {
+                    issue_number,
+                    current_owner,
+                    ..
+                }) => {
+                    return Ok(BacklogMutationOutcome::AbortedNotOwned {
+                        issue_number,
+                        current_owner,
+                    });
+                }
                 Err(other) => return Err(BacklogCoordinatorError::Patch(other)),
             };
+
+            // Inside the lock and before pre-write fencing, re-verify live individual issue
+            // eligibility for Stage 1 Tier 3 `Claim` using the actor-aware assignee rule.
+            if let BacklogMutation::Claim {
+                issue_number,
+                agent,
+            } = mutation
+            {
+                let (live_issue, _) = self
+                    .gh
+                    .get_issue_uncached(&self.repo, *issue_number)
+                    .await?;
+                let agent_issue = crate::agent_adapter::map_issue(live_issue);
+                if let Err(reason) = check_issue_eligible_for_in_lock_claim(&agent_issue, agent) {
+                    let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
+                    return Ok(BacklogMutationOutcome::AbortedIneligible {
+                        reason,
+                        claim_rolled_back,
+                    });
+                }
+            }
 
             if matches!(mutation, BacklogMutation::Complete { .. }) {
                 for (row_index, raw_issue, reason) in &patched.preserved_malformed_rows {
@@ -346,10 +430,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 .await;
                         }
 
-                        match check_conflict_retry_precondition(
+                        match check_conflict_retry_precondition_with_conwip(
                             &fresh_body,
                             Some(&self.repo),
                             mutation,
+                            self.claim_conwip_limit,
                         ) {
                             ConflictPrecondition::SchemaError(schema_err) => {
                                 self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
@@ -363,6 +448,16 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 return self
                                     .handle_human_superseded_fallback(mutation, details)
                                     .await;
+                            }
+                            ConflictPrecondition::ConwipCapReached { active, max } => {
+                                self.emit_conflict_aborted(mutation, "conwip_cap_reached");
+                                let claim_rolled_back =
+                                    self.rollback_claim_assignee_if_user(mutation).await?;
+                                return Ok(BacklogMutationOutcome::AbortedConwipCapReached {
+                                    active,
+                                    max,
+                                    claim_rolled_back,
+                                });
                             }
                             ConflictPrecondition::CanRetry { prerequisites } => {
                                 // For Stage 1 claim, ensure no new unsatisfied prerequisites were added.
@@ -435,11 +530,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                     }
                                 }
 
-                                let repatched = patch_backlog_body_for_retry(
+                                let repatched = patch_backlog_body_for_retry_with_conwip(
                                     &fresh_body,
                                     Some(&self.repo),
                                     mutation,
                                     &unblocked_issues,
+                                    self.claim_conwip_limit,
                                 )?;
                                 for issue in repatched.unblocked_dependent_issues {
                                     if !unblocked_issues.contains(&issue) {
@@ -507,6 +603,25 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 Ok(BacklogMutationOutcome::AcquireExhaustedNotedOnIssue)
             }
         }
+    }
+
+    async fn rollback_claim_assignee_if_user(
+        &self,
+        mutation: &BacklogMutation,
+    ) -> Result<bool, BacklogCoordinatorError> {
+        if let BacklogMutation::Claim {
+            issue_number,
+            agent,
+        } = mutation
+        {
+            if !fabrica_core::diagnostics::is_bot_login(agent) {
+                self.gh
+                    .remove_assignees(&self.repo, *issue_number, std::slice::from_ref(agent))
+                    .await?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn handle_human_superseded_fallback(
@@ -863,6 +978,19 @@ mod tests {
         http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
     }
 
+    fn live_issue_resp(number: u64, labels: &[&str], assignees: &[&str]) -> GhCommandOutput {
+        let json_body = json!({
+            "number": number,
+            "title": format!("Issue #{number}"),
+            "body": "Body",
+            "state": "open",
+            "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+            "assignees": assignees.iter().map(|a| json!({"login": a})).collect::<Vec<_>>()
+        })
+        .to_string();
+        http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
+    }
+
     fn acquire_sequence(sha: &str) -> Vec<GhCommandOutput> {
         vec![
             http_resp(
@@ -928,6 +1056,8 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         // Initial read
         responses.push(issue_resp(1, initial_body));
+        // In-lock live individual issue re-check (non-bot actor self-assigned before lock)
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         // Pre-write fencing OK
         responses.push(http_resp(
             200,
@@ -1020,6 +1150,7 @@ mod tests {
 
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         responses.push(http_resp(
             200,
             "OK",
@@ -1265,6 +1396,7 @@ mod tests {
 ";
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         // Pre-write fencing detects another agent's SHA -> MUST abort PATCH, release (skipping DELETE), and re-acquire!
         responses.push(http_resp(
             200,
@@ -1294,6 +1426,7 @@ mod tests {
         ));
         // Re-read Backlog Issue
         responses.push(issue_resp(1, body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         // Pre-write fencing passes on lock-sha-2
         responses.push(http_resp(
             200,
@@ -1360,6 +1493,7 @@ mod tests {
 ";
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, unclaimed));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         responses.push(http_resp(
             200,
             "OK",
@@ -1816,5 +1950,229 @@ mod tests {
                 && e.fields["retries_attempted"] == json!(1)
                 && e.fields["action"] == json!("complete")
         }));
+    }
+
+    #[tokio::test]
+    async fn bot_claim_aborts_already_claimed_without_mutating_or_removing_assignees() {
+        let already_claimed = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Timeline | `agent` | `@agent-beatriz[bot]` | In progress | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, already_claimed));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alejandro[bot]",
+            "run-2",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(45, "agent-alejandro[bot]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::AbortedAlreadyClaimed {
+                current_owner: "agent-beatriz[bot]".to_string(),
+                claim_rolled_back: true,
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            calls.iter().all(|c| c.method != "PATCH"),
+            "must not mutate backlog issue when already claimed"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|c| !(c.method == "DELETE" && c.endpoint.contains("/assignees"))),
+            "bot actors must not call DELETE /assignees"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_aborts_ineligible_inside_lock_and_rolls_back_assignee_once() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Escalated | `agent` | | Needs human | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        // Live individual issue now carries `needs-human` label -> ineligible inside lock.
+        responses.push(live_issue_resp(45, &["needs-human"], &["agent-alpha"]));
+        // Rollback assignee DELETE /repos/.../issues/45/assignees
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(45, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedIneligible {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.method != "PATCH"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/45/assignees"))
+                .count(),
+            1,
+            "non-bot actor assignee must be rolled back exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_aborts_when_conwip_cap_reached_inside_lock_without_mutating() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 44 | #44 Active | `agent` | `@agent-beatriz[bot]` | In progress | None |
+| 45 | #45 Next | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, body));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alejandro[bot]",
+            "run-2",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_claim_conwip(ClaimConwipLimit {
+            max_active_backlog_items: 2,
+            extra_pr_only_count: 1,
+        });
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(45, "agent-alejandro[bot]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::AbortedConwipCapReached {
+                active: 2,
+                max: 2,
+                claim_rolled_back: true,
+            }
+        );
+        assert!(
+            gh.executor_for_test()
+                .calls()
+                .iter()
+                .all(|c| c.method != "PATCH")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_and_update_outcome_abort_not_owned_without_mutating() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Owned by Beatriz | `agent` | `@agent-beatriz[bot]` | In progress | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, body));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alejandro[bot]",
+            "run-2",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::escalate_needs_human(
+                45,
+                "agent-alejandro[bot]",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::AbortedNotOwned {
+                issue_number: 45,
+                current_owner: Some("agent-beatriz[bot]".to_string()),
+            }
+        );
+        assert!(
+            gh.executor_for_test()
+                .calls()
+                .iter()
+                .all(|c| c.method != "PATCH")
+        );
     }
 }
