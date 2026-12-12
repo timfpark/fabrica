@@ -6,8 +6,9 @@ use fabrica_core::telemetry::{
     LogRecord, MetricRecord, events, redact_log_record, redact_metric_record,
 };
 use fabrica_core::telemetry_api::{
-    ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest, IngestResponse,
-    TelemetryStore, TelemetryStoreError,
+    AgentIssueRole, ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest,
+    IngestResponse, IssueParticipantRecord, TelemetryStore, TelemetryStoreError,
+    derive_issue_participant,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -176,7 +177,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
     /// Validates, defensively scrubs, deduplicates within-batch, and persists a batch of
     /// [`LogRecord`] events via [`TelemetryStore::ingest_events`], then updates live fleet
-    /// state and execution baseline projections for newly accepted events.
+    /// state, `issue_participants`, and execution baseline projections for newly accepted
+    /// events.
     ///
     /// If projection fails after raw events are persisted, the affected `event_id`s are
     /// retained in a bounded process-local FIFO set (capped at
@@ -240,9 +242,9 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         })
     }
 
-    /// Re-runs fleet-state and execution-baseline projections for already-stored events
-    /// (for example, to recover after a crash between [`TelemetryStore::ingest_events`] and
-    /// projection).
+    /// Re-runs fleet-state, `issue_participants`, and execution-baseline projections for
+    /// already-stored events (for example, to recover after a crash between
+    /// [`TelemetryStore::ingest_events`] and projection).
     pub async fn reproject_events(&self, records: &[LogRecord]) -> Result<(), TelemetryStoreError> {
         if records.is_empty() {
             return Ok(());
@@ -316,6 +318,10 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     ) -> Result<(), TelemetryStoreError> {
         let mut fleet_batches: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
         let mut baselines: Vec<ExecutionBaselineRecord> = Vec::new();
+        let mut participant_map: BTreeMap<
+            (String, u64, String, AgentIssueRole),
+            IssueParticipantRecord,
+        > = BTreeMap::new();
 
         for &record in accepted_records {
             if matches!(
@@ -332,6 +338,31 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
             if let Some(baseline) = project_execution_baseline(record) {
                 baselines.push(baseline);
+            }
+
+            if let Some(participant) = derive_issue_participant(record) {
+                let key = (
+                    participant.repo.clone(),
+                    participant.issue_number,
+                    participant.agent.clone(),
+                    participant.role,
+                );
+                match participant_map.get_mut(&key) {
+                    Some(existing) => {
+                        if participant.first_seen_at < existing.first_seen_at {
+                            existing.first_seen_at = participant.first_seen_at;
+                        }
+                        if participant.last_seen_at > existing.last_seen_at {
+                            existing.last_seen_at = participant.last_seen_at;
+                        }
+                        if !participant.issue_trace_id.trim().is_empty() {
+                            existing.issue_trace_id = participant.issue_trace_id;
+                        }
+                    }
+                    None => {
+                        participant_map.insert(key, participant);
+                    }
+                }
             }
         }
 
@@ -354,6 +385,11 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
         if !baselines.is_empty() {
             self.store.insert_execution_baselines(&baselines).await?;
+        }
+
+        if !participant_map.is_empty() {
+            let participants: Vec<IssueParticipantRecord> = participant_map.into_values().collect();
+            self.store.upsert_issue_participants(&participants).await?;
         }
 
         Ok(())
@@ -744,8 +780,7 @@ mod tests {
             .query_command_baselines(
                 &TimeRangeQuery {
                     repo: Some("octo/demo".to_string()),
-                    from: None,
-                    to: None,
+                    ..Default::default()
                 },
                 &CommandBaselineFilter {
                     command_fingerprint: Some("cmd:dup123".to_string()),
@@ -864,23 +899,37 @@ mod tests {
         fn list_fleet_agents<'a>(
             &'a self,
             repo: Option<&'a str>,
+            agent: Option<&'a str>,
         ) -> fabrica_core::telemetry_api::BoxFuture<
             'a,
             Result<Vec<fabrica_core::telemetry_api::AgentFleetStateRecord>, TelemetryStoreError>,
         > {
-            self.inner.list_fleet_agents(repo)
+            self.inner.list_fleet_agents(repo, agent)
         }
 
         fn list_events_after_seq<'a>(
             &'a self,
             repo: Option<&'a str>,
+            agent: Option<&'a str>,
             after_seq: i64,
             limit: usize,
         ) -> fabrica_core::telemetry_api::BoxFuture<
             'a,
             Result<Vec<fabrica_core::telemetry_api::StoredTelemetryEvent>, TelemetryStoreError>,
         > {
-            self.inner.list_events_after_seq(repo, after_seq, limit)
+            self.inner
+                .list_events_after_seq(repo, agent, after_seq, limit)
+        }
+
+        fn list_agent_events<'a>(
+            &'a self,
+            query: &'a fabrica_core::telemetry_api::TimeRangeQuery,
+            pagination: &'a fabrica_core::telemetry_api::PaginationQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::EventsPageResponse, TelemetryStoreError>,
+        > {
+            self.inner.list_agent_events(query, pagination)
         }
 
         fn get_issue_events<'a>(
@@ -910,7 +959,7 @@ mod tests {
 
         fn list_issue_lifecycles<'a>(
             &'a self,
-            query: &'a fabrica_core::telemetry_api::TimeRangeQuery,
+            query: &'a fabrica_core::telemetry_api::IssuesQuery,
             pagination: &'a fabrica_core::telemetry_api::PaginationQuery,
         ) -> fabrica_core::telemetry_api::BoxFuture<
             'a,
@@ -924,6 +973,25 @@ mod tests {
             summary: &'a fabrica_core::telemetry_api::IssueLifecycleSummary,
         ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<(), TelemetryStoreError>> {
             self.inner.upsert_issue_lifecycle(summary)
+        }
+
+        fn upsert_issue_participants<'a>(
+            &'a self,
+            participants: &'a [IssueParticipantRecord],
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<usize, TelemetryStoreError>>
+        {
+            self.inner.upsert_issue_participants(participants)
+        }
+
+        fn list_issue_participants<'a>(
+            &'a self,
+            query: &'a fabrica_core::telemetry_api::TimeRangeQuery,
+            role: Option<AgentIssueRole>,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<IssueParticipantRecord>, TelemetryStoreError>,
+        > {
+            self.inner.list_issue_participants(query, role)
         }
 
         fn insert_execution_baselines<'a>(
@@ -1034,8 +1102,7 @@ mod tests {
             .query_command_baselines(
                 &TimeRangeQuery {
                     repo: Some("octo/demo".to_string()),
-                    from: None,
-                    to: None,
+                    ..Default::default()
                 },
                 &CommandBaselineFilter {
                     command_fingerprint: Some("cmd:retry123".to_string()),
@@ -1080,7 +1147,7 @@ mod tests {
         // Simulate a fresh service instance recovering from persisted events.
         let restarted_service = TelemetryIngestionService::new(store.clone());
         let stored = store
-            .list_events_after_seq(Some("octo/demo"), 0, 100)
+            .list_events_after_seq(Some("octo/demo"), None, 0, 100)
             .await
             .unwrap();
         let records: Vec<LogRecord> = stored.into_iter().map(|e| e.record).collect();
@@ -1243,7 +1310,7 @@ mod tests {
 
         // Replay all stored events from seq 0 (crash-recovery path).
         let stored = store
-            .list_events_after_seq(Some("octo/demo"), 0, 100)
+            .list_events_after_seq(Some("octo/demo"), None, 0, 100)
             .await
             .unwrap();
         let records: Vec<LogRecord> = stored.into_iter().map(|e| e.record).collect();
@@ -1260,8 +1327,7 @@ mod tests {
 
         let range = TimeRangeQuery {
             repo: Some("octo/demo".to_string()),
-            from: None,
-            to: None,
+            ..Default::default()
         };
         let cmd_resp = baselines
             .query_command_baselines(
@@ -1437,5 +1503,358 @@ mod tests {
         );
         assert_eq!(store.stored_events().len(), 1);
         assert_eq!(store.stored_events()[0].record.event_id, "nd-pad");
+    }
+
+    #[tokio::test]
+    async fn projects_issue_participants_for_author_reviewer_and_idempotent_reprojection() {
+        use crate::test_support::sample_heartbeat_event;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::{RunnerState, compute_issue_trace_id};
+        use fabrica_core::telemetry_api::TimeRangeQuery;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = TelemetryIngestionService::new(store.clone());
+
+        let mut author_claim = sample_log_record(
+            "p-author-1",
+            events::WORK_CLAIMED,
+            dt("2026-12-11T10:00:00Z"),
+        );
+        author_claim.agent = "agent-author[bot]".to_string();
+        author_claim.stage = Some(Stage::Implementation);
+        author_claim.issue_number = Some(44);
+        author_claim.issue_trace_id = None;
+
+        let mut author_pr =
+            sample_log_record("p-author-2", events::PR_OPENED, dt("2026-12-11T10:30:00Z"));
+        author_pr.agent = "agent-author[bot]".to_string();
+        author_pr.stage = Some(Stage::Implementation);
+        author_pr.issue_number = Some(44);
+
+        let mut reviewer_claim =
+            sample_log_record("p-rev-1", events::WORK_CLAIMED, dt("2026-12-11T11:00:00Z"));
+        reviewer_claim.agent = "agent-reviewer[bot]".to_string();
+        reviewer_claim.stage = None;
+        reviewer_claim.issue_number = Some(44);
+        reviewer_claim
+            .fields
+            .insert("target_type".to_string(), json!("pr"));
+
+        let mut reviewer_submit = sample_log_record(
+            "p-rev-2",
+            events::REVIEW_SUBMITTED,
+            dt("2026-12-11T11:15:00Z"),
+        );
+        reviewer_submit.agent = "agent-reviewer[bot]".to_string();
+        reviewer_submit.stage = Some(Stage::Review);
+        reviewer_submit.issue_number = Some(44);
+
+        // Non-work events must not produce participant rows.
+        let mut hb = sample_heartbeat_event(
+            "p-hb-1",
+            "octo/demo",
+            "agent-author[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            None,
+            30,
+            dt("2026-12-11T10:05:00Z"),
+        );
+        hb.issue_number = Some(44);
+
+        let mut lock_ev = sample_log_record(
+            "p-lock-1",
+            events::LOCK_ACQUIRED,
+            dt("2026-12-11T10:01:00Z"),
+        );
+        lock_ev.agent = "agent-other[bot]".to_string();
+        lock_ev.issue_number = Some(44);
+
+        let batch = vec![
+            author_pr.clone(),
+            author_claim.clone(),
+            reviewer_submit.clone(),
+            reviewer_claim.clone(),
+            hb,
+            lock_ev,
+        ];
+
+        let res = service
+            .ingest_events(IngestEventsRequest {
+                events: batch.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 6);
+
+        let all = store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+
+        let authors = store
+            .list_issue_participants(&TimeRangeQuery::default(), Some(AgentIssueRole::Author))
+            .await
+            .unwrap();
+        assert_eq!(authors.len(), 1);
+        assert_eq!(authors[0].agent, "agent-author[bot]");
+        assert_eq!(authors[0].issue_number, 44);
+        assert_eq!(
+            authors[0].issue_trace_id,
+            compute_issue_trace_id("octo/demo", 44)
+        );
+        assert_eq!(authors[0].first_seen_at, dt("2026-12-11T10:00:00Z"));
+        assert_eq!(authors[0].last_seen_at, dt("2026-12-11T10:30:00Z"));
+
+        let reviewers = store
+            .list_issue_participants(&TimeRangeQuery::default(), Some(AgentIssueRole::Reviewer))
+            .await
+            .unwrap();
+        assert_eq!(reviewers.len(), 1);
+        assert_eq!(reviewers[0].agent, "agent-reviewer[bot]");
+        assert_eq!(reviewers[0].first_seen_at, dt("2026-12-11T11:00:00Z"));
+        assert_eq!(reviewers[0].last_seen_at, dt("2026-12-11T11:15:00Z"));
+
+        // Duplicate ingestion and explicit reprojection must remain idempotent.
+        let dup_res = service
+            .ingest_events(IngestEventsRequest {
+                events: batch.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dup_res.accepted, 0);
+        assert_eq!(dup_res.duplicates, 6);
+
+        service.reproject_events(&batch).await.unwrap();
+
+        let after_reproject = store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(after_reproject, all);
+    }
+
+    #[tokio::test]
+    async fn exercises_updated_telemetry_store_agent_and_issue_query_methods() {
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::compute_issue_trace_id;
+        use fabrica_core::telemetry_api::{
+            AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
+            PaginationQuery, TimeRangeQuery,
+        };
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = TelemetryIngestionService::new(store.clone());
+
+        let mut alpha_claim =
+            sample_log_record("q-1", events::WORK_CLAIMED, dt("2026-12-11T09:00:00Z"));
+        alpha_claim.repo = "octo/repo-a".to_string();
+        alpha_claim.agent = "agent-a[bot]".to_string();
+        alpha_claim.issue_number = Some(10);
+        alpha_claim.stage = Some(Stage::Implementation);
+
+        let mut alpha_pr = sample_log_record("q-2", events::PR_OPENED, dt("2026-12-11T09:30:00Z"));
+        alpha_pr.repo = "octo/repo-a".to_string();
+        alpha_pr.agent = "agent-a[bot]".to_string();
+        alpha_pr.issue_number = Some(10);
+        alpha_pr.stage = Some(Stage::Implementation);
+
+        let mut beta_review =
+            sample_log_record("q-3", events::REVIEW_SUBMITTED, dt("2026-12-11T10:00:00Z"));
+        beta_review.repo = "octo/repo-a".to_string();
+        beta_review.agent = "agent-b[bot]".to_string();
+        beta_review.issue_number = Some(10);
+        beta_review.stage = Some(Stage::Review);
+
+        let mut beta_claim =
+            sample_log_record("q-4", events::WORK_CLAIMED, dt("2026-12-11T11:00:00Z"));
+        beta_claim.repo = "octo/repo-b".to_string();
+        beta_claim.agent = "agent-b[bot]".to_string();
+        beta_claim.issue_number = Some(20);
+        beta_claim.stage = Some(Stage::Implementation);
+
+        service
+            .ingest_events(IngestEventsRequest {
+                events: vec![alpha_claim, alpha_pr, beta_review, beta_claim],
+            })
+            .await
+            .unwrap();
+
+        // list_events_after_seq filters by repo and agent.
+        let b_events = store
+            .list_events_after_seq(None, Some("agent-b[bot]"), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(b_events.len(), 2);
+        assert_eq!(b_events[0].record.event_id, "q-3");
+        assert_eq!(b_events[1].record.event_id, "q-4");
+
+        let repo_a_agent_b = store
+            .list_events_after_seq(Some("octo/repo-a"), Some("agent-b[bot]"), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(repo_a_agent_b.len(), 1);
+        assert_eq!(repo_a_agent_b[0].record.event_id, "q-3");
+
+        // list_agent_events supports time-range filtering and cursor pagination.
+        let page1 = store
+            .list_agent_events(
+                &TimeRangeQuery {
+                    agent: Some("agent-a[bot]".to_string()),
+                    ..Default::default()
+                },
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.events.len(), 1);
+        assert_eq!(page1.events[0].record.event_id, "q-1");
+        assert!(page1.next_cursor.is_some());
+
+        let page2 = store
+            .list_agent_events(
+                &TimeRangeQuery {
+                    agent: Some("agent-a[bot]".to_string()),
+                    ..Default::default()
+                },
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: page1.next_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.events.len(), 1);
+        assert_eq!(page2.events[0].record.event_id, "q-2");
+        assert!(page2.next_cursor.is_none());
+
+        // list_issue_lifecycles(&IssuesQuery) filters by agent + role + status.
+        store
+            .upsert_issue_lifecycle(&IssueLifecycleSummary {
+                repo: "octo/repo-a".to_string(),
+                issue_number: 10,
+                issue_trace_id: compute_issue_trace_id("octo/repo-a", 10),
+                status: IssueLifecycleStatus::InProgress,
+                owner_agent: Some("agent-a[bot]".to_string()),
+                pr_number: Some(101),
+                issue_created_at: Some(dt("2026-12-11T08:00:00Z")),
+                triage_completed_at: None,
+                first_claimed_at: Some(dt("2026-12-11T09:00:00Z")),
+                pr_opened_at: Some(dt("2026-12-11T09:30:00Z")),
+                handoff_at: None,
+                merged_at: None,
+                closed_at: None,
+                merged_by: None,
+                lead_time_ms: None,
+                cycle_time_ms: None,
+                pre_claim_triage_wait_ms: 0,
+                pre_claim_backlog_wait_ms: 0,
+                active_agent_execution_ms: 0,
+                remote_ci_wait_ms: 0,
+                peer_review_queue_wait_ms: 0,
+                human_wait_ms: 0,
+                unattributed_gap_ms: 0,
+                rework_ms: 0,
+                rework_rounds: 0,
+                review_rounds: 1,
+                escalation_count: 0,
+                total_ai_credits: 0.0,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                updated_at: dt("2026-12-11T10:00:00Z"),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_issue_lifecycle(&IssueLifecycleSummary {
+                repo: "octo/repo-b".to_string(),
+                issue_number: 20,
+                issue_trace_id: compute_issue_trace_id("octo/repo-b", 20),
+                status: IssueLifecycleStatus::Merged,
+                owner_agent: Some("agent-b[bot]".to_string()),
+                pr_number: Some(201),
+                issue_created_at: Some(dt("2026-12-11T10:30:00Z")),
+                triage_completed_at: None,
+                first_claimed_at: Some(dt("2026-12-11T11:00:00Z")),
+                pr_opened_at: None,
+                handoff_at: None,
+                merged_at: Some(dt("2026-12-11T12:00:00Z")),
+                closed_at: Some(dt("2026-12-11T12:00:00Z")),
+                merged_by: Some("agent-b[bot]".to_string()),
+                lead_time_ms: None,
+                cycle_time_ms: None,
+                pre_claim_triage_wait_ms: 0,
+                pre_claim_backlog_wait_ms: 0,
+                active_agent_execution_ms: 0,
+                remote_ci_wait_ms: 0,
+                peer_review_queue_wait_ms: 0,
+                human_wait_ms: 0,
+                unattributed_gap_ms: 0,
+                rework_ms: 0,
+                rework_rounds: 0,
+                review_rounds: 0,
+                escalation_count: 0,
+                total_ai_credits: 0.0,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                updated_at: dt("2026-12-11T12:00:00Z"),
+            })
+            .await
+            .unwrap();
+
+        let b_any = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        agent: Some("agent-b[bot]".to_string()),
+                        ..Default::default()
+                    },
+                    status: None,
+                    role: Some(AgentRoleFilter::Any),
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b_any.issues.len(), 2);
+
+        let b_reviewer = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        agent: Some("agent-b[bot]".to_string()),
+                        ..Default::default()
+                    },
+                    status: None,
+                    role: Some(AgentRoleFilter::Reviewer),
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b_reviewer.issues.len(), 1);
+        assert_eq!(b_reviewer.issues[0].issue_number, 10);
+
+        let b_author_merged = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        agent: Some("agent-b[bot]".to_string()),
+                        ..Default::default()
+                    },
+                    status: Some(IssueLifecycleStatus::Merged),
+                    role: Some(AgentRoleFilter::Author),
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b_author_merged.issues.len(), 1);
+        assert_eq!(b_author_merged.issues[0].issue_number, 20);
     }
 }

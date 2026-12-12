@@ -29,6 +29,7 @@ pub enum AttemptType {
     CiFix,
     Sync,
     ReviewFailure,
+    Feedback,
 }
 
 impl AttemptType {
@@ -37,6 +38,7 @@ impl AttemptType {
             Self::CiFix => "ci_fix",
             Self::Sync => "sync",
             Self::ReviewFailure => "review_failure",
+            Self::Feedback => "feedback",
         }
     }
 
@@ -45,6 +47,7 @@ impl AttemptType {
             "ci_fix" => Some(Self::CiFix),
             "sync" => Some(Self::Sync),
             "review_failure" => Some(Self::ReviewFailure),
+            "feedback" => Some(Self::Feedback),
             _ => None,
         }
     }
@@ -388,18 +391,19 @@ pub struct NeedsHumanUnlabelEvent {
 }
 
 /// Effective deduplicated attempt counts for a PR after applying author filtering,
-/// `needs-human` reset windowing, and SHA deduplication (ADR 0003 Section 4).
+/// `needs-human` reset windowing, and SHA/comment deduplication (ADR 0003 Section 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrAttemptCounts {
     pub ci_fix_attempts: u32,
     pub sync_attempts: u32,
     pub review_failures: u32,
+    pub feedback_attempts: u32,
     pub reset_at: Option<DateTime<Utc>>,
     pub cumulative_credits: f64,
 }
 
-/// Computes `ci_fix_attempts`, `sync_attempts`, `review_failures`, and cumulative `credits`
-/// across top-level PR comments according to ADR 0003 Section 4.
+/// Computes `ci_fix_attempts`, `sync_attempts`, `review_failures`, `feedback_attempts`, and
+/// cumulative `credits` across top-level PR comments according to ADR 0003 Section 4.
 pub fn compute_pr_attempt_counts(
     pr_author: &str,
     current_head_sha: &str,
@@ -426,6 +430,7 @@ pub fn compute_pr_attempt_counts(
     let mut ci_fix_heads: BTreeSet<String> = BTreeSet::new();
     let mut sync_heads: BTreeSet<String> = BTreeSet::new();
     let mut review_failure_comment_ids: BTreeSet<String> = BTreeSet::new();
+    let mut feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut cumulative_credits = 0.0_f64;
 
     for comment in ordered {
@@ -435,7 +440,7 @@ pub fn compute_pr_attempt_counts(
         for marker in markers {
             let is_author = comment.author_login.eq_ignore_ascii_case(pr_author);
             let authorized = match marker.attempt_type {
-                AttemptType::CiFix | AttemptType::Sync => is_author,
+                AttemptType::CiFix | AttemptType::Sync | AttemptType::Feedback => is_author,
                 AttemptType::ReviewFailure => {
                     !is_author && comment.author_association.is_trusted_reviewer()
                 }
@@ -465,6 +470,9 @@ pub fn compute_pr_attempt_counts(
                         review_failure_comment_ids.insert(comment.id.clone());
                     }
                 }
+                AttemptType::Feedback => {
+                    feedback_comment_ids.insert(comment.id.clone());
+                }
             }
         }
     }
@@ -473,6 +481,7 @@ pub fn compute_pr_attempt_counts(
         ci_fix_attempts: u32::try_from(ci_fix_heads.len()).unwrap_or(u32::MAX),
         sync_attempts: u32::try_from(sync_heads.len()).unwrap_or(u32::MAX),
         review_failures: u32::try_from(review_failure_comment_ids.len()).unwrap_or(u32::MAX),
+        feedback_attempts: u32::try_from(feedback_comment_ids.len()).unwrap_or(u32::MAX),
         reset_at,
         cumulative_credits,
     }
@@ -640,6 +649,37 @@ mod tests {
                     "<!-- fabrica:attempt v=1 type=review_failure count=2 head={SHA_C} -->"
                 ),
             },
+            // Feedback attempt before reset -> excluded from active count, credits still counted
+            PrConversationComment {
+                id: "c9".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: ts("2026-12-10T10:30:00Z"),
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_A} credits=0.25 -->"
+                ),
+            },
+            // Spoofed feedback marker by non-author -> ignored completely
+            PrConversationComment {
+                id: "c10".to_string(),
+                author_login: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: ts("2026-12-10T12:14:00Z"),
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} credits=99.0 -->"
+                ),
+            },
+            // Feedback attempt after reset (duplicate markers in same comment counted once)
+            PrConversationComment {
+                id: "c11".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: ts("2026-12-10T12:15:00Z"),
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} credits=0.75 -->\n\
+                     <!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} -->"
+                ),
+            },
         ];
 
         let timeline = vec![
@@ -664,7 +704,8 @@ mod tests {
         assert_eq!(counts.ci_fix_attempts, 1);
         assert_eq!(counts.sync_attempts, 1);
         assert_eq!(counts.review_failures, 1);
-        assert!((counts.cumulative_credits - 4.0).abs() < 1e-6);
+        assert_eq!(counts.feedback_attempts, 1);
+        assert!((counts.cumulative_credits - 5.0).abs() < 1e-6);
     }
 
     #[test]

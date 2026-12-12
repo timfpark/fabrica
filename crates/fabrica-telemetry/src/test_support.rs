@@ -8,9 +8,11 @@ use fabrica_core::telemetry::{
     fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, BoxFuture, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleSummary, IssuesListResponse, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
+    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -28,6 +30,7 @@ struct StoreState {
     baselines: Vec<ExecutionBaselineRecord>,
     github_events: Vec<StoredGitHubTimelineEvent>,
     lifecycles: BTreeMap<(String, u64), IssueLifecycleSummary>,
+    participants: BTreeMap<(String, u64, String, AgentIssueRole), IssueParticipantRecord>,
 }
 
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
@@ -187,6 +190,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
     fn list_fleet_agents<'a>(
         &'a self,
         repo: Option<&'a str>,
+        agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
         Box::pin(async move {
             let state = self.inner.lock().unwrap();
@@ -194,6 +198,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .fleet_state
                 .values()
                 .filter(|r| repo.is_none_or(|target| r.repo == target))
+                .filter(|r| agent.is_none_or(|target| r.agent == target))
                 .cloned()
                 .collect();
             Ok(list)
@@ -203,6 +208,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,
+        agent: Option<&'a str>,
         after_seq: i64,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
@@ -213,10 +219,47 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .iter()
                 .filter(|e| e.seq > after_seq)
                 .filter(|e| repo.is_none_or(|target| e.record.repo == target))
+                .filter(|e| agent.is_none_or(|target| e.record.agent == target))
                 .take(limit)
                 .cloned()
                 .collect();
             Ok(list)
+        })
+    }
+
+    fn list_agent_events<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let limit = pagination.limit.unwrap_or(50);
+            let after_seq = pagination
+                .cursor
+                .as_deref()
+                .and_then(|c| c.parse::<i64>().ok());
+            let mut matched: Vec<StoredTelemetryEvent> = state
+                .events
+                .iter()
+                .filter(|e| after_seq.is_none_or(|seq| e.seq > seq))
+                .filter(|e| query.repo.as_deref().is_none_or(|r| e.record.repo == r))
+                .filter(|e| query.agent.as_deref().is_none_or(|a| e.record.agent == a))
+                .filter(|e| query.from.is_none_or(|from| e.record.ts >= from))
+                .filter(|e| query.to.is_none_or(|to| e.record.ts <= to))
+                .cloned()
+                .collect();
+            let has_more = matched.len() > limit;
+            matched.truncate(limit);
+            let next_cursor = if has_more {
+                matched.last().map(|e| e.seq.to_string())
+            } else {
+                None
+            };
+            Ok(EventsPageResponse {
+                events: matched,
+                next_cursor,
+            })
         })
     }
 
@@ -259,16 +302,46 @@ impl TelemetryStore for InMemoryTelemetryStore {
 
     fn list_issue_lifecycles<'a>(
         &'a self,
-        query: &'a TimeRangeQuery,
+        query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
         Box::pin(async move {
             let state = self.inner.lock().unwrap();
             let limit = pagination.limit.unwrap_or(50);
+            let role_filter = query.role.unwrap_or_default();
             let issues = state
                 .lifecycles
                 .values()
-                .filter(|item| query.repo.as_deref().is_none_or(|r| item.repo == r))
+                .filter(|item| query.range.repo.as_deref().is_none_or(|r| item.repo == r))
+                .filter(|item| query.status.is_none_or(|s| item.status == s))
+                .filter(|item| {
+                    let ts = item.first_claimed_at.or(item.issue_created_at);
+                    query
+                        .range
+                        .from
+                        .is_none_or(|from| ts.is_none_or(|t| t >= from))
+                        && query.range.to.is_none_or(|to| ts.is_none_or(|t| t <= to))
+                })
+                .filter(|item| {
+                    let Some(agent) = query.range.agent.as_deref() else {
+                        return true;
+                    };
+                    let has_role = |role: AgentIssueRole| {
+                        state.participants.contains_key(&(
+                            item.repo.clone(),
+                            item.issue_number,
+                            agent.to_string(),
+                            role,
+                        ))
+                    };
+                    match role_filter {
+                        AgentRoleFilter::Any => {
+                            has_role(AgentIssueRole::Author) || has_role(AgentIssueRole::Reviewer)
+                        }
+                        AgentRoleFilter::Author => has_role(AgentIssueRole::Author),
+                        AgentRoleFilter::Reviewer => has_role(AgentIssueRole::Reviewer),
+                    }
+                })
                 .take(limit)
                 .cloned()
                 .collect();
@@ -290,6 +363,60 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 summary.clone(),
             );
             Ok(())
+        })
+    }
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut upserted = 0usize;
+            for participant in participants {
+                let key = (
+                    participant.repo.clone(),
+                    participant.issue_number,
+                    participant.agent.clone(),
+                    participant.role,
+                );
+                if let Some(existing) = state.participants.get_mut(&key) {
+                    if participant.first_seen_at < existing.first_seen_at {
+                        existing.first_seen_at = participant.first_seen_at;
+                    }
+                    if participant.last_seen_at > existing.last_seen_at {
+                        existing.last_seen_at = participant.last_seen_at;
+                    }
+                    if !participant.issue_trace_id.trim().is_empty() {
+                        existing.issue_trace_id = participant.issue_trace_id.clone();
+                    }
+                } else {
+                    state.participants.insert(key, participant.clone());
+                    upserted += 1;
+                }
+            }
+            Ok(upserted)
+        })
+    }
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .participants
+                .values()
+                .filter(|p| query.repo.as_deref().is_none_or(|r| p.repo == r))
+                .filter(|p| query.agent.as_deref().is_none_or(|a| p.agent == a))
+                .filter(|p| role.is_none_or(|r| p.role == r))
+                .filter(|p| query.from.is_none_or(|from| p.last_seen_at >= from))
+                .filter(|p| query.to.is_none_or(|to| p.first_seen_at <= to))
+                .cloned()
+                .collect();
+            Ok(list)
         })
     }
 

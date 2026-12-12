@@ -224,14 +224,16 @@ impl<S: TelemetryStore + ?Sized> FleetLivenessService<S> {
         Self { store }
     }
 
-    /// Reads persisted `agent_fleet_state` rows and classifies effective liveness at `now`,
-    /// returning views sorted deterministically by `(repo, agent)`.
+    /// Reads persisted `agent_fleet_state` rows filtered by optional `repo` and `agent` and
+    /// classifies effective liveness at `now`, returning views sorted deterministically by
+    /// `(repo, agent)`.
     pub async fn list_fleet_agents(
         &self,
         repo: Option<&str>,
+        agent: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<FleetAgentsResponse, TelemetryStoreError> {
-        let mut states = self.store.list_fleet_agents(repo).await?;
+        let mut states = self.store.list_fleet_agents(repo, agent).await?;
         states.sort_by(|a, b| (&a.repo, &a.agent).cmp(&(&b.repo, &b.agent)));
         let agents = states
             .iter()
@@ -361,7 +363,7 @@ mod tests {
             .unwrap();
 
         let resp = fleet
-            .list_fleet_agents(Some("octo/demo"), now)
+            .list_fleet_agents(Some("octo/demo"), None, now)
             .await
             .unwrap();
         let statuses: BTreeMap<String, FleetAgentStatus> = resp
@@ -659,9 +661,97 @@ mod tests {
             .await
             .unwrap();
 
-        let fleet_a = store_a.list_fleet_agents(Some("octo/demo")).await.unwrap();
-        let fleet_b = store_b.list_fleet_agents(Some("octo/demo")).await.unwrap();
+        let fleet_a = store_a
+            .list_fleet_agents(Some("octo/demo"), None)
+            .await
+            .unwrap();
+        let fleet_b = store_b
+            .list_fleet_agents(Some("octo/demo"), None)
+            .await
+            .unwrap();
         assert_eq!(fleet_a, fleet_b);
         assert_eq!(fleet_a[0].run_id, "run-2");
+    }
+
+    #[tokio::test]
+    async fn filters_fleet_agents_by_repo_and_agent() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let fleet = FleetLivenessService::new(store);
+        let now = dt("2026-12-11T12:10:00Z");
+
+        let events = vec![
+            sample_heartbeat_event(
+                "hb-a-1",
+                "octo/repo-a",
+                "agent-alpha[bot]",
+                "run-1",
+                RunnerState::Active,
+                Some(Stage::Implementation),
+                Some(now - ChronoDuration::seconds(20)),
+                30,
+                now - ChronoDuration::seconds(10),
+            ),
+            sample_heartbeat_event(
+                "hb-a-2",
+                "octo/repo-a",
+                "agent-beta[bot]",
+                "run-2",
+                RunnerState::Idle,
+                None,
+                None,
+                30,
+                now - ChronoDuration::seconds(10),
+            ),
+            sample_heartbeat_event(
+                "hb-b-1",
+                "octo/repo-b",
+                "agent-alpha[bot]",
+                "run-3",
+                RunnerState::Active,
+                Some(Stage::Review),
+                Some(now - ChronoDuration::seconds(15)),
+                30,
+                now - ChronoDuration::seconds(5),
+            ),
+        ];
+
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        let all = fleet.list_fleet_agents(None, None, now).await.unwrap();
+        assert_eq!(all.agents.len(), 3);
+
+        let by_repo = fleet
+            .list_fleet_agents(Some("octo/repo-a"), None, now)
+            .await
+            .unwrap();
+        assert_eq!(by_repo.agents.len(), 2);
+        assert!(by_repo.agents.iter().all(|a| a.repo == "octo/repo-a"));
+
+        let by_agent = fleet
+            .list_fleet_agents(None, Some("agent-alpha[bot]"), now)
+            .await
+            .unwrap();
+        assert_eq!(by_agent.agents.len(), 2);
+        assert!(
+            by_agent
+                .agents
+                .iter()
+                .all(|a| a.agent == "agent-alpha[bot]")
+        );
+        assert_eq!(by_agent.agents[0].repo, "octo/repo-a");
+        assert_eq!(by_agent.agents[1].repo, "octo/repo-b");
+
+        let by_both = fleet
+            .list_fleet_agents(Some("octo/repo-b"), Some("agent-alpha[bot]"), now)
+            .await
+            .unwrap();
+        assert_eq!(by_both.agents.len(), 1);
+        assert_eq!(by_both.agents[0].repo, "octo/repo-b");
+        assert_eq!(by_both.agents[0].agent, "agent-alpha[bot]");
+        assert_eq!(by_both.agents[0].status, FleetAgentStatus::Active);
     }
 }

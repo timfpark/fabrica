@@ -505,8 +505,7 @@ mod tests {
 
         let range = TimeRangeQuery {
             repo: Some("octo/demo".to_string()),
-            from: None,
-            to: None,
+            ..Default::default()
         };
 
         // Command baselines split by host_profile_hash
@@ -644,11 +643,7 @@ mod tests {
             .await
             .unwrap();
 
-        let all_repos = TimeRangeQuery {
-            repo: None,
-            from: None,
-            to: None,
-        };
+        let all_repos = TimeRangeQuery::default();
 
         let cmd_resp = baselines
             .query_command_baselines(
