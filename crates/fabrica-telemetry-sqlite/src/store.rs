@@ -1,0 +1,1578 @@
+use crate::convert::{
+    agent_role_to_str, decode_lifecycle_cursor, encode_lifecycle_cursor, format_ts, i64_to_u32,
+    i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u64,
+    opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role, str_to_lifecycle_status,
+    str_to_log_level, str_to_runner_state, str_to_stage, u64_to_i64,
+};
+use crate::migrations::{current_schema_version, run_migrations};
+use crate::projections::{project_execution_baseline, project_fleet_state, upsert_participant_tx};
+use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
+    ExecutionBaselineRecord, IngestResponse, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    derive_issue_participant,
+};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, Row, params, params_from_iter};
+use serde_json::{Map, Value as JsonValue};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const DEFAULT_PAGE_LIMIT: usize = 50;
+const MAX_PAGE_LIMIT: usize = 500;
+
+/// Configuration for opening a [`SqliteTelemetryStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteStoreConfig {
+    pub path: PathBuf,
+    pub auto_migrate: bool,
+}
+
+impl SqliteStoreConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            auto_migrate: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_auto_migrate(mut self, auto_migrate: bool) -> Self {
+        self.auto_migrate = auto_migrate;
+        self
+    }
+}
+
+/// Active SQLite PRAGMA configuration read back from the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlitePragmaState {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub busy_timeout_ms: i64,
+    pub foreign_keys: bool,
+}
+
+/// SQLite (WAL) implementation of [`fabrica_core::TelemetryStore`].
+#[derive(Clone)]
+pub struct SqliteTelemetryStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for SqliteTelemetryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteTelemetryStore")
+            .field("backend", &"sqlite")
+            .finish()
+    }
+}
+
+impl SqliteTelemetryStore {
+    /// Opens (or creates) a file-backed SQLite telemetry database with WAL pragmas
+    /// and applies embedded migrations automatically.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, TelemetryStoreError> {
+        Self::open_with_config(&SqliteStoreConfig::new(path.as_ref()))
+    }
+
+    /// Opens a file-backed SQLite telemetry database using explicit configuration.
+    pub fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, TelemetryStoreError> {
+        if let Some(parent) = config.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                TelemetryStoreError::Connection(format!(
+                    "failed creating sqlite parent directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        let mut conn = Connection::open(&config.path).map_err(|err| {
+            TelemetryStoreError::Connection(format!(
+                "failed opening sqlite database '{}': {err}",
+                config.path.display()
+            ))
+        })?;
+
+        configure_pragmas(&conn)?;
+
+        if config.auto_migrate {
+            run_migrations(&mut conn)?;
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite telemetry database with migrations applied.
+    pub fn open_in_memory() -> Result<Self, TelemetryStoreError> {
+        let mut conn = Connection::open_in_memory().map_err(|err| {
+            TelemetryStoreError::Connection(format!("failed opening in-memory sqlite db: {err}"))
+        })?;
+        configure_pragmas(&conn)?;
+        run_migrations(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Explicitly runs pending embedded forward-only migrations.
+    pub fn run_migrations(&self) -> Result<usize, TelemetryStoreError> {
+        let mut conn = self.lock_conn()?;
+        run_migrations(&mut conn)
+    }
+
+    /// Reads active PRAGMA values (`journal_mode`, `synchronous`, `busy_timeout`, `foreign_keys`).
+    pub fn pragma_state(&self) -> Result<SqlitePragmaState, TelemetryStoreError> {
+        let conn = self.lock_conn()?;
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("failed reading journal_mode: {err}"))
+            })?;
+        let synchronous: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("failed reading synchronous: {err}"))
+            })?;
+        let busy_timeout_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("failed reading busy_timeout: {err}"))
+            })?;
+        let foreign_keys: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .map_err(|err| {
+                TelemetryStoreError::Query(format!("failed reading foreign_keys: {err}"))
+            })?;
+
+        Ok(SqlitePragmaState {
+            journal_mode: journal_mode.to_ascii_lowercase(),
+            synchronous,
+            busy_timeout_ms,
+            foreign_keys: foreign_keys != 0,
+        })
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, TelemetryStoreError> {
+        self.conn.lock().map_err(|err| {
+            TelemetryStoreError::Connection(format!("sqlite connection lock poisoned: {err}"))
+        })
+    }
+
+    async fn with_conn<T, F>(&self, f: F) -> Result<T, TelemetryStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, TelemetryStoreError> + Send + 'static,
+    {
+        let conn_arc = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn_arc.lock().map_err(|err| {
+                TelemetryStoreError::Connection(format!("sqlite connection lock poisoned: {err}"))
+            })?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|err| TelemetryStoreError::Query(format!("sqlite blocking task failed: {err}")))?
+    }
+}
+
+fn configure_pragmas(conn: &Connection) -> Result<(), TelemetryStoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|err| {
+        TelemetryStoreError::Connection(format!("failed configuring sqlite PRAGMAs: {err}"))
+    })
+}
+
+fn effective_page_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT)
+}
+
+fn decode_stored_event(row: &Row<'_>) -> Result<StoredTelemetryEvent, TelemetryStoreError> {
+    let seq: i64 = row
+        .get(0)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading seq: {err}")))?;
+    let event_id: String = row
+        .get(1)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading event_id: {err}")))?;
+    let schema_ver_i64: i64 = row.get(2).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading telemetry_schema_version: {err}"))
+    })?;
+    let ts_raw: String = row
+        .get(3)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading ts: {err}")))?;
+    let level_raw: String = row
+        .get(4)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading level: {err}")))?;
+    let event: String = row
+        .get(5)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading event: {err}")))?;
+    let agent: String = row
+        .get(6)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?;
+    let repo: String = row
+        .get(7)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
+    let run_id: String = row
+        .get(8)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading run_id: {err}")))?;
+    let stage_raw: Option<String> = row
+        .get(9)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading stage: {err}")))?;
+    let issue_number_raw: Option<i64> = row
+        .get(10)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
+    let issue_trace_id: Option<String> = row.get(11).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
+    })?;
+    let pr_number_raw: Option<i64> = row
+        .get(12)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
+    let base_sha: Option<String> = row
+        .get(13)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?;
+    let head_sha: Option<String> = row
+        .get(14)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?;
+    let merge_commit_sha: Option<String> = row.get(15).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
+    })?;
+    let copilot_session_id: Option<String> = row.get(16).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading copilot_session_id: {err}"))
+    })?;
+    let fields_json: String = row
+        .get(17)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading fields_json: {err}")))?;
+
+    let fields: Map<String, JsonValue> = serde_json::from_str(&fields_json).map_err(|err| {
+        TelemetryStoreError::Query(format!("invalid fields_json in telemetry_events: {err}"))
+    })?;
+
+    Ok(StoredTelemetryEvent {
+        seq,
+        record: LogRecord {
+            telemetry_schema_version: i64_to_u32(schema_ver_i64, "telemetry_schema_version")?,
+            event_id,
+            ts: parse_ts(&ts_raw, "ts")?,
+            level: str_to_log_level(&level_raw)?,
+            event,
+            agent,
+            repo,
+            run_id,
+            stage: stage_raw.as_deref().map(str_to_stage).transpose()?,
+            issue_number: opt_i64_to_u64(issue_number_raw, "issue_number")?,
+            issue_trace_id,
+            pr_number: opt_i64_to_u64(pr_number_raw, "pr_number")?,
+            base_sha,
+            head_sha,
+            merge_commit_sha,
+            copilot_session_id,
+            fields,
+        },
+    })
+}
+
+fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetryStoreError> {
+    let repo: String = row
+        .get(0)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
+    let agent: String = row
+        .get(1)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?;
+    let run_id: String = row
+        .get(2)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading run_id: {err}")))?;
+    let runner_version: String = row.get(3).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading runner_version: {err}"))
+    })?;
+    let host_profile_json: String = row.get(4).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading host_profile_json: {err}"))
+    })?;
+    let reported_state_raw: String = row.get(5).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading reported_state: {err}"))
+    })?;
+    let stage_raw: Option<String> = row
+        .get(6)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading stage: {err}")))?;
+    let stage_started_at_raw: Option<String> = row.get(7).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading stage_started_at: {err}"))
+    })?;
+    let issue_number_raw: Option<i64> = row
+        .get(8)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
+    let issue_trace_id: Option<String> = row.get(9).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
+    })?;
+    let pr_number_raw: Option<i64> = row
+        .get(10)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
+    let model: Option<String> = row
+        .get(11)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading model: {err}")))?;
+    let active_issue_count_raw: i64 = row.get(12).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading active_issue_count: {err}"))
+    })?;
+    let polling_raw: i64 = row.get(13).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading polling_interval_seconds: {err}"))
+    })?;
+    let heartbeat_raw: i64 = row.get(14).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading heartbeat_interval_seconds: {err}"))
+    })?;
+    let last_error: Option<String> = row
+        .get(15)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_error: {err}")))?;
+    let last_seen_raw: String = row
+        .get(16)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_seen_at: {err}")))?;
+    let stopped_at_raw: Option<String> = row
+        .get(17)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading stopped_at: {err}")))?;
+
+    let host_profile: HostProfile = serde_json::from_str(&host_profile_json).map_err(|err| {
+        TelemetryStoreError::Query(format!("invalid host_profile_json in db: {err}"))
+    })?;
+
+    Ok(AgentFleetStateRecord {
+        repo,
+        agent,
+        run_id,
+        runner_version,
+        host_profile,
+        reported_state: str_to_runner_state(&reported_state_raw)?,
+        stage: stage_raw.as_deref().map(str_to_stage).transpose()?,
+        stage_started_at: parse_opt_ts(stage_started_at_raw, "stage_started_at")?,
+        issue_number: opt_i64_to_u64(issue_number_raw, "issue_number")?,
+        issue_trace_id,
+        pr_number: opt_i64_to_u64(pr_number_raw, "pr_number")?,
+        model,
+        active_issue_count: i64_to_u32(active_issue_count_raw, "active_issue_count")?,
+        polling_interval_seconds: i64_to_u64(polling_raw, "polling_interval_seconds")?,
+        heartbeat_interval_seconds: i64_to_u64(heartbeat_raw, "heartbeat_interval_seconds")?,
+        last_error,
+        last_seen_at: parse_ts(&last_seen_raw, "last_seen_at")?,
+        stopped_at: parse_opt_ts(stopped_at_raw, "stopped_at")?,
+    })
+}
+
+fn decode_github_timeline_row(
+    row: &Row<'_>,
+) -> Result<StoredGitHubTimelineEvent, TelemetryStoreError> {
+    let repo: String = row
+        .get(0)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
+    let entity_type: String = row
+        .get(1)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading entity_type: {err}")))?;
+    let entity_number_raw: i64 = row.get(2).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading entity_number: {err}"))
+    })?;
+    let github_event_id: String = row.get(3).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading github_event_id: {err}"))
+    })?;
+    let event_type: String = row
+        .get(4)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading event_type: {err}")))?;
+    let actor: Option<String> = row
+        .get(5)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading actor: {err}")))?;
+    let label_name: Option<String> = row
+        .get(6)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading label_name: {err}")))?;
+    let pr_number_raw: Option<i64> = row
+        .get(7)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
+    let merge_commit_sha: Option<String> = row.get(8).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
+    })?;
+    let state_reason: Option<String> = row
+        .get(9)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading state_reason: {err}")))?;
+    let occurred_at_raw: String = row
+        .get(10)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading occurred_at: {err}")))?;
+
+    Ok(StoredGitHubTimelineEvent {
+        repo,
+        entity_type,
+        entity_number: i64_to_u64(entity_number_raw, "entity_number")?,
+        github_event_id,
+        event_type,
+        actor,
+        label_name,
+        pr_number: opt_i64_to_u64(pr_number_raw, "pr_number")?,
+        merge_commit_sha,
+        state_reason,
+        occurred_at: parse_ts(&occurred_at_raw, "occurred_at")?,
+    })
+}
+
+fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, TelemetryStoreError> {
+    let get_str = |idx: usize, name: &str| -> Result<String, TelemetryStoreError> {
+        row.get(idx)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    };
+    let get_opt_str = |idx: usize, name: &str| -> Result<Option<String>, TelemetryStoreError> {
+        row.get(idx)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    };
+    let get_i64 = |idx: usize, name: &str| -> Result<i64, TelemetryStoreError> {
+        row.get(idx)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    };
+    let get_opt_i64 = |idx: usize, name: &str| -> Result<Option<i64>, TelemetryStoreError> {
+        row.get(idx)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    };
+
+    let status_raw = get_str(3, "status")?;
+    let total_ai_credits: f64 = row.get(27).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading total_ai_credits: {err}"))
+    })?;
+
+    Ok(IssueLifecycleSummary {
+        repo: get_str(0, "repo")?,
+        issue_number: i64_to_u64(get_i64(1, "issue_number")?, "issue_number")?,
+        issue_trace_id: get_str(2, "issue_trace_id")?,
+        status: str_to_lifecycle_status(&status_raw)?,
+        owner_agent: get_opt_str(4, "owner_agent")?,
+        pr_number: opt_i64_to_u64(get_opt_i64(5, "pr_number")?, "pr_number")?,
+        issue_created_at: parse_opt_ts(get_opt_str(6, "issue_created_at")?, "issue_created_at")?,
+        triage_completed_at: parse_opt_ts(
+            get_opt_str(7, "triage_completed_at")?,
+            "triage_completed_at",
+        )?,
+        first_claimed_at: parse_opt_ts(get_opt_str(8, "first_claimed_at")?, "first_claimed_at")?,
+        pr_opened_at: parse_opt_ts(get_opt_str(9, "pr_opened_at")?, "pr_opened_at")?,
+        handoff_at: parse_opt_ts(get_opt_str(10, "handoff_at")?, "handoff_at")?,
+        merged_at: parse_opt_ts(get_opt_str(11, "merged_at")?, "merged_at")?,
+        closed_at: parse_opt_ts(get_opt_str(12, "closed_at")?, "closed_at")?,
+        merged_by: get_opt_str(13, "merged_by")?,
+        lead_time_ms: opt_i64_to_u64(get_opt_i64(14, "lead_time_ms")?, "lead_time_ms")?,
+        cycle_time_ms: opt_i64_to_u64(get_opt_i64(15, "cycle_time_ms")?, "cycle_time_ms")?,
+        pre_claim_triage_wait_ms: i64_to_u64(
+            get_i64(16, "pre_claim_triage_wait_ms")?,
+            "pre_claim_triage_wait_ms",
+        )?,
+        pre_claim_backlog_wait_ms: i64_to_u64(
+            get_i64(17, "pre_claim_backlog_wait_ms")?,
+            "pre_claim_backlog_wait_ms",
+        )?,
+        active_agent_execution_ms: i64_to_u64(
+            get_i64(18, "active_agent_execution_ms")?,
+            "active_agent_execution_ms",
+        )?,
+        remote_ci_wait_ms: i64_to_u64(get_i64(19, "remote_ci_wait_ms")?, "remote_ci_wait_ms")?,
+        peer_review_queue_wait_ms: i64_to_u64(
+            get_i64(20, "peer_review_queue_wait_ms")?,
+            "peer_review_queue_wait_ms",
+        )?,
+        human_wait_ms: i64_to_u64(get_i64(21, "human_wait_ms")?, "human_wait_ms")?,
+        unattributed_gap_ms: i64_to_u64(
+            get_i64(22, "unattributed_gap_ms")?,
+            "unattributed_gap_ms",
+        )?,
+        rework_ms: i64_to_u64(get_i64(23, "rework_ms")?, "rework_ms")?,
+        rework_rounds: i64_to_u32(get_i64(24, "rework_rounds")?, "rework_rounds")?,
+        review_rounds: i64_to_u32(get_i64(25, "review_rounds")?, "review_rounds")?,
+        escalation_count: i64_to_u32(get_i64(26, "escalation_count")?, "escalation_count")?,
+        total_ai_credits,
+        total_input_tokens: i64_to_u64(get_i64(28, "total_input_tokens")?, "total_input_tokens")?,
+        total_output_tokens: i64_to_u64(
+            get_i64(29, "total_output_tokens")?,
+            "total_output_tokens",
+        )?,
+        updated_at: parse_ts(&get_str(30, "updated_at")?, "updated_at")?,
+    })
+}
+
+fn decode_participant_row(row: &Row<'_>) -> Result<IssueParticipantRecord, TelemetryStoreError> {
+    let repo: String = row
+        .get(0)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?;
+    let issue_number_raw: i64 = row
+        .get(1)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
+    let issue_trace_id: String = row.get(2).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
+    })?;
+    let agent: String = row
+        .get(3)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?;
+    let role_raw: String = row
+        .get(4)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading role: {err}")))?;
+    let first_seen_raw: String = row.get(5).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed reading first_seen_at: {err}"))
+    })?;
+    let last_seen_raw: String = row
+        .get(6)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_seen_at: {err}")))?;
+
+    Ok(IssueParticipantRecord {
+        repo,
+        issue_number: i64_to_u64(issue_number_raw, "issue_number")?,
+        issue_trace_id,
+        agent,
+        role: str_to_agent_role(&role_raw)?,
+        first_seen_at: parse_ts(&first_seen_raw, "first_seen_at")?,
+        last_seen_at: parse_ts(&last_seen_raw, "last_seen_at")?,
+    })
+}
+
+fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, TelemetryStoreError> {
+    let duration_raw: i64 = row
+        .get(12)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading duration_ms: {err}")))?;
+    let exit_code_raw: Option<i64> = row
+        .get(13)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading exit_code: {err}")))?;
+    let exit_code = exit_code_raw
+        .map(|v| {
+            i32::try_from(v).map_err(|_| {
+                TelemetryStoreError::Query(format!("out-of-range exit_code in db: {v}"))
+            })
+        })
+        .transpose()?;
+    let conclusion: Option<String> = row
+        .get(14)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading conclusion: {err}")))?;
+    let ts_raw: String = row
+        .get(15)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading ts: {err}")))?;
+
+    Ok(ExecutionBaselineRecord {
+        repo: row
+            .get(0)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?,
+        source: row
+            .get(1)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading source: {err}")))?,
+        category: row
+            .get(2)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading category: {err}")))?,
+        command_fingerprint: row.get(3).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading command_fingerprint: {err}"))
+        })?,
+        check_name: row.get(4).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading check_name: {err}"))
+        })?,
+        cache_state: row.get(5).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading cache_state: {err}"))
+        })?,
+        host_profile_hash: row.get(6).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading host_profile_hash: {err}"))
+        })?,
+        runner_label: row.get(7).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading runner_label: {err}"))
+        })?,
+        branch_context: row.get(8).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading branch_context: {err}"))
+        })?,
+        base_sha: row
+            .get(9)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?,
+        head_sha: row
+            .get(10)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?,
+        merge_commit_sha: row.get(11).map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
+        })?,
+        duration_ms: i64_to_u64(duration_raw, "duration_ms")?,
+        exit_code,
+        conclusion,
+        ts: parse_ts(&ts_raw, "ts")?,
+    })
+}
+
+impl TelemetryStore for SqliteTelemetryStore {
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+        Box::pin(async move { self.with_conn(|conn| current_schema_version(conn)).await })
+    }
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        let owned = events.to_vec();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let tx = conn.transaction().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed starting ingest_events transaction: {err}"
+                    ))
+                })?;
+
+                let mut resp = IngestResponse::default();
+
+                for record in &owned {
+                    if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
+                        resp.rejected += 1;
+                        continue;
+                    }
+
+                    let fields_json = serde_json::to_string(&record.fields).map_err(|err| {
+                        TelemetryStoreError::Validation(format!(
+                            "failed serializing event fields: {err}"
+                        ))
+                    })?;
+                    let issue_i64 = opt_u64_to_i64(record.issue_number, "issue_number")?;
+                    let pr_i64 = opt_u64_to_i64(record.pr_number, "pr_number")?;
+
+                    let inserted = tx
+                        .execute(
+                            "INSERT INTO telemetry_events (
+                                event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                                run_id, stage, issue_number, issue_trace_id, pr_number,
+                                base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                            ) VALUES (
+                                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                                ?8, ?9, ?10, ?11, ?12,
+                                ?13, ?14, ?15, ?16, ?17
+                            )
+                            ON CONFLICT(event_id) DO NOTHING",
+                            params![
+                                record.event_id,
+                                i64::from(record.telemetry_schema_version),
+                                format_ts(record.ts),
+                                log_level_to_str(record.level),
+                                record.event,
+                                record.agent,
+                                record.repo,
+                                record.run_id,
+                                record.stage.map(fabrica_core::stage::Stage::as_str),
+                                issue_i64,
+                                record.issue_trace_id,
+                                pr_i64,
+                                record.base_sha,
+                                record.head_sha,
+                                record.merge_commit_sha,
+                                record.copilot_session_id,
+                                fields_json,
+                            ],
+                        )
+                        .map_err(|err| {
+                            TelemetryStoreError::Query(format!(
+                                "failed inserting telemetry_events row: {err}"
+                            ))
+                        })?;
+
+                    if inserted == 0 {
+                        resp.duplicates += 1;
+                        continue;
+                    }
+
+                    resp.accepted += 1;
+                    project_fleet_state(&tx, record)?;
+                    if let Some(participant) = derive_issue_participant(record) {
+                        upsert_participant_tx(&tx, &participant)?;
+                    }
+                    project_execution_baseline(&tx, record)?;
+                }
+
+                tx.commit().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed committing ingest_events transaction: {err}"
+                    ))
+                })?;
+
+                Ok(resp)
+            })
+            .await
+        })
+    }
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        let owned = metrics.to_vec();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let tx = conn.transaction().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed starting ingest_metrics transaction: {err}"
+                    ))
+                })?;
+
+                let mut resp = IngestResponse::default();
+
+                for metric in &owned {
+                    if metric.event_id.trim().is_empty()
+                        || metric.name.trim().is_empty()
+                        || !metric.value.is_finite()
+                    {
+                        resp.rejected += 1;
+                        continue;
+                    }
+
+                    let repo = metric.labels.get("repo").cloned().unwrap_or_default();
+                    let agent = metric.labels.get("agent").cloned().unwrap_or_default();
+                    let labels_json = serde_json::to_string(&metric.labels).map_err(|err| {
+                        TelemetryStoreError::Validation(format!(
+                            "failed serializing metric labels: {err}"
+                        ))
+                    })?;
+
+                    let inserted = tx
+                        .execute(
+                            "INSERT INTO telemetry_metrics (
+                                metric_id, telemetry_schema_version, name, kind, value,
+                                ts, repo, agent, labels_json
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                            ON CONFLICT(metric_id) DO NOTHING",
+                            params![
+                                metric.event_id,
+                                i64::from(metric.telemetry_schema_version),
+                                metric.name,
+                                metric_kind_to_str(metric.kind),
+                                metric.value,
+                                format_ts(metric.ts),
+                                repo,
+                                agent,
+                                labels_json,
+                            ],
+                        )
+                        .map_err(|err| {
+                            TelemetryStoreError::Query(format!(
+                                "failed inserting telemetry_metrics row: {err}"
+                            ))
+                        })?;
+
+                    if inserted == 0 {
+                        resp.duplicates += 1;
+                    } else {
+                        resp.accepted += 1;
+                    }
+                }
+
+                tx.commit().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed committing ingest_metrics transaction: {err}"
+                    ))
+                })?;
+
+                Ok(resp)
+            })
+            .await
+        })
+    }
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        let owned = events.to_vec();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let tx = conn.transaction().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed starting upsert_github_timeline_events transaction: {err}"
+                    ))
+                })?;
+
+                let mut count = 0usize;
+                for ev in &owned {
+                    let entity_num = u64_to_i64(ev.entity_number, "entity_number")?;
+                    let pr_num = opt_u64_to_i64(ev.pr_number, "pr_number")?;
+
+                    tx.execute(
+                        "INSERT INTO github_timeline_events (
+                            repo, entity_type, entity_number, github_event_id, event_type,
+                            actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        ON CONFLICT(repo, entity_type, entity_number, github_event_id) DO UPDATE SET
+                            event_type = excluded.event_type,
+                            actor = excluded.actor,
+                            label_name = excluded.label_name,
+                            pr_number = excluded.pr_number,
+                            merge_commit_sha = excluded.merge_commit_sha,
+                            state_reason = excluded.state_reason,
+                            occurred_at = excluded.occurred_at",
+                        params![
+                            ev.repo,
+                            ev.entity_type,
+                            entity_num,
+                            ev.github_event_id,
+                            ev.event_type,
+                            ev.actor,
+                            ev.label_name,
+                            pr_num,
+                            ev.merge_commit_sha,
+                            ev.state_reason,
+                            format_ts(ev.occurred_at),
+                        ],
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed upserting github_timeline_events row: {err}"
+                        ))
+                    })?;
+                    count += 1;
+                }
+
+                tx.commit().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed committing upsert_github_timeline_events transaction: {err}"
+                    ))
+                })?;
+
+                Ok(count)
+            })
+            .await
+        })
+    }
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        let repo = repo.map(ToOwned::to_owned);
+        let agent = agent.map(ToOwned::to_owned);
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                            stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                            active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                            last_error, last_seen_at, stopped_at
+                     FROM agent_fleet_state
+                     WHERE 1 = 1",
+                );
+                let mut values: Vec<SqlValue> = Vec::new();
+                if let Some(r) = repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                sql.push_str(" ORDER BY last_seen_at DESC, repo ASC, agent ASC");
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed preparing list_fleet_agents: {err}"))
+                })?;
+                let mut rows = stmt
+                    .query(params_from_iter(values.iter()))
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying list_fleet_agents: {err}"
+                        ))
+                    })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed iterating list_fleet_agents: {err}"))
+                })? {
+                    out.push(decode_fleet_row(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        let repo = repo.map(ToOwned::to_owned);
+        let agent = agent.map(ToOwned::to_owned);
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                            run_id, stage, issue_number, issue_trace_id, pr_number,
+                            base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                     FROM telemetry_events
+                     WHERE seq > ?1",
+                );
+                let mut values: Vec<SqlValue> = vec![SqlValue::Integer(after_seq)];
+                if let Some(r) = repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+                values.push(SqlValue::Integer(limit_i64));
+                let _ = write!(sql, " ORDER BY seq ASC LIMIT ?{}", values.len());
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing list_events_after_seq: {err}"
+                    ))
+                })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying list_events_after_seq: {err}"
+                    ))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating list_events_after_seq: {err}"
+                    ))
+                })? {
+                    out.push(decode_stored_event(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn list_agent_events<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+        let query = query.clone();
+        let pagination = pagination.clone();
+        Box::pin(async move {
+            if pagination.limit == Some(0) {
+                return Ok(EventsPageResponse::default());
+            }
+            let cursor_seq = pagination
+                .cursor
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<i64>().map_err(|_| {
+                        TelemetryStoreError::Validation(format!(
+                            "invalid event pagination cursor '{raw}'"
+                        ))
+                    })
+                })
+                .transpose()?;
+            let limit = effective_page_limit(pagination.limit);
+
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                            run_id, stage, issue_number, issue_trace_id, pr_number,
+                            base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                     FROM telemetry_events
+                     WHERE 1 = 1",
+                );
+                let mut values: Vec<SqlValue> = Vec::new();
+                if let Some(r) = query.repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = query.agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                if let Some(from) = query.from {
+                    values.push(SqlValue::Text(format_ts(from)));
+                    let _ = write!(sql, " AND ts >= ?{}", values.len());
+                }
+                if let Some(to) = query.to {
+                    values.push(SqlValue::Text(format_ts(to)));
+                    let _ = write!(sql, " AND ts <= ?{}", values.len());
+                }
+                if let Some(seq) = cursor_seq {
+                    values.push(SqlValue::Integer(seq));
+                    let _ = write!(sql, " AND seq < ?{}", values.len());
+                }
+
+                let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+                values.push(SqlValue::Integer(fetch_limit));
+                let _ = write!(sql, " ORDER BY seq DESC LIMIT ?{}", values.len());
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed preparing list_agent_events: {err}"))
+                })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed querying list_agent_events: {err}"))
+                })?;
+
+                let mut events = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed iterating list_agent_events: {err}"))
+                })? {
+                    events.push(decode_stored_event(row)?);
+                }
+
+                let has_more = events.len() > limit;
+                if has_more {
+                    events.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    events.last().map(|ev| ev.seq.to_string())
+                } else {
+                    None
+                };
+
+                Ok(EventsPageResponse {
+                    events,
+                    next_cursor,
+                })
+            })
+            .await
+        })
+    }
+
+    fn get_issue_events<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        let trace_id = issue_trace_id.to_owned();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                                run_id, stage, issue_number, issue_trace_id, pr_number,
+                                base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                         FROM telemetry_events
+                         WHERE repo = ?1 AND issue_trace_id = ?2
+                         ORDER BY ts ASC, seq ASC",
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing get_issue_events: {err}"
+                        ))
+                    })?;
+
+                let mut rows = stmt.query(params![repo, trace_id]).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed querying get_issue_events: {err}"))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed iterating get_issue_events: {err}"))
+                })? {
+                    out.push(decode_stored_event(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(async move {
+            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
+            self.with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT repo, entity_type, entity_number, github_event_id, event_type,
+                                actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
+                         FROM github_timeline_events
+                         WHERE repo = ?1
+                           AND (
+                               (entity_type = 'issue' AND entity_number = ?2)
+                               OR (
+                                   entity_type = 'pr'
+                                   AND entity_number IN (
+                                       SELECT pr_number FROM issue_lifecycles
+                                       WHERE repo = ?1 AND issue_number = ?2 AND pr_number IS NOT NULL
+                                   )
+                               )
+                           )
+                         ORDER BY occurred_at ASC, id ASC",
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing get_issue_github_timeline: {err}"
+                        ))
+                    })?;
+
+                let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying get_issue_github_timeline: {err}"
+                    ))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating get_issue_github_timeline: {err}"
+                    ))
+                })? {
+                    out.push(decode_github_timeline_row(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a IssuesQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        let query = query.clone();
+        let pagination = pagination.clone();
+        Box::pin(async move {
+            if pagination.limit == Some(0) {
+                return Ok(IssuesListResponse::default());
+            }
+            let cursor = pagination
+                .cursor
+                .as_deref()
+                .map(decode_lifecycle_cursor)
+                .transpose()?;
+            let limit = effective_page_limit(pagination.limit);
+
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent,
+                            l.pr_number, l.issue_created_at, l.triage_completed_at,
+                            l.first_claimed_at, l.pr_opened_at, l.handoff_at, l.merged_at,
+                            l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms,
+                            l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms,
+                            l.active_agent_execution_ms, l.remote_ci_wait_ms,
+                            l.peer_review_queue_wait_ms, l.human_wait_ms,
+                            l.unattributed_gap_ms, l.rework_ms, l.rework_rounds,
+                            l.review_rounds, l.escalation_count, l.total_ai_credits,
+                            l.total_input_tokens, l.total_output_tokens, l.updated_at
+                     FROM issue_lifecycles l
+                     WHERE 1 = 1",
+                );
+                let mut values: Vec<SqlValue> = Vec::new();
+
+                if let Some(r) = query.range.repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND l.repo = ?{}", values.len());
+                }
+                if let Some(status) = query.status {
+                    values.push(SqlValue::Text(lifecycle_status_to_str(status).to_string()));
+                    let _ = write!(sql, " AND l.status = ?{}", values.len());
+                }
+                if let Some(from) = query.range.from {
+                    values.push(SqlValue::Text(format_ts(from)));
+                    let _ = write!(sql, " AND l.updated_at >= ?{}", values.len());
+                }
+                if let Some(to) = query.range.to {
+                    values.push(SqlValue::Text(format_ts(to)));
+                    let _ = write!(sql, " AND l.updated_at <= ?{}", values.len());
+                }
+                if let Some(agent) = query.range.agent {
+                    let role_filter = query.role.unwrap_or(AgentRoleFilter::Any);
+                    match role_filter {
+                        AgentRoleFilter::Reviewer => {
+                            values.push(SqlValue::Text(agent));
+                            let idx = values.len();
+                            let _ = write!(
+                                sql,
+                                " AND EXISTS (
+                                    SELECT 1 FROM issue_participants p
+                                    WHERE p.repo = l.repo
+                                      AND p.issue_number = l.issue_number
+                                      AND p.agent = ?{idx}
+                                      AND p.role = 'reviewer'
+                                )"
+                            );
+                        }
+                        AgentRoleFilter::Author => {
+                            values.push(SqlValue::Text(agent));
+                            let idx = values.len();
+                            let _ = write!(
+                                sql,
+                                " AND (
+                                    l.owner_agent = ?{idx}
+                                    OR EXISTS (
+                                        SELECT 1 FROM issue_participants p
+                                        WHERE p.repo = l.repo
+                                          AND p.issue_number = l.issue_number
+                                          AND p.agent = ?{idx}
+                                          AND p.role = 'author'
+                                    )
+                                )"
+                            );
+                        }
+                        AgentRoleFilter::Any => {
+                            values.push(SqlValue::Text(agent));
+                            let idx = values.len();
+                            let _ = write!(
+                                sql,
+                                " AND (
+                                    l.owner_agent = ?{idx}
+                                    OR EXISTS (
+                                        SELECT 1 FROM issue_participants p
+                                        WHERE p.repo = l.repo
+                                          AND p.issue_number = l.issue_number
+                                          AND p.agent = ?{idx}
+                                    )
+                                )"
+                            );
+                        }
+                    }
+                }
+                if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
+                    values.push(SqlValue::Text(cur_ts));
+                    let ts_idx = values.len();
+                    values.push(SqlValue::Text(cur_repo));
+                    let repo_idx = values.len();
+                    values.push(SqlValue::Integer(cur_issue));
+                    let issue_idx = values.len();
+                    let _ = write!(
+                        sql,
+                        " AND (
+                            l.updated_at < ?{ts_idx}
+                            OR (l.updated_at = ?{ts_idx} AND l.repo > ?{repo_idx})
+                            OR (l.updated_at = ?{ts_idx} AND l.repo = ?{repo_idx} AND l.issue_number < ?{issue_idx})
+                        )"
+                    );
+                }
+
+                let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+                values.push(SqlValue::Integer(fetch_limit));
+                let _ = write!(
+                    sql,
+                    " ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT ?{}",
+                    values.len()
+                );
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing list_issue_lifecycles: {err}"
+                    ))
+                })?;
+                let mut rows = stmt
+                    .query(params_from_iter(values.iter()))
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying list_issue_lifecycles: {err}"
+                        ))
+                    })?;
+
+                let mut issues = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating list_issue_lifecycles: {err}"
+                    ))
+                })? {
+                    issues.push(decode_issue_lifecycle_row(row)?);
+                }
+
+                let has_more = issues.len() > limit;
+                if has_more {
+                    issues.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    issues
+                        .last()
+                        .map(|i| encode_lifecycle_cursor(i.updated_at, &i.repo, i.issue_number))
+                } else {
+                    None
+                };
+
+                Ok(IssuesListResponse {
+                    issues,
+                    next_cursor,
+                })
+            })
+            .await
+        })
+    }
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        let s = summary.clone();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let issue_i64 = u64_to_i64(s.issue_number, "issue_number")?;
+                let pr_i64 = opt_u64_to_i64(s.pr_number, "pr_number")?;
+                let lead_i64 = opt_u64_to_i64(s.lead_time_ms, "lead_time_ms")?;
+                let cycle_i64 = opt_u64_to_i64(s.cycle_time_ms, "cycle_time_ms")?;
+
+                conn.execute(
+                    "INSERT INTO issue_lifecycles (
+                        repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                        issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+                        handoff_at, merged_at, closed_at, merged_by,
+                        lead_time_ms, cycle_time_ms,
+                        pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                        active_agent_execution_ms, remote_ci_wait_ms,
+                        peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                        rework_ms, rework_rounds, review_rounds, escalation_count,
+                        total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14,
+                        ?15, ?16,
+                        ?17, ?18,
+                        ?19, ?20,
+                        ?21, ?22, ?23,
+                        ?24, ?25, ?26, ?27,
+                        ?28, ?29, ?30, ?31
+                    )
+                    ON CONFLICT(repo, issue_number) DO UPDATE SET
+                        issue_trace_id = excluded.issue_trace_id,
+                        status = excluded.status,
+                        owner_agent = excluded.owner_agent,
+                        pr_number = excluded.pr_number,
+                        issue_created_at = excluded.issue_created_at,
+                        triage_completed_at = excluded.triage_completed_at,
+                        first_claimed_at = excluded.first_claimed_at,
+                        pr_opened_at = excluded.pr_opened_at,
+                        handoff_at = excluded.handoff_at,
+                        merged_at = excluded.merged_at,
+                        closed_at = excluded.closed_at,
+                        merged_by = excluded.merged_by,
+                        lead_time_ms = excluded.lead_time_ms,
+                        cycle_time_ms = excluded.cycle_time_ms,
+                        pre_claim_triage_wait_ms = excluded.pre_claim_triage_wait_ms,
+                        pre_claim_backlog_wait_ms = excluded.pre_claim_backlog_wait_ms,
+                        active_agent_execution_ms = excluded.active_agent_execution_ms,
+                        remote_ci_wait_ms = excluded.remote_ci_wait_ms,
+                        peer_review_queue_wait_ms = excluded.peer_review_queue_wait_ms,
+                        human_wait_ms = excluded.human_wait_ms,
+                        unattributed_gap_ms = excluded.unattributed_gap_ms,
+                        rework_ms = excluded.rework_ms,
+                        rework_rounds = excluded.rework_rounds,
+                        review_rounds = excluded.review_rounds,
+                        escalation_count = excluded.escalation_count,
+                        total_ai_credits = excluded.total_ai_credits,
+                        total_input_tokens = excluded.total_input_tokens,
+                        total_output_tokens = excluded.total_output_tokens,
+                        updated_at = excluded.updated_at",
+                    params![
+                        s.repo,
+                        issue_i64,
+                        s.issue_trace_id,
+                        lifecycle_status_to_str(s.status),
+                        s.owner_agent,
+                        pr_i64,
+                        s.issue_created_at.map(format_ts),
+                        s.triage_completed_at.map(format_ts),
+                        s.first_claimed_at.map(format_ts),
+                        s.pr_opened_at.map(format_ts),
+                        s.handoff_at.map(format_ts),
+                        s.merged_at.map(format_ts),
+                        s.closed_at.map(format_ts),
+                        s.merged_by,
+                        lead_i64,
+                        cycle_i64,
+                        u64_to_i64(s.pre_claim_triage_wait_ms, "pre_claim_triage_wait_ms")?,
+                        u64_to_i64(s.pre_claim_backlog_wait_ms, "pre_claim_backlog_wait_ms")?,
+                        u64_to_i64(s.active_agent_execution_ms, "active_agent_execution_ms")?,
+                        u64_to_i64(s.remote_ci_wait_ms, "remote_ci_wait_ms")?,
+                        u64_to_i64(s.peer_review_queue_wait_ms, "peer_review_queue_wait_ms")?,
+                        u64_to_i64(s.human_wait_ms, "human_wait_ms")?,
+                        u64_to_i64(s.unattributed_gap_ms, "unattributed_gap_ms")?,
+                        u64_to_i64(s.rework_ms, "rework_ms")?,
+                        i64::from(s.rework_rounds),
+                        i64::from(s.review_rounds),
+                        i64::from(s.escalation_count),
+                        s.total_ai_credits,
+                        u64_to_i64(s.total_input_tokens, "total_input_tokens")?,
+                        u64_to_i64(s.total_output_tokens, "total_output_tokens")?,
+                        format_ts(s.updated_at),
+                    ],
+                )
+                .map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed upserting issue_lifecycles: {err}"))
+                })?;
+
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        let owned = participants.to_vec();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let tx = conn.transaction().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed starting upsert_issue_participants transaction: {err}"
+                    ))
+                })?;
+
+                for participant in &owned {
+                    upsert_participant_tx(&tx, participant)?;
+                }
+
+                tx.commit().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed committing upsert_issue_participants transaction: {err}"
+                    ))
+                })?;
+
+                Ok(owned.len())
+            })
+            .await
+        })
+    }
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        let query = query.clone();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at
+                     FROM issue_participants
+                     WHERE 1 = 1",
+                );
+                let mut values: Vec<SqlValue> = Vec::new();
+                if let Some(r) = query.repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = query.agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                if let Some(from) = query.from {
+                    values.push(SqlValue::Text(format_ts(from)));
+                    let _ = write!(sql, " AND last_seen_at >= ?{}", values.len());
+                }
+                if let Some(to) = query.to {
+                    values.push(SqlValue::Text(format_ts(to)));
+                    let _ = write!(sql, " AND last_seen_at <= ?{}", values.len());
+                }
+                if let Some(role_val) = role {
+                    values.push(SqlValue::Text(agent_role_to_str(role_val).to_string()));
+                    let _ = write!(sql, " AND role = ?{}", values.len());
+                }
+                sql.push_str(" ORDER BY last_seen_at DESC, repo ASC, issue_number DESC, role ASC");
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing list_issue_participants: {err}"
+                    ))
+                })?;
+                let mut rows = stmt
+                    .query(params_from_iter(values.iter()))
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying list_issue_participants: {err}"
+                        ))
+                    })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating list_issue_participants: {err}"
+                    ))
+                })? {
+                    out.push(decode_participant_row(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<&'a str>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+        let source = source.map(ToOwned::to_owned);
+        let query = query.clone();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT repo, source, category, command_fingerprint, check_name,
+                            cache_state, host_profile_hash, runner_label, branch_context,
+                            base_sha, head_sha, merge_commit_sha, duration_ms, exit_code,
+                            conclusion, ts
+                     FROM execution_baselines
+                     WHERE 1 = 1",
+                );
+                let mut values: Vec<SqlValue> = Vec::new();
+                if let Some(src) = source {
+                    match src.as_str() {
+                        "command" => {
+                            sql.push_str(
+                                " AND source IN ('command', 'runner_gate', 'copilot_tool')",
+                            );
+                        }
+                        "ci" => {
+                            sql.push_str(" AND source IN ('ci', 'ci_check', 'ci_run')");
+                        }
+                        _ => {
+                            values.push(SqlValue::Text(src));
+                            let _ = write!(sql, " AND source = ?{}", values.len());
+                        }
+                    }
+                }
+                if let Some(r) = query.repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = query.agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                if let Some(from) = query.from {
+                    values.push(SqlValue::Text(format_ts(from)));
+                    let _ = write!(sql, " AND ts >= ?{}", values.len());
+                }
+                if let Some(to) = query.to {
+                    values.push(SqlValue::Text(format_ts(to)));
+                    let _ = write!(sql, " AND ts <= ?{}", values.len());
+                }
+                sql.push_str(" ORDER BY ts DESC, id DESC");
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing query_execution_baselines: {err}"
+                    ))
+                })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying query_execution_baselines: {err}"
+                    ))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating query_execution_baselines: {err}"
+                    ))
+                })? {
+                    out.push(decode_baseline_row(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+}
