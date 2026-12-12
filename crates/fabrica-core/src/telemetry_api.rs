@@ -312,6 +312,7 @@ pub fn derive_issue_participant(record: &LogRecord) -> Option<IssueParticipantRe
             | events::BACKLOG_PREREQUISITE_ANOMALY
             | events::BACKLOG_CONFLICT_RETRYING
             | events::BACKLOG_CONFLICT_ABORTED
+            | events::BACKLOG_NOT_OWNED
             | events::BACKLOG_VERIFICATION_FAILED
     ) {
         return None;
@@ -2054,5 +2055,14 @@ mod tests {
             Map::new(),
         );
         assert!(derive_issue_participant(&lock_ev).is_none());
+
+        let not_owned_ev = LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_NOT_OWNED,
+            &author_ctx,
+            ts,
+            Map::new(),
+        );
+        assert!(derive_issue_participant(&not_owned_ev).is_none());
     }
 }

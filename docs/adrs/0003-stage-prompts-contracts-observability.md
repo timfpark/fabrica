@@ -627,6 +627,7 @@ Canonical event catalog emitted by the outer runner:
 | `pr.merged`                      | `info`        | `strategy`, `base_sha`, `head_sha`, `merge_commit_sha`, `branch_deleted`, `claim_to_merge_ms`, `pr_open_to_merge_ms`                                                                                                                                             |
 | `issue.completed`                | `info`        | `outcome`, `lead_time_ms`, `triage_to_merge_ms`, `cycle_time_ms`, `end_to_end_ms`, `review_rounds`, `ci_fix_attempts`, `sync_attempts`, `followup_issues_filed`, `total_ai_credits`, lifecycle timestamps                                                        |
 | `backlog.updated`                | `info`        | `action` (`claim`, `outcome`, `release`, `complete`), `affected_issues`                                                                                                                                                                                          |
+| `backlog.not_owned`              | `warn`        | `backlog_issue`, `action` (`release`, `outcome`), `issue_number`, `expected_owner`, `current_owner`                                                                                                                                                              |
 
 #### End-to-end issue lifecycle traceability
 

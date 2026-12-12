@@ -303,9 +303,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 }
                 Err(BacklogPatchError::NotOwnedByAgent {
                     issue_number,
+                    agent,
                     current_owner,
-                    ..
                 }) => {
+                    self.emit_not_owned(mutation, issue_number, &agent, current_owner.as_deref());
                     return Ok(BacklogMutationOutcome::AbortedNotOwned {
                         issue_number,
                         current_owner,
@@ -939,6 +940,31 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             LogLevel::Warn,
             events::BACKLOG_CONFLICT_ABORTED,
             &self.corr_for(Some(mutation.issue_number())),
+            self.lock_client.runtime().now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_not_owned(
+        &self,
+        mutation: &BacklogMutation,
+        issue_number: u64,
+        expected_owner: &str,
+        current_owner: Option<&str>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert(
+            "backlog_issue".to_string(),
+            json!(self.backlog_issue_number),
+        );
+        fields.insert("action".to_string(), json!(mutation.action_name()));
+        fields.insert("issue_number".to_string(), json!(issue_number));
+        fields.insert("expected_owner".to_string(), json!(expected_owner));
+        fields.insert("current_owner".to_string(), json!(current_owner));
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_NOT_OWNED,
+            &self.corr_for(Some(issue_number)),
             self.lock_client.runtime().now_utc(),
             fields,
         ));
@@ -2438,10 +2464,14 @@ mod tests {
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
 | 45 | #45 Owned by Beatriz | `agent` | `@agent-beatriz[bot]` | In progress | None |
+| 46 | #46 Unowned | `agent` | | Ready for implementation | None |
 ";
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, body));
         responses.extend(release_sequence("lock-sha-1"));
+        responses.extend(acquire_sequence("lock-sha-2").into_iter().skip(1));
+        responses.push(issue_resp(1, body));
+        responses.extend(release_sequence("lock-sha-2"));
 
         let exec = QueueExecutor::new(responses);
         let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
@@ -2463,7 +2493,7 @@ mod tests {
             TestRuntime::new(now),
         );
 
-        let outcome = coord
+        let release_outcome = coord
             .apply_mutation(&BacklogMutation::escalate_needs_human(
                 45,
                 "agent-alejandro[bot]",
@@ -2471,18 +2501,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            outcome,
+            release_outcome,
             BacklogMutationOutcome::AbortedNotOwned {
                 issue_number: 45,
                 current_owner: Some("agent-beatriz[bot]".to_string()),
             }
         );
+
+        let update_outcome = coord
+            .apply_mutation(&BacklogMutation::pr_opened(46, "agent-alejandro[bot]", 99))
+            .await
+            .unwrap();
+        assert_eq!(
+            update_outcome,
+            BacklogMutationOutcome::AbortedNotOwned {
+                issue_number: 46,
+                current_owner: None,
+            }
+        );
+
         assert!(
             gh.executor_for_test()
                 .calls()
                 .iter()
                 .all(|c| c.method != "PATCH")
         );
+
+        let not_owned_events: Vec<_> = sink
+            .events()
+            .into_iter()
+            .filter(|e| e.event == events::BACKLOG_NOT_OWNED)
+            .collect();
+        assert_eq!(not_owned_events.len(), 2);
+
+        assert_eq!(not_owned_events[0].level, LogLevel::Warn);
+        assert_eq!(not_owned_events[0].issue_number, Some(45));
+        assert_eq!(not_owned_events[0].fields["backlog_issue"], json!(1));
+        assert_eq!(not_owned_events[0].fields["action"], json!("release"));
+        assert_eq!(not_owned_events[0].fields["issue_number"], json!(45));
+        assert_eq!(
+            not_owned_events[0].fields["expected_owner"],
+            json!("agent-alejandro[bot]")
+        );
+        assert_eq!(
+            not_owned_events[0].fields["current_owner"],
+            json!("agent-beatriz[bot]")
+        );
+
+        assert_eq!(not_owned_events[1].level, LogLevel::Warn);
+        assert_eq!(not_owned_events[1].issue_number, Some(46));
+        assert_eq!(not_owned_events[1].fields["backlog_issue"], json!(1));
+        assert_eq!(not_owned_events[1].fields["action"], json!("outcome"));
+        assert_eq!(not_owned_events[1].fields["issue_number"], json!(46));
+        assert_eq!(
+            not_owned_events[1].fields["expected_owner"],
+            json!("agent-alejandro[bot]")
+        );
+        assert_eq!(not_owned_events[1].fields["current_owner"], json!(null));
     }
 
     #[tokio::test]
