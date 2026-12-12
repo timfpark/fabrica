@@ -11,12 +11,28 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Minimum lead time (in seconds) required before a heartbeat from a different `run_id`
-/// can replace an existing non-stopped snapshot for the same `(repo, agent)`.
+/// Minimum lead time (in seconds) required before a strictly newer heartbeat from a
+/// different `run_id` can replace an existing non-stopped snapshot for the same
+/// `(repo, agent)`.
 ///
 /// Prevents a leftover process from an earlier run (for example, during a container restart
 /// overlap or minor clock skew) from overwriting the active run's snapshot, while allowing a
 /// restarted run to take over promptly after an ungraceful crash.
+///
+/// # Determinism and flapping limits
+///
+/// * Heartbeats from different `run_id`s at the exact same timestamp tie-break
+///   deterministically by `run_id` (`record.run_id > prev.run_id`), and batch projection
+///   ([`project_fleet_states`] and per-batch ingestion) sorts events chronologically before
+///   folding so within-batch results are arrival-order independent.
+/// * Across separate ingestion batches, because [`AgentFleetStateRecord`] does not track a
+///   run start time or monotonic run generation and [`TelemetryStore::upsert_fleet_state`]
+///   enforces monotonic `last_seen_at`, two concurrent runs whose timestamps fall within
+///   `RUN_TAKEOVER_GRACE_SECONDS` of each other remain arrival-order sensitive.
+/// * This window does not prevent steady flapping if a leftover process continues emitting
+///   heartbeats offset by more than `RUN_TAKEOVER_GRACE_SECONDS` from the active run's
+///   heartbeats; eliminating flapping completely requires run-start/generation metadata in
+///   the heartbeat schema or external process fencing.
 pub const RUN_TAKEOVER_GRACE_SECONDS: i64 = 5;
 
 /// Classifies effective fleet liveness deterministically from `agent_fleet_state` and
@@ -62,10 +78,15 @@ fn project_heartbeat(
             if record.run_id == prev.run_id && record.ts <= stopped_at {
                 return None;
             }
-        } else if record.run_id != prev.run_id
-            && record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)
-        {
-            return None;
+        } else if record.run_id != prev.run_id {
+            if record.ts == prev.last_seen_at {
+                if record.run_id <= prev.run_id {
+                    return None;
+                }
+            } else if record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)
+            {
+                return None;
+            }
         }
     }
 
@@ -108,10 +129,11 @@ fn project_stopped(
         if record.ts < prev.last_seen_at {
             return None;
         }
-        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run.
+        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run,
+        // and tie-break simultaneous stops from different runs deterministically by run_id.
         if prev.run_id != record.run_id
-            && prev.stopped_at.is_none()
             && record.ts == prev.last_seen_at
+            && (prev.stopped_at.is_none() || record.run_id <= prev.run_id)
         {
             return None;
         }
@@ -152,12 +174,35 @@ fn project_stopped(
     })
 }
 
+/// Sorts fleet lifecycle events into a deterministic chronological fold order so batch
+/// projection does not depend on input arrival order.
+pub(crate) fn sort_fleet_events(records: &mut [&LogRecord]) {
+    records.sort_by(|a, b| fleet_event_sort_key(a).cmp(&fleet_event_sort_key(b)));
+}
+
+fn fleet_event_sort_key(record: &LogRecord) -> (DateTime<Utc>, u8, &str, &str) {
+    let kind_rank = match record.event.as_str() {
+        events::RUNNER_HEARTBEAT => 0,
+        events::RUNNER_STOPPED => 1,
+        _ => 2,
+    };
+    (
+        record.ts,
+        kind_rank,
+        record.run_id.as_str(),
+        record.event_id.as_str(),
+    )
+}
+
 /// Projects a stream of [`LogRecord`] events into deterministic sorted `(repo, agent)`
 /// [`AgentFleetStateRecord`] snapshots.
 pub fn project_fleet_states(records: &[LogRecord]) -> Vec<AgentFleetStateRecord> {
+    let mut ordered: Vec<&LogRecord> = records.iter().collect();
+    sort_fleet_events(&mut ordered);
+
     let mut by_key: BTreeMap<(String, String), AgentFleetStateRecord> = BTreeMap::new();
 
-    for record in records {
+    for record in ordered {
         let key = (record.repo.clone(), record.agent.clone());
         let existing = by_key.get(&key);
         if let Some(updated) = project_fleet_event(existing, record) {
@@ -508,5 +553,115 @@ mod tests {
             taken_over[0].last_seen_at,
             t0 + ChronoDuration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1)
         );
+    }
+
+    #[test]
+    fn equal_timestamp_different_runs_tie_break_deterministically_by_run_id() {
+        let t0 = dt("2026-12-11T12:00:00Z");
+
+        let hb_run1 = sample_heartbeat_event(
+            "hb-run1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t0,
+        );
+        let hb_run2 = sample_heartbeat_event(
+            "hb-run2",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-2",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(t0),
+            30,
+            t0,
+        );
+
+        // Incremental order 1: run-1 then run-2 -> run-2 wins
+        let first_hb1 = project_fleet_event(None, &hb_run1).unwrap();
+        let hb_order_1_2 = project_fleet_event(Some(&first_hb1), &hb_run2).unwrap_or(first_hb1);
+
+        // Incremental order 2: run-2 then run-1 -> run-2 still wins
+        let first_hb2 = project_fleet_event(None, &hb_run2).unwrap();
+        let hb_order_2_1 = project_fleet_event(Some(&first_hb2), &hb_run1).unwrap_or(first_hb2);
+
+        assert_eq!(hb_order_1_2, hb_order_2_1);
+        assert_eq!(hb_order_1_2.run_id, "run-2");
+
+        // Same-timestamp stops from different runs also tie-break by run_id.
+        let stop_run1 = sample_stopped_event("stop-1", "octo/demo", "agent-a[bot]", "run-1", t0);
+        let stop_run2 = sample_stopped_event("stop-2", "octo/demo", "agent-a[bot]", "run-2", t0);
+
+        let first_stop1 = project_fleet_event(None, &stop_run1).unwrap();
+        let stop_order_1_2 =
+            project_fleet_event(Some(&first_stop1), &stop_run2).unwrap_or(first_stop1);
+
+        let first_stop2 = project_fleet_event(None, &stop_run2).unwrap();
+        let stop_order_2_1 =
+            project_fleet_event(Some(&first_stop2), &stop_run1).unwrap_or(first_stop2);
+
+        assert_eq!(stop_order_1_2, stop_order_2_1);
+        assert_eq!(stop_order_1_2.run_id, "run-2");
+    }
+
+    #[tokio::test]
+    async fn within_batch_grace_window_projection_is_arrival_order_independent() {
+        let t0 = dt("2026-12-11T12:00:00Z");
+
+        let hb_run2 = sample_heartbeat_event(
+            "hb-run2",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-2",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(t0),
+            30,
+            t0,
+        );
+        let hb_run1_later = sample_heartbeat_event(
+            "hb-run1-later",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t0 + ChronoDuration::seconds(3),
+        );
+
+        let forward = project_fleet_states(&[hb_run2.clone(), hb_run1_later.clone()]);
+        let reversed = project_fleet_states(&[hb_run1_later.clone(), hb_run2.clone()]);
+        assert_eq!(forward, reversed);
+        assert_eq!(forward.len(), 1);
+        assert_eq!(forward[0].run_id, "run-2");
+        assert_eq!(forward[0].last_seen_at, t0);
+
+        // Verify TelemetryIngestionService produces the same snapshot regardless of batch order.
+        let store_a = Arc::new(InMemoryTelemetryStore::new());
+        let store_b = Arc::new(InMemoryTelemetryStore::new());
+        TelemetryIngestionService::new(store_a.clone())
+            .ingest_events(IngestEventsRequest {
+                events: vec![hb_run2.clone(), hb_run1_later.clone()],
+            })
+            .await
+            .unwrap();
+        TelemetryIngestionService::new(store_b.clone())
+            .ingest_events(IngestEventsRequest {
+                events: vec![hb_run1_later, hb_run2],
+            })
+            .await
+            .unwrap();
+
+        let fleet_a = store_a.list_fleet_agents(Some("octo/demo")).await.unwrap();
+        let fleet_b = store_b.list_fleet_agents(Some("octo/demo")).await.unwrap();
+        assert_eq!(fleet_a, fleet_b);
+        assert_eq!(fleet_a[0].run_id, "run-2");
     }
 }

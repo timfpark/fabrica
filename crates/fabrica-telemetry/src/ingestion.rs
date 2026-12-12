@@ -1,5 +1,5 @@
 use crate::baselines::project_execution_baseline;
-use crate::fleet::project_fleet_event;
+use crate::fleet::{project_fleet_event, sort_fleet_events};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
@@ -335,7 +335,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             }
         }
 
-        for ((repo, agent), records) in fleet_batches {
+        for ((repo, agent), mut records) in fleet_batches {
+            sort_fleet_events(&mut records);
             let lock_entry = self.acquire_agent_lock_entry(repo, agent);
             let _guard = lock_entry.lock.lock().await;
             let mut current = self.store.get_fleet_state(repo, agent).await?;
