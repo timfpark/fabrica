@@ -442,7 +442,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                     }
                                 }
                                 verify_attempt += 1;
-                                self.emit_conflict_retrying(mutation, verify_attempt);
+                                self.emit_conflict_retrying(
+                                    mutation,
+                                    verify_attempt,
+                                    &repatched.reapplied_unblocked_issues,
+                                );
                                 self.gh
                                     .update_issue_body(
                                         &self.repo,
@@ -636,7 +640,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         ));
     }
 
-    fn emit_conflict_retrying(&self, mutation: &BacklogMutation, attempt: u32) {
+    fn emit_conflict_retrying(
+        &self,
+        mutation: &BacklogMutation,
+        attempt: u32,
+        reapplied_unblocked_issues: &[u64],
+    ) {
         let mut fields = Map::new();
         fields.insert(
             "backlog_issue".to_string(),
@@ -645,6 +654,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         fields.insert("action".to_string(), json!(mutation.action_name()));
         fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
         fields.insert("attempt".to_string(), json!(attempt));
+        if !reapplied_unblocked_issues.is_empty() {
+            fields.insert(
+                "reapplied_unblocked_issues".to_string(),
+                json!(reapplied_unblocked_issues),
+            );
+        }
         self.telemetry.emit(LogRecord::new(
             LogLevel::Warn,
             events::BACKLOG_CONFLICT_RETRYING,
@@ -1510,6 +1525,7 @@ mod tests {
             e.event == events::BACKLOG_CONFLICT_RETRYING
                 && e.fields["attempt"] == json!(1)
                 && e.fields["action"] == json!("complete")
+                && !e.fields.contains_key("reapplied_unblocked_issues")
         }));
         assert!(events.iter().any(|e| e.event == events::BACKLOG_UPDATED));
     }
@@ -1696,6 +1712,14 @@ mod tests {
         assert!(second_patch_body.contains(
             "| 28 | #28 Pre-existing stale | `agent` | | Blocked on prerequisites | None |"
         ));
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_CONFLICT_RETRYING
+                && e.fields["attempt"] == json!(1)
+                && e.fields["action"] == json!("complete")
+                && e.fields["reapplied_unblocked_issues"] == json!([22])
+        }));
     }
 
     #[tokio::test]

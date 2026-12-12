@@ -369,17 +369,17 @@ If the semantic predicate fails (indicating a concurrent human edit overwrote ou
 
 In addition to `lock.acquired`, `lock.contention`, `lock.released`, and `backlog.updated` established in [ADR 0003](./0003-stage-prompts-contracts-observability.md), the backlog parser and lock client emit the following NDJSON events:
 
-| Event name                     | Level   | Required event-specific fields                                                                         |
-|--------------------------------|---------|--------------------------------------------------------------------------------------------------------|
-| `backlog.schema_error`         | `error` | `backlog_issue`, `reason_code`, `details`                                                              |
-| `backlog.row_malformed`        | `warn`  | `backlog_issue`, `row_index`, `raw_issue`, `reason_code`                                               |
-| `backlog.prerequisite_anomaly` | `warn`  | `backlog_issue`, `issue_number`, `prerequisite_ref`, `reason_code`, `cycle_path` (when cyclic)         |
-| `backlog.conflict_retrying`    | `warn`  | `backlog_issue`, `action`, `issue_number`, `attempt`                                                   |
-| `backlog.conflict_aborted`     | `warn`  | `backlog_issue`, `action`, `issue_number`, `reason_code`                                               |
-| `backlog.verification_failed`  | `error` | `backlog_issue`, `action`, `issue_number`, `retries_attempted`                                         |
-| `lock.stale_deleted`           | `warn`  | `lock_ref`, `stale_lock_id`, `stale_holder`, `stale_sha`, `expired_by_seconds`                         |
-| `lock.ownership_lost`          | `warn`  | `lock_ref`, `lock_id`, `expected_sha`, `observed_sha`, `phase` (`pre_write`, `release`)                |
-| `lock.acquire_exhausted`       | `warn`  | `lock_ref`, `attempts`, `total_wait_ms`, `action`                                                      |
+| Event name                     | Level   | Required event-specific fields                                                                                               |
+|--------------------------------|---------|------------------------------------------------------------------------------------------------------------------------------|
+| `backlog.schema_error`         | `error` | `backlog_issue`, `reason_code`, `details`                                                                                    |
+| `backlog.row_malformed`        | `warn`  | `backlog_issue`, `row_index`, `raw_issue`, `reason_code`                                                                     |
+| `backlog.prerequisite_anomaly` | `warn`  | `backlog_issue`, `issue_number`, `prerequisite_ref`, `reason_code`, `cycle_path` (when cyclic)                               |
+| `backlog.conflict_retrying`    | `warn`  | `backlog_issue`, `action`, `issue_number`, `attempt`, `reapplied_unblocked_issues` (when re-applying outcomes on `complete`) |
+| `backlog.conflict_aborted`     | `warn`  | `backlog_issue`, `action`, `issue_number`, `reason_code`                                                                     |
+| `backlog.verification_failed`  | `error` | `backlog_issue`, `action`, `issue_number`, `retries_attempted`                                                               |
+| `lock.stale_deleted`           | `warn`  | `lock_ref`, `stale_lock_id`, `stale_holder`, `stale_sha`, `expired_by_seconds`                                               |
+| `lock.ownership_lost`          | `warn`  | `lock_ref`, `lock_id`, `expected_sha`, `observed_sha`, `phase` (`pre_write`, `release`)                                      |
+| `lock.acquire_exhausted`       | `warn`  | `lock_ref`, `attempts`, `total_wait_ms`, `action`                                                                            |
 
 #### Optional `.fabrica/config.yml` (`version: 1`) additions
 

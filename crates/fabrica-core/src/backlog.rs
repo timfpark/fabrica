@@ -1694,6 +1694,9 @@ pub struct PatchedBacklog {
     pub removed_target_row: bool,
     pub updated_dependent_issues: Vec<u64>,
     pub unblocked_dependent_issues: Vec<u64>,
+    /// Previously unblocked rows whose `Outcome` was reverted to `Blocked on prerequisites`
+    /// (with empty prerequisites and empty `Owner`) and re-applied during a conflict retry.
+    pub reapplied_unblocked_issues: Vec<u64>,
     /// Malformed non-target rows preserved verbatim (caller may log `backlog.row_malformed`).
     pub preserved_malformed_rows: Vec<(usize, String, RowMalformedReason)>,
 }
@@ -1817,6 +1820,7 @@ pub fn patch_backlog_body_for_retry(
     let mut removed_target_row = false;
     let mut updated_dependent_issues = Vec::new();
     let mut unblocked_dependent_issues = Vec::new();
+    let mut reapplied_unblocked_issues = Vec::new();
     let mut expected_modified_indices: BTreeSet<usize> = BTreeSet::new();
     let mut removed_row_index: Option<usize> = None;
 
@@ -1934,6 +1938,7 @@ pub fn patch_backlog_body_for_retry(
                     expected_modified_indices.insert(idx);
                     updated_dependent_issues.push(valid.issue_number);
                     unblocked_dependent_issues.push(valid.issue_number);
+                    reapplied_unblocked_issues.push(valid.issue_number);
                 }
             }
         }
@@ -1963,6 +1968,7 @@ pub fn patch_backlog_body_for_retry(
         removed_target_row,
         updated_dependent_issues,
         unblocked_dependent_issues,
+        reapplied_unblocked_issues,
         preserved_malformed_rows,
     })
 }
@@ -2975,6 +2981,7 @@ Footer line.
             vec![22, 23, 24, 25, 26, 27]
         );
         assert_eq!(patched.unblocked_dependent_issues, vec![22, 23]);
+        assert_eq!(patched.reapplied_unblocked_issues, Vec::<u64>::new());
         assert!(!patched.body.contains("| 19 |"));
 
         // Single-prerequisite rows with empty owner and Blocked on prerequisites transition to Ready for implementation.
@@ -3033,6 +3040,7 @@ Footer line.
 
         assert!(patched.changed);
         assert_eq!(patched.unblocked_dependent_issues, vec![22]);
+        assert_eq!(patched.reapplied_unblocked_issues, vec![22]);
         assert!(patched.body.contains(
             "| 22 | #22 Previously unblocked | `agent` | | Ready for implementation | None |\n"
         ));
