@@ -24,6 +24,7 @@ struct StoreState {
     metric_ids: HashSet<String>,
     metrics: Vec<MetricRecord>,
     fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
+    baseline_event_ids: HashSet<String>,
     baselines: Vec<ExecutionBaselineRecord>,
     github_events: Vec<StoredGitHubTimelineEvent>,
     lifecycles: BTreeMap<(String, u64), IssueLifecycleSummary>,
@@ -298,8 +299,14 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
-            state.baselines.extend(baselines.iter().cloned());
-            Ok(baselines.len())
+            let mut inserted = 0usize;
+            for baseline in baselines {
+                if state.baseline_event_ids.insert(baseline.event_id.clone()) {
+                    state.baselines.push(baseline.clone());
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
         })
     }
 

@@ -9,7 +9,7 @@ use fabrica_core::telemetry_api::{
     ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest, IngestResponse,
     TelemetryStore, TelemetryStoreError,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -17,8 +17,86 @@ use tokio::sync::Mutex as AsyncMutex;
 /// payload per ADR 0007 Section 1 (64 KiB).
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Maximum number of failed-projection `event_id`s retained in process memory for
+/// same-instance retry recovery before oldest entries are evicted.
+pub const MAX_PENDING_PROJECTION_IDS: usize = 10_000;
+
 type AgentKey = (String, String);
 type AgentLockMap = StdMutex<HashMap<AgentKey, Arc<AsyncMutex<()>>>>;
+
+/// FIFO-bounded set of pending projection `event_id`s so abandoned retries cannot grow
+/// process memory without bound.
+struct BoundedPendingIds {
+    capacity: usize,
+    next_seq: u64,
+    entries: HashMap<String, u64>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl BoundedPendingIds {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            next_seq: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.capacity == 0 || self.entries.contains_key(&id) {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(id.clone(), seq);
+        self.order.push_back((id, seq));
+
+        while self.entries.len() > self.capacity {
+            let Some((oldest, oldest_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&oldest).copied() == Some(oldest_seq) {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.compact_if_needed();
+    }
+
+    fn extend(&mut self, ids: impl IntoIterator<Item = String>) {
+        for id in ids {
+            self.insert(id);
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let removed = self.entries.remove(id).is_some();
+        if self.entries.is_empty() {
+            self.order.clear();
+        } else {
+            self.compact_if_needed();
+        }
+        removed
+    }
+
+    fn compact_if_needed(&mut self) {
+        let threshold = self.capacity.saturating_mul(4).max(64);
+        if self.order.len() > threshold {
+            self.order
+                .retain(|(id, seq)| self.entries.get(id).copied() == Some(*seq));
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+}
 
 /// Storage-agnostic telemetry ingestion service enforcing schema version validation,
 /// 64 KiB payload bounds, defensive pattern-based secret scrubbing, and idempotent
@@ -28,7 +106,7 @@ pub struct TelemetryIngestionService<S: TelemetryStore + ?Sized> {
     store: Arc<S>,
     redactor: SecretRedactor,
     max_event_bytes: usize,
-    pending_projection_ids: Arc<StdMutex<HashSet<String>>>,
+    pending_projection_ids: Arc<StdMutex<BoundedPendingIds>>,
     agent_locks: Arc<AgentLockMap>,
 }
 
@@ -38,7 +116,9 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             store,
             redactor: SecretRedactor::new(),
             max_event_bytes: MAX_EVENT_PAYLOAD_BYTES,
-            pending_projection_ids: Arc::new(StdMutex::new(HashSet::new())),
+            pending_projection_ids: Arc::new(StdMutex::new(BoundedPendingIds::new(
+                MAX_PENDING_PROJECTION_IDS,
+            ))),
             agent_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -49,9 +129,13 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         self
     }
 
+    /// Tightens the per-event and per-metric serialized UTF-8 payload limit.
+    ///
+    /// Values above [`MAX_EVENT_PAYLOAD_BYTES`] (64 KiB per ADR 0007 Section 1) are clamped
+    /// to [`MAX_EVENT_PAYLOAD_BYTES`] so callers cannot weaken the specification bound.
     #[must_use]
     pub fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
-        self.max_event_bytes = max_event_bytes;
+        self.max_event_bytes = max_event_bytes.min(MAX_EVENT_PAYLOAD_BYTES);
         self
     }
 
@@ -64,10 +148,12 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     /// state and execution baseline projections for newly accepted events.
     ///
     /// If projection fails after raw events are persisted, the affected `event_id`s are
-    /// retained in memory so retrying `ingest_events` with the same batch re-runs projection
-    /// even when the store reports them as duplicates. For recovery across process restarts,
-    /// callers may replay stored records through [`Self::reproject_events`], or concrete
-    /// storage adapters may persist events and projections atomically in one transaction.
+    /// retained in a bounded process-local FIFO set (capped at
+    /// [`MAX_PENDING_PROJECTION_IDS`]) so retrying `ingest_events` against the same instance
+    /// re-runs projection even when the store reports them as duplicates. For recovery across
+    /// process restarts or multi-replica deployments (such as multi-host PostgreSQL), callers
+    /// should rely on durable replay through [`Self::reproject_events`] or adapter-level
+    /// atomic event+projection transactions.
     pub async fn ingest_events(
         &self,
         request: IngestEventsRequest,
@@ -1050,5 +1136,168 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.last_seen_at, dt("2026-12-11T12:10:00Z"));
         assert_eq!(persisted.run_id, "run-2");
+    }
+
+    #[tokio::test]
+    async fn reproject_events_is_idempotent_for_execution_baselines() {
+        use crate::baselines::{
+            BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter,
+            DEFAULT_MAX_RECENT_SAMPLES, project_execution_baseline,
+        };
+        use crate::test_support::{sample_ci_check_event, sample_command_event};
+        use fabrica_core::telemetry::HostProfile;
+        use fabrica_core::telemetry_api::TimeRangeQuery;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store.clone());
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+        let cmd = sample_command_event(
+            "cmd-reproj-1",
+            "octo/demo",
+            "cmd:reproj",
+            "warm",
+            &host,
+            "pr",
+            2_500,
+            0,
+            dt("2026-12-11T12:00:00Z"),
+        );
+        let ci = sample_ci_check_event(
+            "ci-reproj-1",
+            "octo/demo",
+            "rust-test",
+            "ubuntu-latest",
+            "pr",
+            "success",
+            15_000,
+            dt("2026-12-11T12:01:00Z"),
+        );
+
+        let res = service
+            .ingest_events(IngestEventsRequest {
+                events: vec![cmd.clone(), ci.clone()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 2);
+
+        // Replay all stored events from seq 0 (crash-recovery path).
+        let stored = store
+            .list_events_after_seq(Some("octo/demo"), 0, 100)
+            .await
+            .unwrap();
+        let records: Vec<LogRecord> = stored.into_iter().map(|e| e.record).collect();
+        service.reproject_events(&records).await.unwrap();
+
+        // Direct duplicate insert also reports 0 newly inserted rows.
+        let projected_cmd = project_execution_baseline(&cmd).unwrap();
+        assert_eq!(projected_cmd.event_id, "cmd-reproj-1");
+        let inserted = store
+            .insert_execution_baselines(&[projected_cmd])
+            .await
+            .unwrap();
+        assert_eq!(inserted, 0);
+
+        let range = TimeRangeQuery {
+            repo: Some("octo/demo".to_string()),
+            from: None,
+            to: None,
+        };
+        let cmd_resp = baselines
+            .query_command_baselines(
+                &range,
+                &CommandBaselineFilter {
+                    command_fingerprint: Some("cmd:reproj".to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.groups.len(), 1);
+        assert_eq!(cmd_resp.groups[0].distribution.count, 1);
+
+        let ci_resp = baselines
+            .query_ci_baselines(
+                &range,
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci_resp.groups.len(), 1);
+        assert_eq!(ci_resp.groups[0].distribution.count, 1);
+    }
+
+    #[tokio::test]
+    async fn with_max_event_bytes_clamps_above_64kib_and_allows_tightening() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let clamped = TelemetryIngestionService::new(store.clone())
+            .with_max_event_bytes(MAX_EVENT_PAYLOAD_BYTES * 2);
+
+        let mut oversized = sample_log_record(
+            "evt-over-64k",
+            events::WORK_CLAIMED,
+            dt("2026-12-11T12:00:00Z"),
+        );
+        oversized.fields.insert(
+            "blob".to_string(),
+            json!("x".repeat(MAX_EVENT_PAYLOAD_BYTES)),
+        );
+
+        let res = clamped
+            .ingest_events(IngestEventsRequest {
+                events: vec![oversized],
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 0);
+        assert_eq!(res.rejected, 1);
+
+        let tightened = TelemetryIngestionService::new(store).with_max_event_bytes(128);
+        let normal = sample_log_record(
+            "evt-over-128",
+            events::WORK_CLAIMED,
+            dt("2026-12-11T12:00:00Z"),
+        );
+        let res_tight = tightened
+            .ingest_events(IngestEventsRequest {
+                events: vec![normal],
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_tight.accepted, 0);
+        assert_eq!(res_tight.rejected, 1);
+    }
+
+    #[test]
+    fn bounded_pending_ids_enforces_capacity_and_evicts_oldest() {
+        let mut pending = BoundedPendingIds::new(2);
+        pending.insert("e1".to_string());
+        pending.insert("e2".to_string());
+        assert_eq!(pending.len(), 2);
+
+        // Inserting a third evicts the oldest ("e1").
+        pending.insert("e3".to_string());
+        assert_eq!(pending.len(), 2);
+        assert!(!pending.contains("e1"));
+        assert!(pending.contains("e2"));
+        assert!(pending.contains("e3"));
+
+        // Removing and reinserting an ID does not let stale queue entries evict the new copy.
+        assert!(pending.remove("e2"));
+        pending.insert("e2".to_string());
+        pending.insert("e4".to_string());
+        assert_eq!(pending.len(), 2);
+        assert!(!pending.contains("e3"));
+        assert!(pending.contains("e2"));
+        assert!(pending.contains("e4"));
     }
 }

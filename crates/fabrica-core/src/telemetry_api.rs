@@ -236,6 +236,7 @@ pub struct StoredGitHubTimelineEvent {
 /// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBaselineRecord {
+    pub event_id: String,
     pub repo: String,
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1229,6 +1230,13 @@ pub trait TelemetryStore: Send + Sync {
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
+    /// Persists normalized [`ExecutionBaselineRecord`] rows idempotently keyed by
+    /// `event_id`.
+    ///
+    /// Adapters MUST deduplicate by `event_id` (for example,
+    /// `ON CONFLICT (event_id) DO NOTHING`) and return only the count of newly inserted
+    /// rows so retries and crash-recovery reprojections never double-count baseline
+    /// samples.
     fn insert_execution_baselines<'a>(
         &'a self,
         baselines: &'a [ExecutionBaselineRecord],
@@ -1606,6 +1614,7 @@ mod tests {
 
         let records = vec![
             ExecutionBaselineRecord {
+                event_id: "evt-cmd-1".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
@@ -1624,6 +1633,7 @@ mod tests {
                 ts: dt("2026-12-11T10:00:00Z"),
             },
             ExecutionBaselineRecord {
+                event_id: "evt-cmd-2".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
@@ -1642,6 +1652,7 @@ mod tests {
                 ts: dt("2026-12-11T11:00:00Z"),
             },
             ExecutionBaselineRecord {
+                event_id: "evt-ci-1".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "ci_check".to_string(),
                 category: None,

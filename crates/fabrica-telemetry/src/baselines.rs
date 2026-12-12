@@ -25,7 +25,7 @@ pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
 /// Projects a [`LogRecord`] (`command.completed`, `ci.check.completed`, or `ci.run.completed`)
 /// into a normalized [`ExecutionBaselineRecord`] for rolling baseline storage and queries.
 pub fn project_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    if record.repo.trim().is_empty() {
+    if record.repo.trim().is_empty() || record.event_id.trim().is_empty() {
         return None;
     }
 
@@ -124,6 +124,7 @@ fn project_command_completed(record: &LogRecord) -> Option<ExecutionBaselineReco
         });
 
     Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
         repo: record.repo.clone(),
         source,
         category,
@@ -174,6 +175,7 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
         .map(String::from);
 
     Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
         repo: record.repo.clone(),
         source: "ci_check".to_string(),
         category: Some("ci".to_string()),
@@ -228,6 +230,7 @@ fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecor
         .map(String::from);
 
     Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
         repo: record.repo.clone(),
         source: "ci_run".to_string(),
         category: Some("ci".to_string()),

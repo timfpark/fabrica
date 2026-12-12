@@ -12,4 +12,6 @@ pub use baselines::{
 pub use fleet::{
     FleetLivenessService, classify_fleet_liveness, project_fleet_event, project_fleet_states,
 };
-pub use ingestion::{MAX_EVENT_PAYLOAD_BYTES, TelemetryIngestionService};
+pub use ingestion::{
+    MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
+};
