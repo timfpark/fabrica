@@ -134,6 +134,7 @@ pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselin
                 .and_then(|v| i32::try_from(v).ok());
 
             Some(ExecutionBaselineRecord {
+                event_id: record.event_id.clone(),
                 repo: record.repo.clone(),
                 source,
                 category: str_field("category"),
@@ -158,6 +159,7 @@ pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselin
                 .get(event_fields::DURATION_MS)
                 .and_then(Value::as_u64)?;
             Some(ExecutionBaselineRecord {
+                event_id: record.event_id.clone(),
                 repo: record.repo.clone(),
                 source: "ci_check".to_string(),
                 category: None,
@@ -184,6 +186,7 @@ pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselin
                 .or_else(|| record.fields.get(event_fields::DURATION_MS))
                 .and_then(Value::as_u64)?;
             Some(ExecutionBaselineRecord {
+                event_id: record.event_id.clone(),
                 repo: record.repo.clone(),
                 source: "ci_run".to_string(),
                 category: None,

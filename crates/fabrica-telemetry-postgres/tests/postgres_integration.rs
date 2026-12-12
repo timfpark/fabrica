@@ -263,15 +263,17 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         review_peer,
         cmd_ev,
     ];
-    let resp1 = store.ingest_events(&batch).await.unwrap();
-    assert_eq!(resp1.accepted, 6);
-    assert_eq!(resp1.duplicates, 0);
-    assert_eq!(resp1.rejected, 0);
+    let outcome1 = store.ingest_events(&batch).await.unwrap();
+    assert_eq!(outcome1.response.accepted, 6);
+    assert_eq!(outcome1.response.duplicates, 0);
+    assert_eq!(outcome1.response.rejected, 0);
+    assert_eq!(outcome1.accepted_event_ids.len(), 6);
 
     // Re-ingesting the same batch is strictly idempotent
-    let resp2 = store.ingest_events(&batch).await.unwrap();
-    assert_eq!(resp2.accepted, 0);
-    assert_eq!(resp2.duplicates, 6);
+    let outcome2 = store.ingest_events(&batch).await.unwrap();
+    assert_eq!(outcome2.response.accepted, 0);
+    assert_eq!(outcome2.response.duplicates, 6);
+    assert_eq!(outcome2.accepted_event_ids, Vec::<String>::new());
 
     // 2. Metrics ingestion idempotency
     let mut labels = BTreeMap::new();
@@ -286,7 +288,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
     let m2 = store.ingest_metrics(&[metric]).await.unwrap();
     assert_eq!(m2.duplicates, 1);
 
-    // 3. Fleet queries: all repos vs single repo vs agent
+    // 3. Fleet queries: all repos vs single repo vs agent + get/upsert_fleet_state
     let all_fleet = store.list_fleet_agents(None, None).await.unwrap();
     assert_eq!(all_fleet.len(), 2);
     let repo_b_fleet = store
@@ -295,6 +297,25 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .unwrap();
     assert_eq!(repo_b_fleet.len(), 1);
     assert_eq!(repo_b_fleet[0].stopped_at, Some(t2));
+
+    let fetched_b = store
+        .get_fleet_state("octo/repo-b", "octo-agent-alejandro[bot]")
+        .await
+        .unwrap()
+        .expect("repo-b fleet state");
+    assert_eq!(fetched_b.stopped_at, Some(t2));
+    // Older snapshot must not regress newer last_seen_at
+    let mut stale_b = fetched_b.clone();
+    stale_b.last_seen_at = t0;
+    stale_b.stopped_at = None;
+    store.upsert_fleet_state(&stale_b).await.unwrap();
+    let after_stale = store
+        .get_fleet_state("octo/repo-b", "octo-agent-alejandro[bot]")
+        .await
+        .unwrap()
+        .expect("repo-b fleet state after stale write");
+    assert_eq!(after_stale.last_seen_at, t2);
+    assert_eq!(after_stale.stopped_at, Some(t2));
 
     // 4. Issue participants (auto-projected + explicit upsert)
     let participants = store
@@ -495,6 +516,14 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .unwrap();
     assert_eq!(baselines.len(), 1);
     assert_eq!(baselines[0].duration_ms, 1500);
+    // Explicit baseline insert deduplicates by event_id
+    assert_eq!(
+        store
+            .insert_execution_baselines(std::slice::from_ref(&baselines[0]))
+            .await
+            .unwrap(),
+        0
+    );
 
     env.teardown().await;
 }
@@ -581,8 +610,8 @@ async fn advisory_lock_serializes_concurrent_ingest_until_commit() {
     tx1.commit().await.unwrap();
 
     // T2 now unblocks and commits its batch with strictly higher seq values.
-    let t2_resp = t2_handle.await.unwrap();
-    assert_eq!(t2_resp.accepted, 2);
+    let t2_outcome = t2_handle.await.unwrap();
+    assert_eq!(t2_outcome.response.accepted, 2);
 
     let visible_after_commit = store
         .list_events_after_seq(Some("octo/demo"), None, 0, 100)

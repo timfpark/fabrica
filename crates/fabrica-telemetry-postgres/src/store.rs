@@ -18,9 +18,9 @@ use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{LogRecord, MetricRecord};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventsPageResponse, ExecutionBaselineRecord,
-    IngestResponse, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery,
+    IngestEventsOutcome, IngestResponse, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::Value;
 use sqlx::{
@@ -118,84 +118,95 @@ impl PostgresTelemetryStore {
     }
 }
 
+async fn upsert_fleet_state_exec<'e, E>(
+    executor: E,
+    state: &AgentFleetStateRecord,
+) -> Result<(), TelemetryStoreError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let host_profile_json = serde_json::to_value(&state.host_profile).map_err(|e| {
+        TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
+    })?;
+    let issue_number = state
+        .issue_number
+        .map(|n| u64_to_i64(n, "issue_number"))
+        .transpose()?;
+    let pr_number = state
+        .pr_number
+        .map(|n| u64_to_i64(n, "pr_number"))
+        .transpose()?;
+    let active_issue_count = u32_to_i32(state.active_issue_count, "active_issue_count")?;
+    let polling_interval_seconds =
+        u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
+    let heartbeat_interval_seconds = u64_to_i64(
+        state.heartbeat_interval_seconds,
+        "heartbeat_interval_seconds",
+    )?;
+
+    sqlx::query(
+        "INSERT INTO agent_fleet_state (
+            repo, agent, run_id, runner_version, host_profile_json, reported_state,
+            stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+            active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+            last_error, last_seen_at, stopped_at
+         ) VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10, $11, $12,
+            $13, $14, $15,
+            $16, $17, $18
+         )
+         ON CONFLICT (repo, agent) DO UPDATE SET
+            run_id = EXCLUDED.run_id,
+            runner_version = EXCLUDED.runner_version,
+            host_profile_json = EXCLUDED.host_profile_json,
+            reported_state = EXCLUDED.reported_state,
+            stage = EXCLUDED.stage,
+            stage_started_at = EXCLUDED.stage_started_at,
+            issue_number = EXCLUDED.issue_number,
+            issue_trace_id = EXCLUDED.issue_trace_id,
+            pr_number = EXCLUDED.pr_number,
+            model = EXCLUDED.model,
+            active_issue_count = EXCLUDED.active_issue_count,
+            polling_interval_seconds = EXCLUDED.polling_interval_seconds,
+            heartbeat_interval_seconds = EXCLUDED.heartbeat_interval_seconds,
+            last_error = EXCLUDED.last_error,
+            last_seen_at = EXCLUDED.last_seen_at,
+            stopped_at = EXCLUDED.stopped_at
+         WHERE EXCLUDED.last_seen_at >= agent_fleet_state.last_seen_at",
+    )
+    .bind(&state.repo)
+    .bind(&state.agent)
+    .bind(&state.run_id)
+    .bind(&state.runner_version)
+    .bind(host_profile_json)
+    .bind(runner_state_as_str(state.reported_state))
+    .bind(state.stage.map(Stage::as_str))
+    .bind(state.stage_started_at)
+    .bind(issue_number)
+    .bind(&state.issue_trace_id)
+    .bind(pr_number)
+    .bind(&state.model)
+    .bind(active_issue_count)
+    .bind(polling_interval_seconds)
+    .bind(heartbeat_interval_seconds)
+    .bind(&state.last_error)
+    .bind(state.last_seen_at)
+    .bind(state.stopped_at)
+    .execute(executor)
+    .await
+    .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert agent_fleet_state: {e}")))?;
+
+    Ok(())
+}
+
 async fn upsert_fleet_projection(
     tx: &mut Transaction<'_, Postgres>,
     projection: &FleetProjection,
 ) -> Result<(), TelemetryStoreError> {
     match projection {
         FleetProjection::Heartbeat(state) => {
-            let host_profile_json = serde_json::to_value(&state.host_profile).map_err(|e| {
-                TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
-            })?;
-            let issue_number = state
-                .issue_number
-                .map(|n| u64_to_i64(n, "issue_number"))
-                .transpose()?;
-            let pr_number = state
-                .pr_number
-                .map(|n| u64_to_i64(n, "pr_number"))
-                .transpose()?;
-            let active_issue_count = u32_to_i32(state.active_issue_count, "active_issue_count")?;
-            let polling_interval_seconds =
-                u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
-            let heartbeat_interval_seconds = u64_to_i64(
-                state.heartbeat_interval_seconds,
-                "heartbeat_interval_seconds",
-            )?;
-
-            sqlx::query(
-                "INSERT INTO agent_fleet_state (
-                    repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                    stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
-                    active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-                    last_error, last_seen_at, stopped_at
-                 ) VALUES (
-                    $1, $2, $3, $4, $5, $6,
-                    $7, $8, $9, $10, $11, $12,
-                    $13, $14, $15,
-                    $16, $17, NULL
-                 )
-                 ON CONFLICT (repo, agent) DO UPDATE SET
-                    run_id = EXCLUDED.run_id,
-                    runner_version = EXCLUDED.runner_version,
-                    host_profile_json = EXCLUDED.host_profile_json,
-                    reported_state = EXCLUDED.reported_state,
-                    stage = EXCLUDED.stage,
-                    stage_started_at = EXCLUDED.stage_started_at,
-                    issue_number = EXCLUDED.issue_number,
-                    issue_trace_id = EXCLUDED.issue_trace_id,
-                    pr_number = EXCLUDED.pr_number,
-                    model = EXCLUDED.model,
-                    active_issue_count = EXCLUDED.active_issue_count,
-                    polling_interval_seconds = EXCLUDED.polling_interval_seconds,
-                    heartbeat_interval_seconds = EXCLUDED.heartbeat_interval_seconds,
-                    last_error = EXCLUDED.last_error,
-                    last_seen_at = EXCLUDED.last_seen_at,
-                    stopped_at = NULL
-                 WHERE EXCLUDED.last_seen_at >= agent_fleet_state.last_seen_at",
-            )
-            .bind(&state.repo)
-            .bind(&state.agent)
-            .bind(&state.run_id)
-            .bind(&state.runner_version)
-            .bind(host_profile_json)
-            .bind(runner_state_as_str(state.reported_state))
-            .bind(state.stage.map(Stage::as_str))
-            .bind(state.stage_started_at)
-            .bind(issue_number)
-            .bind(&state.issue_trace_id)
-            .bind(pr_number)
-            .bind(&state.model)
-            .bind(active_issue_count)
-            .bind(polling_interval_seconds)
-            .bind(heartbeat_interval_seconds)
-            .bind(&state.last_error)
-            .bind(state.last_seen_at)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| {
-                TelemetryStoreError::Query(format!("failed to upsert agent_fleet_state: {e}"))
-            })?;
+            upsert_fleet_state_exec(&mut **tx, state).await?;
         }
         FleetProjection::Stopped {
             repo,
@@ -273,9 +284,9 @@ async fn insert_baseline_tx(
     event_id: &str,
     agent: &str,
     baseline: &ExecutionBaselineRecord,
-) -> Result<(), TelemetryStoreError> {
+) -> Result<bool, TelemetryStoreError> {
     let duration_ms = u64_to_i64(baseline.duration_ms, "duration_ms")?;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO execution_baselines (
             event_id, repo, agent, source, category, command_fingerprint, check_name,
             cache_state, host_profile_hash, runner_label, branch_context,
@@ -311,7 +322,7 @@ async fn insert_baseline_tx(
         TelemetryStoreError::Query(format!("failed to insert execution_baselines: {e}"))
     })?;
 
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 impl TelemetryStore for PostgresTelemetryStore {
@@ -340,10 +351,10 @@ impl TelemetryStore for PostgresTelemetryStore {
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
         Box::pin(async move {
             if events.is_empty() {
-                return Ok(IngestResponse::default());
+                return Ok(IngestEventsOutcome::default());
             }
 
             let mut tx = self.pool.begin().await.map_err(|e| {
@@ -353,6 +364,7 @@ impl TelemetryStore for PostgresTelemetryStore {
             acquire_ingest_seq_lock(&mut tx).await?;
 
             let mut response = IngestResponse::default();
+            let mut accepted_event_ids = Vec::new();
 
             for record in events {
                 if record.event_id.trim().is_empty()
@@ -417,6 +429,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 }
 
                 response.accepted += 1;
+                accepted_event_ids.push(record.event_id.clone());
 
                 if let Some(fleet_proj) = extract_fleet_projection(record) {
                     upsert_fleet_projection(&mut tx, &fleet_proj).await?;
@@ -433,7 +446,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to commit ingest_events tx: {e}"))
             })?;
 
-            Ok(response)
+            Ok(IngestEventsOutcome {
+                response,
+                accepted_event_ids,
+            })
         })
     }
 
@@ -576,6 +592,37 @@ impl TelemetryStore for PostgresTelemetryStore {
 
             Ok(upserted)
         })
+    }
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, \
+                 stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, \
+                 active_issue_count, polling_interval_seconds, heartbeat_interval_seconds, \
+                 last_error, last_seen_at, stopped_at \
+                 FROM agent_fleet_state \
+                 WHERE repo = $1 AND agent = $2",
+            )
+            .bind(repo)
+            .bind(agent)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| TelemetryStoreError::Query(format!("failed to get_fleet_state: {e}")))?;
+
+            row.as_ref().map(row_to_fleet_state).transpose()
+        })
+    }
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move { upsert_fleet_state_exec(&self.pool, state).await })
     }
 
     fn list_fleet_agents<'a>(
@@ -926,6 +973,43 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to list_issue_participants: {e}"))
             })?;
             rows.iter().map(row_to_issue_participant).collect()
+        })
+    }
+
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            if baselines.is_empty() {
+                return Ok(0);
+            }
+
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to begin insert_execution_baselines tx: {e}"
+                ))
+            })?;
+
+            let mut inserted = 0usize;
+            for baseline in baselines {
+                if baseline.event_id.trim().is_empty() {
+                    return Err(TelemetryStoreError::Validation(
+                        "execution baseline event_id must not be empty".to_string(),
+                    ));
+                }
+                if insert_baseline_tx(&mut tx, &baseline.event_id, "", baseline).await? {
+                    inserted += 1;
+                }
+            }
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to commit insert_execution_baselines tx: {e}"
+                ))
+            })?;
+
+            Ok(inserted)
         })
     }
 

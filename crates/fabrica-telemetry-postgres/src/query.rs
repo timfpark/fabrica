@@ -347,7 +347,7 @@ pub fn build_query_execution_baselines_query<'a>(
     query: &'a TimeRangeQuery,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT repo, source, category, command_fingerprint, check_name, cache_state, \
+        "SELECT event_id, repo, source, category, command_fingerprint, check_name, cache_state, \
          host_profile_hash, runner_label, branch_context, base_sha, head_sha, merge_commit_sha, \
          duration_ms, exit_code, conclusion, ts FROM execution_baselines WHERE TRUE",
     );
@@ -696,6 +696,9 @@ pub fn row_to_execution_baseline(
     )?;
 
     Ok(ExecutionBaselineRecord {
+        event_id: row
+            .try_get("event_id")
+            .map_err(|e| map_row_err("event_id", &e))?,
         repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
         source: row
             .try_get("source")
