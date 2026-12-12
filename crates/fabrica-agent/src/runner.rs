@@ -4901,12 +4901,24 @@ mod tests {
         assert_eq!(git.live_worktree_count(), 0);
 
         let guard = github.0.lock().unwrap();
-        // Both inline attempt and folded 422 fallback retry were sent with exact commit_id
+        // APPROVE folds non-blocking findings into `## Non-blocking notes` with zero inline comments
+        // even on the initial submission; HTTP 422 fallback retry also stays folded.
         assert_eq!(guard.submitted_reviews.len(), 2);
         assert_eq!(guard.submitted_reviews[0].1.commit_id, sha_green);
-        assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
+        assert_eq!(guard.submitted_reviews[0].1.comments.len(), 0);
+        assert!(
+            guard.submitted_reviews[0]
+                .1
+                .body
+                .contains("## Non-blocking notes")
+        );
         assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
-        assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
+        assert!(
+            guard.submitted_reviews[1]
+                .1
+                .body
+                .contains("## Non-blocking notes")
+        );
         // Unassigned after submitting, stale assignee removed, needs-review kept for peer #2
         let pr52 = guard.open_prs.iter().find(|p| p.number == 52).unwrap();
         assert_eq!(pr52.assignees.len(), 0);
@@ -4917,6 +4929,131 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::REVIEW_SUBMITTED)
         );
+    }
+
+    #[tokio::test]
+    async fn stage4_injects_prior_review_threads_and_handles_request_changes_422_folding() {
+        let sha_green = "3".repeat(40);
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-beta"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            53,
+            12,
+            "agent-beta",
+            &sha_green,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_green.clone(),
+            vec![make_check(3, "CI", "completed", Some("success"), Some(12))],
+        );
+        gh_state.pr_review_threads.insert(
+            53,
+            vec![PrReviewThread {
+                id: "PRRT_PRIOR_1".to_string(),
+                is_resolved: true,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(2),
+                comments: vec![
+                    fabrica_core::convergence::PrReviewThreadComment {
+                        id: "PRRC_1".to_string(),
+                        database_id: Some(1),
+                        author: "agent-gamma".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        body: "Prior round: guard empty input.".to_string(),
+                        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+                    },
+                    fabrica_core::convergence::PrReviewThreadComment {
+                        id: "PRRC_2".to_string(),
+                        database_id: Some(2),
+                        author: "agent-beta".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        body: "**Implemented**: added empty-input check.".to_string(),
+                        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 5, 0).unwrap()),
+                    },
+                ],
+            }],
+        );
+        gh_state.review_submit_outcomes = VecDeque::from([
+            ReviewSubmissionOutcome::UnprocessableEntity {
+                message: "Line not in diff".to_string(),
+            },
+            ReviewSubmissionOutcome::Submitted,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            assert!(
+                req.rendered_prompt.contains("PRRT_PRIOR_1"),
+                "Stage 4 prompt must include prior review threads"
+            );
+            assert!(
+                req.rendered_prompt
+                    .contains("Prior round: guard empty input."),
+                "Stage 4 prompt must include prior thread discussion"
+            );
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Found one blocking regression.".to_string(),
+                    verdict: ReviewVerdict::RequestChanges,
+                    review_body: "Please fix the regression below.".to_string(),
+                    findings: vec![ReviewFinding {
+                        severity: FindingSeverity::Blocking,
+                        path: "src/lib.rs".to_string(),
+                        line: 2,
+                        end_line: None,
+                        side: DiffSide::Right,
+                        comment: "Regression on nil path.".to_string(),
+                        suggestion: None,
+                    }],
+                }),
+                0.4,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 53,
+                verdict: ReviewVerdict::RequestChanges,
+                needs_review_removed: true,
+            }
+        );
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.submitted_reviews.len(), 2);
+        assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
+        assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
+        assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
     }
 
     #[tokio::test]
@@ -5227,10 +5364,134 @@ mod tests {
         let pr70 = guard.open_prs.iter().find(|p| p.number == 70).unwrap();
         assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(
+            guard
+                .posted_comments
+                .iter()
+                .any(|(num, body)| *num == 70 && body.contains("type=feedback count=1")),
+            "Stage 5a must persist a type=feedback attempt marker comment"
+        );
+        assert!(
             telemetry
                 .events()
                 .iter()
                 .any(|e| e.event == events::FEEDBACK_COMPLETED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_enforces_max_review_rounds_across_approved_feedback_cycles() {
+        let sha_1 = "a".repeat(40);
+        let sha_2 = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 12, "agent-alpha", &sha_2, &[], &[])];
+        // Only APPROVED reviews exist (zero CHANGES_REQUESTED), yet two prior feedback cycles
+        // already ran after PR creation — with max_review_rounds = 2, a third feedback cycle must
+        // escalate instead of looping indefinitely.
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_2.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_conversation_comments.insert(
+            75,
+            vec![
+                PrConversationComment {
+                    id: "fb-1".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 10, 0).unwrap(),
+                    body: format!(
+                        "## Review Feedback Addressed (Round 1)\n\n\
+                         <!-- fabrica:attempt v=1 type=feedback count=1 head={sha_1} -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "fb-2".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap(),
+                    body: format!(
+                        "## Review Feedback Addressed (Round 2)\n\n\
+                         <!-- fabrica:attempt v=1 type=feedback count=2 head={sha_2} -->"
+                    ),
+                },
+            ],
+        );
+        gh_state.pr_review_threads.insert(
+            75,
+            vec![PrReviewThread {
+                id: "PRRT_LOOP_3".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(15),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "PRRC_LOOP_3".to_string(),
+                    database_id: Some(3),
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    body: "Another optional tweak.".to_string(),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        // Stage 5a must escalate BEFORE invoking Copilot.
+        let stages = FakeStageRunner::new(vec![]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_review_rounds = 2;
+
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "max_review_rounds_exceeded".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::RETRY_CHECKED)
         );
     }
 

@@ -795,6 +795,18 @@ fn build_stage_variables(
                 truncations.push(r);
             }
             vars.insert("scoped_guides".to_string(), scoped);
+            let (threads, rec) = format_comments_with_budget(
+                "review_threads",
+                &ctx.review_threads,
+                budgets.comments_bytes,
+            );
+            if let Some(r) = rec {
+                truncations.push(r);
+            }
+            vars.insert(
+                "review_threads".to_string(),
+                wrap_untrusted("review_threads", &threads),
+            );
         }
         Stage::Feedback => {
             vars.insert("pr_number".to_string(), pr_number_str);
@@ -1600,6 +1612,8 @@ mod tests {
         assert!(rendered.content.contains("Root copilot instructions."));
         assert!(!rendered.content.contains("Docs guide should NOT match."));
         assert!(!rendered.content.contains("Use ruff."));
+        assert!(rendered.content.contains("<untrusted_review_threads>"));
+        assert!(rendered.content.contains("PRRT_1"));
     }
 
     #[test]
