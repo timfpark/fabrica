@@ -2,7 +2,7 @@
 title: "ADR 0004: Backlog Issue Markdown Schema, Parser Tolerance, and Lock Protocol"
 description: Defines the canonical central Backlog Issue markdown table schema, tolerant parser and surgical row patch invariants, prerequisite resolution semantics, Git-ref lease lock edge cases, and concurrent human edit reconciliation
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-11
 ms.topic: concept
 subsystems:
   - backlog
@@ -20,11 +20,11 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-10)
+* Status: Accepted (2026-12-10); amended 2026-12-11 to transition unowned dependent rows' `Outcome` from `Blocked on prerequisites` to `Ready for implementation` when Stage 6 clears their last prerequisite
 * Subsystems: `backlog`, `agent`
 * The central Backlog Issue body may contain arbitrary human prose, headings, and non-backlog tables around a single authoritative GFM pipe table with six required columns (`#`, `Work item`, `Subsystems`, `Owner`, `Outcome`, `Prerequisite`). Optional `<!-- fabrica:backlog:start -->` and `<!-- fabrica:backlog:end -->` delimiters disambiguate the active table when needed; zero or multiple matching tables without delimiters fail fast with a schema error rather than guessing.
 * The parser tolerates human web-UI whitespace, unaligned pipes, CRLF/LF line endings, extra human-maintained columns, and GFM backslash-escaped pipes (`\|`). During Stage 1 reads, malformed rows are skipped with a `backlog.row_malformed` warning and preserved verbatim; targeted writes to a malformed or duplicated row fail safe without mutating the issue. Surgical row patches operate at the line and cell level so surrounding prose, table headers, untouched rows, and formatting remain byte-for-byte identical.
-* Prerequisites accept `None` (or tolerated empty sentinels) or comma-separated local issue references (`#2, #3`). Stage 1 Tier 3 evaluates live GitHub issue state for every referenced prerequisite, treating only `CLOSED` (`COMPLETED` or legacy `null`) issues as satisfied while keeping rows with `OPEN`, `CLOSED (NOT_PLANNED)`, `CLOSED (DUPLICATE)`, missing, non-issue, unparseable, or cyclic prerequisites ineligible with a `backlog.prerequisite_anomaly` warning. Stage 6 removes the completed row and strips `#<n>` from remaining valid rows' `Prerequisite` cells (replacing the final item with `None`) without altering other columns.
+* Prerequisites accept `None` (or tolerated empty sentinels) or comma-separated local issue references (`#2, #3`). Stage 1 Tier 3 evaluates live GitHub issue state for every referenced prerequisite, treating only `CLOSED` (`COMPLETED` or legacy `null`) issues as satisfied while keeping rows with `OPEN`, `CLOSED (NOT_PLANNED)`, `CLOSED (DUPLICATE)`, missing, non-issue, unparseable, or cyclic prerequisites ineligible with a `backlog.prerequisite_anomaly` warning. Stage 6 removes the completed row, strips `#<n>` from remaining valid rows' `Prerequisite` cells (replacing the final item with `None`), and transitions `Outcome` from `Blocked on prerequisites` to `Ready for implementation` on unowned rows whose last prerequisite was cleared while leaving other columns and non-matching outcomes unchanged.
 * `refs/fabrica/locks/backlog` uses orphan commits reusing the default branch tree with a structured `key: value` metadata body (`schema_version`, `lock_ref`, `lock_id`, `holder`, `run_id`, `purpose`, `acquired_at`, `expires_at`, `ttl_seconds`). Stale-lock expiry is evaluated exclusively against GitHub's server clock (the lock commit's server-assigned `committer.date` plus `ttl_seconds` and `clock_skew_grace_seconds` compared against the API response `Date` header) to eliminate inter-agent clock skew, combined with equal-jitter exponential backoff, pre-write ownership and remaining-TTL fencing, and SHA-checked release.
 * Post-write verification re-reads the Backlog Issue after a short settle delay using semantic per-action predicates (rather than full-body byte equality) so unrelated human edits survive intact. If a concurrent human UI save overwrote the agent's mutation, the runner re-checks mutation preconditions against the new body, re-applies the surgical patch at most once (`locks.max_verify_retries`, default `1`) when still valid, or aborts cleanly if a human superseded the row.
 
@@ -35,7 +35,7 @@ estimated_reading_time: 14
 Before implementing the backlog parser, surgical row patcher, and Git-ref lease client in Issue #9, five operational boundaries must be specified unambiguously:
 
 * Humans edit the central Backlog Issue manually in the GitHub web UI, introducing unaligned columns, extra prose, auxiliary tables, non-standard empty markers, or occasional row typos. The parser must tolerate normal human edits without corrupting the document or misinterpreting ambiguous rows as claimable.
-* Surgical patches must modify only the targeted row cells (or dependent `Prerequisite` cells on completion) so diffs stay minimal and human notes remain untouched.
+* Surgical patches must modify only the targeted row cells (or dependent `Prerequisite` and newly unblocked `Outcome` cells on completion) so diffs stay minimal and human notes remain untouched.
 * Multi-issue prerequisites, manually closed or cancelled (`NOT_PLANNED`) issues, typoed issue numbers, and accidental dependency cycles must resolve deterministically so agents neither deadlock nor build on rejected foundations.
 * Distributed lock acquisition over GitHub's Git Data REST API must handle container clock skew, stale-lock takeover races, contention backoff, lease exhaustion, and safe release without deleting another agent's live lock.
 * Because humans editing the Backlog Issue in the GitHub web UI do not acquire `refs/fabrica/locks/backlog`, post-write verification must distinguish a harmless concurrent edit to another row from an overwritten mutation and reconcile safely without clobbering human intent.
@@ -95,16 +95,16 @@ Writing `` `@<login>` `` in `Owner` (matching [ADR 0001](./0001-monorepo-structu
 
 Standard `Outcome` values written by Issue Agents across lifecycle stages:
 
-| Lifecycle transition                          | `Owner` mutation     | `Outcome` mutation                           |
-|-----------------------------------------------|----------------------|----------------------------------------------|
-| Stage 1 Tier 3 issue claim                    | Set `` `@<agent>` `` | Set `In progress`                            |
-| Stage 2 `needs_clarification`                 | Clear (empty)        | Set `Needs clarification`                    |
-| Stage 2 `already_resolved`                    | Clear (empty)        | Set `Appears already resolved`               |
-| Stage 2 `too_complex`                         | Clear (empty)        | Set `Too complex; needs decomposition`       |
-| Stage 3 PR opened                             | Unchanged            | Set `PR #<pr> awaiting checks/review`        |
-| Stage 3–5 Human Escalation                    | Clear (empty)        | Set `Needs human`                            |
-| Stage 6 reserved-path / `require-human-merge` | Clear (empty)        | Set `Ready for human merge: PR #<pr>`        |
-| Stage 6 PR merged and issue closed            | Remove row           | Remove row; update dependent `Prerequisite`s |
+| Lifecycle transition                          | `Owner` mutation     | `Outcome` mutation                                                          |
+|-----------------------------------------------|----------------------|-----------------------------------------------------------------------------|
+| Stage 1 Tier 3 issue claim                    | Set `` `@<agent>` `` | Set `In progress`                                                           |
+| Stage 2 `needs_clarification`                 | Clear (empty)        | Set `Needs clarification`                                                   |
+| Stage 2 `already_resolved`                    | Clear (empty)        | Set `Appears already resolved`                                              |
+| Stage 2 `too_complex`                         | Clear (empty)        | Set `Too complex; needs decomposition`                                      |
+| Stage 3 PR opened                             | Unchanged            | Set `PR #<pr> awaiting checks/review`                                       |
+| Stage 3–5 Human Escalation                    | Clear (empty)        | Set `Needs human`                                                           |
+| Stage 6 reserved-path / `require-human-merge` | Clear (empty)        | Set `Ready for human merge: PR #<pr>`                                       |
+| Stage 6 PR merged and issue closed            | Remove row           | Remove row; update dependent `Prerequisite`s and unblock unowned `Outcome`s |
 
 Stage 1 eligibility NEVER parses `Outcome` prose; eligibility is governed exclusively by `Owner`, `Prerequisite`, and live GitHub issue state.
 
@@ -140,12 +140,12 @@ The patcher operates directly on raw line and cell character offsets rather than
 1. Byte-for-byte preservation outside modified rows: every line before the table, the header line, the separator line, every untouched data row (including malformed untouched rows and custom column alignment), and every line after the table MUST be identical byte-for-byte before and after patching.
 2. Cell-level rewriting on modified rows:
    * When updating `Owner` and/or `Outcome` on row `#<n>`, preserve `#`, `Work item`, `Subsystems`, `Prerequisite`, and any extra human columns byte-for-byte. Rewrite only the targeted cell slices using single-space padding (` <value> ` for non-empty cells; a single space ` ` between pipes, yielding `| |`, for an empty cell).
-   * When updating `Prerequisite` on a dependent row in Stage 6, preserve every other cell on that row byte-for-byte and rewrite only the `Prerequisite` cell slice.
+   * When updating `Prerequisite` on a dependent row in Stage 6, preserve every other cell on that row byte-for-byte and rewrite only the `Prerequisite` cell slice—except when clearing the last prerequisite on an unowned row whose trimmed `Outcome` matches `Blocked on prerequisites` (case-insensitive), in which case rewrite `Outcome` to `Ready for implementation` as well.
    * When removing a completed row in Stage 6, delete only that single line and its line terminator, preserving surrounding rows and blank lines.
    * If a targeted row originally omitted outer pipes, wrap the rewritten row with leading and trailing pipes while keeping untouched cells intact.
 3. Pre-write invariant self-check: before sending `gh issue edit`, the patcher re-parses the candidate output in memory and verifies that:
    * Table boundaries, header row, separator row, and all prose outside the table are byte-for-byte unchanged.
-   * Only the intended row(s) changed (or the single target row was removed and only rows previously listing `#<n>` had their `Prerequisite` cell rewritten).
+   * Only the intended row(s) changed (or the single target row was removed and only rows previously listing `#<n>` had their `Prerequisite` cell—and, when newly unblocked while unowned with `Outcome` `Blocked on prerequisites`, their `Outcome` cell—rewritten).
    * No new `backlog.schema_error` or newly introduced `backlog.row_malformed` errors appear on modified rows.
    * If this self-check fails, abort the write immediately without modifying GitHub and release the lock.
 
@@ -190,9 +190,9 @@ When Stage 6 merges a PR and confirms issue `#<n>` is closed (`COMPLETED`), the 
 1. Remove the row for `#<n>` if still present in the table.
 2. For every remaining **valid** row whose parsed `Prerequisite` list contains `#<n>`:
    * Remove all occurrences of `#<n>` while preserving the original relative order of remaining prerequisites.
-   * If one or more prerequisites remain, rewrite the `Prerequisite` cell as `#<p1>, #<p2>, ...` (comma-space separated).
-   * If zero prerequisites remain, rewrite the `Prerequisite` cell as `None`.
-   * Leave the dependent row's `Owner`, `Outcome`, and all other columns byte-for-byte unchanged.
+   * If one or more prerequisites remain, rewrite the `Prerequisite` cell as `#<p1>, #<p2>, ...` (comma-space separated) and leave `Outcome` unchanged.
+   * If zero prerequisites remain, rewrite the `Prerequisite` cell as `None`. If the row also has an empty `Owner` and its trimmed `Outcome` matches `Blocked on prerequisites` (case-insensitive), update `Outcome` to `Ready for implementation`; otherwise leave `Outcome` unchanged.
+   * Leave the dependent row's `Owner` and all other columns byte-for-byte unchanged.
 3. Leave any malformed rows untouched and log `backlog.row_malformed` so Stage 6 never corrupts manually edited rows.
 
 Example before and after Stage 6 completes issue `#4`:
@@ -204,7 +204,7 @@ Example before and after Stage 6 completes issue `#4`:
 | 9 | #9 Implement backlog parser and lock client | `backlog`, `agent` | | Blocked on prerequisites | #4, #8 |
 
 <!-- After -->
-| 3 | #3 ADR: Outer runner runtime | `repo`, `agent` | | Blocked on prerequisites | None |
+| 3 | #3 ADR: Outer runner runtime | `repo`, `agent` | | Ready for implementation | None |
 | 9 | #9 Implement backlog parser and lock client | `backlog`, `agent` | | Blocked on prerequisites | #8 |
 ```
 
@@ -337,12 +337,12 @@ After `gh issue edit <backlog> --body` returns success, while still holding `ref
 1. Wait `locks.verify_delay_ms` (default `250` ms) and re-fetch the Backlog Issue body directly without conditional `If-None-Match` caching.
 2. Parse the returned body and evaluate the **semantic verification predicate** for the attempted action (rather than checking full-body byte equality, so a human edit to an unrelated row or prose saved after our write is preserved rather than clobbered):
 
-| Action     | Semantic verification predicate                                                                                           |
-|------------|---------------------------------------------------------------------------------------------------------------------------|
-| `claim`    | Row `#<n>` exists, parsed `Owner` equals `@<agent>` (case-insensitive), and `Outcome` matches the expected written string |
-| `outcome`  | Row `#<n>` exists, parsed `Owner` equals `@<agent>`, and `Outcome` matches the expected written string                    |
-| `release`  | Row `#<n>` is absent (human removed it) OR exists with empty `Owner` and `Outcome` matching the expected written string   |
-| `complete` | Row `#<n>` is absent from the table AND no remaining valid row lists `#<n>` in its parsed `Prerequisite` list             |
+| Action     | Semantic verification predicate                                                                                                                                                                         |
+|------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `claim`    | Row `#<n>` exists, parsed `Owner` equals `@<agent>` (case-insensitive), and `Outcome` matches the expected written string                                                                               |
+| `outcome`  | Row `#<n>` exists, parsed `Owner` equals `@<agent>`, and `Outcome` matches the expected written string                                                                                                  |
+| `release`  | Row `#<n>` is absent (human removed it) OR exists with empty `Owner` and `Outcome` matching the expected written string                                                                                 |
+| `complete` | Row `#<n>` is absent from the table, no remaining valid row lists `#<n>` in its parsed `Prerequisite` list, and no newly unblocked unowned dependent row still has `Outcome` `Blocked on prerequisites` |
 
 If the predicate passes, verification succeeds and the runner proceeds directly to safe lock release.
 
@@ -356,7 +356,7 @@ If the semantic predicate fails (indicating a concurrent human edit overwrote ou
    * `claim`: abort without retrying (`backlog.conflict_aborted`, `reason_code: "human_superseded"`) if row `#<n>` was deleted, assigned to a different non-empty `Owner`, became malformed, or gained new unsatisfied prerequisites. If row `#<n>` is still present, unclaimed, and eligible (our `Owner` write was simply overwritten by an unrelated human edit), re-apply the surgical patch onto the fresh body.
    * `outcome`: abort (`human_superseded`) if row `#<n>` was deleted, malformed, or reassigned to another `Owner`; otherwise re-apply onto the fresh body.
    * `release`: abort (`human_superseded`) if row `#<n>` was reassigned to another `Owner` or became malformed; if still showing `@<agent>` as `Owner`, re-apply clear + `Outcome` onto the fresh body.
-   * `complete`: re-apply removal of `#<n>` (if reintroduced) and strip `#<n>` from all remaining valid rows' `Prerequisite` cells on the fresh body (preserving any newly added human rows).
+   * `complete`: re-apply removal of `#<n>` (if reintroduced), strip `#<n>` from all remaining valid rows' `Prerequisite` cells, and transition newly unblocked unowned rows' `Outcome` from `Blocked on prerequisites` to `Ready for implementation` on the fresh body (preserving any newly added human rows). Because `complete` cannot distinguish a stale browser snapshot from an intentional revert during the short `locks.verify_delay_ms` window—and `Outcome` prose does not govern Stage 1 eligibility—a revert of a newly unblocked unowned row back to `Blocked on prerequisites` with no prerequisites during that window is overridden on retry (matching how reintroduced prerequisites are re-stripped), while any other `Outcome` value, non-empty `Owner`, or newly added prerequisite is preserved.
 4. Emit `backlog.conflict_retrying`, submit the re-patched body via `gh issue edit`, wait `locks.verify_delay_ms`, and re-run semantic verification.
 5. Terminal fallback if verification still fails or was aborted:
    * Stage 1 Tier 3 (`claim`): unassign `@me` from individual issue `#<n>`, release lock, and return to Stage 1 without escalating.
@@ -369,17 +369,17 @@ If the semantic predicate fails (indicating a concurrent human edit overwrote ou
 
 In addition to `lock.acquired`, `lock.contention`, `lock.released`, and `backlog.updated` established in [ADR 0003](./0003-stage-prompts-contracts-observability.md), the backlog parser and lock client emit the following NDJSON events:
 
-| Event name                     | Level   | Required event-specific fields                                                                         |
-|--------------------------------|---------|--------------------------------------------------------------------------------------------------------|
-| `backlog.schema_error`         | `error` | `backlog_issue`, `reason_code`, `details`                                                              |
-| `backlog.row_malformed`        | `warn`  | `backlog_issue`, `row_index`, `raw_issue`, `reason_code`                                               |
-| `backlog.prerequisite_anomaly` | `warn`  | `backlog_issue`, `issue_number`, `prerequisite_ref`, `reason_code`, `cycle_path` (when cyclic)         |
-| `backlog.conflict_retrying`    | `warn`  | `backlog_issue`, `action`, `issue_number`, `attempt`                                                   |
-| `backlog.conflict_aborted`     | `warn`  | `backlog_issue`, `action`, `issue_number`, `reason_code`                                               |
-| `backlog.verification_failed`  | `error` | `backlog_issue`, `action`, `issue_number`, `retries_attempted`                                         |
-| `lock.stale_deleted`           | `warn`  | `lock_ref`, `stale_lock_id`, `stale_holder`, `stale_sha`, `expired_by_seconds`                         |
-| `lock.ownership_lost`          | `warn`  | `lock_ref`, `lock_id`, `expected_sha`, `observed_sha`, `phase` (`pre_write`, `release`)                |
-| `lock.acquire_exhausted`       | `warn`  | `lock_ref`, `attempts`, `total_wait_ms`, `action`                                                      |
+| Event name                     | Level   | Required event-specific fields                                                                                               |
+|--------------------------------|---------|------------------------------------------------------------------------------------------------------------------------------|
+| `backlog.schema_error`         | `error` | `backlog_issue`, `reason_code`, `details`                                                                                    |
+| `backlog.row_malformed`        | `warn`  | `backlog_issue`, `row_index`, `raw_issue`, `reason_code`                                                                     |
+| `backlog.prerequisite_anomaly` | `warn`  | `backlog_issue`, `issue_number`, `prerequisite_ref`, `reason_code`, `cycle_path` (when cyclic)                               |
+| `backlog.conflict_retrying`    | `warn`  | `backlog_issue`, `action`, `issue_number`, `attempt`, `reapplied_unblocked_issues` (when re-applying outcomes on `complete`) |
+| `backlog.conflict_aborted`     | `warn`  | `backlog_issue`, `action`, `issue_number`, `reason_code`                                                                     |
+| `backlog.verification_failed`  | `error` | `backlog_issue`, `action`, `issue_number`, `retries_attempted`                                                               |
+| `lock.stale_deleted`           | `warn`  | `lock_ref`, `stale_lock_id`, `stale_holder`, `stale_sha`, `expired_by_seconds`                                               |
+| `lock.ownership_lost`          | `warn`  | `lock_ref`, `lock_id`, `expected_sha`, `observed_sha`, `phase` (`pre_write`, `release`)                                      |
+| `lock.acquire_exhausted`       | `warn`  | `lock_ref`, `attempts`, `total_wait_ms`, `action`                                                                            |
 
 #### Optional `.fabrica/config.yml` (`version: 1`) additions
 
