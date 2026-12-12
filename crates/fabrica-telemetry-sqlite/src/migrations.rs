@@ -1,0 +1,108 @@
+use crate::convert::format_ts;
+use chrono::Utc;
+use fabrica_core::telemetry_api::TelemetryStoreError;
+use rusqlite::{Connection, params};
+
+/// A forward-only embedded SQLite schema migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// Ordered list of forward-only SQLite migrations embedded into the binary.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "0001_init",
+    sql: include_str!("../migrations/0001_init.sql"),
+}];
+
+/// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
+/// Returns the number of newly applied migrations.
+pub fn run_migrations(conn: &mut Connection) -> Result<usize, TelemetryStoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )
+    .map_err(|err| {
+        TelemetryStoreError::Migration(format!("failed creating schema_migrations table: {err}"))
+    })?;
+
+    let current = current_schema_version(conn)?;
+    let mut applied_count = 0usize;
+
+    for migration in MIGRATIONS {
+        if migration.version <= current {
+            continue;
+        }
+        let tx = conn.transaction().map_err(|err| {
+            TelemetryStoreError::Migration(format!(
+                "failed starting transaction for migration {}: {err}",
+                migration.name
+            ))
+        })?;
+
+        tx.execute_batch(migration.sql).map_err(|err| {
+            TelemetryStoreError::Migration(format!(
+                "failed executing migration {}: {err}",
+                migration.name
+            ))
+        })?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![i64::from(migration.version), format_ts(Utc::now())],
+        )
+        .map_err(|err| {
+            TelemetryStoreError::Migration(format!(
+                "failed recording migration {}: {err}",
+                migration.name
+            ))
+        })?;
+
+        tx.commit().map_err(|err| {
+            TelemetryStoreError::Migration(format!(
+                "failed committing migration {}: {err}",
+                migration.name
+            ))
+        })?;
+
+        applied_count += 1;
+    }
+
+    Ok(applied_count)
+}
+
+/// Reads the highest applied migration version from `schema_migrations` (or `0` if none).
+pub fn current_schema_version(conn: &Connection) -> Result<u32, TelemetryStoreError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| {
+            TelemetryStoreError::Query(format!("failed checking schema_migrations table: {err}"))
+        })?;
+
+    if !exists {
+        return Ok(0);
+    }
+
+    let version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| {
+            TelemetryStoreError::Query(format!("failed reading schema_migrations version: {err}"))
+        })?;
+
+    u32::try_from(version).map_err(|_| {
+        TelemetryStoreError::Query(format!("invalid negative schema version: {version}"))
+    })
+}
