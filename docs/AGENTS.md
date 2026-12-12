@@ -26,6 +26,7 @@ estimated_reading_time: 2
 
 * Read the `Decision summary` of applicable ADRs in [docs/adrs/README.md](./adrs/README.md) before changing governed subsystems.
 * Record consequential architectural choices in a new numbered ADR under `docs/adrs/` and add an entry to the index table in [docs/adrs/README.md](./adrs/README.md).
+* Cross-link ADR amendments bidirectionally on `Status` lines: the new ADR's `Status` line must list `amends [ADR NNNN](./NNNN-slug.md)` (with a brief scope note), and every amended ADR's `Status` line must add `amended YYYY-MM-DD by [ADR NNNN](./NNNN-slug.md)` so readers starting from an older record can trace active amendments.
 * Keep [docs/previous-work/README.md](./previous-work/README.md) up to date whenever reference documents are added, renamed, or removed in `docs/previous-work/`.
 * Treat materials in `docs/previous-work/` as background context rather than binding repository rules; active design decisions live in `docs/adrs/`.
 * Respect confidentiality notices on internal reference documents and do not publish restricted content externally.
