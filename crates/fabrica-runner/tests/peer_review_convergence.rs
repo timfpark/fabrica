@@ -1463,9 +1463,18 @@ fi
             vec![],
         ),
     );
+    issues.insert(
+        21,
+        (
+            "Dependent config consumer".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![LABEL_NEEDS_TRIAGE.to_string()],
+            vec![],
+        ),
+    );
     let gh_state = Arc::new(Mutex::new(SharedGitHubState {
         origin_dir: origin.clone(),
-        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 20 | #20 Update fabrica config | `config` | | Ready | None |\n".to_string(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 20 | #20 Update fabrica config | `config` | | Ready | None |\n| 21 | #21 Dependent config consumer | `agent` | | Blocked on prerequisites | #20 |\n".to_string(),
         lock_ref_sha: None,
         lock_commits: HashMap::new(),
         issues,
@@ -1588,6 +1597,37 @@ fi
     assert!(
         run_git(&clone_author, &["branch", "--list", "issue/*"]).is_empty(),
         "local feature branch must be deleted on human merge handoff"
+    );
+
+    // 4. Human merges PR #100 and closes #20 -> next Stage 1 poll auto-reconciles #20,
+    // removes its row under lock, unblocks #21 to `Ready for implementation`, and emits `backlog.reconciled`.
+    {
+        let mut st = gh_state.lock().unwrap();
+        st.closed_issues.insert(20);
+        st.prs.retain(|p| p.number != 100);
+    }
+
+    assert_eq!(author.run_once().await.unwrap(), CycleOutcome::Idle);
+    {
+        let st = gh_state.lock().unwrap();
+        assert!(
+            !st.backlog_body.contains("| 20 |"),
+            "closed human-merged row #20 must be removed from Backlog Issue, got:\n{}",
+            st.backlog_body
+        );
+        assert!(
+            st.backlog_body.contains(
+                "| 21 | #21 Dependent config consumer | `agent` | | Ready for implementation | None |"
+            ),
+            "downstream row #21 must have #20 cleared and Outcome transitioned, got:\n{}",
+            st.backlog_body
+        );
+        assert!(st.lock_ref_sha.is_none(), "Backlog lock must be released");
+    }
+    let author_log_after = String::from_utf8(author_logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        author_log_after.contains("\"event\":\"backlog.reconciled\""),
+        "expected backlog.reconciled telemetry event in NDJSON logs"
     );
 }
 
