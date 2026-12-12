@@ -7,7 +7,7 @@ use fabrica_core::backlog::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
 use serde_json::{Map, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Recorded live prerequisite anomaly for an unclaimed backlog row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,40 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
     /// Number of distinct prerequisite issues cached during this poll cycle.
     pub fn cached_issue_count(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Pre-populates the per-poll cache for any uncached `issue_numbers` using chunked GraphQL
+    /// batch queries (`GhClient::get_issue_states_batch`).
+    pub async fn prefetch_issue_states(&mut self, issue_numbers: &[u64]) -> Result<(), GhError> {
+        let uncached: Vec<u64> = issue_numbers
+            .iter()
+            .copied()
+            .filter(|n| !self.cache.contains_key(n))
+            .collect();
+        if uncached.is_empty() {
+            return Ok(());
+        }
+        let states = self
+            .gh
+            .get_issue_states_batch(&self.repo, &uncached)
+            .await?;
+        self.cache.extend(states);
+        Ok(())
+    }
+
+    /// Pre-populates the per-poll cache with live GitHub states for all valid backlog rows and
+    /// all prerequisites of unclaimed, non-cyclic valid rows in batched GraphQL requests.
+    pub async fn prefetch_for_backlog(&mut self, doc: &BacklogDocument) -> Result<(), GhError> {
+        let cycle_anomalies = detect_prerequisite_cycles(doc);
+        let mut numbers = BTreeSet::new();
+        for (_, valid) in doc.valid_rows() {
+            numbers.insert(valid.issue_number);
+            if valid.owner.is_none() && !cycle_anomalies.contains_key(&valid.issue_number) {
+                numbers.extend(valid.prerequisites.iter().copied());
+            }
+        }
+        let list: Vec<u64> = numbers.into_iter().collect();
+        self.prefetch_issue_states(&list).await
     }
 
     /// Resolves live GitHub state for `#issue_number`, memoizing per poll cycle so shared
@@ -486,5 +520,80 @@ mod tests {
                 .iter()
                 .any(|r| r.fields["issue_number"] == json!(11))
         );
+    }
+
+    struct GraphqlOnlyExecutor {
+        response: GhCommandOutput,
+        calls: std::sync::Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl GhExecutor for GraphqlOnlyExecutor {
+        fn exec(
+            &self,
+            args: &[String],
+            _cwd: Option<&Path>,
+            _env_overrides: &[(String, String)],
+            _env_removals: &[String],
+        ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            assert!(
+                args.contains(&"/graphql".to_string()),
+                "expected only batched /graphql calls after prefetch_for_backlog, got: {args:?}"
+            );
+            self.calls.lock().unwrap().push(args.to_vec());
+            std::future::ready(Ok(self.response.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn prefetch_for_backlog_populates_cache_in_single_graphql_batch() {
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Ready after completed prereq | `core` | | | #100 |
+| 11 | #11 Blocked by open prereq | `core` | | | #101 |
+| 12 | #12 Already closed row | `core` | `@agent-alpha` | In progress | #999 |
+";
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
+
+        let graphql_body = json!({
+            "data": {
+                "repository": {
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
+                    "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null }
+                }
+            }
+        });
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let executor = GraphqlOnlyExecutor {
+            response: ok_http(&graphql_body.to_string()),
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: repo.to_string(),
+            run_id: "run-batch".to_string(),
+            ..Default::default()
+        };
+
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr);
+        resolver.prefetch_for_backlog(&doc).await.unwrap();
+        let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+        assert_eq!(report.eligible_issues, vec![10]);
+        assert_eq!(
+            resolver.resolve_issue_state(12).await.unwrap(),
+            LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Completed),
+            }
+        );
+        // Claimed row #12's prerequisite #999 is not prefetched; 5 distinct issues cached (#10, #11, #12, #100, #101).
+        assert_eq!(resolver.cached_issue_count(), 5);
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }

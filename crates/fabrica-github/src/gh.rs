@@ -6,6 +6,7 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
+use fabrica_core::backlog::{IssueStateReason, LiveIssueState};
 use fabrica_core::config::MergeStrategy;
 use fabrica_core::convergence::{
     CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
@@ -19,13 +20,17 @@ use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+/// Maximum number of issue/PR aliases requested in a single GraphQL batch query.
+pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
 
 /// Raw subprocess result from invoking `gh`.
 #[derive(Debug, Clone)]
@@ -414,10 +419,35 @@ struct GraphqlErrorItem {
     error_type: Option<String>,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    path: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GraphqlErrorEnvelope {
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlIssueStateNode {
+    #[serde(rename = "__typename", default)]
+    typename: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(rename = "stateReason", default)]
+    state_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlBatchIssueStatesData {
+    repository: Option<HashMap<String, Option<GraphqlIssueStateNode>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlBatchIssueStatesResponse {
+    #[serde(default)]
+    data: Option<GraphqlBatchIssueStatesData>,
     #[serde(default)]
     errors: Vec<GraphqlErrorItem>,
 }
@@ -944,6 +974,144 @@ impl<E: GhExecutor> GhClient<E> {
         let issue: GhIssue = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
         Ok(Some(issue))
+    }
+
+    /// Resolves live GitHub state for many issue/PR numbers in chunked GraphQL alias queries
+    /// (`ISSUE_STATE_BATCH_CHUNK_SIZE` aliases per request), preserving ADR 0004 classification
+    /// semantics for `OPEN`, `CLOSED` (`COMPLETED`, `NOT_PLANNED`, `DUPLICATE`, `null`), missing
+    /// or deleted items, and pull requests.
+    pub async fn get_issue_states_batch(
+        &self,
+        repo: &str,
+        issue_numbers: &[u64],
+    ) -> Result<HashMap<u64, LiveIssueState>, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+
+        let unique: BTreeSet<u64> = issue_numbers.iter().copied().collect();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut results = HashMap::with_capacity(unique.len());
+        let mut queryable = Vec::with_capacity(unique.len());
+        for num in unique {
+            // GitHub GraphQL `Int` is a signed 32-bit positive issue number; out-of-range
+            // numbers cannot exist and would cause a GraphQL input validation error.
+            if num == 0 || i32::try_from(num).is_err() {
+                results.insert(num, LiveIssueState::Missing);
+            } else {
+                queryable.push(num);
+            }
+        }
+
+        for chunk in queryable.chunks(ISSUE_STATE_BATCH_CHUNK_SIZE) {
+            let mut aliases = Vec::with_capacity(chunk.len());
+            let mut alias_set = HashSet::with_capacity(chunk.len());
+            let mut fields = String::new();
+            for &num in chunk {
+                let alias = format!("i{num}");
+                let _ = writeln!(
+                    fields,
+                    "    {alias}: issueOrPullRequest(number: {num}) {{ __typename ... on Issue {{ state stateReason }} }}"
+                );
+                alias_set.insert(alias.clone());
+                aliases.push((num, alias));
+            }
+
+            let query = format!(
+                "query($owner: String!, $name: String!) {{\n  repository(owner: $owner, name: $name) {{\n{fields}  }}\n}}"
+            );
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                }
+            });
+
+            let resp = self
+                .api_request("POST", "/graphql", Some(&payload), false)
+                .await?;
+            let parsed: GraphqlBatchIssueStatesResponse = serde_json::from_str(&resp.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+            let fatal_errors: Vec<&GraphqlErrorItem> = parsed
+                .errors
+                .iter()
+                .filter(|err| {
+                    let is_item_not_found = err.error_type.as_deref() == Some("NOT_FOUND")
+                        && err.path.len() == 2
+                        && err.path[0].as_str() == Some("repository")
+                        && err.path[1]
+                            .as_str()
+                            .is_some_and(|alias| alias_set.contains(alias));
+                    !is_item_not_found
+                })
+                .collect();
+
+            if !fatal_errors.is_empty() {
+                let is_forbidden = fatal_errors
+                    .iter()
+                    .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+                let messages: Vec<&str> = fatal_errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let combined = if messages.is_empty() {
+                    "GraphQL issue state batch query returned errors".to_string()
+                } else {
+                    messages.join("; ")
+                };
+                return Err(GhError::ApiStatus {
+                    status_code: if is_forbidden { 403 } else { 422 },
+                    message: self.redact(&combined),
+                });
+            }
+
+            let repo_map =
+                parsed
+                    .data
+                    .and_then(|d| d.repository)
+                    .ok_or_else(|| GhError::ApiStatus {
+                        status_code: 404,
+                        message: self.redact(&format!(
+                            "repository '{repo}' not found in GraphQL batch response"
+                        )),
+                    })?;
+
+            for (num, alias) in aliases {
+                let live_state = match repo_map.get(&alias).and_then(Option::as_ref) {
+                    None => LiveIssueState::Missing,
+                    Some(node) => match node.typename.as_deref() {
+                        Some("PullRequest") => LiveIssueState::PullRequest,
+                        Some("Issue") => match node.state.as_deref() {
+                            Some(s) if s.eq_ignore_ascii_case("closed") => LiveIssueState::Closed {
+                                state_reason: IssueStateReason::from_github_str(
+                                    node.state_reason.as_deref(),
+                                ),
+                            },
+                            Some(s) if s.eq_ignore_ascii_case("open") => LiveIssueState::Open,
+                            other => {
+                                return Err(GhError::Json(self.redact(&format!(
+                                    "unexpected GraphQL Issue state {other:?} for #{num}"
+                                ))));
+                            }
+                        },
+                        other => {
+                            return Err(GhError::Json(self.redact(&format!(
+                                "unexpected GraphQL __typename {other:?} for #{num}"
+                            ))));
+                        }
+                    },
+                };
+                results.insert(num, live_state);
+            }
+        }
+
+        Ok(results)
     }
 
     /// Replaces an issue's Markdown body via `PATCH /repos/{owner}/{repo}/issues/{issue_number}`.
@@ -2382,5 +2550,215 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].comments[0].author, "fabrica-alejandro[bot]");
         assert_eq!(threads[0].comments[1].author, "alice");
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_classifies_all_states_deduplicates_and_handles_item_not_found()
+    {
+        let resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:50:00 GMT\r\n\r\n\
+{\"data\":{\"repository\":{\
+\"i10\":{\"__typename\":\"Issue\",\"state\":\"OPEN\",\"stateReason\":null},\
+\"i11\":{\"__typename\":\"Issue\",\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},\
+\"i12\":{\"__typename\":\"Issue\",\"state\":\"CLOSED\",\"stateReason\":null},\
+\"i13\":{\"__typename\":\"Issue\",\"state\":\"CLOSED\",\"stateReason\":\"NOT_PLANNED\"},\
+\"i14\":{\"__typename\":\"Issue\",\"state\":\"CLOSED\",\"stateReason\":\"DUPLICATE\"},\
+\"i15\":{\"__typename\":\"PullRequest\"},\
+\"i16\":null,\
+\"i17\":null\
+}},\"errors\":[{\"type\":\"NOT_FOUND\",\"path\":[\"repository\",\"i17\"],\"message\":\"Could not resolve to an issue or pull request with the number of 17.\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let mock = MockGhExecutor::new(vec![resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let states = client
+            .get_issue_states_batch(
+                "example-org/example-repo",
+                &[10, 11, 10, 12, 13, 14, 15, 16, 17, 0, u64::MAX],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(states.get(&10), Some(&LiveIssueState::Open));
+        assert_eq!(
+            states.get(&11),
+            Some(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Completed),
+            })
+        );
+        assert_eq!(
+            states.get(&12),
+            Some(&LiveIssueState::Closed { state_reason: None })
+        );
+        assert_eq!(
+            states.get(&13),
+            Some(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::NotPlanned),
+            })
+        );
+        assert_eq!(
+            states.get(&14),
+            Some(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Duplicate),
+            })
+        );
+        assert_eq!(states.get(&15), Some(&LiveIssueState::PullRequest));
+        assert_eq!(states.get(&16), Some(&LiveIssueState::Missing));
+        assert_eq!(states.get(&17), Some(&LiveIssueState::Missing));
+        assert_eq!(states.get(&0), Some(&LiveIssueState::Missing));
+        assert_eq!(states.get(&u64::MAX), Some(&LiveIssueState::Missing));
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].args.contains(&"/graphql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_chunks_large_lists_and_skips_empty() {
+        let total = ISSUE_STATE_BATCH_CHUNK_SIZE + 5;
+        let numbers: Vec<u64> = (1..=total as u64).collect();
+
+        let build_chunk_resp = |range: std::ops::RangeInclusive<u64>| {
+            let mut repo_obj = serde_json::Map::new();
+            for n in range {
+                repo_obj.insert(
+                    format!("i{n}"),
+                    serde_json::json!({
+                        "__typename": "Issue",
+                        "state": if n % 2 == 0 { "CLOSED" } else { "OPEN" },
+                        "stateReason": if n % 2 == 0 { serde_json::json!("COMPLETED") } else { serde_json::Value::Null }
+                    }),
+                );
+            }
+            let body = serde_json::json!({ "data": { "repository": repo_obj } });
+            GhCommandOutput {
+                status_code: 0,
+                stdout: format!(
+                    "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:51:00 GMT\r\n\r\n{body}"
+                ),
+                stderr: String::new(),
+            }
+        };
+
+        let mock = MockGhExecutor::new(vec![
+            build_chunk_resp(1..=ISSUE_STATE_BATCH_CHUNK_SIZE as u64),
+            build_chunk_resp((ISSUE_STATE_BATCH_CHUNK_SIZE as u64 + 1)..=total as u64),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        // Empty list makes zero calls.
+        let empty = client
+            .get_issue_states_batch("example-org/example-repo", &[])
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 0);
+
+        let states = client
+            .get_issue_states_batch("example-org/example-repo", &numbers)
+            .await
+            .unwrap();
+        assert_eq!(states.len(), total);
+        assert_eq!(states.get(&1), Some(&LiveIssueState::Open));
+        assert_eq!(states.get(&(total as u64)), Some(&LiveIssueState::Open));
+        assert_eq!(
+            states.get(&2),
+            Some(&LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::Completed),
+            })
+        );
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.args.contains(&"/graphql".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_surfaces_fatal_graphql_and_repo_errors() {
+        let forbidden_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:52:00 GMT\r\n\r\n\
+{\"data\":null,\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible by integration\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let missing_repo_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:52:01 GMT\r\n\r\n\
+{\"data\":{\"repository\":null},\"errors\":[{\"type\":\"NOT_FOUND\",\"path\":[\"repository\"],\"message\":\"Could not resolve to a Repository\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let null_repo_no_errors = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:52:02 GMT\r\n\r\n\
+{\"data\":{\"repository\":null}}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let bad_typename_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:52:03 GMT\r\n\r\n\
+{\"data\":{\"repository\":{\"i10\":{\"__typename\":\"Discussion\"}}}}"
+                .to_string(),
+            stderr: String::new(),
+        };
+
+        let mock = MockGhExecutor::new(vec![
+            forbidden_resp,
+            missing_repo_resp,
+            null_repo_no_errors,
+            bad_typename_resp,
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let err = client
+            .get_issue_states_batch("example-org/example-repo", &[10])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 403,
+                ..
+            }
+        ));
+
+        let err = client
+            .get_issue_states_batch("example-org/example-repo", &[10])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 422,
+                ..
+            }
+        ));
+
+        let err = client
+            .get_issue_states_batch("example-org/example-repo", &[10])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 404,
+                ..
+            }
+        ));
+
+        let err = client
+            .get_issue_states_batch("example-org/example-repo", &[10])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Json(_)));
     }
 }
