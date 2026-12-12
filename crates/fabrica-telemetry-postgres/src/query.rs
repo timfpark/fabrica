@@ -1,4 +1,3 @@
-use crate::watermark::SeqWatermarkStrategy;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use fabrica_core::config::LogLevel;
@@ -194,19 +193,18 @@ pub fn build_list_fleet_agents_query<'a>(
     qb
 }
 
-/// Builds the watermark-safe `list_events_after_seq` query for SSE `Last-Event-ID` replay.
+/// Builds the `list_events_after_seq` query for SSE `Last-Event-ID` replay.
+///
+/// Commit-safe `seq` ordering is guaranteed at ingestion time by
+/// [`crate::watermark::acquire_ingest_seq_lock`].
 pub fn build_list_events_after_seq_query<'a>(
     repo: Option<&'a str>,
     agent: Option<&'a str>,
     after_seq: i64,
     limit: i64,
-    strategy: SeqWatermarkStrategy,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new(TELEMETRY_EVENT_SELECT);
     qb.push(" WHERE seq > ").push_bind(after_seq);
-    if let Some(predicate) = strategy.read_visibility_predicate() {
-        qb.push(" AND ").push(predicate);
-    }
     if let Some(r) = repo {
         qb.push(" AND repo = ").push_bind(r);
     }
@@ -800,33 +798,21 @@ mod tests {
     }
 
     #[test]
-    fn list_events_after_seq_query_applies_watermark_and_optional_filters() {
-        let qb_advisory = build_list_events_after_seq_query(
-            None,
-            Some("octo-agent-alejandro[bot]"),
-            10,
-            100,
-            SeqWatermarkStrategy::AdvisoryLock,
-        );
-        let sql_advisory = qb_advisory.sql();
-        assert!(sql_advisory.contains("WHERE seq > $1"));
-        assert!(!sql_advisory.contains("pg_snapshot_xmin"));
-        assert!(!sql_advisory.contains("AND repo ="));
-        assert!(sql_advisory.contains("AND agent = $2"));
-        assert!(sql_advisory.contains("ORDER BY seq ASC LIMIT $3"));
+    fn list_events_after_seq_query_applies_optional_filters() {
+        let qb_agent =
+            build_list_events_after_seq_query(None, Some("octo-agent-alejandro[bot]"), 10, 100);
+        let sql_agent = qb_agent.sql();
+        assert!(sql_agent.contains("WHERE seq > $1"));
+        assert!(!sql_agent.contains("AND repo ="));
+        assert!(sql_agent.contains("AND agent = $2"));
+        assert!(sql_agent.contains("ORDER BY seq ASC LIMIT $3"));
 
-        let qb_snapshot = build_list_events_after_seq_query(
-            Some("octo/demo"),
-            None,
-            10,
-            50,
-            SeqWatermarkStrategy::SnapshotXmin,
-        );
-        let sql_snapshot = qb_snapshot.sql();
-        assert!(sql_snapshot.contains("ingest_xid < pg_snapshot_xmin(pg_current_snapshot())"));
-        assert!(sql_snapshot.contains("AND repo = $2"));
-        assert!(!sql_snapshot.contains("AND agent ="));
-        assert!(sql_snapshot.contains("ORDER BY seq ASC LIMIT $3"));
+        let qb_repo = build_list_events_after_seq_query(Some("octo/demo"), None, 10, 50);
+        let sql_repo = qb_repo.sql();
+        assert!(sql_repo.contains("WHERE seq > $1"));
+        assert!(sql_repo.contains("AND repo = $2"));
+        assert!(!sql_repo.contains("AND agent ="));
+        assert!(sql_repo.contains("ORDER BY seq ASC LIMIT $3"));
     }
 
     #[test]

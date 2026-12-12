@@ -12,7 +12,7 @@ use crate::query::{
     row_to_fleet_state, row_to_github_timeline_event, row_to_issue_lifecycle,
     row_to_issue_participant, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
-use crate::watermark::{INGEST_SEQ_ADVISORY_LOCK_KEY, SeqWatermarkStrategy};
+use crate::watermark::acquire_ingest_seq_lock;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{LogRecord, MetricRecord};
@@ -41,8 +41,6 @@ pub struct PostgresStoreConfig {
     pub acquire_timeout: Duration,
     /// Whether to run embedded forward-only migrations during [`PostgresTelemetryStore::connect`].
     pub run_migrations: bool,
-    /// Commit-safe `seq` watermark strategy for SSE `Last-Event-ID` replay.
-    pub watermark_strategy: SeqWatermarkStrategy,
 }
 
 impl PostgresStoreConfig {
@@ -52,7 +50,6 @@ impl PostgresStoreConfig {
             max_connections: 16,
             acquire_timeout: Duration::from_secs(10),
             run_migrations: true,
-            watermark_strategy: SeqWatermarkStrategy::default(),
         }
     }
 
@@ -73,22 +70,12 @@ impl PostgresStoreConfig {
         self.run_migrations = run_migrations;
         self
     }
-
-    #[must_use]
-    pub const fn with_watermark_strategy(
-        mut self,
-        watermark_strategy: SeqWatermarkStrategy,
-    ) -> Self {
-        self.watermark_strategy = watermark_strategy;
-        self
-    }
 }
 
 /// PostgreSQL 16+ implementation of [`fabrica_core::TelemetryStore`] using pure-Rust TLS (`rustls`).
 #[derive(Debug, Clone)]
 pub struct PostgresTelemetryStore {
     pool: PgPool,
-    watermark_strategy: SeqWatermarkStrategy,
 }
 
 impl PostgresTelemetryStore {
@@ -108,10 +95,7 @@ impl PostgresTelemetryStore {
                 TelemetryStoreError::Connection(format!("failed to connect to PostgreSQL: {e}"))
             })?;
 
-        let store = Self {
-            pool,
-            watermark_strategy: config.watermark_strategy,
-        };
+        let store = Self { pool };
         if config.run_migrations {
             store.migrate().await?;
         }
@@ -119,21 +103,13 @@ impl PostgresTelemetryStore {
     }
 
     /// Wraps an already-constructed [`PgPool`] (for custom pool tuning or isolated test schemas).
-    pub const fn from_pool(pool: PgPool, watermark_strategy: SeqWatermarkStrategy) -> Self {
-        Self {
-            pool,
-            watermark_strategy,
-        }
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
     }
 
     /// Runs all pending embedded forward-only migrations and returns the active schema version.
     pub async fn migrate(&self) -> Result<u32, TelemetryStoreError> {
         run_migrations(&self.pool).await
-    }
-
-    /// Returns the configured [`SeqWatermarkStrategy`].
-    pub const fn watermark_strategy(&self) -> SeqWatermarkStrategy {
-        self.watermark_strategy
     }
 
     /// Returns a reference to the underlying [`PgPool`].
@@ -374,17 +350,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to begin ingest_events tx: {e}"))
             })?;
 
-            if self.watermark_strategy.uses_ingest_advisory_lock() {
-                sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                    .bind(INGEST_SEQ_ADVISORY_LOCK_KEY)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        TelemetryStoreError::Query(format!(
-                            "failed to acquire ingest seq advisory lock: {e}"
-                        ))
-                    })?;
-            }
+            acquire_ingest_seq_lock(&mut tx).await?;
 
             let mut response = IngestResponse::default();
 
@@ -638,13 +604,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 return Ok(Vec::new());
             }
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-            let mut qb = build_list_events_after_seq_query(
-                repo,
-                agent,
-                after_seq,
-                limit_i64,
-                self.watermark_strategy,
-            );
+            let mut qb = build_list_events_after_seq_query(repo, agent, after_seq, limit_i64);
             let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
                 TelemetryStoreError::Query(format!("failed to list_events_after_seq: {e}"))
             })?;

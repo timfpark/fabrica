@@ -242,9 +242,8 @@ mod tests {
             );
         }
 
-        // Verify PostgreSQL 16+ commit-safe seq & xid8 columns and role check constraint
+        // Verify PostgreSQL 16+ commit-safe seq column and role check constraint
         assert!(init_sql.contains("seq BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE"));
-        assert!(init_sql.contains("ingest_xid xid8 NOT NULL DEFAULT pg_current_xact_id()"));
         assert!(init_sql.contains("CHECK (role IN ('author', 'reviewer'))"));
     }
 

@@ -6,4 +6,4 @@ pub mod watermark;
 
 pub use migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS, Migration, run_migrations};
 pub use store::{PostgresStoreConfig, PostgresTelemetryStore};
-pub use watermark::{INGEST_SEQ_ADVISORY_LOCK_KEY, SeqWatermarkStrategy};
+pub use watermark::{INGEST_SEQ_ADVISORY_LOCK_KEY, acquire_ingest_seq_lock};

@@ -1,61 +1,43 @@
+use fabrica_core::telemetry_api::TelemetryStoreError;
+use sqlx::{Postgres, Transaction};
+
 /// Transaction-scoped PostgreSQL advisory lock key serializing `telemetry_events.seq`
 /// assignment across concurrent ingestion transactions (`"fabrseq1"` in ASCII).
+///
+/// Acquiring this lock inside every `ingest_events` transaction before inserting into
+/// `telemetry_events` holds the lock until transaction commit or rollback, guaranteeing
+/// that `seq` assignment order strictly matches commit visibility order. This prevents
+/// SSE `Last-Event-ID` consumers from permanently skipping events across concurrent or
+/// multi-row ingestion transactions (ADR 0007 Section 1 & Section 6).
 pub const INGEST_SEQ_ADVISORY_LOCK_KEY: i64 = 0x6661_6272_7365_7131_i64;
 
-/// Commit-safe `seq` watermark strategy preventing SSE `Last-Event-ID` consumers from
-/// permanently skipping events when concurrent PostgreSQL transactions commit out of
-/// sequence order (ADR 0007 Section 1 & Section 6).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SeqWatermarkStrategy {
-    /// Acquires `pg_advisory_xact_lock(INGEST_SEQ_ADVISORY_LOCK_KEY)` inside every
-    /// `ingest_events` transaction before inserting into `telemetry_events`, guaranteeing
-    /// that `seq` assignment order strictly matches transaction commit order with zero
-    /// head-of-line blocking from unrelated transactions.
-    #[default]
-    AdvisoryLock,
-    /// Allows lock-free concurrent ingestion and gates `list_events_after_seq` reads with
-    /// `ingest_xid < pg_snapshot_xmin(pg_current_snapshot())` so rows from transactions
-    /// at or above the oldest active transaction horizon are held back until all earlier
-    /// transactions have committed or rolled back.
-    SnapshotXmin,
-}
-
-impl SeqWatermarkStrategy {
-    /// Returns `true` if `ingest_events` should acquire [`INGEST_SEQ_ADVISORY_LOCK_KEY`].
-    pub const fn uses_ingest_advisory_lock(self) -> bool {
-        matches!(self, Self::AdvisoryLock)
-    }
-
-    /// Returns the optional SQL `AND ...` predicate appended to `list_events_after_seq`
-    /// queries to enforce commit-horizon visibility.
-    pub const fn read_visibility_predicate(self) -> Option<&'static str> {
-        match self {
-            Self::AdvisoryLock => None,
-            Self::SnapshotXmin => Some("ingest_xid < pg_snapshot_xmin(pg_current_snapshot())"),
-        }
-    }
+/// Acquires the transaction-scoped [`INGEST_SEQ_ADVISORY_LOCK_KEY`] advisory lock on `tx`
+/// so `telemetry_events.seq` values are assigned in strict commit order.
+pub async fn acquire_ingest_seq_lock(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), TelemetryStoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INGEST_SEQ_ADVISORY_LOCK_KEY)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            TelemetryStoreError::Query(format!("failed to acquire ingest seq advisory lock: {e}"))
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migrations::MIGRATION_ADVISORY_LOCK_KEY;
 
     #[test]
-    fn watermark_strategies_expose_expected_guards() {
+    fn ingest_seq_advisory_lock_key_is_distinct_from_migration_lock_key() {
         assert_eq!(
-            SeqWatermarkStrategy::default(),
-            SeqWatermarkStrategy::AdvisoryLock
+            INGEST_SEQ_ADVISORY_LOCK_KEY.to_be_bytes(),
+            *b"fabrseq1",
+            "advisory lock key should encode recognizable ASCII tag"
         );
-        assert!(SeqWatermarkStrategy::AdvisoryLock.uses_ingest_advisory_lock());
-        assert_eq!(
-            SeqWatermarkStrategy::AdvisoryLock.read_visibility_predicate(),
-            None
-        );
-
-        assert!(!SeqWatermarkStrategy::SnapshotXmin.uses_ingest_advisory_lock());
-        assert_eq!(
-            SeqWatermarkStrategy::SnapshotXmin.read_visibility_predicate(),
-            Some("ingest_xid < pg_snapshot_xmin(pg_current_snapshot())")
-        );
+        assert_ne!(INGEST_SEQ_ADVISORY_LOCK_KEY, MIGRATION_ADVISORY_LOCK_KEY);
     }
 }

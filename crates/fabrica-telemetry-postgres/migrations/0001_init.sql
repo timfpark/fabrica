@@ -8,7 +8,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS telemetry_events (
     event_id TEXT PRIMARY KEY,
     seq BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE,
-    ingest_xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
     telemetry_schema_version INTEGER NOT NULL,
     ts TIMESTAMPTZ NOT NULL,
     level TEXT NOT NULL,

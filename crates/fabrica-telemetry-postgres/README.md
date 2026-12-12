@@ -21,7 +21,7 @@ estimated_reading_time: 2
 `fabrica-telemetry-postgres` owns Fabrica's optional PostgreSQL 16+ implementation of `fabrica-core::TelemetryStore` per [ADR 0007](../../docs/adrs/0007-telemetry-database-state-ledger-and-outbox.md) using pure-Rust TLS (`rustls` via `sqlx`):
 
 * `migrations`: Embedded forward-only versioned SQL migrations (`migrations/NNNN_*.sql`) tracked in `schema_migrations(version, applied_at)`.
-* `watermark`: Commit-safe `seq` watermark strategies (`SeqWatermarkStrategy::AdvisoryLock` and `SeqWatermarkStrategy::SnapshotXmin`) preventing SSE `Last-Event-ID` consumers from permanently skipping events across concurrent out-of-order commits.
+* `watermark`: Commit-safe `seq` watermark via transaction-scoped PostgreSQL advisory locking (`INGEST_SEQ_ADVISORY_LOCK_KEY` / `acquire_ingest_seq_lock`), serializing `telemetry_events.seq` assignment until commit so SSE `Last-Event-ID` consumers can never permanently skip events across concurrent or multi-row transactions.
 * `projection`: Pure projection helpers mapping ingested `LogRecord` events into `agent_fleet_state`, `issue_participants`, and `execution_baselines`.
 * `query`: Keyset cursor encoding/decoding and multi-repo / per-agent SQL query builders.
 * `store`: `PostgresTelemetryStore` implementing `fabrica_core::TelemetryStore`.

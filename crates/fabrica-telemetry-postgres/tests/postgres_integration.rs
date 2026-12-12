@@ -18,7 +18,7 @@ use fabrica_core::telemetry_api::{
     TelemetryStore, TimeRangeQuery,
 };
 use fabrica_telemetry_postgres::{
-    LATEST_SCHEMA_VERSION, PostgresTelemetryStore, SeqWatermarkStrategy,
+    LATEST_SCHEMA_VERSION, PostgresTelemetryStore, acquire_ingest_seq_lock,
 };
 use serde_json::{Map, json};
 use sqlx::{
@@ -39,7 +39,7 @@ struct IsolatedSchema {
 }
 
 impl IsolatedSchema {
-    async fn setup(strategy: SeqWatermarkStrategy) -> Option<Self> {
+    async fn setup() -> Option<Self> {
         let Ok(url) = std::env::var(TEST_URL_ENV) else {
             eprintln!("skipping postgres integration test ({TEST_URL_ENV} not set)");
             return None;
@@ -78,7 +78,7 @@ impl IsolatedSchema {
             .await
             .expect("connect isolated pool");
 
-        let store = PostgresTelemetryStore::from_pool(pool, strategy);
+        let store = PostgresTelemetryStore::from_pool(pool);
         let version = store.migrate().await.expect("run embedded migrations");
         assert_eq!(version, LATEST_SCHEMA_VERSION);
 
@@ -107,7 +107,7 @@ fn dt(rfc3339: &str) -> DateTime<Utc> {
 
 #[tokio::test]
 async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
-    let Some(env) = IsolatedSchema::setup(SeqWatermarkStrategy::AdvisoryLock).await else {
+    let Some(env) = IsolatedSchema::setup().await else {
         return;
     };
     let store = &env.store;
@@ -500,21 +500,22 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
 }
 
 #[tokio::test]
-async fn snapshot_xmin_watermark_holds_back_out_of_order_commits() {
-    let Some(env) = IsolatedSchema::setup(SeqWatermarkStrategy::SnapshotXmin).await else {
+async fn advisory_lock_serializes_concurrent_ingest_until_commit() {
+    let Some(env) = IsolatedSchema::setup().await else {
         return;
     };
-    let store = &env.store;
+    let store = Arc::new(env.store.clone());
     let pool = store.pool();
 
     let now = Utc::now();
 
-    // T1 starts and inserts event A (lower seq) but does NOT commit yet.
+    // T1 acquires the ingest seq advisory lock and inserts a first event without committing.
     let mut tx1 = pool.begin().await.unwrap();
-    let seq_a: i64 = sqlx::query_scalar(
+    acquire_ingest_seq_lock(&mut tx1).await.unwrap();
+    let seq_a1: i64 = sqlx::query_scalar(
         "INSERT INTO telemetry_events (
             event_id, telemetry_schema_version, ts, level, event, agent, repo, run_id, fields_json
-         ) VALUES ('ev-a', 1, $1, 'info', 'work.claimed', 'bot-a', 'octo/demo', 'run-1', '{}'::jsonb)
+         ) VALUES ('ev-a1', 1, $1, 'info', 'work.claimed', 'bot-a', 'octo/demo', 'run-1', '{}'::jsonb)
          RETURNING seq",
     )
     .bind(now)
@@ -522,77 +523,114 @@ async fn snapshot_xmin_watermark_holds_back_out_of_order_commits() {
     .await
     .unwrap();
 
-    // T2 starts, inserts event B (higher seq), and commits immediately.
-    let mut tx2 = pool.begin().await.unwrap();
-    let seq_b: i64 = sqlx::query_scalar(
-        "INSERT INTO telemetry_events (
-            event_id, telemetry_schema_version, ts, level, event, agent, repo, run_id, fields_json
-         ) VALUES ('ev-b', 1, $1, 'info', 'pr.opened', 'bot-b', 'octo/demo', 'run-2', '{}'::jsonb)
-         RETURNING seq",
-    )
-    .bind(now + Duration::seconds(1))
-    .fetch_one(&mut *tx2)
-    .await
-    .unwrap();
-    tx2.commit().await.unwrap();
+    // T2 attempts a concurrent multi-row ingest_events call; it must wait on the advisory
+    // lock rather than committing ahead of T1 or interleaving seq values with T1.
+    let store_t2 = Arc::clone(&store);
+    let t2_handle = tokio::spawn(async move {
+        let b1 = LogRecord::new(
+            LogLevel::Info,
+            events::PR_OPENED,
+            &CorrelationContext {
+                agent: "bot-b".to_string(),
+                repo: "octo/demo".to_string(),
+                run_id: "run-2".to_string(),
+                ..Default::default()
+            },
+            now + Duration::seconds(1),
+            Map::new(),
+        );
+        let b2 = LogRecord::new(
+            LogLevel::Info,
+            events::REVIEW_SUBMITTED,
+            &CorrelationContext {
+                agent: "bot-b".to_string(),
+                repo: "octo/demo".to_string(),
+                run_id: "run-2".to_string(),
+                ..Default::default()
+            },
+            now + Duration::seconds(2),
+            Map::new(),
+        );
+        store_t2.ingest_events(&[b1, b2]).await.unwrap()
+    });
 
-    assert!(seq_b > seq_a);
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    assert!(
+        !t2_handle.is_finished(),
+        "concurrent ingest_events must block on the advisory lock until T1 commits"
+    );
 
-    // While T1 is still open, SnapshotXmin MUST hold back event B so an SSE consumer
-    // cannot advance Last-Event-ID past seq_a and permanently skip event A.
+    // While T1 is still open, nothing from T1 or T2 is visible to an SSE consumer.
     let visible_before_commit = store
         .list_events_after_seq(Some("octo/demo"), None, 0, 100)
         .await
         .unwrap();
-    assert!(
-        visible_before_commit.is_empty(),
-        "event B must not become visible ahead of uncommitted earlier tx A"
-    );
+    assert_eq!(visible_before_commit, Vec::new());
 
-    // Once T1 commits, both events appear in strict ascending seq order.
+    // T1 inserts a second row in the same multi-row transaction and commits.
+    let seq_a2: i64 = sqlx::query_scalar(
+        "INSERT INTO telemetry_events (
+            event_id, telemetry_schema_version, ts, level, event, agent, repo, run_id, fields_json
+         ) VALUES ('ev-a2', 1, $1, 'info', 'stage.started', 'bot-a', 'octo/demo', 'run-1', '{}'::jsonb)
+         RETURNING seq",
+    )
+    .bind(now + Duration::milliseconds(500))
+    .fetch_one(&mut *tx1)
+    .await
+    .unwrap();
     tx1.commit().await.unwrap();
+
+    // T2 now unblocks and commits its batch with strictly higher seq values.
+    let t2_resp = t2_handle.await.unwrap();
+    assert_eq!(t2_resp.accepted, 2);
+
     let visible_after_commit = store
         .list_events_after_seq(Some("octo/demo"), None, 0, 100)
         .await
         .unwrap();
-    assert_eq!(visible_after_commit.len(), 2);
-    assert_eq!(visible_after_commit[0].seq, seq_a);
-    assert_eq!(visible_after_commit[0].record.event_id, "ev-a");
-    assert_eq!(visible_after_commit[1].seq, seq_b);
-    assert_eq!(visible_after_commit[1].record.event_id, "ev-b");
+    assert_eq!(visible_after_commit.len(), 4);
+    assert_eq!(visible_after_commit[0].seq, seq_a1);
+    assert_eq!(visible_after_commit[1].seq, seq_a2);
+    assert!(visible_after_commit[2].seq > seq_a2);
+    assert!(visible_after_commit[3].seq > visible_after_commit[2].seq);
 
     env.teardown().await;
 }
 
 #[tokio::test]
 async fn advisory_lock_watermark_prevents_skips_under_concurrent_writers() {
-    let Some(env) = IsolatedSchema::setup(SeqWatermarkStrategy::AdvisoryLock).await else {
+    let Some(env) = IsolatedSchema::setup().await else {
         return;
     };
     let store = Arc::new(env.store.clone());
 
     let writer_count = 4usize;
-    let events_per_writer = 15usize;
-    let expected_total = writer_count * events_per_writer;
+    let batches_per_writer = 5usize;
+    let events_per_batch = 3usize;
+    let expected_total = writer_count * batches_per_writer * events_per_batch;
 
     let mut handles = Vec::new();
     for w in 0..writer_count {
         let s = Arc::clone(&store);
         handles.push(tokio::spawn(async move {
-            for i in 0..events_per_writer {
-                let rec = LogRecord::new(
-                    LogLevel::Info,
-                    events::WORK_CLAIMED,
-                    &CorrelationContext {
-                        agent: format!("bot-{w}"),
-                        repo: "octo/concurrent".to_string(),
-                        run_id: format!("run-{w}-{i}"),
-                        ..Default::default()
-                    },
-                    Utc::now(),
-                    Map::new(),
-                );
-                s.ingest_events(&[rec]).await.unwrap();
+            for b in 0..batches_per_writer {
+                let batch: Vec<LogRecord> = (0..events_per_batch)
+                    .map(|i| {
+                        LogRecord::new(
+                            LogLevel::Info,
+                            events::WORK_CLAIMED,
+                            &CorrelationContext {
+                                agent: format!("bot-{w}"),
+                                repo: "octo/concurrent".to_string(),
+                                run_id: format!("run-{w}-{b}-{i}"),
+                                ..Default::default()
+                            },
+                            Utc::now(),
+                            Map::new(),
+                        )
+                    })
+                    .collect();
+                s.ingest_events(&batch).await.unwrap();
             }
         }));
     }
