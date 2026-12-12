@@ -547,6 +547,7 @@ pub mod events {
     pub const BACKLOG_PREREQUISITE_ANOMALY: &str = "backlog.prerequisite_anomaly";
     pub const BACKLOG_CONFLICT_RETRYING: &str = "backlog.conflict_retrying";
     pub const BACKLOG_CONFLICT_ABORTED: &str = "backlog.conflict_aborted";
+    pub const BACKLOG_NOT_OWNED: &str = "backlog.not_owned";
     pub const BACKLOG_VERIFICATION_FAILED: &str = "backlog.verification_failed";
     pub const LOCK_STALE_DELETED: &str = "lock.stale_deleted";
     pub const LOCK_OWNERSHIP_LOST: &str = "lock.ownership_lost";
