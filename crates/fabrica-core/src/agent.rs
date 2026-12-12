@@ -959,6 +959,16 @@ pub trait GitHubAgentPort: Send + Sync {
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
 
+    /// Checks whether `username` holds repository `write`, `maintain`, or `admin` permission.
+    fn user_has_write_permission<'a>(
+        &'a self,
+        repo: &'a str,
+        username: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        let _ = (repo, username);
+        Box::pin(async { Ok(false) })
+    }
+
     fn get_check_runs<'a>(
         &'a self,
         repo: &'a str,

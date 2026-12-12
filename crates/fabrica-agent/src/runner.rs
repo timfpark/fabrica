@@ -2255,7 +2255,7 @@ mod tests {
     use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
     use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
     use fabrica_core::telemetry::{CommandCategory, CopilotUsage, NoopMetricsSinkPort};
-    use std::collections::{BTreeSet, HashMap, VecDeque};
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2406,6 +2406,9 @@ mod tests {
         human_owner: Option<String>,
         closed_issues: Vec<u64>,
         merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
+        merge_pr_error: Option<String>,
+        write_permission_users: HashSet<String>,
+        permission_checks: Vec<String>,
         created_issues: Vec<CreatedIssueRecord>,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
@@ -2877,6 +2880,21 @@ mod tests {
             })
         }
 
+        fn user_has_write_permission<'a>(
+            &'a self,
+            _repo: &'a str,
+            username: &'a str,
+        ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.permission_checks.push(username.to_string());
+                Ok(guard
+                    .write_permission_users
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(username)))
+            })
+        }
+
         fn get_check_runs<'a>(
             &'a self,
             _repo: &'a str,
@@ -2932,6 +2950,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                if let Some(err) = guard.merge_pr_error.clone() {
+                    return Err(AgentPortError::GitHub(err));
+                }
                 guard.merged_prs.push((
                     pr_number,
                     strategy,
@@ -6667,6 +6688,589 @@ mod tests {
             );
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
             assert_eq!(git.live_worktree_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage6_authorized_human_approval_on_head_sha_satisfies_gate_and_completes_stage7() {
+        let sha_1 = "a".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        gh_state.issues.insert(
+            13,
+            base_issue(13, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]),
+        );
+        gh_state.open_prs = vec![make_pr(105, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            105,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            105,
+            vec![
+                PrReview {
+                    id: 1,
+                    author: "agent-beta[bot]".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 2,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved for merge".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.1);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-up work required.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 105,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].0, 105);
+        assert_eq!(g.merged_prs[0].2, sha_1);
+        assert_eq!(g.permission_checks, vec!["maintainer-alice".to_string()]);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::complete(13)]
+        );
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == events::PR_MERGED
+                && e.fields.get("human_merge_approver") == Some(&json!("maintainer-alice"))
+        }));
+        assert!(evs.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage6_human_merge_gate_rejects_bot_non_write_stale_sha_and_revoked_approvals() {
+        let sha_old = "b".repeat(40);
+        let sha_new = "c".repeat(40);
+
+        // Case A: Bot approval + non-write human approval (needs-human removed without authorized writer)
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(106, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                106,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                106,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "external-reader".to_string(),
+                        author_association: AuthorAssociation::None,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Looks good".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 106,
+                    matched_paths: vec![".fabrica/config.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.permission_checks, vec!["external-reader".to_string()]);
+            assert!(
+                g.posted_comments
+                    .iter()
+                    .any(|(n, body)| *n == 106 && body.contains("remove `needs-human`"))
+            );
+        }
+
+        // Case B: Stale authorized human approval on older SHA (after conflict resolution push)
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(107, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                107,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                107,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_old.clone()),
+                        body: "Approved old SHA".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge { pr_number: 107, .. }
+            ));
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.permission_checks.len(), 0);
+        }
+
+        // Case C: Later DISMISSED revokes authorized human approval on matching SHA
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(108, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                108,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                108,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Approved".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 2, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 3,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "DISMISSED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Hold off".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 4, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge { pr_number: 108, .. }
+            ));
+            assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage6_workflows_path_and_403_permission_error_fall_back_to_manual_merge() {
+        let sha_1 = "d".repeat(40);
+
+        // Case A: Human-approved PR touching `.github/workflows/ci.yml` falls back cleanly
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(109, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                109,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                109,
+                vec![PrReview {
+                    id: 1,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".github/workflows/ci.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 109,
+                    matched_paths: vec![".github/workflows/ci.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert!(g.posted_comments.iter().any(|(n, body)| {
+                *n == 109
+                    && body.contains("**manual merge is required**")
+                    && body.contains("workflows")
+            }));
+        }
+
+        // Case B: `merge_pull_request` returns GitHub 403 missing-`workflows`-permission error
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                merge_pr_error: Some(
+                    "HTTP 403: refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(110, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                110,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                110,
+                vec![PrReview {
+                    id: 1,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1,
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 110,
+                    matched_paths: vec![".fabrica/config.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert!(g.posted_comments.iter().any(|(n, body)| {
+                *n == 110
+                    && body.contains("**manual merge is required**")
+                    && body.contains("missing `workflows` permission")
+            }));
         }
     }
 
