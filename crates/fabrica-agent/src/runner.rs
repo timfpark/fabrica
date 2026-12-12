@@ -528,19 +528,18 @@ impl IssueAgentRunner {
             })
             .map(|i| i.number)
             .collect();
-        if is_bot {
-            // Also discover authored open PRs directly by `pr.author` in case the PR was opened
-            // before a Backlog row update or resumed after restart.
-            for pr in &open_prs {
-                if pr
-                    .author
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
-                    && let Some(issue_num) = Self::resolve_pr_issue_number(pr)
-                    && !authored_candidates.contains(&issue_num)
-                {
-                    authored_candidates.push(issue_num);
-                }
+        // Also discover authored open PRs directly by `pr.author` in case the PR was opened
+        // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
+        // human-merge handoff.
+        for pr in &open_prs {
+            if pr
+                .author
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
+                && let Some(issue_num) = Self::resolve_pr_issue_number(pr)
+                && !authored_candidates.contains(&issue_num)
+            {
+                authored_candidates.push(issue_num);
             }
         }
         // Keep owned_issues immutable below for active issue count.
@@ -8164,6 +8163,163 @@ mod tests {
             ));
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn stage1_and_stage6_user_actor_resumes_after_human_merge_handoff_and_clears_issue_needs_human()
+     {
+        let sha_1 = "d".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(109, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            109,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            109,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.1);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-up work required.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        // Cycle 1: user-actor `agent-alpha` hits Stage 6a human merge gate and hands off.
+        let handoff_outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            handoff_outcome,
+            CycleOutcome::HandedOffForHumanMerge {
+                issue_number: 13,
+                pr_number: 109,
+                matched_paths: vec![".fabrica/config.yml".to_string()],
+                has_label: false,
+                assigned_to: Some("maintainer-alice".to_string()),
+            }
+        );
+
+        // While `needs-human` remains on PR #109, user-actor `agent-alpha` must NOT resume it.
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        // Simulate human approving PR #109 on `sha_1` and removing `needs-human` from the PR alone,
+        // leaving `needs-human` on issue #13 and `agent-alpha` unassigned from issue #13.
+        {
+            let mut g = github.0.lock().unwrap();
+            assert!(!g.issues[&13].has_assignee("agent-alpha"));
+            assert!(g.issues[&13].has_assignee("maintainer-alice"));
+            assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            g.open_prs
+                .iter_mut()
+                .find(|p| p.number == 109)
+                .unwrap()
+                .labels
+                .retain(|l| !l.eq_ignore_ascii_case(LABEL_NEEDS_HUMAN));
+            g.pr_reviews.get_mut(&109).unwrap().push(PrReview {
+                id: 2,
+                author: "maintainer-alice".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Approved for merge".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+            });
+        }
+
+        // Cycle 2: user-actor `agent-alpha` rediscovers PR #109 in Stage 1 Tier 1c, merges it in
+        // Stage 6b, clears stale `needs-human` from issue #13, and completes Stage 7.
+        let resume_outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            resume_outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 109,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].0, 109);
+        assert!(
+            !g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
+            "stale needs-human label should be removed from merged issue #13"
+        );
+        assert!(
+            g.removed_labels
+                .contains(&(13, LABEL_NEEDS_HUMAN.to_string())),
+            "Stage 6b should explicitly remove needs-human from linked issue #13"
+        );
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![
+                BacklogMutation::handoff_human_merge(13, "agent-alpha", 109),
+                BacklogMutation::complete(13),
+            ]
+        );
     }
 
     #[tokio::test]
