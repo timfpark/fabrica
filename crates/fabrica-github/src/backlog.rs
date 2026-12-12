@@ -19,6 +19,11 @@ use std::time::Duration;
 
 const STAGE6_EXHAUSTION_RETRY_DELAY_SECS: u64 = 10;
 
+enum RetryPrecheck {
+    CanRetry,
+    Return(BacklogMutationOutcome),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BacklogCoordinatorError {
     #[error("GitHub API error: {0}")]
@@ -430,135 +435,255 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 .await;
                         }
 
-                        match check_conflict_retry_precondition_with_conwip(
-                            &fresh_body,
-                            Some(&self.repo),
-                            mutation,
-                            self.claim_conwip_limit,
-                        ) {
-                            ConflictPrecondition::SchemaError(schema_err) => {
-                                self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
-                                self.emit_verification_failed(mutation, verify_attempt);
-                                return self
-                                    .handle_verification_failed_fallback(mutation, verify_attempt)
-                                    .await;
-                            }
-                            ConflictPrecondition::HumanSuperseded { details } => {
-                                self.emit_conflict_aborted(mutation, "human_superseded");
-                                return self
-                                    .handle_human_superseded_fallback(mutation, details)
-                                    .await;
-                            }
-                            ConflictPrecondition::ConwipCapReached { active, max } => {
-                                self.emit_conflict_aborted(mutation, "conwip_cap_reached");
-                                let claim_rolled_back =
-                                    self.rollback_claim_assignee_if_user(mutation).await?;
-                                return Ok(BacklogMutationOutcome::AbortedConwipCapReached {
-                                    active,
-                                    max,
-                                    claim_rolled_back,
-                                });
-                            }
-                            ConflictPrecondition::CanRetry { prerequisites } => {
-                                // For Stage 1 claim, ensure no new unsatisfied prerequisites were added.
-                                if let BacklogMutation::Claim { issue_number, .. } = mutation
-                                    && !prerequisites.is_empty()
-                                {
-                                    let mut resolver = PrerequisiteResolver::new(
-                                        self.gh,
-                                        &self.repo,
-                                        self.backlog_issue_number,
-                                        self.telemetry,
-                                        self.corr_for(Some(*issue_number)),
-                                    );
-                                    let status = resolver
-                                        .evaluate_prerequisites_for_issue(
-                                            *issue_number,
-                                            &prerequisites,
-                                        )
-                                        .await?;
-                                    if status != RowEligibilityStatus::Eligible {
-                                        self.emit_conflict_aborted(mutation, "human_superseded");
+                        if let RetryPrecheck::Return(outcome) = self
+                            .evaluate_conflict_retry_preconditions(
+                                &fresh_body,
+                                mutation,
+                                verify_attempt,
+                                false,
+                            )
+                            .await?
+                        {
+                            return Ok(outcome);
+                        }
+
+                        let mut retry_body = fresh_body;
+                        let mut already_verified = false;
+
+                        // Re-verify lock ownership & remaining TTL before retry. When the lease
+                        // must be re-acquired, re-fetch the Backlog Issue uncached under the new
+                        // lock and re-evaluate preconditions (including live issue eligibility
+                        // for `Claim`) before patching and writing.
+                        loop {
+                            let lease_ref = active_lease
+                                .as_ref()
+                                .expect("active lease present before conflict retry");
+                            match self.lock_client.verify_pre_write_fencing(lease_ref).await {
+                                Ok(_) => break,
+                                Err(
+                                    LockError::OwnershipLost { .. }
+                                    | LockError::InsufficientTtl { .. },
+                                ) => {
+                                    if let Some(old_lease) = active_lease.take() {
+                                        let _ = self.lock_client.release(old_lease).await;
+                                    }
+                                    if fencing_restarts + 1 >= max_fencing_restarts {
                                         return self
-                                            .handle_human_superseded_fallback(
-                                                mutation,
-                                                format!(
-                                                    "row #{issue_number} gained unsatisfied prerequisite(s)"
-                                                ),
-                                            )
+                                            .handle_acquire_exhausted_fallback(mutation)
                                             .await;
                                     }
-                                }
-
-                                // Re-verify lock ownership & remaining TTL before retry; re-acquire if needed.
-                                let lease_ref = active_lease
-                                    .as_ref()
-                                    .expect("active lease present before conflict retry");
-                                if let Err(err) =
-                                    self.lock_client.verify_pre_write_fencing(lease_ref).await
-                                {
-                                    match err {
-                                        LockError::OwnershipLost { .. }
-                                        | LockError::InsufficientTtl { .. } => {
-                                            if let Some(old_lease) = active_lease.take() {
-                                                let _ = self.lock_client.release(old_lease).await;
-                                            }
-                                            match self
-                                                .lock_client
-                                                .acquire(
-                                                    mutation.lock_purpose(),
-                                                    Some(mutation.issue_number()),
-                                                )
-                                                .await
-                                            {
-                                                Ok(new_lease) => {
-                                                    *active_lease = Some(new_lease);
-                                                }
-                                                Err(LockError::AcquireExhausted { .. }) => {
-                                                    return self
-                                                        .handle_acquire_exhausted_fallback(mutation)
-                                                        .await;
-                                                }
-                                                Err(other) => {
-                                                    return Err(BacklogCoordinatorError::Lock(
-                                                        other,
-                                                    ));
-                                                }
-                                            }
+                                    fencing_restarts += 1;
+                                    match self
+                                        .lock_client
+                                        .acquire(
+                                            mutation.lock_purpose(),
+                                            Some(mutation.issue_number()),
+                                        )
+                                        .await
+                                    {
+                                        Ok(new_lease) => {
+                                            *active_lease = Some(new_lease);
                                         }
-                                        other => return Err(BacklogCoordinatorError::Lock(other)),
+                                        Err(LockError::AcquireExhausted { .. }) => {
+                                            return self
+                                                .handle_acquire_exhausted_fallback(mutation)
+                                                .await;
+                                        }
+                                        Err(other) => {
+                                            return Err(BacklogCoordinatorError::Lock(other));
+                                        }
                                     }
-                                }
 
-                                let repatched = patch_backlog_body_for_retry_with_conwip(
-                                    &fresh_body,
-                                    Some(&self.repo),
-                                    mutation,
-                                    &unblocked_issues,
-                                    self.claim_conwip_limit,
-                                )?;
-                                for issue in repatched.unblocked_dependent_issues {
-                                    if !unblocked_issues.contains(&issue) {
-                                        unblocked_issues.push(issue);
+                                    let (reacquired_issue, _) = self
+                                        .gh
+                                        .get_issue_uncached(&self.repo, self.backlog_issue_number)
+                                        .await?;
+                                    retry_body = reacquired_issue.body.unwrap_or_default();
+
+                                    let reacquired_verification = match mutation {
+                                        BacklogMutation::Complete { issue_number } => {
+                                            verify_complete_mutation(
+                                                &retry_body,
+                                                Some(&self.repo),
+                                                *issue_number,
+                                                &unblocked_issues,
+                                            )
+                                        }
+                                        _ => verify_backlog_mutation(
+                                            &retry_body,
+                                            Some(&self.repo),
+                                            mutation,
+                                        ),
+                                    };
+                                    match reacquired_verification {
+                                        VerificationOutcome::Verified => {
+                                            already_verified = true;
+                                            break;
+                                        }
+                                        VerificationOutcome::SchemaError(schema_err) => {
+                                            self.emit_schema_error(
+                                                &schema_err,
+                                                Some(mutation.issue_number()),
+                                            );
+                                            self.emit_verification_failed(mutation, verify_attempt);
+                                            return self
+                                                .handle_verification_failed_fallback(
+                                                    mutation,
+                                                    verify_attempt,
+                                                )
+                                                .await;
+                                        }
+                                        VerificationOutcome::Failed { .. } => {}
+                                    }
+
+                                    if let RetryPrecheck::Return(outcome) = self
+                                        .evaluate_conflict_retry_preconditions(
+                                            &retry_body,
+                                            mutation,
+                                            verify_attempt,
+                                            true,
+                                        )
+                                        .await?
+                                    {
+                                        return Ok(outcome);
                                     }
                                 }
-                                verify_attempt += 1;
-                                self.emit_conflict_retrying(
-                                    mutation,
-                                    verify_attempt,
-                                    &repatched.reapplied_unblocked_issues,
-                                );
-                                self.gh
-                                    .update_issue_body(
-                                        &self.repo,
-                                        self.backlog_issue_number,
-                                        &repatched.body,
-                                    )
-                                    .await?;
+                                Err(other) => return Err(BacklogCoordinatorError::Lock(other)),
                             }
+                        }
+
+                        if already_verified {
+                            self.emit_backlog_updated(mutation, verify_attempt);
+                            return Ok(BacklogMutationOutcome::Updated {
+                                verify_retries: verify_attempt,
+                                no_op: false,
+                            });
+                        }
+
+                        let repatched = patch_backlog_body_for_retry_with_conwip(
+                            &retry_body,
+                            Some(&self.repo),
+                            mutation,
+                            &unblocked_issues,
+                            self.claim_conwip_limit,
+                        )?;
+                        for issue in repatched.unblocked_dependent_issues {
+                            if !unblocked_issues.contains(&issue) {
+                                unblocked_issues.push(issue);
+                            }
+                        }
+                        verify_attempt += 1;
+                        self.emit_conflict_retrying(
+                            mutation,
+                            verify_attempt,
+                            &repatched.reapplied_unblocked_issues,
+                        );
+                        self.gh
+                            .update_issue_body(
+                                &self.repo,
+                                self.backlog_issue_number,
+                                &repatched.body,
+                            )
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn evaluate_conflict_retry_preconditions(
+        &self,
+        body: &str,
+        mutation: &BacklogMutation,
+        verify_attempt: u32,
+        recheck_live_claim_eligibility: bool,
+    ) -> Result<RetryPrecheck, BacklogCoordinatorError> {
+        match check_conflict_retry_precondition_with_conwip(
+            body,
+            Some(&self.repo),
+            mutation,
+            self.claim_conwip_limit,
+        ) {
+            ConflictPrecondition::SchemaError(schema_err) => {
+                self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
+                self.emit_verification_failed(mutation, verify_attempt);
+                Ok(RetryPrecheck::Return(
+                    self.handle_verification_failed_fallback(mutation, verify_attempt)
+                        .await?,
+                ))
+            }
+            ConflictPrecondition::HumanSuperseded { details } => {
+                self.emit_conflict_aborted(mutation, "human_superseded");
+                Ok(RetryPrecheck::Return(
+                    self.handle_human_superseded_fallback(mutation, details)
+                        .await?,
+                ))
+            }
+            ConflictPrecondition::ConwipCapReached { active, max } => {
+                self.emit_conflict_aborted(mutation, "conwip_cap_reached");
+                let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
+                Ok(RetryPrecheck::Return(
+                    BacklogMutationOutcome::AbortedConwipCapReached {
+                        active,
+                        max,
+                        claim_rolled_back,
+                    },
+                ))
+            }
+            ConflictPrecondition::CanRetry { prerequisites } => {
+                // For Stage 1 claim, ensure no new unsatisfied prerequisites were added and,
+                // after lock re-acquisition, re-verify live individual issue eligibility.
+                if let BacklogMutation::Claim {
+                    issue_number,
+                    agent,
+                } = mutation
+                {
+                    if !prerequisites.is_empty() {
+                        let mut resolver = PrerequisiteResolver::new(
+                            self.gh,
+                            &self.repo,
+                            self.backlog_issue_number,
+                            self.telemetry,
+                            self.corr_for(Some(*issue_number)),
+                        );
+                        let status = resolver
+                            .evaluate_prerequisites_for_issue(*issue_number, &prerequisites)
+                            .await?;
+                        if status != RowEligibilityStatus::Eligible {
+                            self.emit_conflict_aborted(mutation, "human_superseded");
+                            return Ok(RetryPrecheck::Return(
+                                self.handle_human_superseded_fallback(
+                                    mutation,
+                                    format!(
+                                        "row #{issue_number} gained unsatisfied prerequisite(s)"
+                                    ),
+                                )
+                                .await?,
+                            ));
+                        }
+                    }
+
+                    if recheck_live_claim_eligibility {
+                        let (live_issue, _) = self
+                            .gh
+                            .get_issue_uncached(&self.repo, *issue_number)
+                            .await?;
+                        let agent_issue = crate::agent_adapter::map_issue(live_issue);
+                        if let Err(reason) =
+                            check_issue_eligible_for_in_lock_claim(&agent_issue, agent)
+                        {
+                            let claim_rolled_back =
+                                self.rollback_claim_assignee_if_user(mutation).await?;
+                            return Ok(RetryPrecheck::Return(
+                                BacklogMutationOutcome::AbortedIneligible {
+                                    reason,
+                                    claim_rolled_back,
+                                },
+                            ));
                         }
                     }
                 }
+                Ok(RetryPrecheck::CanRetry)
             }
         }
     }
@@ -2173,6 +2298,356 @@ mod tests {
                 .calls()
                 .iter()
                 .all(|c| c.method != "PATCH")
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_retry_ownership_lost_refetches_and_aborts_when_another_agent_claimed_row() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // Verification #1 sees human UI save that wiped our claim.
+        let overwritten_unclaimed = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // While our lock was lost, another agent claimed #9 under its own lock.
+        let claimed_by_peer = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-beatriz[bot]` | In progress | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        // Initial read + live issue eligibility + pre-write fencing + PATCH #1
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 -> sees unclaimed row
+        responses.push(issue_resp(1, overwritten_unclaimed));
+        // Conflict retry pre-write fencing -> OwnershipLost (other-sha)
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Safe release check on old lease -> still other-sha (skips DELETE)
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Re-acquire fresh lock (tree sha is already cached)
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:12Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            "{}",
+        ));
+        // Re-fetch Backlog Issue uncached under the new lock -> sees peer's claim!
+        responses.push(issue_resp(1, claimed_by_peer));
+        // Rollback non-bot assignee DELETE /repos/.../issues/9/assignees
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:13 GMT", "{}"));
+        // Release new lock
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must not send a second PATCH overwriting the peer agent's claim"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/9/assignees")),
+            "must roll back non-bot assignee when aborting after lock re-acquisition"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.method == "DELETE"
+                    && c.endpoint.ends_with("/git/refs/fabrica/locks/backlog")),
+            "must release the newly acquired lock on abort"
+        );
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_CONFLICT_ABORTED
+                && e.fields["reason_code"] == json!("human_superseded")
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.event == events::BACKLOG_CONFLICT_RETRYING)
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_retry_insufficient_ttl_refetches_and_preserves_intervening_edits() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        let overwritten_before_reacquire = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // An intervening edit added row #10 while we were re-acquiring the lock.
+        let body_after_reacquire = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+| 10 | #10 Intervening row | `docs` | | Ready for implementation | None |
+";
+        let verified_after_retry = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-alpha` | In progress | None |
+| 10 | #10 Intervening row | `docs` | | Ready for implementation | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 sees overwritten row
+        responses.push(issue_resp(1, overwritten_before_reacquire));
+        // Conflict retry pre-write fencing -> InsufficientTtl (5s remaining < 10s min)
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:55 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // Release old lease (GET + DELETE)
+        responses.extend(release_sequence("lock-sha-1"));
+        // Re-acquire fresh lock (tree sha cached)
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:56Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            "{}",
+        ));
+        // Re-fetch Backlog Issue uncached under new lock -> includes intervening row #10
+        responses.push(issue_resp(1, body_after_reacquire));
+        // Re-check live individual issue eligibility for Claim
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        // Pre-write fencing on lock-sha-2 succeeds
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:57 GMT",
+            r#"{"object":{"sha":"lock-sha-2"}}"#,
+        ));
+        // PATCH #2
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:57 GMT", "{}"));
+        // Verification GET #2 succeeds
+        responses.push(issue_resp(1, verified_after_retry));
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 1,
+                no_op: false
+            }
+        );
+
+        let patches: Vec<_> = gh
+            .executor_for_test()
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 2);
+        let second_patch_body = patches[1].body.as_deref().unwrap();
+        assert!(
+            second_patch_body.contains("#10 Intervening row"),
+            "retry PATCH after lock re-acquisition must preserve intervening edits"
+        );
+        assert!(second_patch_body.contains("`@agent-alpha`"));
+    }
+
+    #[tokio::test]
+    async fn conflict_retry_ownership_lost_rechecks_live_issue_eligibility_for_claim() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 sees overwritten row
+        responses.push(issue_resp(1, initial_body));
+        // Conflict retry pre-write fencing -> OwnershipLost
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Safe release check on old lease -> still other-sha
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Re-acquire fresh lock
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:12Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            "{}",
+        ));
+        // Re-fetch Backlog Issue uncached under new lock -> row #9 still unowned
+        responses.push(issue_resp(1, initial_body));
+        // Re-check live individual issue #9 -> now labeled `needs-human`!
+        responses.push(live_issue_resp(9, &["needs-human"], &["agent-alpha"]));
+        // Rollback non-bot assignee
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:13 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedIneligible {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must not send a second PATCH when live issue became ineligible"
         );
     }
 }
