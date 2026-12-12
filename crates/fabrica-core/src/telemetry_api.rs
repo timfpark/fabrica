@@ -306,6 +306,7 @@ pub fn derive_issue_participant(record: &LogRecord) -> Option<IssueParticipantRe
             | events::LOCK_OWNERSHIP_LOST
             | events::LOCK_ACQUIRE_EXHAUSTED
             | events::BACKLOG_UPDATED
+            | events::BACKLOG_RECONCILED
             | events::BACKLOG_SCHEMA_ERROR
             | events::BACKLOG_ROW_MALFORMED
             | events::BACKLOG_PREREQUISITE_ANOMALY

@@ -540,6 +540,7 @@ pub mod events {
     pub const PR_MERGED: &str = "pr.merged";
     pub const ISSUE_COMPLETED: &str = "issue.completed";
     pub const BACKLOG_UPDATED: &str = "backlog.updated";
+    pub const BACKLOG_RECONCILED: &str = "backlog.reconciled";
     pub const BACKLOG_SCHEMA_ERROR: &str = "backlog.schema_error";
     pub const BACKLOG_ROW_MALFORMED: &str = "backlog.row_malformed";
     pub const BACKLOG_PREREQUISITE_ANOMALY: &str = "backlog.prerequisite_anomaly";
