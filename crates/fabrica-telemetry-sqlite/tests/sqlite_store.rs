@@ -7,9 +7,10 @@ use fabrica_core::telemetry::{
     fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentIssueRole, AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery,
 };
 use fabrica_telemetry_sqlite::{
     SqliteStoreConfig, SqliteTelemetryStore, compute_host_profile_hash,
@@ -217,9 +218,13 @@ async fn ingest_events_and_metrics_suppress_duplicates_and_reject_invalid_rows()
         .ingest_events(&[ev1.clone(), ev2.clone(), invalid_ev])
         .await
         .expect("first ingest");
-    assert_eq!(first.accepted, 2);
-    assert_eq!(first.duplicates, 0);
-    assert_eq!(first.rejected, 1);
+    assert_eq!(first.response.accepted, 2);
+    assert_eq!(first.response.duplicates, 0);
+    assert_eq!(first.response.rejected, 1);
+    assert_eq!(
+        first.accepted_event_ids,
+        vec!["ev-1".to_string(), "ev-2".to_string()]
+    );
 
     // Re-ingest overlapping batch with duplicate ev1 and new ev3.
     let mut ev3 = LogRecord::new(
@@ -235,9 +240,10 @@ async fn ingest_events_and_metrics_suppress_duplicates_and_reject_invalid_rows()
         .ingest_events(&[ev1, ev3])
         .await
         .expect("second ingest");
-    assert_eq!(second.accepted, 1);
-    assert_eq!(second.duplicates, 1);
-    assert_eq!(second.rejected, 0);
+    assert_eq!(second.response.accepted, 1);
+    assert_eq!(second.response.duplicates, 1);
+    assert_eq!(second.response.rejected, 0);
+    assert_eq!(second.accepted_event_ids, vec!["ev-3".to_string()]);
 
     // Metrics duplicate suppression & NaN rejection.
     let mut labels = BTreeMap::new();
@@ -953,5 +959,135 @@ async fn github_timeline_and_execution_baselines_round_trip_cleanly() {
         .await
         .expect("agent-a baselines");
     assert_eq!(agent_a_rows.len(), 1);
+    assert_eq!(agent_a_rows[0].event_id, "base-cmd-1");
     assert_eq!(agent_a_rows[0].repo, "octo/alpha");
+}
+
+#[tokio::test]
+async fn get_and_upsert_fleet_state_enforce_monotonic_last_seen_at() {
+    let store = SqliteTelemetryStore::open_in_memory().expect("in-memory");
+    let t0 = dt("2026-12-11T15:00:00Z");
+
+    assert_eq!(
+        store
+            .get_fleet_state("octo/alpha", "agent-a[bot]")
+            .await
+            .expect("missing fleet state"),
+        None
+    );
+
+    let initial = AgentFleetStateRecord {
+        repo: "octo/alpha".to_string(),
+        agent: "agent-a[bot]".to_string(),
+        run_id: "run-2".to_string(),
+        runner_version: "0.1.0".to_string(),
+        host_profile: sample_host_profile(),
+        reported_state: RunnerState::Active,
+        stage: Some(Stage::Implementation),
+        stage_started_at: Some(t0 - Duration::seconds(15)),
+        issue_number: Some(48),
+        issue_trace_id: Some(compute_issue_trace_id("octo/alpha", 48)),
+        pr_number: Some(69),
+        model: Some("gemini-4-neon".to_string()),
+        active_issue_count: 1,
+        polling_interval_seconds: 60,
+        heartbeat_interval_seconds: 30,
+        last_error: None,
+        last_seen_at: t0,
+        stopped_at: None,
+    };
+    store
+        .upsert_fleet_state(&initial)
+        .await
+        .expect("upsert initial");
+
+    let fetched = store
+        .get_fleet_state("octo/alpha", "agent-a[bot]")
+        .await
+        .expect("get initial")
+        .expect("present");
+    assert_eq!(fetched, initial);
+
+    // Older last_seen_at must not overwrite newer snapshot.
+    let stale = AgentFleetStateRecord {
+        run_id: "run-1".to_string(),
+        reported_state: RunnerState::Idle,
+        last_seen_at: t0 - Duration::seconds(10),
+        ..initial.clone()
+    };
+    store
+        .upsert_fleet_state(&stale)
+        .await
+        .expect("upsert stale");
+    let after_stale = store
+        .get_fleet_state("octo/alpha", "agent-a[bot]")
+        .await
+        .expect("get after stale")
+        .expect("present");
+    assert_eq!(after_stale.run_id, "run-2");
+    assert_eq!(after_stale.reported_state, RunnerState::Active);
+
+    // Newer last_seen_at overwrites cleanly.
+    let newer = AgentFleetStateRecord {
+        run_id: "run-3".to_string(),
+        reported_state: RunnerState::Idle,
+        stage: None,
+        stopped_at: Some(t0 + Duration::seconds(30)),
+        last_seen_at: t0 + Duration::seconds(30),
+        ..initial
+    };
+    store
+        .upsert_fleet_state(&newer)
+        .await
+        .expect("upsert newer");
+    let after_newer = store
+        .get_fleet_state("octo/alpha", "agent-a[bot]")
+        .await
+        .expect("get after newer")
+        .expect("present");
+    assert_eq!(after_newer, newer);
+}
+
+#[tokio::test]
+async fn insert_execution_baselines_deduplicates_by_event_id() {
+    let store = SqliteTelemetryStore::open_in_memory().expect("in-memory");
+    let t0 = dt("2026-12-11T16:00:00Z");
+
+    let rec = ExecutionBaselineRecord {
+        event_id: "baseline-evt-1".to_string(),
+        repo: "octo/alpha".to_string(),
+        source: "runner_gate".to_string(),
+        category: Some("check".to_string()),
+        command_fingerprint: Some("cmd:abcd1234".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some(compute_host_profile_hash(&sample_host_profile())),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("2222222222222222222222222222222222222222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 8_500,
+        exit_code: Some(0),
+        conclusion: Some("passed".to_string()),
+        ts: t0,
+    };
+
+    let inserted_first = store
+        .insert_execution_baselines(std::slice::from_ref(&rec))
+        .await
+        .expect("first insert");
+    assert_eq!(inserted_first, 1);
+
+    let inserted_dup = store
+        .insert_execution_baselines(std::slice::from_ref(&rec))
+        .await
+        .expect("duplicate insert");
+    assert_eq!(inserted_dup, 0);
+
+    let rows = store
+        .query_execution_baselines(Some("command"), &TimeRangeQuery::default())
+        .await
+        .expect("query inserted baseline");
+    assert_eq!(rows, vec![rec]);
 }

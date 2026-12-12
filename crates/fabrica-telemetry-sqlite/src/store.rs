@@ -9,10 +9,10 @@ use crate::projections::{project_execution_baseline, project_fleet_state, upsert
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
-    ExecutionBaselineRecord, IngestResponse, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    derive_issue_participant,
+    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, derive_issue_participant,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -529,10 +529,10 @@ fn decode_participant_row(row: &Row<'_>) -> Result<IssueParticipantRecord, Telem
 
 fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, TelemetryStoreError> {
     let duration_raw: i64 = row
-        .get(12)
+        .get(13)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading duration_ms: {err}")))?;
     let exit_code_raw: Option<i64> = row
-        .get(13)
+        .get(14)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading exit_code: {err}")))?;
     let exit_code = exit_code_raw
         .map(|v| {
@@ -542,47 +542,50 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
         })
         .transpose()?;
     let conclusion: Option<String> = row
-        .get(14)
+        .get(15)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading conclusion: {err}")))?;
     let ts_raw: String = row
-        .get(15)
+        .get(16)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading ts: {err}")))?;
 
     Ok(ExecutionBaselineRecord {
-        repo: row
+        event_id: row
             .get(0)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading event_id: {err}")))?,
+        repo: row
+            .get(1)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?,
         source: row
-            .get(1)
+            .get(2)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading source: {err}")))?,
         category: row
-            .get(2)
+            .get(3)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading category: {err}")))?,
-        command_fingerprint: row.get(3).map_err(|err| {
+        command_fingerprint: row.get(4).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading command_fingerprint: {err}"))
         })?,
-        check_name: row.get(4).map_err(|err| {
+        check_name: row.get(5).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading check_name: {err}"))
         })?,
-        cache_state: row.get(5).map_err(|err| {
+        cache_state: row.get(6).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading cache_state: {err}"))
         })?,
-        host_profile_hash: row.get(6).map_err(|err| {
+        host_profile_hash: row.get(7).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading host_profile_hash: {err}"))
         })?,
-        runner_label: row.get(7).map_err(|err| {
+        runner_label: row.get(8).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading runner_label: {err}"))
         })?,
-        branch_context: row.get(8).map_err(|err| {
+        branch_context: row.get(9).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading branch_context: {err}"))
         })?,
         base_sha: row
-            .get(9)
+            .get(10)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?,
         head_sha: row
-            .get(10)
+            .get(11)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?,
-        merge_commit_sha: row.get(11).map_err(|err| {
+        merge_commit_sha: row.get(12).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
         })?,
         duration_ms: i64_to_u64(duration_raw, "duration_ms")?,
@@ -604,7 +607,7 @@ impl TelemetryStore for SqliteTelemetryStore {
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
         let owned = events.to_vec();
         Box::pin(async move {
             self.with_conn(move |conn| {
@@ -615,6 +618,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 })?;
 
                 let mut resp = IngestResponse::default();
+                let mut accepted_event_ids = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -674,6 +678,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     }
 
                     resp.accepted += 1;
+                    accepted_event_ids.push(record.event_id.clone());
                     project_fleet_state(&tx, record)?;
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
@@ -687,7 +692,10 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ))
                 })?;
 
-                Ok(resp)
+                Ok(IngestEventsOutcome {
+                    response: resp,
+                    accepted_event_ids,
+                })
             })
             .await
         })
@@ -829,6 +837,128 @@ impl TelemetryStore for SqliteTelemetryStore {
                 })?;
 
                 Ok(count)
+            })
+            .await
+        })
+    }
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        let agent = agent.to_owned();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                                stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                                active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                                last_error, last_seen_at, stopped_at
+                         FROM agent_fleet_state
+                         WHERE repo = ?1 AND agent = ?2",
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!("failed preparing get_fleet_state: {err}"))
+                    })?;
+                let mut rows = stmt.query(params![repo, agent]).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed querying get_fleet_state: {err}"))
+                })?;
+                if let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed iterating get_fleet_state: {err}"))
+                })? {
+                    Ok(Some(decode_fleet_row(row)?))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+        })
+    }
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        let state = state.clone();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let host_profile_json =
+                    serde_json::to_string(&state.host_profile).map_err(|err| {
+                        TelemetryStoreError::Validation(format!(
+                            "failed serializing host_profile: {err}"
+                        ))
+                    })?;
+                let stage_str = state.stage.map(fabrica_core::stage::Stage::as_str);
+                let stage_started_at = state.stage_started_at.map(format_ts);
+                let issue_number = opt_u64_to_i64(state.issue_number, "issue_number")?;
+                let pr_number = opt_u64_to_i64(state.pr_number, "pr_number")?;
+                let polling_secs =
+                    u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
+                let heartbeat_secs = u64_to_i64(
+                    state.heartbeat_interval_seconds,
+                    "heartbeat_interval_seconds",
+                )?;
+                let last_seen_at = format_ts(state.last_seen_at);
+                let stopped_at = state.stopped_at.map(format_ts);
+
+                conn.execute(
+                    "INSERT INTO agent_fleet_state (
+                        repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                        stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                        active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                        last_error, last_seen_at, stopped_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10, ?11, ?12,
+                        ?13, ?14, ?15,
+                        ?16, ?17, ?18
+                    )
+                    ON CONFLICT(repo, agent) DO UPDATE SET
+                        run_id = excluded.run_id,
+                        runner_version = excluded.runner_version,
+                        host_profile_json = excluded.host_profile_json,
+                        reported_state = excluded.reported_state,
+                        stage = excluded.stage,
+                        stage_started_at = excluded.stage_started_at,
+                        issue_number = excluded.issue_number,
+                        issue_trace_id = excluded.issue_trace_id,
+                        pr_number = excluded.pr_number,
+                        model = excluded.model,
+                        active_issue_count = excluded.active_issue_count,
+                        polling_interval_seconds = excluded.polling_interval_seconds,
+                        heartbeat_interval_seconds = excluded.heartbeat_interval_seconds,
+                        last_error = excluded.last_error,
+                        last_seen_at = excluded.last_seen_at,
+                        stopped_at = excluded.stopped_at
+                    WHERE excluded.last_seen_at >= agent_fleet_state.last_seen_at",
+                    params![
+                        state.repo,
+                        state.agent,
+                        state.run_id,
+                        state.runner_version,
+                        host_profile_json,
+                        state.reported_state.as_str(),
+                        stage_str,
+                        stage_started_at,
+                        issue_number,
+                        state.issue_trace_id,
+                        pr_number,
+                        state.model,
+                        i64::from(state.active_issue_count),
+                        polling_secs,
+                        heartbeat_secs,
+                        state.last_error,
+                        last_seen_at,
+                        stopped_at,
+                    ],
+                )
+                .map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed upserting agent_fleet_state: {err}"))
+                })?;
+                Ok(())
             })
             .await
         })
@@ -1499,6 +1629,79 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        let owned = baselines.to_vec();
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let tx = conn.transaction().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed starting insert_execution_baselines transaction: {err}"
+                    ))
+                })?;
+
+                let mut inserted_total = 0usize;
+                for rec in &owned {
+                    if rec.event_id.trim().is_empty() {
+                        return Err(TelemetryStoreError::Validation(
+                            "execution baseline event_id must not be empty".to_string(),
+                        ));
+                    }
+                    let duration_i64 = u64_to_i64(rec.duration_ms, "duration_ms")?;
+                    let inserted = tx
+                        .execute(
+                            "INSERT INTO execution_baselines (
+                                event_id, repo, agent, source, category, command_fingerprint, check_name,
+                                cache_state, host_profile_hash, runner_label, branch_context,
+                                base_sha, head_sha, merge_commit_sha, duration_ms, exit_code, conclusion, ts
+                            ) VALUES (
+                                ?1, ?2, '', ?3, ?4, ?5, ?6,
+                                ?7, ?8, ?9, ?10,
+                                ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                            )
+                            ON CONFLICT(event_id) DO NOTHING",
+                            params![
+                                rec.event_id,
+                                rec.repo,
+                                rec.source,
+                                rec.category,
+                                rec.command_fingerprint,
+                                rec.check_name,
+                                rec.cache_state,
+                                rec.host_profile_hash,
+                                rec.runner_label,
+                                rec.branch_context,
+                                rec.base_sha,
+                                rec.head_sha,
+                                rec.merge_commit_sha,
+                                duration_i64,
+                                rec.exit_code,
+                                rec.conclusion,
+                                format_ts(rec.ts),
+                            ],
+                        )
+                        .map_err(|err| {
+                            TelemetryStoreError::Query(format!(
+                                "failed inserting execution_baselines row: {err}"
+                            ))
+                        })?;
+                    inserted_total += inserted;
+                }
+
+                tx.commit().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed committing insert_execution_baselines transaction: {err}"
+                    ))
+                })?;
+
+                Ok(inserted_total)
+            })
+            .await
+        })
+    }
+
     fn query_execution_baselines<'a>(
         &'a self,
         source: Option<&'a str>,
@@ -1509,8 +1712,8 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
-                    "SELECT repo, source, category, command_fingerprint, check_name,
-                            cache_state, host_profile_hash, runner_label, branch_context,
+                    "SELECT COALESCE(event_id, ''), repo, source, category, command_fingerprint,
+                            check_name, cache_state, host_profile_hash, runner_label, branch_context,
                             base_sha, head_sha, merge_commit_sha, duration_ms, exit_code,
                             conclusion, ts
                      FROM execution_baselines
