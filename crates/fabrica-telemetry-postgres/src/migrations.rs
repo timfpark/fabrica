@@ -1,5 +1,6 @@
 use fabrica_core::telemetry_api::TelemetryStoreError;
-use sqlx::{Executor, PgPool, Row};
+use sqlx_core::{executor::Executor, row::Row};
+use sqlx_postgres::PgPool;
 
 /// Transaction-scoped PostgreSQL advisory lock key serializing schema migrations
 /// across concurrent API replicas during startup (`"fabrmig1"` in ASCII).
@@ -94,7 +95,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
         TelemetryStoreError::Migration(format!("failed to begin migration tx: {e}"))
     })?;
 
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    sqlx_core::query::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_ADVISORY_LOCK_KEY)
         .execute(&mut *tx)
         .await
@@ -115,12 +116,13 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
         TelemetryStoreError::Migration(format!("failed to ensure schema_migrations table: {e}"))
     })?;
 
-    let applied_rows = sqlx::query("SELECT version FROM schema_migrations ORDER BY version ASC")
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| {
-            TelemetryStoreError::Migration(format!("failed to read applied migrations: {e}"))
-        })?;
+    let applied_rows =
+        sqlx_core::query::query("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Migration(format!("failed to read applied migrations: {e}"))
+            })?;
 
     let mut max_applied: u32 = 0;
     for row in applied_rows {
@@ -154,7 +156,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
             ))
         })?;
 
-        sqlx::query(
+        sqlx_core::query::query(
             "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())
              ON CONFLICT (version) DO NOTHING",
         )

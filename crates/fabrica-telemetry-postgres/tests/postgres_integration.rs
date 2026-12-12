@@ -21,10 +21,8 @@ use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION, PostgresTelemetryStore, acquire_ingest_seq_lock,
 };
 use serde_json::{Map, json};
-use sqlx::{
-    Executor, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx_core::executor::Executor;
+use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -541,7 +539,7 @@ async fn advisory_lock_serializes_concurrent_ingest_until_commit() {
     // T1 acquires the ingest seq advisory lock and inserts a first event without committing.
     let mut tx1 = pool.begin().await.unwrap();
     acquire_ingest_seq_lock(&mut tx1).await.unwrap();
-    let seq_a1: i64 = sqlx::query_scalar(
+    let seq_a1: i64 = sqlx_core::query_scalar::query_scalar(
         "INSERT INTO telemetry_events (
             event_id, telemetry_schema_version, ts, level, event, agent, repo, run_id, fields_json
          ) VALUES ('ev-a1', 1, $1, 'info', 'work.claimed', 'bot-a', 'octo/demo', 'run-1', '{}'::jsonb)
@@ -597,7 +595,7 @@ async fn advisory_lock_serializes_concurrent_ingest_until_commit() {
     assert_eq!(visible_before_commit, Vec::new());
 
     // T1 inserts a second row in the same multi-row transaction and commits.
-    let seq_a2: i64 = sqlx::query_scalar(
+    let seq_a2: i64 = sqlx_core::query_scalar::query_scalar(
         "INSERT INTO telemetry_events (
             event_id, telemetry_schema_version, ts, level, event, agent, repo, run_id, fields_json
          ) VALUES ('ev-a2', 1, $1, 'info', 'stage.started', 'bot-a', 'octo/demo', 'run-1', '{}'::jsonb)

@@ -22,7 +22,7 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-10)
+* Status: Accepted (2026-12-10); amended by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md), [ADR 0008](./0008-observability-web-ui-and-dashboard.md), and [ADR 0009](./0009-webapp-implementation-architecture.md)
 * Subsystems: `repo`, `agent`, `devcontainer`
 * Fabrica implements the deterministic outer Issue Agent runner in **Rust** inside a unified Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`, `crates/fabrica-core`, `crates/fabrica-runner`), positioning shared domain, configuration, and telemetry schemas (`fabrica-core`) for compile-time reuse with the planned Rust telemetry API service (Issues #19 and #22) while giving the runner a single static binary, exhaustive state-machine typing, type-enforced secret redaction, and RAII cleanup of ephemeral credential directories.
 * Fabrica distributes two complementary runtime artifacts on every SemVer release: (1) cross-platform static `fabrica` CLI binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`) on GitHub Releases with SHA-256 checksums and build provenance attestations for local development, `fabrica init`, and `fabrica doctor`, and (2) multi-arch OCI container images (`ghcr.io/<owner>/fabrica-agent:<semver>`, `linux/amd64` and `linux/arm64`) bundling `git`, `gh`, `copilot`, and `/usr/local/bin/fabrica`. Adopting repositories keep a minimal declarative footprint on `main` (`.fabrica/config.yml`, optional `.fabrica/prompts/`, issue templates, and labels) and can layer project toolchains either `FROM fabrica-agent` or via `COPY --from=fabrica-agent /usr/local/bin/fabrica`.

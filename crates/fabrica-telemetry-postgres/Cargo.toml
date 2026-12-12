@@ -16,7 +16,8 @@ chrono = { workspace = true, features = ["clock"] }
 fabrica-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "json"] }
+sqlx-core = { workspace = true, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "json"] }
+sqlx-postgres = { workspace = true, features = ["chrono", "json"] }
 thiserror.workspace = true
 
 [dev-dependencies]

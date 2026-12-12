@@ -1,5 +1,6 @@
 use fabrica_core::telemetry_api::TelemetryStoreError;
-use sqlx::{Postgres, Transaction};
+use sqlx_core::transaction::Transaction;
+use sqlx_postgres::Postgres;
 
 /// Transaction-scoped PostgreSQL advisory lock key serializing `telemetry_events.seq`
 /// assignment across concurrent ingestion transactions (`"fabrseq1"` in ASCII).
@@ -16,7 +17,7 @@ pub const INGEST_SEQ_ADVISORY_LOCK_KEY: i64 = 0x6661_6272_7365_7131_i64;
 pub async fn acquire_ingest_seq_lock(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), TelemetryStoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    sqlx_core::query::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INGEST_SEQ_ADVISORY_LOCK_KEY)
         .execute(&mut **tx)
         .await

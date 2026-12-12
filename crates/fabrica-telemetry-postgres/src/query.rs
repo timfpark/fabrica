@@ -11,7 +11,8 @@ use fabrica_core::telemetry_api::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
+use sqlx_core::{query_builder::QueryBuilder, row::Row};
+use sqlx_postgres::{PgRow, Postgres};
 use std::str::FromStr;
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -372,7 +373,7 @@ pub fn build_query_execution_baselines_query<'a>(
 
 // ---------- Row mapping helpers ----------
 
-fn map_row_err(col: &str, err: &sqlx::Error) -> TelemetryStoreError {
+fn map_row_err(col: &str, err: &sqlx_core::Error) -> TelemetryStoreError {
     TelemetryStoreError::Query(format!("failed to decode column '{col}': {err}"))
 }
 

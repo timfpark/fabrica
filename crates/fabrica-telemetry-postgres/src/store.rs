@@ -23,10 +23,8 @@ use fabrica_core::telemetry_api::{
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::Value;
-use sqlx::{
-    PgPool, Postgres, Row, Transaction,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
+use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, Postgres};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -123,7 +121,7 @@ async fn upsert_fleet_state_exec<'e, E>(
     state: &AgentFleetStateRecord,
 ) -> Result<(), TelemetryStoreError>
 where
-    E: sqlx::Executor<'e, Database = Postgres>,
+    E: Executor<'e, Database = Postgres>,
 {
     let host_profile_json = serde_json::to_value(&state.host_profile).map_err(|e| {
         TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
@@ -144,7 +142,7 @@ where
         "heartbeat_interval_seconds",
     )?;
 
-    sqlx::query(
+    sqlx_core::query::query(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
@@ -218,7 +216,7 @@ async fn upsert_fleet_projection(
                 TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
             })?;
 
-            sqlx::query(
+            sqlx_core::query::query(
                 "INSERT INTO agent_fleet_state (
                     repo, agent, run_id, runner_version, host_profile_json, reported_state,
                     active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
@@ -256,7 +254,7 @@ async fn upsert_participant_tx(
     participant: &IssueParticipantRecord,
 ) -> Result<(), TelemetryStoreError> {
     let issue_number = u64_to_i64(participant.issue_number, "issue_number")?;
-    sqlx::query(
+    sqlx_core::query::query(
         "INSERT INTO issue_participants (
             repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -286,7 +284,7 @@ async fn insert_baseline_tx(
     baseline: &ExecutionBaselineRecord,
 ) -> Result<bool, TelemetryStoreError> {
     let duration_ms = u64_to_i64(baseline.duration_ms, "duration_ms")?;
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         "INSERT INTO execution_baselines (
             event_id, repo, agent, source, category, command_fingerprint, check_name,
             cache_state, host_profile_hash, runner_label, branch_context,
@@ -332,13 +330,14 @@ impl TelemetryStore for PostgresTelemetryStore {
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
         Box::pin(async move {
-            let row =
-                sqlx::query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        TelemetryStoreError::Query(format!("failed to query schema_version: {e}"))
-                    })?;
+            let row = sqlx_core::query::query(
+                "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to query schema_version: {e}"))
+            })?;
             let version: i32 = row.try_get("version").map_err(|e| {
                 TelemetryStoreError::Query(format!("failed to decode schema_version: {e}"))
             })?;
@@ -387,7 +386,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                     .transpose()?;
                 let fields_json = Value::Object(record.fields.clone());
 
-                let inserted = sqlx::query(
+                let inserted = sqlx_core::query::query(
                     "INSERT INTO telemetry_events (
                         event_id, telemetry_schema_version, ts, level, event, agent, repo,
                         run_id, stage, issue_number, issue_trace_id, pr_number,
@@ -488,7 +487,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                     ))
                 })?;
 
-                let result = sqlx::query(
+                let result = sqlx_core::query::query(
                     "INSERT INTO telemetry_metrics (
                         metric_id, telemetry_schema_version, name, kind, value, ts,
                         repo, agent, labels_json
@@ -548,7 +547,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                     .map(|n| u64_to_i64(n, "pr_number"))
                     .transpose()?;
 
-                sqlx::query(
+                sqlx_core::query::query(
                     "INSERT INTO github_timeline_events (
                         repo, entity_type, entity_number, github_event_id, event_type,
                         actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
@@ -600,7 +599,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         agent: &'a str,
     ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
         Box::pin(async move {
-            let row = sqlx::query(
+            let row = sqlx_core::query::query(
                 "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, \
                  stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, \
                  active_issue_count, polling_interval_seconds, heartbeat_interval_seconds, \
@@ -707,7 +706,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         issue_trace_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
         Box::pin(async move {
-            let rows = sqlx::query(
+            let rows = sqlx_core::query::query(
                 "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo, \
                  run_id, stage, issue_number, issue_trace_id, pr_number, base_sha, head_sha, \
                  merge_commit_sha, copilot_session_id, fields_json \
@@ -732,7 +731,7 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
         Box::pin(async move {
             let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
-            let rows = sqlx::query(
+            let rows = sqlx_core::query::query(
                 "SELECT repo, entity_type, entity_number, github_event_id, event_type, \
                  actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at \
                  FROM github_timeline_events \
@@ -816,7 +815,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .map(|n| u64_to_i64(n, "cycle_time_ms"))
                 .transpose()?;
 
-            sqlx::query(
+            sqlx_core::query::query(
                 "INSERT INTO issue_lifecycles (
                     repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
                     issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
