@@ -783,10 +783,20 @@ pub fn format_escalation_comment(
     if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
-    let _ = writeln!(
-        out,
-        "\nThe local worktree was cleaned up without pushing an unverified branch. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
-    );
+    if matches!(
+        reason_code,
+        "worktree_setup_failed" | "worktree_reconstruct_failed"
+    ) {
+        let _ = writeln!(
+            out,
+            "\nNo pre-existing local worktree or branch was modified. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nThe local worktree was cleaned up without pushing an unverified branch. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
+        );
+    }
     out
 }
 
