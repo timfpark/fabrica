@@ -551,6 +551,7 @@ pub mod events {
     pub const LOCK_STALE_DELETED: &str = "lock.stale_deleted";
     pub const LOCK_OWNERSHIP_LOST: &str = "lock.ownership_lost";
     pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
+    pub const WORKTREE_REAPED: &str = "worktree.reaped";
 }
 
 /// Canonical field names shared between telemetry event producers (`fabrica-agent`,

@@ -1,3 +1,5 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -102,6 +104,88 @@ pub fn agent_worktree_base_dir(root: &Path, agent_login: &str) -> PathBuf {
     };
     let final_segment = if bounded.is_empty() { "agent" } else { bounded };
     root.join(final_segment)
+}
+
+/// Case-insensitive GitHub login comparison ignoring optional leading `@`.
+pub fn agent_logins_match(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(b.trim().trim_start_matches('@'))
+}
+
+/// Extracts an issue number from a canonical `issue/<n>-<slug>` (or `issue/<n>`) branch name.
+pub fn parse_issue_number_from_branch(branch: &str) -> Option<u64> {
+    let rest = branch.trim().strip_prefix("issue/")?;
+    let digits = rest.split('-').next()?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+/// Lightweight owner metadata recorded outside the tracked working tree (under
+/// `<git-common-dir>/fabrica-worktrees/`) so Fabrica runners can distinguish dead
+/// Fabrica-owned worktrees ("cattle") from live sibling-agent or human worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeOwnerMetadata {
+    pub agent: String,
+    pub pid: u32,
+    pub run_id: String,
+    pub worktree_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl WorktreeOwnerMetadata {
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn to_holder(&self) -> WorktreeHolder {
+        WorktreeHolder {
+            agent_login: self.agent.clone(),
+            run_id: self.run_id.clone(),
+            pid: self.pid,
+        }
+    }
+}
+
+/// Why a stale Fabrica-owned worktree was automatically reaped as cattle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeReapReason {
+    DeadPid,
+    MissingDirectory,
+}
+
+impl WorktreeReapReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeadPid => "dead_pid",
+            Self::MissingDirectory => "missing_directory",
+        }
+    }
+}
+
+/// Structured record emitted whenever a dead/orphaned Fabrica worktree is reaped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapedWorktree {
+    pub worktree_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub owner_agent: String,
+    pub owner_pid: u32,
+    pub owner_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    pub reason: WorktreeReapReason,
 }
 
 /// Holder metadata recorded in a worktree's Git admin directory (`<git-dir>/fabrica-holder`)
@@ -240,5 +324,48 @@ mod tests {
             holder.display_summary(),
             "@agent-beta[bot] (run_id=run-1234, pid=4242)"
         );
+    }
+
+    #[test]
+    fn worktree_owner_metadata_json_roundtrips_and_extracts_holder() {
+        let meta = WorktreeOwnerMetadata {
+            agent: "timfpark-agent-beatriz[bot]".to_string(),
+            pid: 98765,
+            run_id: "run-abc".to_string(),
+            worktree_path: PathBuf::from(
+                "/tmp/fabrica-worktrees/timfpark-agent-beatriz-bot/issue-90-1234abcd",
+            ),
+            branch: Some("issue/90-reap-cattle".to_string()),
+            issue_number: Some(90),
+            created_at: DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        };
+        let raw = meta.to_json().unwrap();
+        let parsed = WorktreeOwnerMetadata::from_json(&raw).unwrap();
+        assert_eq!(parsed, meta);
+        assert_eq!(
+            parsed.to_holder(),
+            WorktreeHolder {
+                agent_login: "timfpark-agent-beatriz[bot]".to_string(),
+                run_id: "run-abc".to_string(),
+                pid: 98765,
+            }
+        );
+    }
+
+    #[test]
+    fn matches_agent_logins_and_parses_issue_branch_numbers() {
+        assert!(agent_logins_match(
+            "@Agent-Beatriz[bot]",
+            "agent-beatriz[bot]"
+        ));
+        assert!(!agent_logins_match("agent-alpha[bot]", "agent-beta[bot]"));
+        assert_eq!(
+            parse_issue_number_from_branch("issue/90-reap-stale-worktrees"),
+            Some(90)
+        );
+        assert_eq!(parse_issue_number_from_branch("issue/7"), Some(7));
+        assert_eq!(parse_issue_number_from_branch("feat/not-an-issue"), None);
     }
 }
