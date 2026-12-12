@@ -23,7 +23,7 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-11); amends [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md) (Phase 2 Backlog conflict reconciliation) and [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (adds `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`)
+* Status: Accepted (2026-12-11); amends [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md) (Phase 2 Backlog conflict reconciliation) and [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md) (adds `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`); amended by [ADR 0009](./0009-webapp-implementation-architecture.md) (adds deterministic OpenAPI 3.1.0 emission at `crates/fabrica-telemetry-api/openapi.json`)
 * Subsystems: `agent`, `backlog`, `observability`
 * Fabrica delivers software factory observability and optional high-scale coordination in **two strictly decoupled phases**, keeping the baseline stateless GitHub-native runner (`observability.telemetry_api_url: null`, `ledger.mode: github`) unchanged for simple single-agent and small-pool adoption.
 * **Phase 1 (Passive Observability — unblocks Issues #39 and #22):**
