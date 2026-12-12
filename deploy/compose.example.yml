@@ -9,8 +9,8 @@
 # Usage:
 #   1. Provision a 3-agent GitHub App pool (plus the shared read-only context App) and
 #      generate a local untracked .env file:
-#        ./tools/agent-pool provision --count 3
-#        ./tools/agent-pool env --format dotenv > deploy/.env
+#        fabrica pool provision --count 3
+#        fabrica pool env --format dotenv > deploy/.env
 #      Then append your decoupled Copilot token to deploy/.env:
 #        FABRICA_COPILOT_GITHUB_TOKEN=<copilot-requests-token>
 #      (Alternatively, replace FABRICA_AGENT_APP_* with per-agent GH_TOKEN env vars for machine users,
@@ -120,7 +120,7 @@ secrets:
     file: ${FABRICA_BEATRIZ_APP_KEY_PATH:?Set FABRICA_BEATRIZ_APP_KEY_PATH}
   carlos_app_key:
     file: ${FABRICA_CARLOS_APP_KEY_PATH:?Set FABRICA_CARLOS_APP_KEY_PATH}
-  # Shared read-only GitHub App private key (mode 0400, provisioned by default via tools/agent-pool):
+  # Shared read-only GitHub App private key (mode 0400, provisioned by default via fabrica pool):
   fabrica_ro_app_key:
     file: ${FABRICA_RO_APP_KEY_PATH:?Set FABRICA_RO_APP_KEY_PATH}
 
