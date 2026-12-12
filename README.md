@@ -171,7 +171,7 @@ fabrica run --log-format pretty
 Common runtime overrides (CLI flags > environment variables > `.fabrica/config.yml` > defaults):
 
 * `--repo <owner>/<repo>` / `FABRICA_REPO`: override the target repository.
-* `--workdir <path>`: base directory for isolated Git worktrees (must sit outside the repository root and any trusted parent folder; defaults to `<temp_dir>/fabrica-worktrees`).
+* `--workdir <path>`: base directory for isolated Git worktrees (must sit outside the repository root and any trusted parent folder; defaults to `<temp_dir>/fabrica-worktrees`). Each agent namespaces its worktrees under `<workdir>/<sanitized-agent-login>/` and automatically reaps stale dead-PID Fabrica worktrees on startup and before worktree setup.
 * `--model <model>` / `FABRICA_MODEL` / `FABRICA_MODEL_<STAGE>`: override Copilot models globally or per stage.
 * `--max-credits-per-issue <n>` / `FABRICA_MAX_CREDITS_PER_ISSUE`: cap cumulative AI credits spent across all stages for one issue.
 * `--log-format json|pretty`: emit ingestion-ready NDJSON (default) or human-readable logs to `stderr`.

@@ -205,6 +205,23 @@ pub enum BacklogMutationStatus {
     AbortedRowNotFound {
         issue_number: u64,
     },
+    AbortedAlreadyClaimed {
+        current_owner: String,
+        claim_rolled_back: bool,
+    },
+    AbortedIneligible {
+        reason: String,
+        claim_rolled_back: bool,
+    },
+    AbortedConwipCapReached {
+        active: usize,
+        max: usize,
+        claim_rolled_back: bool,
+    },
+    AbortedNotOwned {
+        issue_number: u64,
+        current_owner: Option<String>,
+    },
     ConflictAbortedHumanSuperseded {
         details: String,
         claim_rolled_back: bool,
@@ -213,6 +230,9 @@ pub enum BacklogMutationStatus {
     AcquireExhaustedProceeded,
     AcquireExhaustedNotedOnIssue,
     VerificationFailedClaimRolledBack {
+        retries_attempted: u32,
+    },
+    VerificationFailedProceeded {
         retries_attempted: u32,
     },
     VerificationFailedNotedOnIssue {
@@ -317,6 +337,48 @@ pub fn is_issue_eligible_for_tier3_claim(issue: &AgentIssue) -> bool {
         && !issue.has_any_label(TIER3_BLOCKING_LABELS)
 }
 
+/// Evaluates live individual issue eligibility inside `refs/fabrica/locks/backlog` for
+/// `BacklogMutation::Claim` with an actor-aware assignee rule (ADR 0004 & ADR 0006):
+/// - `OPEN`, not a pull request, and none of [`TIER3_BLOCKING_LABELS`]
+/// - `[bot]` actors: no assignees
+/// - Non-bot user actors: exactly `agent_login` as sole assignee (they self-assign before taking the lock)
+pub fn check_issue_eligible_for_in_lock_claim(
+    issue: &AgentIssue,
+    agent_login: &str,
+) -> Result<(), String> {
+    if !issue.is_open() {
+        return Err(format!("issue state is '{}'", issue.state));
+    }
+    if issue.is_pull_request {
+        return Err("target is a pull request".to_string());
+    }
+    if let Some(blocking) = issue.labels.iter().find(|l| {
+        TIER3_BLOCKING_LABELS
+            .iter()
+            .any(|t| l.eq_ignore_ascii_case(t))
+    }) {
+        return Err(format!("issue has blocking label '{blocking}'"));
+    }
+    if crate::diagnostics::is_bot_login(agent_login) {
+        if !issue.assignees.is_empty() {
+            return Err(format!(
+                "issue has assignees {:?} (expected none for bot actor)",
+                issue.assignees
+            ));
+        }
+    } else {
+        let normalized_agent = agent_login.trim().trim_matches('`').trim_start_matches('@');
+        if issue.assignees.len() != 1 || !issue.assignees[0].eq_ignore_ascii_case(normalized_agent)
+        {
+            return Err(format!(
+                "issue assignees {:?} do not match sole actor '{normalized_agent}'",
+                issue.assignees
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
 /// or `<!-- fabrica:trace ... issue=<n> ... -->`.
 pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
@@ -376,11 +438,9 @@ pub fn is_issue_resumable_in_tier1(
         .any(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue.number))
 }
 
-/// Computes repo-wide active CONWIP count per ADR 0002 & ADR 0004:
-/// starts from all backlog rows with a parseable non-empty `Owner` (valid or malformed), plus
-/// any open agent-authored `issue/<n>-...` PR whose linked issue is not already counted in the
-/// backlog owner set so the same issue is never double-counted.
-pub fn count_conwip_active_items(
+/// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
+/// the backlog owner set (`scan.active_owner_issues`).
+pub fn count_extra_conwip_pr_items(
     scan: &BacklogScanSnapshot,
     open_prs: &[AgentPullRequest],
 ) -> usize {
@@ -396,8 +456,19 @@ pub fn count_conwip_active_items(
             extra_pr_issues.insert(num);
         }
     }
+    extra_pr_issues.len()
+}
+
+/// Computes repo-wide active CONWIP count per ADR 0002 & ADR 0004:
+/// starts from all backlog rows with a parseable non-empty `Owner` (valid or malformed), plus
+/// any open agent-authored `issue/<n>-...` PR whose linked issue is not already counted in the
+/// backlog owner set so the same issue is never double-counted.
+pub fn count_conwip_active_items(
+    scan: &BacklogScanSnapshot,
+    open_prs: &[AgentPullRequest],
+) -> usize {
     scan.active_owner_count
-        .saturating_add(extra_pr_issues.len())
+        .saturating_add(count_extra_conwip_pr_items(scan, open_prs))
 }
 
 /// Result of Stage 1 Tier 3 sole-ownership verification via assignment timeline.
@@ -715,10 +786,20 @@ pub fn format_escalation_comment(
     if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
-    let _ = writeln!(
-        out,
-        "\nThe local worktree was cleaned up without pushing an unverified branch. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
-    );
+    if matches!(
+        reason_code,
+        "worktree_setup_failed" | "worktree_reconstruct_failed"
+    ) {
+        let _ = writeln!(
+            out,
+            "\nNo pre-existing local worktree or branch was modified. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nThe local worktree was cleaned up without pushing an unverified branch. Please investigate, remove `{LABEL_NEEDS_HUMAN}`, and unassign yourself when ready for an agent to resume."
+        );
+    }
     out
 }
 
@@ -839,6 +920,9 @@ pub trait WorktreeLease: Send + Sync {
     fn path(&self) -> &Path;
     fn base_sha(&self) -> &str;
     fn branch(&self) -> Option<&str>;
+    fn reaped_worktrees(&self) -> &[crate::worktree::ReapedWorktree] {
+        &[]
+    }
     fn cleanup(self: Box<Self>) -> Result<(), AgentPortError>;
 }
 
@@ -983,6 +1067,16 @@ pub trait GitHubAgentPort: Send + Sync {
         pr_number: u64,
     ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>>;
 
+    /// Checks whether `username` holds repository `write`, `maintain`, or `admin` permission.
+    fn user_has_write_permission<'a>(
+        &'a self,
+        repo: &'a str,
+        username: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        let _ = (repo, username);
+        Box::pin(async { Ok(false) })
+    }
+
     fn get_check_runs<'a>(
         &'a self,
         repo: &'a str,
@@ -1053,6 +1147,22 @@ pub trait BacklogPort: Send + Sync {
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
 
+    /// Applies a Stage 1 Tier 3 `BacklogMutation::Claim` with the Stage 1 scan's count of
+    /// open `issue/<n>-...` PRs whose issue is not owned in the backlog table so the coordinator
+    /// enforces `limits.max_active_backlog_items` atomically inside `refs/fabrica/locks/backlog`.
+    fn apply_claim_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        backlog_issue_number: u64,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        extra_pr_only_count: usize,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        let _ = extra_pr_only_count;
+        self.apply_mutation(repo, backlog_issue_number, config, mutation, corr)
+    }
+
     /// Lists open backlog rows currently owned by `owner_login` (used by `[bot]` agents
     /// in Stage 1 Tier 1 since GitHub rejects assigning regular GitHub App bots to issues).
     fn list_owned_backlog_issues<'a>(
@@ -1070,6 +1180,11 @@ pub trait GitWorkspacePort: Send + Sync {
     /// Refreshes `origin/main` and returns raw `.fabrica/config.yml` contents if present on `origin/main`.
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError>;
 
+    /// Fetches `origin/main` and returns its commit SHA for optional update-boundary checks.
+    fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
+        Ok(None)
+    }
+
     fn load_prompt_overrides(
         &self,
         prompts_dir: &str,
@@ -1082,6 +1197,12 @@ pub trait GitWorkspacePort: Send + Sync {
     ) -> Result<ScopedGuideSources, AgentPortError>;
 
     fn read_origin_main_file(&self, relative_path: &str) -> Option<String>;
+
+    /// Prunes dead/orphaned Fabrica-owned worktrees belonging to the current agent identity
+    /// (plus `git worktree prune`). Called once on runner startup.
+    fn reap_stale_worktrees(&self) -> Result<Vec<crate::worktree::ReapedWorktree>, AgentPortError> {
+        Ok(Vec::new())
+    }
 
     fn create_detached_readiness_worktree(
         &self,
@@ -1523,5 +1644,56 @@ mod tests {
         issue.state_reason = Some("completed".to_string());
         issue.is_pull_request = true;
         assert!(!issue.is_closed_completed());
+    }
+
+    #[test]
+    fn in_lock_claim_eligibility_enforces_actor_aware_assignee_and_blocking_label_rules() {
+        // Bot actor: open, no labels, no assignees -> Ok
+        assert!(
+            check_issue_eligible_for_in_lock_claim(&make_issue(45, &[], &[]), "agent-beatriz[bot]")
+                .is_ok()
+        );
+        // Bot actor: any assignee -> Err
+        assert!(
+            check_issue_eligible_for_in_lock_claim(
+                &make_issue(45, &[], &["maintainer-carol"]),
+                "agent-beatriz[bot]"
+            )
+            .is_err()
+        );
+        // Bot actor: blocking label -> Err
+        assert!(
+            check_issue_eligible_for_in_lock_claim(
+                &make_issue(45, &["needs-human"], &[]),
+                "agent-beatriz[bot]"
+            )
+            .is_err()
+        );
+
+        // Non-bot user actor: sole assignee == agent -> Ok
+        assert!(
+            check_issue_eligible_for_in_lock_claim(
+                &make_issue(45, &[], &["agent-alpha"]),
+                "Agent-Alpha"
+            )
+            .is_ok()
+        );
+        // Non-bot user actor: unassigned -> Err
+        assert!(
+            check_issue_eligible_for_in_lock_claim(&make_issue(45, &[], &[]), "agent-alpha")
+                .is_err()
+        );
+        // Non-bot user actor: multiple assignees -> Err
+        assert!(
+            check_issue_eligible_for_in_lock_claim(
+                &make_issue(45, &[], &["agent-alpha", "maintainer-carol"]),
+                "agent-alpha"
+            )
+            .is_err()
+        );
+        // Non-bot user actor: closed issue -> Err
+        let mut closed = make_issue(45, &[], &["agent-alpha"]);
+        closed.state = "closed".to_string();
+        assert!(check_issue_eligible_for_in_lock_claim(&closed, "agent-alpha").is_err());
     }
 }

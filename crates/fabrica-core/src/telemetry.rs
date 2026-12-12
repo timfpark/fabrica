@@ -515,6 +515,7 @@ pub mod events {
     pub const TELEMETRY_SHIP_DROPPED: &str = "telemetry.ship_dropped";
     pub const STAGE_TRANSITION: &str = "stage.transition";
     pub const WORK_CLAIMED: &str = "work.claimed";
+    pub const WORK_CLAIM_LOST: &str = "work.claim_lost";
     pub const PROMPT_RENDERED: &str = "prompt.rendered";
     pub const PROMPT_TRUNCATED: &str = "prompt.truncated";
     pub const LOCK_ACQUIRED: &str = "lock.acquired";
@@ -546,10 +547,12 @@ pub mod events {
     pub const BACKLOG_PREREQUISITE_ANOMALY: &str = "backlog.prerequisite_anomaly";
     pub const BACKLOG_CONFLICT_RETRYING: &str = "backlog.conflict_retrying";
     pub const BACKLOG_CONFLICT_ABORTED: &str = "backlog.conflict_aborted";
+    pub const BACKLOG_NOT_OWNED: &str = "backlog.not_owned";
     pub const BACKLOG_VERIFICATION_FAILED: &str = "backlog.verification_failed";
     pub const LOCK_STALE_DELETED: &str = "lock.stale_deleted";
     pub const LOCK_OWNERSHIP_LOST: &str = "lock.ownership_lost";
     pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
+    pub const WORKTREE_REAPED: &str = "worktree.reaped";
 }
 
 /// Canonical field names shared between telemetry event producers (`fabrica-agent`,

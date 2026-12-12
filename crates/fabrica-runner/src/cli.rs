@@ -1,5 +1,6 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fabrica_core::config::{CliOverrides, LogFormat, ReasoningEffort};
+use fabrica_core::pool::PoolEnvFormat;
 use fabrica_core::stage::Stage;
 use std::path::PathBuf;
 
@@ -27,6 +28,9 @@ pub enum Command {
 
     /// Dry-run render and validate a stage prompt template with `origin/main` overrides (ADR 0003).
     RenderPrompt(RenderPromptArgs),
+
+    /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
+    Pool(PoolArgs),
 
     /// Print `SemVer`, commit SHA, target triple, and supported schema versions.
     Version(VersionArgs),
@@ -88,6 +92,20 @@ pub struct RunArgs {
     /// Run a single poll/preflight cycle and exit.
     #[arg(long)]
     pub once: bool,
+
+    /// Check `origin/main` at each safe phase/idle boundary and exit with code 75 when
+    /// `origin/main` advances ahead of the running binary's baseline commit (used by `tools/run-agent`).
+    #[arg(long, conflicts_with = "once")]
+    pub exit_on_main_update: bool,
+
+    /// Baseline commit SHA to compare `origin/main` against when `--exit-on-main-update` is set.
+    #[arg(long, requires = "exit_on_main_update", hide = true)]
+    pub update_baseline_sha: Option<String>,
+
+    /// Git repository root to fetch `origin/main` from when `--exit-on-main-update` is set
+    /// (defaults to the target repository root).
+    #[arg(long, requires = "exit_on_main_update", hide = true)]
+    pub update_repo_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -154,4 +172,190 @@ pub struct RenderPromptArgs {
     /// Optional changed file paths for assembling Stage 4 `scoped_guides` from `origin/main`.
     #[arg(long = "changed-file")]
     pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolArgs {
+    #[command(subcommand)]
+    pub command: PoolCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolCommand {
+    /// List the Spanish A-Z agent roster and derived GitHub App names.
+    Roster(PoolRosterArgs),
+
+    /// Provision per-agent GitHub Apps and the shared read-only context App via the Manifest flow.
+    Provision(PoolProvisionArgs),
+
+    /// Verify installed GitHub Apps (write agents + shared read-only App) on the target repository.
+    Status(PoolStatusArgs),
+
+    /// Mint a short-lived repository-scoped installation token (`GH_TOKEN`) for one agent or `readonly`.
+    Mint(PoolMintArgs),
+
+    /// Emit shell or `.env` exports for agent and shared read-only GitHub App credentials.
+    Env(PoolEnvArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PoolProvisionArgs {
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Number of agents to provision from the A-Z roster (1-26, default: 3).
+    #[arg(long)]
+    pub count: Option<usize>,
+
+    /// Target a single agent name (for example: `alejandro`, `beatriz`, or a custom name).
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Provision or install only the shared read-only context App (upgrades an existing pool).
+    #[arg(long, conflicts_with_all = ["skip_readonly", "name"])]
+    pub readonly_only: bool,
+
+    /// Skip provisioning the shared read-only context App for live read-only `gh` in Copilot stages.
+    #[arg(long)]
+    pub skip_readonly: bool,
+
+    /// Register GitHub Apps under an organization instead of your personal account.
+    #[arg(long)]
+    pub org: Option<String>,
+
+    /// Use a dedicated per-repository pool (`~/.config/fabrica/pools/<owner>-<repo>`, prefix `<owner>-<repo>`).
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit GitHub App name prefix override.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
+    #[arg(long)]
+    pub pool_dir: Option<PathBuf>,
+
+    /// Preview planned agent Apps, shared read-only App, permissions, and paths without mutating GitHub or disk.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Automatically launch printed URLs in your default system browser.
+    #[arg(long, conflicts_with = "no_browser")]
+    pub open_browser: bool,
+
+    /// Do not launch a browser automatically (default; accepted for compatibility).
+    #[arg(long)]
+    pub no_browser: bool,
+
+    /// Do not poll waiting for repository installation during provisioning.
+    #[arg(long)]
+    pub skip_install_wait: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolRosterArgs {
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Organization owner for GitHub App name prefix derivation.
+    #[arg(long)]
+    pub org: Option<String>,
+
+    /// Use a dedicated per-repository pool prefix (`<owner>-<repo>`) instead of the shared pool prefix.
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit GitHub App name prefix override.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Number of agents to display from the A-Z roster (1-26, default: 3).
+    #[arg(long)]
+    pub count: Option<usize>,
+
+    /// Target a single agent name (for example: `alejandro`, `beatriz`, or a custom name).
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolStatusArgs {
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Use the per-repository pool directory (`~/.config/fabrica/pools/<owner>-<repo>`).
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
+    #[arg(long)]
+    pub pool_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolMintArgs {
+    /// Agent name (for example: `alejandro`) or `readonly` for the shared read-only App.
+    #[arg(long)]
+    pub name: String,
+
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Use the per-repository pool directory (`~/.config/fabrica/pools/<owner>-<repo>`).
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
+    #[arg(long)]
+    pub pool_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PoolEnvFormatArg {
+    Shell,
+    Dotenv,
+}
+
+impl From<PoolEnvFormatArg> for PoolEnvFormat {
+    fn from(value: PoolEnvFormatArg) -> Self {
+        match value {
+            PoolEnvFormatArg::Shell => Self::Shell,
+            PoolEnvFormatArg::Dotenv => Self::Dotenv,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct PoolEnvArgs {
+    /// Target a single agent name (for example: `alejandro`).
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Output format: `shell` (default) or `dotenv`.
+    #[arg(long, value_enum, default_value_t = PoolEnvFormatArg::Shell)]
+    pub format: PoolEnvFormatArg,
+
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Use the per-repository pool directory (`~/.config/fabrica/pools/<owner>-<repo>`).
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
+    #[arg(long)]
+    pub pool_dir: Option<PathBuf>,
 }

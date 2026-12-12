@@ -4,12 +4,12 @@ use fabrica_core::agent::{
     BacklogScanResult, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
     LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
     LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, extract_decision_summary,
-    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
-    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier3_claim,
-    is_issue_resumable_in_tier1, pr_links_issue, resolve_pr_title, select_relevant_adr_paths,
-    verify_sole_ownership,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
+    extract_decision_summary, extract_subsystems_from_issue_body, format_escalation_comment,
+    format_pr_body, format_readiness_already_resolved_comment,
+    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
+    is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
+    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
@@ -145,6 +145,10 @@ pub enum CycleOutcome {
         issue_number: u64,
         reason_code: String,
     },
+    UpdateAvailable {
+        baseline_sha: String,
+        remote_sha: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +186,7 @@ pub struct IssueAgentRunner {
     pub(crate) ports: RunnerPorts,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
+    startup_reap_done: bool,
 }
 
 impl IssueAgentRunner {
@@ -192,6 +197,7 @@ impl IssueAgentRunner {
             ports,
             heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
+            startup_reap_done: false,
         }
     }
 
@@ -213,6 +219,33 @@ impl IssueAgentRunner {
 
     /// Runs continuous Stage 1 polling until graceful shutdown (`SIGTERM`/`SIGINT`).
     pub async fn run_loop(&mut self) -> Result<AgentRunSummary, AgentError> {
+        self.run_loop_inner(false, None).await
+    }
+
+    /// Runs Stage 1 polling like [`Self::run_loop`], checking `origin/main` at each safe
+    /// phase/idle boundary and exiting cleanly with [`CycleOutcome::UpdateAvailable`] when
+    /// `origin/main` advances ahead of `baseline_sha` (or the startup `origin/main` SHA).
+    pub async fn run_until_main_update(
+        &mut self,
+        baseline_sha: Option<String>,
+    ) -> Result<AgentRunSummary, AgentError> {
+        self.run_loop_inner(true, baseline_sha).await
+    }
+
+    async fn run_loop_inner(
+        &mut self,
+        exit_on_main_update: bool,
+        baseline_sha: Option<String>,
+    ) -> Result<AgentRunSummary, AgentError> {
+        let mut tracked_baseline = if exit_on_main_update {
+            baseline_sha
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.ports.git.fetch_origin_main_sha().ok().flatten())
+        } else {
+            None
+        };
+
         let mut cycles_executed = 0u64;
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -234,6 +267,28 @@ impl IssueAgentRunner {
                 });
             }
 
+            if exit_on_main_update
+                && let Ok(Some(remote_sha)) = self.ports.git.fetch_origin_main_sha()
+            {
+                let remote_trimmed = remote_sha.trim();
+                if !remote_trimmed.is_empty() {
+                    if let Some(ref baseline) = tracked_baseline {
+                        if !shas_match(baseline, remote_trimmed) {
+                            self.set_heartbeat_state(RunnerState::Draining);
+                            return Ok(AgentRunSummary {
+                                cycles_executed,
+                                last_outcome: CycleOutcome::UpdateAvailable {
+                                    baseline_sha: baseline.clone(),
+                                    remote_sha: remote_trimmed.to_string(),
+                                },
+                            });
+                        }
+                    } else {
+                        tracked_baseline = Some(remote_trimmed.to_string());
+                    }
+                }
+            }
+
             if outcome == CycleOutcome::Idle {
                 let poll_delay = Duration::from_secs(self.config.polling.interval_seconds);
                 if self.ports.runtime.sleep_or_shutdown(poll_delay).await {
@@ -250,6 +305,7 @@ impl IssueAgentRunner {
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
+        self.ensure_startup_worktree_reap();
         let result = self.run_once_inner().await;
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
@@ -260,6 +316,61 @@ impl IssueAgentRunner {
             }
         }
         result
+    }
+
+    fn ensure_startup_worktree_reap(&mut self) {
+        if self.startup_reap_done {
+            return;
+        }
+        self.startup_reap_done = true;
+        let corr = self.base_corr();
+        match self.ports.git.reap_stale_worktrees() {
+            Ok(reaped) => self.emit_reaped_worktrees(&corr, "startup", &reaped),
+            Err(err) => {
+                let mut fields = Map::new();
+                fields.insert("error".to_string(), json!(self.redact(&err.to_string())));
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Warn,
+                    "worktree.startup_reap_failed",
+                    &corr,
+                    self.ports.runtime.now_utc(),
+                    fields,
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn emit_reaped_worktrees(
+        &self,
+        corr: &CorrelationContext,
+        trigger: &str,
+        reaped: &[fabrica_core::worktree::ReapedWorktree],
+    ) {
+        for entry in reaped {
+            let mut fields = Map::new();
+            fields.insert("trigger".to_string(), json!(trigger));
+            fields.insert(
+                "worktree_path".to_string(),
+                json!(entry.worktree_path.display().to_string()),
+            );
+            if let Some(branch) = &entry.branch {
+                fields.insert("branch".to_string(), json!(branch));
+            }
+            fields.insert("owner_agent".to_string(), json!(entry.owner_agent));
+            fields.insert("owner_pid".to_string(), json!(entry.owner_pid));
+            fields.insert("owner_run_id".to_string(), json!(entry.owner_run_id));
+            if let Some(issue_number) = entry.issue_number {
+                fields.insert("reaped_issue_number".to_string(), json!(issue_number));
+            }
+            fields.insert("reason".to_string(), json!(entry.reason.as_str()));
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Info,
+                events::WORKTREE_REAPED,
+                corr,
+                self.ports.runtime.now_utc(),
+                fields,
+            ));
+        }
     }
 
     fn set_heartbeat_state(&self, state: RunnerState) {
@@ -417,19 +528,18 @@ impl IssueAgentRunner {
             })
             .map(|i| i.number)
             .collect();
-        if is_bot {
-            // Also discover authored open PRs directly by `pr.author` in case the PR was opened
-            // before a Backlog row update or resumed after restart.
-            for pr in &open_prs {
-                if pr
-                    .author
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
-                    && let Some(issue_num) = Self::resolve_pr_issue_number(pr)
-                    && !authored_candidates.contains(&issue_num)
-                {
-                    authored_candidates.push(issue_num);
-                }
+        // Also discover authored open PRs directly by `pr.author` in case the PR was opened
+        // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
+        // human-merge handoff.
+        for pr in &open_prs {
+            if pr
+                .author
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
+                && let Some(issue_num) = Self::resolve_pr_issue_number(pr)
+                && !authored_candidates.contains(&issue_num)
+            {
+                authored_candidates.push(issue_num);
             }
         }
         // Keep owned_issues immutable below for active issue count.
@@ -767,6 +877,7 @@ impl IssueAgentRunner {
         }
 
         // Enforce repo-wide CONWIP cap (`limits.max_active_backlog_items`).
+        let extra_pr_only_count = count_extra_conwip_pr_items(&scan, &open_prs);
         let active_conwip = count_conwip_active_items(&scan, &open_prs);
         if active_conwip >= self.config.limits.max_active_backlog_items as usize {
             return Ok(CycleOutcome::Idle);
@@ -846,11 +957,12 @@ impl IssueAgentRunner {
             let status = self
                 .ports
                 .backlog
-                .apply_mutation(
+                .apply_claim_mutation(
                     &self.ctx.repo,
                     self.ctx.backlog_issue_number,
                     &self.config,
                     &claim_mutation,
+                    extra_pr_only_count,
                     &claim_corr,
                 )
                 .await?;
@@ -885,6 +997,59 @@ impl IssueAgentRunner {
                     ))
                     .await;
                 }
+                BacklogMutationStatus::AbortedAlreadyClaimed {
+                    current_owner,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "already_claimed",
+                        Some(&current_owner),
+                        None,
+                        None,
+                    );
+                }
+                BacklogMutationStatus::AbortedIneligible {
+                    reason,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "ineligible",
+                        None,
+                        Some(&reason),
+                        None,
+                    );
+                }
+                BacklogMutationStatus::AbortedConwipCapReached {
+                    active,
+                    max,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "conwip_cap_reached",
+                        None,
+                        None,
+                        Some((active, max)),
+                    );
+                    return Ok(CycleOutcome::Idle);
+                }
                 // Coordinator already rolled back individual issue assignee without escalating.
                 BacklogMutationStatus::AcquireExhaustedClaimRolledBack
                 | BacklogMutationStatus::ConflictAbortedHumanSuperseded {
@@ -908,7 +1073,7 @@ impl IssueAgentRunner {
 
     /// Performs a bounded Stage 1 reconciliation pass over backlog rows whose linked
     /// GitHub issues were observed as `CLOSED` (`COMPLETED` or `null`), verifying each
-    /// uncached before applying `BacklogMutation::Complete` under `refs/fabrica/locks/backlog`.
+    /// uncached before applying `BacklogMutation::ReconcileComplete` under `refs/fabrica/locks/backlog`.
     async fn reconcile_closed_backlog_rows(
         &self,
         closed_items: &[ClosedBacklogItem],
@@ -935,7 +1100,7 @@ impl IssueAgentRunner {
             }
 
             let corr = self.issue_corr(item.issue_number, None);
-            let mutation = BacklogMutation::complete(item.issue_number);
+            let mutation = BacklogMutation::reconcile_complete(item.issue_number);
             let status = self
                 .ports
                 .backlog
@@ -974,7 +1139,9 @@ impl IssueAgentRunner {
                         ));
                     }
                 }
-                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                BacklogMutationStatus::AcquireExhaustedProceeded
+                | BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                | BacklogMutationStatus::VerificationFailedProceeded { .. }
                 | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. } => {
                     // Stop reconciling further rows this cycle to avoid hammering a contended lock.
                     break;
@@ -1273,7 +1440,14 @@ impl IssueAgentRunner {
             .git
             .create_feature_worktree(issue.number, &issue.title)
         {
-            Ok(wt) => wt,
+            Ok(wt) => {
+                self.emit_reaped_worktrees(
+                    &stage3_corr,
+                    "create_feature_worktree",
+                    wt.reaped_worktrees(),
+                );
+                wt
+            }
             Err(err) => {
                 return self
                     .escalate_to_human(
@@ -2233,6 +2407,37 @@ impl IssueAgentRunner {
         ));
     }
 
+    fn emit_work_claim_lost(
+        &self,
+        corr: &CorrelationContext,
+        issue_number: u64,
+        reason: &str,
+        current_owner: Option<&str>,
+        detail: Option<&str>,
+        conwip: Option<(usize, usize)>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("issue_number".to_string(), json!(issue_number));
+        fields.insert("reason".to_string(), json!(reason));
+        if let Some(owner) = current_owner {
+            fields.insert("current_owner".to_string(), json!(owner));
+        }
+        if let Some(detail) = detail {
+            fields.insert("detail".to_string(), json!(self.redact(detail)));
+        }
+        if let Some((active, max)) = conwip {
+            fields.insert("active".to_string(), json!(active));
+            fields.insert("max".to_string(), json!(max));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIM_LOST,
+            corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
     fn emit_runner_gate_completed(&self, corr: &CorrelationContext, gate: &LocalGateCommandResult) {
         let now = self.ports.runtime.now_utc();
         let level = if gate.passed {
@@ -2342,6 +2547,21 @@ impl IssueAgentRunner {
     }
 }
 
+fn shas_match(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == b.len() {
+        a == b
+    } else if a.len() >= 7 && b.len() >= 7 {
+        a.starts_with(&b) || b.starts_with(&a)
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2368,7 +2588,7 @@ mod tests {
     use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
     use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
     use fabrica_core::telemetry::{CommandCategory, CopilotUsage, NoopMetricsSinkPort};
-    use std::collections::{BTreeSet, HashMap, VecDeque};
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2519,6 +2739,12 @@ mod tests {
         human_owner: Option<String>,
         closed_issues: Vec<u64>,
         merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
+        merge_pr_error: Option<String>,
+        /// Optional queued outcomes for `merge_pull_request` (`Some(err)` fails with `AgentPortError::GitHub(err)`).
+        merge_pr_errors: VecDeque<Option<String>>,
+        merge_pr_attempts: u32,
+        write_permission_users: HashSet<String>,
+        permission_checks: Vec<String>,
         created_issues: Vec<CreatedIssueRecord>,
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
@@ -2990,6 +3216,21 @@ mod tests {
             })
         }
 
+        fn user_has_write_permission<'a>(
+            &'a self,
+            _repo: &'a str,
+            username: &'a str,
+        ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.permission_checks.push(username.to_string());
+                Ok(guard
+                    .write_permission_users
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(username)))
+            })
+        }
+
         fn get_check_runs<'a>(
             &'a self,
             _repo: &'a str,
@@ -3045,6 +3286,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                guard.merge_pr_attempts = guard.merge_pr_attempts.saturating_add(1);
+                if let Some(Some(err_msg)) = guard.merge_pr_errors.pop_front() {
+                    return Err(AgentPortError::GitHub(err_msg));
+                }
+                if let Some(err) = guard.merge_pr_error.clone() {
+                    return Err(AgentPortError::GitHub(err));
+                }
                 guard.merged_prs.push((
                     pr_number,
                     strategy,
@@ -3186,6 +3434,7 @@ mod tests {
         path: PathBuf,
         base_sha: String,
         branch: Option<String>,
+        reaped: Vec<fabrica_core::worktree::ReapedWorktree>,
         live_counter: Arc<AtomicUsize>,
         cleaned: AtomicBool,
     }
@@ -3202,9 +3451,15 @@ mod tests {
                 path,
                 base_sha,
                 branch,
+                reaped: Vec::new(),
                 live_counter,
                 cleaned: AtomicBool::new(false),
             }
+        }
+
+        fn with_reaped(mut self, reaped: Vec<fabrica_core::worktree::ReapedWorktree>) -> Self {
+            self.reaped = reaped;
+            self
         }
     }
 
@@ -3226,6 +3481,9 @@ mod tests {
         fn branch(&self) -> Option<&str> {
             self.branch.as_deref()
         }
+        fn reaped_worktrees(&self) -> &[fabrica_core::worktree::ReapedWorktree] {
+            &self.reaped
+        }
         fn cleanup(self: Box<Self>) -> Result<(), AgentPortError> {
             drop(self);
             Ok(())
@@ -3239,8 +3497,13 @@ mod tests {
         head_shas: Mutex<VecDeque<String>>,
         pr_diff: Mutex<PrDiffSnapshot>,
         origin_main_ancestors: Mutex<VecDeque<bool>>,
+        origin_main_shas: Mutex<VecDeque<Result<Option<String>, String>>>,
         merge_results: Mutex<VecDeque<MergeOriginMainResult>>,
         merge_aborted_count: AtomicUsize,
+        reconstructed_worktree_count: AtomicUsize,
+        startup_reap_calls: AtomicUsize,
+        startup_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
+        feature_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
     }
 
     impl FakeGitWorkspace {
@@ -3256,8 +3519,13 @@ mod tests {
                     changed_files: vec!["src/lib.rs".to_string()],
                 }),
                 origin_main_ancestors: Mutex::new(VecDeque::new()),
+                origin_main_shas: Mutex::new(VecDeque::new()),
                 merge_results: Mutex::new(VecDeque::new()),
                 merge_aborted_count: AtomicUsize::new(0),
+                reconstructed_worktree_count: AtomicUsize::new(0),
+                startup_reap_calls: AtomicUsize::new(0),
+                startup_reaped: Mutex::new(Vec::new()),
+                feature_reaped: Mutex::new(Vec::new()),
             })
         }
 
@@ -3269,6 +3537,14 @@ mod tests {
     impl GitWorkspacePort for FakeGitWorkspace {
         fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
             Ok(self.refreshed_config_yaml.lock().unwrap().clone())
+        }
+
+        fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
+            match self.origin_main_shas.lock().unwrap().pop_front() {
+                Some(Ok(sha)) => Ok(sha),
+                Some(Err(msg)) => Err(AgentPortError::Git(msg)),
+                None => Ok(None),
+            }
         }
 
         fn load_prompt_overrides(
@@ -3295,6 +3571,13 @@ mod tests {
                 "docs/adrs/0002-life.md" => Some("## Decision summary\n\n* Follow ADR 0002.\n".to_string()),
                 _ => None,
             }
+        }
+
+        fn reap_stale_worktrees(
+            &self,
+        ) -> Result<Vec<fabrica_core::worktree::ReapedWorktree>, AgentPortError> {
+            self.startup_reap_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(std::mem::take(&mut *self.startup_reaped.lock().unwrap()))
         }
 
         fn create_detached_readiness_worktree(
@@ -3329,18 +3612,24 @@ mod tests {
             title_or_slug: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
             let branch = fabrica_core::worktree::issue_branch_name(issue_number, title_or_slug);
-            Ok(Box::new(FakeWorktreeLease::new(
-                PathBuf::from(format!("/tmp/fake-wt/issue-{issue_number}")),
-                "a".repeat(40),
-                Some(branch),
-                self.live_worktrees.clone(),
-            )))
+            let reaped = std::mem::take(&mut *self.feature_reaped.lock().unwrap());
+            Ok(Box::new(
+                FakeWorktreeLease::new(
+                    PathBuf::from(format!("/tmp/fake-wt/issue-{issue_number}")),
+                    "a".repeat(40),
+                    Some(branch),
+                    self.live_worktrees.clone(),
+                )
+                .with_reaped(reaped),
+            ))
         }
 
         fn reconstruct_remote_pr_worktree(
             &self,
             remote_branch: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+            self.reconstructed_worktree_count
+                .fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeWorktreeLease::new(
                 PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}")),
                 "a".repeat(40),
@@ -4776,6 +5065,133 @@ mod tests {
                 vec![BacklogMutation::escalate_needs_human(11, "agent-alpha")]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reaps_stale_worktrees_once_on_startup_and_emits_worktree_reaped_telemetry() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(90, base_issue(90, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([90]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![BacklogMutationStatus::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }],
+        );
+        let git = FakeGitWorkspace::new();
+        git.startup_reaped
+            .lock()
+            .unwrap()
+            .push(fabrica_core::worktree::ReapedWorktree {
+                worktree_path: PathBuf::from("/tmp/fabrica-worktrees/agent-alpha/issue-88-dead"),
+                branch: Some("issue/88-crashed".to_string()),
+                owner_agent: "agent-alpha".to_string(),
+                owner_pid: 42_001,
+                owner_run_id: "crashed-run-1".to_string(),
+                issue_number: Some(88),
+                reason: fabrica_core::worktree::WorktreeReapReason::DeadPid,
+            });
+        git.feature_reaped
+            .lock()
+            .unwrap()
+            .push(fabrica_core::worktree::ReapedWorktree {
+                worktree_path: PathBuf::from("/tmp/fabrica-worktrees/agent-beta/issue-90-dead"),
+                branch: Some("issue/90-issue-90".to_string()),
+                owner_agent: "agent-beta".to_string(),
+                owner_pid: 42_002,
+                owner_run_id: "crashed-beta-1".to_string(),
+                issue_number: Some(90),
+                reason: fabrica_core::worktree::WorktreeReapReason::DeadPid,
+            });
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Done".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: Some("feat(git): reap stale worktrees".to_string()),
+                        pr_title: Some("feat(git): reap stale worktrees".to_string()),
+                        pr_summary_bullets: vec!["Reap dead worktrees".to_string()],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.checks.local_command = None;
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 90,
+                ..
+            }
+        ));
+        // A second poll cycle must NOT re-run startup reaping.
+        github.0.lock().unwrap().issues.clear();
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(git.startup_reap_calls.load(Ordering::SeqCst), 1);
+
+        let reaped_events: Vec<_> = telemetry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == events::WORKTREE_REAPED)
+            .cloned()
+            .collect();
+        assert_eq!(reaped_events.len(), 2);
+        assert_eq!(reaped_events[0].fields["trigger"], "startup");
+        assert_eq!(reaped_events[0].fields["owner_agent"], "agent-alpha");
+        assert_eq!(reaped_events[0].fields["reason"], "dead_pid");
+        assert_eq!(
+            reaped_events[1].fields["trigger"],
+            "create_feature_worktree"
+        );
+        assert_eq!(reaped_events[1].fields["owner_agent"], "agent-beta");
+        assert_eq!(reaped_events[1].issue_number, Some(90));
     }
 
     #[tokio::test]
@@ -6648,6 +7064,514 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage6_merge_conflict_race_reenters_stage5c_and_resolves_without_escalating() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+        );
+        // Simulate concurrent merge to `main` right before Stage 6b PUT /pulls/75/merge.
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request has merge conflicts","documentation_url":"https://docs.github.com/rest/pulls/pulls#merge-a-pull-request","status":"405"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        // 1st check (before race): true -> enters Stage 6b -> 405 merge conflicts
+        // 2nd check (retry iteration): false -> enters Stage 5c conflict_resolution
+        // 3rd check (post-merge invariant in 5c): true
+        // 4th check (after push on sha_2): true -> enters Stage 6b -> merges cleanly!
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, false, true, true]);
+        *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::Conflicts {
+            conflict_files: vec!["crates/fabrica-agent/src/runner.rs".to_string()],
+        }]);
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+
+        let gh_for_cb = github.clone();
+        let sha_2_cb = sha_2.clone();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::ConflictResolution);
+                let mut g = gh_for_cb.0.lock().unwrap();
+                if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
+                    p.head_sha = sha_2_cb.clone();
+                }
+                g.pr_mergeable.insert(
+                    75,
+                    (
+                        Some(true),
+                        Some("clean".to_string()),
+                        Some("APPROVED".to_string()),
+                    ),
+                );
+                Ok(ok_stage_result(
+                    StageOutput::ConflictResolution(ConflictResolutionOutput {
+                        schema_version: 1,
+                        stage: Stage::ConflictResolution,
+                        summary: "Merged origin/main and resolved runner.rs conflict.".to_string(),
+                        status: ConflictResolutionStatus::Resolved,
+                        resolved_files: vec![ResolvedFile {
+                            path: "crates/fabrica-agent/src/runner.rs".to_string(),
+                            resolution_summary: "Preserved both Stage 1 and Stage 6 changes."
+                                .to_string(),
+                        }],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Followup);
+                Ok(ok_stage_result(
+                    StageOutput::Followup(FollowupOutput {
+                        schema_version: 1,
+                        stage: Stage::Followup,
+                        summary: "No follow-ups needed.".to_string(),
+                        proposals: vec![],
+                    }),
+                    0.1,
+                ))
+            }),
+        ]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.reconstructed_worktree_count.load(Ordering::SeqCst),
+            1,
+            "base-conflict retry must reuse existing worktree instead of tearing down"
+        );
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].2, sha_2);
+        assert!(
+            !g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
+            "must NOT escalate to needs-human on recoverable Stage 6b merge conflict"
+        );
+        assert!(
+            telemetry.events().iter().any(|e| {
+                e.event == events::RETRY_CHECKED
+                    && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                    && e.fields.get("exceeded") == Some(&json!(false))
+            }),
+            "must emit retry.checked telemetry for Stage 6 merge race"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6_merge_permanent_error_escalates_immediately_without_retrying() {
+        let sha_1 = "3".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.merge_pr_errors = VecDeque::from([Some(
+            r#"GitHub API returned HTTP 405: {"message":"Squash merges are not allowed on this repository","status":"405"}"#
+                .to_string(),
+        )]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 72,
+                reason_code: "pr_merge_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        let g = github.0.lock().unwrap();
+        assert_eq!(
+            g.merge_pr_attempts, 1,
+            "permanent merge failure must not retry"
+        );
+        assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn stage6_merge_race_retry_cap_escalates_cleanly_when_unrecoverable() {
+        let sha_1 = "4".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        let err = r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+            .to_string();
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(err.clone()),
+            Some(err.clone()),
+            Some(err.clone()),
+            Some(err),
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true, true, true]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 72,
+                reason_code: "pr_merge_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        let g = github.0.lock().unwrap();
+        assert_eq!(
+            g.merge_pr_attempts, 3,
+            "expected initial attempt plus 2 bounded merge-race retries before escalating"
+        );
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                && e.fields.get("exceeded") == Some(&json!(true))
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage6_head_branch_modified_409_reconstructs_worktree_and_reconverges() {
+        let sha_1 = "5".repeat(40);
+        let sha_2 = "6".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_2.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+        );
+        // 1st get_pr_uncached (Tier 1c): sha_1
+        // 2nd get_pr_uncached (Stage 5 iter 0): sha_1
+        // 3rd get_pr_uncached (Stage 5 iter 1 after 409): sha_2
+        gh_state.pr_head_sha_on_get.insert(
+            75,
+            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_2.clone()]),
+        );
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 409: {"message":"Head branch was modified. Review and try the merge again.","status":"409"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.reconstructed_worktree_count.load(Ordering::SeqCst),
+            2,
+            "409 Head branch modified must clean up stale worktree and reconstruct from remote branch"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs[0].2, sha_2);
+    }
+
+    #[tokio::test]
+    async fn run_until_main_update_continues_when_unchanged_and_exits_when_main_advances() {
+        let sha_v1 = "a".repeat(40);
+        let sha_v2 = "b".repeat(40);
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 0,
+                active_owner_issues: BTreeSet::new(),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        // Cycle 1: unchanged -> stays alive and sleeps poll interval
+        // Cycle 2: transient git fetch error -> ignored, stays alive
+        // Cycle 3: origin/main advanced to sha_v2 -> exits cleanly with UpdateAvailable
+        *git.origin_main_shas.lock().unwrap() = VecDeque::from([
+            Ok(Some(sha_v1.clone())),
+            Err("transient network error".to_string()),
+            Ok(Some(sha_v2.clone())),
+        ]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git,
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let summary = runner
+            .run_until_main_update(Some(sha_v1.clone()))
+            .await
+            .unwrap();
+        assert_eq!(summary.cycles_executed, 3);
+        assert_eq!(
+            summary.last_outcome,
+            CycleOutcome::UpdateAvailable {
+                baseline_sha: sha_v1,
+                remote_sha: sha_v2,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn stage6_human_merge_gate_stops_before_merge_for_reserved_paths_and_label() {
         let sha_1 = "2".repeat(40);
 
@@ -6832,6 +7756,752 @@ mod tests {
             );
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
             assert_eq!(git.live_worktree_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage6_authorized_human_approval_on_head_sha_satisfies_gate_and_completes_stage7() {
+        let sha_1 = "a".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        gh_state.issues.insert(
+            13,
+            base_issue(13, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]),
+        );
+        gh_state.open_prs = vec![make_pr(105, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            105,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            105,
+            vec![
+                PrReview {
+                    id: 1,
+                    author: "agent-beta[bot]".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 2,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved for merge".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.1);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-up work required.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 105,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].0, 105);
+        assert_eq!(g.merged_prs[0].2, sha_1);
+        assert_eq!(g.permission_checks, vec!["maintainer-alice".to_string()]);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::complete(13)]
+        );
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == events::PR_MERGED
+                && e.fields.get("human_merge_approver") == Some(&json!("maintainer-alice"))
+        }));
+        assert!(evs.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage6_human_merge_gate_rejects_bot_non_write_stale_sha_and_revoked_approvals() {
+        let sha_old = "b".repeat(40);
+        let sha_new = "c".repeat(40);
+
+        // Case A: Bot approval + non-write human approval (needs-human removed without authorized writer)
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(106, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                106,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                106,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "external-reader".to_string(),
+                        author_association: AuthorAssociation::None,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Looks good".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 106,
+                    matched_paths: vec![".fabrica/config.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.permission_checks, vec!["external-reader".to_string()]);
+            assert!(
+                g.posted_comments
+                    .iter()
+                    .any(|(n, body)| *n == 106 && body.contains("remove `needs-human`"))
+            );
+        }
+
+        // Case B: Stale authorized human approval on older SHA (after conflict resolution push)
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(107, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                107,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                107,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_old.clone()),
+                        body: "Approved old SHA".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge { pr_number: 107, .. }
+            ));
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.permission_checks.len(), 0);
+        }
+
+        // Case C: Later DISMISSED revokes authorized human approval on matching SHA
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(108, 13, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                108,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                108,
+                vec![
+                    PrReview {
+                        id: 1,
+                        author: "agent-beta[bot]".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "LGTM".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 2,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "APPROVED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Approved".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 2, 0).unwrap()),
+                    },
+                    PrReview {
+                        id: 3,
+                        author: "maintainer-alice".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        state: "DISMISSED".to_string(),
+                        commit_id: Some(sha_new.clone()),
+                        body: "Hold off".to_string(),
+                        submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 4, 0).unwrap()),
+                    },
+                ],
+            );
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge { pr_number: 108, .. }
+            ));
+            assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage1_and_stage6_user_actor_resumes_after_human_merge_handoff_and_clears_issue_needs_human()
+     {
+        let sha_1 = "d".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(109, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            109,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            109,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([13]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.1);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-up work required.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        // Cycle 1: user-actor `agent-alpha` hits Stage 6a human merge gate and hands off.
+        let handoff_outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            handoff_outcome,
+            CycleOutcome::HandedOffForHumanMerge {
+                issue_number: 13,
+                pr_number: 109,
+                matched_paths: vec![".fabrica/config.yml".to_string()],
+                has_label: false,
+                assigned_to: Some("maintainer-alice".to_string()),
+            }
+        );
+
+        // While `needs-human` remains on PR #109, user-actor `agent-alpha` must NOT resume it.
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        // Simulate human approving PR #109 on `sha_1` and removing `needs-human` from the PR alone,
+        // leaving `needs-human` on issue #13 and `agent-alpha` unassigned from issue #13.
+        {
+            let mut g = github.0.lock().unwrap();
+            assert!(!g.issues[&13].has_assignee("agent-alpha"));
+            assert!(g.issues[&13].has_assignee("maintainer-alice"));
+            assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            g.open_prs
+                .iter_mut()
+                .find(|p| p.number == 109)
+                .unwrap()
+                .labels
+                .retain(|l| !l.eq_ignore_ascii_case(LABEL_NEEDS_HUMAN));
+            g.pr_reviews.get_mut(&109).unwrap().push(PrReview {
+                id: 2,
+                author: "maintainer-alice".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Approved for merge".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+            });
+        }
+
+        // Cycle 2: user-actor `agent-alpha` rediscovers PR #109 in Stage 1 Tier 1c, merges it in
+        // Stage 6b, clears stale `needs-human` from issue #13, and completes Stage 7.
+        let resume_outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            resume_outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 13,
+                pr_number: 109,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].0, 109);
+        assert!(
+            !g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
+            "stale needs-human label should be removed from merged issue #13"
+        );
+        assert!(
+            g.removed_labels
+                .contains(&(13, LABEL_NEEDS_HUMAN.to_string())),
+            "Stage 6b should explicitly remove needs-human from linked issue #13"
+        );
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![
+                BacklogMutation::handoff_human_merge(13, "agent-alpha", 109),
+                BacklogMutation::complete(13),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6_workflows_path_and_403_permission_error_fall_back_to_manual_merge() {
+        let sha_1 = "d".repeat(40);
+
+        // Case A: Human-approved PR touching `.github/workflows/ci.yml` falls back cleanly
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(109, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                109,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                109,
+                vec![PrReview {
+                    id: 1,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".github/workflows/ci.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 109,
+                    matched_paths: vec![".github/workflows/ci.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert!(g.posted_comments.iter().any(|(n, body)| {
+                *n == 109
+                    && body.contains("**manual merge is required**")
+                    && body.contains("workflows")
+            }));
+        }
+
+        // Case B: `merge_pull_request` returns GitHub 403 missing-`workflows`-permission error
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+                merge_pr_error: Some(
+                    "HTTP 403: refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(110, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.pr_mergeable.insert(
+                110,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                110,
+                vec![PrReview {
+                    id: 1,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Approved".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1,
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+                unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n"
+                    .to_string(),
+                diff_stat: "1 file changed".to_string(),
+                changed_files: vec![".fabrica/config.yml".to_string()],
+            };
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 110,
+                    matched_paths: vec![".fabrica/config.yml".to_string()],
+                    has_label: false,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.merged_prs.len(), 0);
+            assert!(g.posted_comments.iter().any(|(n, body)| {
+                *n == 110
+                    && body.contains("**manual merge is required**")
+                    && body.contains("missing `workflows` permission")
+            }));
         }
     }
 
@@ -7301,7 +8971,7 @@ mod tests {
         );
 
         let mutations = backlog.recorded_mutations.lock().unwrap();
-        assert_eq!(mutations[0], BacklogMutation::complete(39));
+        assert_eq!(mutations[0], BacklogMutation::reconcile_complete(39));
         assert_eq!(mutations[1], BacklogMutation::claim(40, "agent-alice"));
 
         let events = telemetry.events.lock().unwrap();
@@ -7364,7 +9034,7 @@ mod tests {
         assert_eq!(outcome, CycleOutcome::Idle);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
-            vec![BacklogMutation::complete(52)]
+            vec![BacklogMutation::reconcile_complete(52)]
         );
         let events = telemetry.events.lock().unwrap();
         let reconciled = events
@@ -7479,7 +9149,7 @@ mod tests {
         );
 
         let mutations = backlog.recorded_mutations.lock().unwrap();
-        assert_eq!(mutations[0], BacklogMutation::complete(60));
+        assert_eq!(mutations[0], BacklogMutation::reconcile_complete(60));
         assert_eq!(mutations[1], BacklogMutation::claim(61, "agent-alice"));
         let events = telemetry.events.lock().unwrap();
         let reconciled = events
@@ -7537,7 +9207,7 @@ mod tests {
         assert_eq!(outcome, CycleOutcome::Idle);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
-            vec![BacklogMutation::complete(70)]
+            vec![BacklogMutation::reconcile_complete(70)]
         );
         assert!(
             !telemetry
@@ -7654,11 +9324,858 @@ mod tests {
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
             vec![
-                BacklogMutation::complete(90),
-                BacklogMutation::complete(91),
-                BacklogMutation::complete(92),
+                BacklogMutation::reconcile_complete(90),
+                BacklogMutation::reconcile_complete(91),
+                BacklogMutation::reconcile_complete(92),
             ],
             "reconciliation must cap mutations to MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE"
         );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_aborts_pass_without_commenting_on_acquire_exhausted() {
+        let mut gh_state = FakeGitHubState::default();
+        for num in [95, 96] {
+            let mut issue = base_issue(num, &[], &[]);
+            issue.state = "closed".to_string();
+            issue.state_reason = Some("completed".to_string());
+            gh_state.issues.insert(num, issue);
+        }
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                closed_items: vec![
+                    ClosedBacklogItem {
+                        issue_number: 95,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #210".to_string(),
+                    },
+                    ClosedBacklogItem {
+                        issue_number: 96,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #211".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::AcquireExhaustedProceeded],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::reconcile_complete(95)],
+            "reconciliation pass must abort after AcquireExhaustedProceeded without attempting #96"
+        );
+        assert!(
+            gh.0.lock().unwrap().comments.is_empty(),
+            "Stage 1 reconciliation must not post comments on closed issues"
+        );
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::BACKLOG_RECONCILED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_aborts_pass_without_commenting_on_verification_failed() {
+        let mut gh_state = FakeGitHubState::default();
+        for num in [97, 98] {
+            let mut issue = base_issue(num, &[], &[]);
+            issue.state = "closed".to_string();
+            issue.state_reason = Some("completed".to_string());
+            gh_state.issues.insert(num, issue);
+        }
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                closed_items: vec![
+                    ClosedBacklogItem {
+                        issue_number: 97,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #212".to_string(),
+                    },
+                    ClosedBacklogItem {
+                        issue_number: 98,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #213".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::VerificationFailedProceeded {
+                retries_attempted: 1,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::reconcile_complete(97)],
+            "reconciliation pass must abort after VerificationFailedProceeded without attempting #98"
+        );
+        assert!(
+            gh.0.lock().unwrap().comments.is_empty(),
+            "Stage 1 reconciliation must not post comments on closed issues"
+        );
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::BACKLOG_RECONCILED)
+        );
+    }
+
+    /// Synchronized in-memory [`BacklogPort`] simulating the atomic `refs/fabrica/locks/backlog`
+    /// critical section across multiple concurrent bot runners using the real `fabrica-core`
+    /// claim precondition, CONWIP check, owner fencing, and in-lock live issue eligibility check.
+    struct SharedAtomicBacklog {
+        body: Mutex<String>,
+        github: Arc<FakeGitHub>,
+        stale_scan: Option<BacklogScanSnapshot>,
+        recorded_order: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SharedAtomicBacklog {
+        fn new(
+            initial_body: &str,
+            github: Arc<FakeGitHub>,
+            stale_scan: Option<BacklogScanSnapshot>,
+            recorded_order: Arc<Mutex<Vec<String>>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                body: Mutex::new(initial_body.to_string()),
+                github,
+                stale_scan,
+                recorded_order,
+            })
+        }
+
+        fn body(&self) -> String {
+            self.body.lock().unwrap().clone()
+        }
+    }
+
+    impl BacklogPort for SharedAtomicBacklog {
+        fn scan_backlog<'a>(
+            &'a self,
+            _repo: &'a str,
+            _backlog_issue_number: u64,
+            _corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
+            Box::pin(async move {
+                if let Some(stale) = &self.stale_scan {
+                    return Ok(BacklogScanResult::Ready(stale.clone()));
+                }
+                let raw = self.body.lock().unwrap().clone();
+                let doc = fabrica_core::backlog::parse_backlog_document(&raw, None)
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+                let active_owner_issues: BTreeSet<u64> = doc
+                    .rows
+                    .iter()
+                    .filter(|r| r.conwip_owner.is_some())
+                    .filter_map(fabrica_core::backlog::BacklogRow::parsed_issue_number)
+                    .collect();
+                let eligible_items = doc
+                    .valid_rows()
+                    .filter(|(_, v)| v.owner.is_none() && v.prerequisites.is_empty())
+                    .map(|(_, v)| EligibleBacklogItem {
+                        issue_number: v.issue_number,
+                        subsystems: v.subsystems.clone(),
+                    })
+                    .collect();
+                Ok(BacklogScanResult::Ready(BacklogScanSnapshot {
+                    active_owner_count: doc.count_active_backlog_items(),
+                    active_owner_issues,
+                    eligible_items,
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                }))
+            })
+        }
+
+        fn apply_mutation<'a>(
+            &'a self,
+            repo: &'a str,
+            backlog_issue_number: u64,
+            config: &'a FabricaConfig,
+            mutation: &'a BacklogMutation,
+            corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+            self.apply_claim_mutation(repo, backlog_issue_number, config, mutation, 0, corr)
+        }
+
+        fn apply_claim_mutation<'a>(
+            &'a self,
+            _repo: &'a str,
+            _backlog_issue_number: u64,
+            config: &'a FabricaConfig,
+            mutation: &'a BacklogMutation,
+            extra_pr_only_count: usize,
+            _corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+            Box::pin(async move {
+                let mut body_guard = self.body.lock().unwrap();
+                let conwip_limit = matches!(mutation, BacklogMutation::Claim { .. }).then_some(
+                    fabrica_core::backlog::ClaimConwipLimit {
+                        max_active_backlog_items: config.limits.max_active_backlog_items as usize,
+                        extra_pr_only_count,
+                    },
+                );
+
+                if let BacklogMutation::Release { issue_number, .. } = mutation {
+                    // Snapshot live issue labels/assignees at the exact moment Release executes
+                    // to verify the escalation ordering invariant.
+                    let gh_guard = self.github.0.lock().unwrap();
+                    let issue = gh_guard.issues.get(issue_number).cloned();
+                    drop(gh_guard);
+                    if let Some(issue) = issue {
+                        self.recorded_order.lock().unwrap().push(format!(
+                            "release:#{issue_number}:labels={:?}:assignees={:?}",
+                            issue.labels, issue.assignees
+                        ));
+                    }
+                }
+
+                let patched = match fabrica_core::backlog::patch_backlog_body_with_conwip(
+                    &body_guard,
+                    None,
+                    mutation,
+                    conwip_limit,
+                ) {
+                    Ok(p) => p,
+                    Err(fabrica_core::backlog::BacklogPatchError::AlreadyClaimed {
+                        current_owner,
+                        ..
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedAlreadyClaimed {
+                            current_owner,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    Err(fabrica_core::backlog::BacklogPatchError::ConwipCapReached {
+                        active,
+                        max,
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedConwipCapReached {
+                            active,
+                            max,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    Err(fabrica_core::backlog::BacklogPatchError::NotOwnedByAgent {
+                        issue_number,
+                        current_owner,
+                        ..
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedNotOwned {
+                            issue_number,
+                            current_owner,
+                        });
+                    }
+                    Err(other) => return Err(AgentPortError::Backlog(other.to_string())),
+                };
+
+                if let BacklogMutation::Claim {
+                    issue_number,
+                    agent,
+                } = mutation
+                {
+                    let live = self
+                        .github
+                        .0
+                        .lock()
+                        .unwrap()
+                        .issues
+                        .get(issue_number)
+                        .cloned()
+                        .ok_or_else(|| {
+                            AgentPortError::GitHub(format!("issue #{issue_number} not found"))
+                        })?;
+                    if let Err(reason) =
+                        fabrica_core::agent::check_issue_eligible_for_in_lock_claim(&live, agent)
+                    {
+                        return Ok(BacklogMutationStatus::AbortedIneligible {
+                            reason,
+                            claim_rolled_back: true,
+                        });
+                    }
+                }
+
+                *body_guard = patched.body;
+                Ok(BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: !patched.changed,
+                })
+            })
+        }
+    }
+
+    fn bot_ctx(login: &str) -> RunnerContext {
+        let mut ctx = test_ctx();
+        ctx.agent_login = login.to_string();
+        ctx
+    }
+
+    fn ready_and_impl_stage_runner() -> Arc<FakeStageRunner> {
+        FakeStageRunner::new(vec![
+            Box::new(|_, req, budget| {
+                assert_eq!(req.stage, Stage::Readiness);
+                budget.record_spend(1.0);
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec!["AC1".to_string()],
+                        assumptions: vec![],
+                    }),
+                    1.0,
+                ))
+            }),
+            Box::new(|_, req, budget| {
+                assert_eq!(req.stage, Stage::Implementation);
+                budget.record_spend(1.0);
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: Some("feat(agent): implement".to_string()),
+                        pr_title: Some("feat(agent): implement".to_string()),
+                        pr_summary_bullets: vec!["Implemented feature".to_string()],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ])
+    }
+
+    #[tokio::test]
+    async fn concurrent_bot_claim_race_same_row_allows_only_one_winner_and_loser_advances() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Timeline | `agent` | | Ready for implementation | None |
+| 46 | #46 Followup | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.issues.insert(46, base_issue(46, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        let gh = FakeGitHub::new(gh_state);
+
+        // Both bots observe the same pre-claim stale scan containing [#45, #46].
+        let stale_scan = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![
+                EligibleBacklogItem {
+                    issue_number: 45,
+                    subsystems: vec!["agent".to_string()],
+                },
+                EligibleBacklogItem {
+                    issue_number: 46,
+                    subsystems: vec!["agent".to_string()],
+                },
+            ],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            Some(stale_scan),
+            Arc::new(Mutex::new(vec![])),
+        );
+
+        let beatriz_telemetry = RecordingTelemetry::new();
+        let mut beatriz = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: beatriz_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        // Beatriz wins #45 first.
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Alejandro runs with the stale scan listing #45 first: loses #45 without overwriting
+        // Beatriz's Owner or escalating #45, emits `work.claim_lost`, and advances to #46!
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(matches!(
+            alejandro_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 46,
+                ..
+            }
+        ));
+
+        let final_body = shared_backlog.body();
+        assert!(
+            final_body.contains("`@fabrica-beatriz[bot]`"),
+            "Beatriz must retain ownership of #45: {final_body}"
+        );
+        assert!(
+            final_body.contains("`@fabrica-alejandro[bot]`"),
+            "Alejandro must claim #46 instead: {final_body}"
+        );
+        assert!(
+            !gh.0.lock().unwrap().issues[&45].has_any_label(&[LABEL_NEEDS_HUMAN]),
+            "losing a claim race must never escalate #45 to needs-human"
+        );
+        assert!(
+            alejandro_telemetry.events().iter().any(|e| {
+                e.event == events::WORK_CLAIM_LOST
+                    && e.fields["issue_number"] == json!(45)
+                    && e.fields["reason"] == json!("already_claimed")
+                    && e.fields["current_owner"] == json!("fabrica-beatriz[bot]")
+            }),
+            "Alejandro must emit structured work.claim_lost event for #45"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_bot_claim_race_different_rows_cannot_exceed_conwip_cap() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 First | `agent` | | Ready for implementation | None |
+| 46 | #46 Second | `agent` | | Ready for implementation | None |
+| 47 | #47 Third | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.issues.insert(46, base_issue(46, &[], &[]));
+        gh_state.issues.insert(47, base_issue(47, &[], &[]));
+        let gh = FakeGitHub::new(gh_state);
+
+        let stale_scan_beatriz = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![EligibleBacklogItem {
+                issue_number: 45,
+                subsystems: vec!["agent".to_string()],
+            }],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let stale_scan_alejandro = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![
+                EligibleBacklogItem {
+                    issue_number: 46,
+                    subsystems: vec!["agent".to_string()],
+                },
+                EligibleBacklogItem {
+                    issue_number: 47,
+                    subsystems: vec!["agent".to_string()],
+                },
+            ],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+
+        let shared_body = Arc::new(SharedAtomicBacklog {
+            body: Mutex::new(initial_backlog.to_string()),
+            github: gh.clone(),
+            stale_scan: Some(stale_scan_beatriz),
+            recorded_order: Arc::new(Mutex::new(vec![])),
+        });
+
+        let mut config = FabricaConfig::default();
+        config.limits.max_active_backlog_items = 1;
+
+        let mut beatriz = IssueAgentRunner::new(
+            config.clone(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_body.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Alejandro now runs with a stale scan showing active_owner_count = 0 and candidates [#46, #47].
+        // Inside the lock, #45 is already active so CONWIP cap (1) is reached -> returns Idle immediately.
+        let alejandro_backlog = SharedAtomicBacklog::new(
+            &shared_body.body(),
+            gh.clone(),
+            Some(stale_scan_alejandro),
+            Arc::new(Mutex::new(vec![])),
+        );
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let alejandro_stages = FakeStageRunner::new(vec![]);
+        let mut alejandro = IssueAgentRunner::new(
+            config,
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: alejandro_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: alejandro_stages.clone(),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert_eq!(alejandro_outcome, CycleOutcome::Idle);
+        assert!(
+            alejandro_stages.invoked_stages.lock().unwrap().is_empty(),
+            "Alejandro must not start Stage 2 when CONWIP cap is reached"
+        );
+        let doc =
+            fabrica_core::backlog::parse_backlog_document(&alejandro_backlog.body(), None).unwrap();
+        assert_eq!(
+            doc.count_active_backlog_items(),
+            1,
+            "active backlog items must never exceed limits.max_active_backlog_items"
+        );
+        assert!(alejandro_telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(46)
+                && e.fields["reason"] == json!("conwip_cap_reached")
+                && e.fields["active"] == json!(1)
+                && e.fields["max"] == json!(1)
+        }));
+    }
+
+    #[tokio::test]
+    async fn escalation_applies_blocking_label_before_release_preventing_racing_bot_reclaim() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Escalating | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        let gh = FakeGitHub::new(gh_state);
+        let order_log = Arc::new(Mutex::new(vec![]));
+
+        let stale_scan = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![EligibleBacklogItem {
+                issue_number: 45,
+                subsystems: vec!["agent".to_string()],
+            }],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            Some(stale_scan),
+            order_log.clone(),
+        );
+
+        // Beatriz claims #45, then Stage 2 returns `needs_clarification` (bounce_readiness).
+        let mut beatriz = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+                    assert_eq!(req.stage, Stage::Readiness);
+                    budget.record_spend(1.0);
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Need clarification".to_string(),
+                            verdict: ReadinessVerdict::NeedsClarification,
+                            questions: vec![ReadinessQuestion {
+                                id: "q1".to_string(),
+                                topic: "Spec".to_string(),
+                                question: "Which option?".to_string(),
+                                file_refs: vec![],
+                                suggested_default: None,
+                            }],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        1.0,
+                    ))
+                })]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::ReadinessBounced {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Verify the escalation ordering invariant: blocking label AND human assignee were
+        // already present on #45 BEFORE `Release` cleared `Owner` in `#1`.
+        let logged = order_log.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1);
+        assert!(
+            logged[0].contains("needs-clarification") && logged[0].contains("maintainer-tim"),
+            "blocking label and human assignee must be applied before BacklogMutation::Release: {}",
+            logged[0]
+        );
+
+        // Verify that an in-lock claim attempt by a racing bot against the post-escalation state
+        // is rejected as `AbortedIneligible` without mutating `#1`, even though `Owner` is empty.
+        let in_lock_status = shared_backlog
+            .apply_claim_mutation(
+                "example-org/example-repo",
+                1,
+                &FabricaConfig::default(),
+                &BacklogMutation::claim(45, "fabrica-alejandro[bot]"),
+                0,
+                &CorrelationContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                in_lock_status,
+                BacklogMutationStatus::AbortedIneligible {
+                    claim_rolled_back: true,
+                    ..
+                }
+            ),
+            "expected AbortedIneligible after Beatriz escalated #45, got {in_lock_status:?}"
+        );
+        assert!(
+            !shared_backlog.body().contains("`@fabrica-alejandro[bot]`"),
+            "racing bot must not reclaim an escalated issue"
+        );
+
+        // Also verify the runner's handling when the race happens between pre-lock fetch and
+        // in-lock check: emits `work.claim_lost` with `reason: "ineligible"`, does not escalate,
+        // and continues to the next eligible candidate (#46).
+        let mut gh_race = FakeGitHubState::default();
+        gh_race.issues.insert(45, base_issue(45, &[], &[]));
+        gh_race.issues.insert(46, base_issue(46, &[], &[]));
+        let gh_race = FakeGitHub::new(gh_race);
+        let race_backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![
+                    EligibleBacklogItem {
+                        issue_number: 45,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 46,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![
+                in_lock_status,
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh_race,
+                backlog: race_backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(matches!(
+            alejandro_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 46,
+                ..
+            }
+        ));
+        assert!(alejandro_telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(45)
+                && e.fields["reason"] == json!("ineligible")
+        }));
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_abort_with_coordinator_rollback_does_not_unassign_twice() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        let gh = FakeGitHub::new(gh_state);
+
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 45,
+                    subsystems: vec!["agent".to_string()],
+                }],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::AbortedAlreadyClaimed {
+                current_owner: "agent-beta".to_string(),
+                claim_rolled_back: true,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(), // non-bot user actor "agent-alpha"
+            RunnerPorts {
+                github: gh.clone(),
+                backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+
+        // Because the coordinator returned `claim_rolled_back: true`, the runner must NOT call
+        // `remove_issue_assignees` again.
+        let unassign_count = gh.0.lock().unwrap().timelines.get(&45).map_or(0, |tl| {
+            tl.iter()
+                .filter(|e| e.event_type == AssignmentEventType::Unassigned)
+                .count()
+        });
+        assert_eq!(
+            unassign_count, 0,
+            "runner must not unassign a second time when coordinator reports claim_rolled_back: true"
+        );
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(45)
+                && e.fields["reason"] == json!("already_claimed")
+        }));
     }
 }

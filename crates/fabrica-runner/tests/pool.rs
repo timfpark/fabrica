@@ -1,0 +1,434 @@
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use tempfile::tempdir;
+
+fn fabrica_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_fabrica"))
+}
+
+fn generate_test_rsa_pem(path: &Path) {
+    let output = Command::new("openssl")
+        .args(["genrsa", "-out", &path.display().to_string(), "2048"])
+        .output()
+        .expect("openssl genrsa should run");
+    assert!(output.status.success(), "openssl genrsa failed");
+}
+
+fn write_legacy_pool_json(pool_dir: &Path, alejandro_key: &Path, readonly_key: &Path) {
+    let pool_json = format!(
+        r#"{{
+  "version": 1,
+  "repo": "acme/demo",
+  "read_only_app": {{
+    "display_name": "Read-only",
+    "slug_key": "readonly",
+    "app_id": "10001",
+    "app_slug": "acme-agent-readonly",
+    "app_name": "acme-agent-readonly",
+    "bot_login": "acme-agent-readonly[bot]",
+    "key_file": "{}",
+    "html_url": "https://github.com/apps/acme-agent-readonly",
+    "created_at": "2026-12-11T00:00:00.000Z"
+  }},
+  "agents": {{
+    "alejandro": {{
+      "letter": "A",
+      "display_name": "Alejandro",
+      "slug_key": "alejandro",
+      "gender": "M",
+      "app_id": "20001",
+      "app_slug": "acme-agent-alejandro",
+      "app_name": "acme-agent-alejandro",
+      "bot_login": "acme-agent-alejandro[bot]",
+      "key_file": "{}",
+      "html_url": "https://github.com/apps/acme-agent-alejandro",
+      "created_at": "2026-12-11T00:00:00.000Z"
+    }}
+  }}
+}}"#,
+        readonly_key.display(),
+        alejandro_key.display()
+    );
+    std::fs::write(pool_dir.join("pool.json"), pool_json).unwrap();
+}
+
+fn spawn_mock_github(
+    responses: Vec<(&'static str, u16, &'static str)>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for (expected_prefix, status_code, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            assert!(
+                first_line.starts_with(expected_prefix),
+                "expected '{expected_prefix}', got '{first_line}'"
+            );
+            let reason = match status_code {
+                200 => "OK",
+                201 => "Created",
+                _ => "Error",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn pool_roster_resolves_origin_remote_and_supports_flags_and_json() {
+    let repo_dir = tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/widget.git",
+            ])
+            .current_dir(repo_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let out = fabrica_bin()
+        .args(["pool", "roster", "--count", "4", "--json"])
+        .current_dir(repo_dir.path())
+        .output()
+        .expect("run fabrica pool roster");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid roster JSON");
+    assert_eq!(parsed["repo"], "acme/widget");
+    assert_eq!(parsed["prefix"], "acme-agent");
+    let agents = parsed["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 4);
+    assert_eq!(agents[0]["name"], "Alejandro");
+    assert_eq!(agents[0]["app_name"], "acme-agent-alejandro");
+    assert_eq!(agents[3]["name"], "Daniela");
+
+    let per_repo_out = fabrica_bin()
+        .args([
+            "pool",
+            "roster",
+            "--repo",
+            "acme/widget",
+            "--per-repo",
+            "--name",
+            "beatriz",
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica pool roster --per-repo");
+    assert!(per_repo_out.status.success());
+    let per_repo_json: Value = serde_json::from_slice(&per_repo_out.stdout).unwrap();
+    assert_eq!(per_repo_json["prefix"], "acme-widget");
+    assert_eq!(
+        per_repo_json["agents"][0]["app_name"],
+        "acme-widget-beatriz"
+    );
+}
+
+#[test]
+fn pool_env_reads_legacy_pool_json_and_emits_shell_and_dotenv() {
+    let dir = tempdir().unwrap();
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "dummy").unwrap();
+    std::fs::write(&ro_key, "dummy").unwrap();
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    let shell_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "shell",
+        ])
+        .output()
+        .expect("run fabrica pool env shell");
+    assert!(shell_out.status.success());
+    let shell_stdout = String::from_utf8_lossy(&shell_out.stdout);
+    assert!(shell_stdout.contains("export FABRICA_REPO=\"acme/demo\""));
+    assert!(shell_stdout.contains("export FABRICA_AGENT_APP_ID=\"20001\""));
+    assert!(shell_stdout.contains("export FABRICA_GITHUB_READ_APP_ID=\"10001\""));
+    assert!(shell_stdout.ends_with("unset GH_TOKEN\n"));
+
+    let dotenv_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--format",
+            "dotenv",
+        ])
+        .output()
+        .expect("run fabrica pool env dotenv");
+    assert!(dotenv_out.status.success());
+    let dotenv_stdout = String::from_utf8_lossy(&dotenv_out.stdout);
+    assert!(dotenv_stdout.contains("FABRICA_REPO=acme/demo\n"));
+    assert!(dotenv_stdout.contains("FABRICA_GITHUB_READ_APP_ID=10001\n"));
+    assert!(dotenv_stdout.contains("FABRICA_RO_APP_KEY_PATH="));
+    assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_ID=20001\n"));
+    assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_KEY_PATH="));
+}
+
+#[test]
+fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
+    let dir = tempdir().unwrap();
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    generate_test_rsa_pem(&alejandro_key);
+    generate_test_rsa_pem(&ro_key);
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    // 1. Passing `pool status --json`
+    let (base_url, server) = spawn_mock_github(vec![
+        (
+            "GET /app ",
+            200,
+            r#"{"id":20001,"slug":"acme-agent-alejandro","name":"acme-agent-alejandro"}"#,
+        ),
+        (
+            "GET /repos/acme/demo/installation ",
+            200,
+            r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+        ),
+        (
+            "GET /app ",
+            200,
+            r#"{"id":10001,"slug":"acme-agent-readonly","name":"acme-agent-readonly"}"#,
+        ),
+        (
+            "GET /repos/acme/demo/installation ",
+            200,
+            r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#,
+        ),
+    ]);
+
+    let status_out = fabrica_bin()
+        .args([
+            "pool",
+            "status",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--json",
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool status");
+    server.join().unwrap();
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["agents"][0]["installation_id"], 901);
+    assert_eq!(status_json["read_only_app"]["installation_id"], 902);
+
+    // 2. Successful `pool mint --name alejandro` and `pool mint --name readonly`
+    let (base_url, server) = spawn_mock_github(vec![
+        (
+            "GET /repos/acme/demo/installation ",
+            200,
+            r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+        ),
+        (
+            "POST /app/installations/901/access_tokens ",
+            201,
+            r#"{"token":"ghs_cli_agent_token_123","permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+        ),
+        (
+            "GET /repos/acme/demo/installation ",
+            200,
+            r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read"}}"#,
+        ),
+        (
+            "POST /app/installations/902/access_tokens ",
+            201,
+            r#"{"token":"ghs_cli_readonly_token_456","permissions":{"metadata":"read","contents":"read","issues":"read"}}"#,
+        ),
+    ]);
+
+    let mint_agent = fabrica_bin()
+        .args([
+            "pool",
+            "mint",
+            "--name",
+            "alejandro",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool mint alejandro");
+    assert!(mint_agent.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&mint_agent.stdout).trim(),
+        "ghs_cli_agent_token_123"
+    );
+
+    let mint_ro = fabrica_bin()
+        .args([
+            "pool",
+            "mint",
+            "--name",
+            "readonly",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool mint readonly");
+    server.join().unwrap();
+    assert!(mint_ro.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&mint_ro.stdout).trim(),
+        "ghs_cli_readonly_token_456"
+    );
+
+    // 3. Reject non-read-only permissions on `pool mint --name readonly` with non-zero exit
+    let (base_url, server) = spawn_mock_github(vec![(
+        "GET /repos/acme/demo/installation ",
+        200,
+        r#"{"id":902,"permissions":{"metadata":"read","issues":"write"}}"#,
+    )]);
+    let bad_ro = fabrica_bin()
+        .args([
+            "pool",
+            "mint",
+            "--name",
+            "readonly",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool mint readonly with write perms");
+    server.join().unwrap();
+    assert!(!bad_ro.status.success());
+    let stderr = String::from_utf8_lossy(&bad_ro.stderr);
+    assert!(stderr.contains("error:"));
+    assert!(stderr.contains("issues"));
+}
+
+#[test]
+fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_conflicts() {
+    let tmp = tempdir().unwrap();
+    let pool_dir = tmp.path().join("uncreated-pool");
+
+    let dry_run_out = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--count",
+            "2",
+            "--org",
+            "acme-org",
+            "--pool-dir",
+            &pool_dir.display().to_string(),
+            "--no-browser",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run fabrica pool provision --dry-run");
+    assert!(
+        dry_run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run_out.stderr)
+    );
+    assert!(!pool_dir.exists(), "--dry-run must not create pool_dir");
+
+    let stdout = String::from_utf8_lossy(&dry_run_out.stdout);
+    assert!(stdout.contains("[dry-run] Target repository: acme/demo"));
+    assert!(stdout.contains("[dry-run] Registration host: org 'acme-org'"));
+    assert!(stdout.contains("acme-org-agent-alejandro"));
+    assert!(stdout.contains("acme-org-agent-beatriz"));
+    assert!(stdout.contains("acme-org-agent-readonly"));
+    assert!(stdout.contains("Agent write permissions:"));
+    assert!(stdout.contains("Read-only App permissions:"));
+
+    // Single-agent --name + --skip-readonly dry-run
+    let single_out = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--name",
+            "eduardo",
+            "--skip-readonly",
+            "--per-repo",
+            "--pool-dir",
+            &pool_dir.display().to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run fabrica pool provision --name eduardo --dry-run");
+    assert!(single_out.status.success());
+    let single_stdout = String::from_utf8_lossy(&single_out.stdout);
+    assert!(single_stdout.contains("acme-demo-eduardo"));
+    assert!(!single_stdout.contains("Read-only (shared)"));
+    assert!(!pool_dir.exists());
+
+    // Conflicting flags (--readonly-only + --skip-readonly) rejected by CLI
+    let conflict = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--readonly-only",
+            "--skip-readonly",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert!(!conflict.status.success());
+}

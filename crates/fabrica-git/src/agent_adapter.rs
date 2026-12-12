@@ -10,6 +10,7 @@ use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
 use fabrica_core::secret::SecretString;
 use fabrica_core::stage::Stage;
+use fabrica_core::worktree::ReapedWorktree;
 use std::path::{Path, PathBuf};
 
 const CONFIG_REL_PATH: &str = ".fabrica/config.yml";
@@ -30,6 +31,10 @@ impl WorktreeLease for WorktreeGuardLease {
         self.0.branch()
     }
 
+    fn reaped_worktrees(&self) -> &[ReapedWorktree] {
+        self.0.reaped_worktrees()
+    }
+
     fn cleanup(self: Box<Self>) -> Result<(), AgentPortError> {
         self.0
             .cleanup()
@@ -40,6 +45,7 @@ impl WorktreeLease for WorktreeGuardLease {
 /// Concrete [`GitWorkspacePort`] adapter backed by [`WorktreeManager`] and [`OriginMainPromptLoader`].
 pub struct GitWorkspaceAdapter {
     repo_root: PathBuf,
+    update_repo_root: Option<PathBuf>,
     worktree_manager: WorktreeManager,
     prompt_loader: OriginMainPromptLoader,
 }
@@ -50,9 +56,16 @@ impl GitWorkspaceAdapter {
         let prompt_loader = OriginMainPromptLoader::new(&root);
         Self {
             repo_root: root,
+            update_repo_root: None,
             worktree_manager,
             prompt_loader,
         }
+    }
+
+    #[must_use]
+    pub fn with_update_repo_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.update_repo_root = Some(dir.into());
+        self
     }
 }
 
@@ -60,6 +73,13 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
         refresh_origin_main(&self.repo_root).map_err(|e| AgentPortError::Git(e.to_string()))?;
         Ok(read_file_from_origin_main(&self.repo_root, CONFIG_REL_PATH).ok())
+    }
+
+    fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
+        let dir = self.update_repo_root.as_deref().unwrap_or(&self.repo_root);
+        refresh_origin_main(dir)
+            .map(Some)
+            .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn load_prompt_overrides(
@@ -83,6 +103,12 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
 
     fn read_origin_main_file(&self, relative_path: &str) -> Option<String> {
         read_file_from_origin_main(&self.repo_root, relative_path).ok()
+    }
+
+    fn reap_stale_worktrees(&self) -> Result<Vec<ReapedWorktree>, AgentPortError> {
+        self.worktree_manager
+            .reap_stale_own_worktrees()
+            .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn create_detached_readiness_worktree(

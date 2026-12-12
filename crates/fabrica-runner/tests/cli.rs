@@ -191,3 +191,20 @@ fn init_skip_github_dry_run_and_idempotent_scaffolding_work_without_clobbering()
         custom_marker
     );
 }
+
+#[test]
+fn run_exit_on_main_update_flags_enforce_cli_constraints() {
+    let conflict = fabrica_bin()
+        .args(["run", "--once", "--exit-on-main-update"])
+        .output()
+        .expect("run fabrica run with conflicting flags");
+    assert!(!conflict.status.success());
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("--once") || stderr.contains("--exit-on-main-update"));
+
+    let missing_enable = fabrica_bin()
+        .args(["run", "--update-baseline-sha", "abcdef123456"])
+        .output()
+        .expect("run fabrica run without --exit-on-main-update");
+    assert!(!missing_enable.status.success());
+}
