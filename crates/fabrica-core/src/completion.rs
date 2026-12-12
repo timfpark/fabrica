@@ -3,11 +3,13 @@ use crate::agent::{
     LABEL_REQUIRE_HUMAN_MERGE, has_any_label_ci,
 };
 use crate::attempt::parse_trace_anchor;
+use crate::convergence::{PrReview, is_decisive_review_state};
+use crate::diagnostics::is_bot_login;
 use crate::output::{FollowupCategory, FollowupProposal};
 use chrono::{DateTime, Utc};
 use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Result of evaluating the Stage 6 human reserved-path and label merge gate (ADR 0002).
@@ -74,6 +76,89 @@ pub fn evaluate_human_merge_gate(
         matched_paths,
         has_require_human_merge_label: has_label,
     }
+}
+
+/// Returns `true` if any changed file modifies a GitHub Actions workflow under `.github/workflows/`.
+pub fn touches_github_workflows(changed_files: &[String]) -> bool {
+    changed_files
+        .iter()
+        .map(|raw| normalize_repo_path(raw))
+        .any(|normalized| normalized.starts_with(".github/workflows/"))
+}
+
+/// Returns `true` if a GitHub merge error indicates missing `workflows` permission on the token.
+pub fn is_missing_workflows_permission_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    (lower.contains("refusing to allow")
+        && (lower.contains("workflow") || lower.contains(".github/workflows")))
+        || lower.contains("without `workflows` permission")
+        || lower.contains("without `workflow` scope")
+        || lower.contains("without workflows permission")
+        || lower.contains("without workflow scope")
+}
+
+/// Extracts distinct non-author, non-bot reviewer logins whose **latest** decisive review on the
+/// PR (`APPROVED`, `CHANGES_REQUESTED`, or `DISMISSED`) is `APPROVED` pinned to the exact
+/// `head_sha`.
+///
+/// Decisive reviews are evaluated across the entire PR before checking `head_sha` so that a later
+/// `CHANGES_REQUESTED` or `DISMISSED` review (even with a different or missing `commit_id`)
+/// revokes an earlier `APPROVED` review on `head_sha`.
+pub fn human_merge_approval_candidates(
+    pr_author: &str,
+    head_sha: &str,
+    reviews: &[PrReview],
+) -> Vec<String> {
+    let head_sha = head_sha.trim();
+    if head_sha.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<&PrReview> = reviews
+        .iter()
+        .filter(|r| !r.author.trim().is_empty())
+        .filter(|r| !r.author.trim().eq_ignore_ascii_case(pr_author.trim()))
+        .filter(|r| !is_bot_login(&r.author))
+        .filter(|r| is_decisive_review_state(&r.state))
+        .collect();
+    ordered.sort_by_key(|r| (r.submitted_at, r.id));
+
+    let mut latest: BTreeMap<String, &PrReview> = BTreeMap::new();
+    for review in ordered {
+        latest.insert(review.author.trim().to_ascii_lowercase(), review);
+    }
+
+    latest
+        .into_values()
+        .filter(|r| r.state.eq_ignore_ascii_case("APPROVED"))
+        .filter(|r| {
+            r.commit_id
+                .as_deref()
+                .is_some_and(|cid| cid.trim().eq_ignore_ascii_case(head_sha))
+        })
+        .map(|r| r.author.trim().to_string())
+        .collect()
+}
+
+/// Returns the first reviewer login that satisfies the Stage 6 human merge gate on `head_sha`:
+///
+/// - Reviewer is not `pr_author` and is not a bot account (`!is_bot_login`).
+/// - Reviewer's latest decisive review on the PR is `APPROVED` pinned to `head_sha`.
+/// - Reviewer holds repository `write`, `maintain`, or `admin` permission (present in
+///   `write_authorized_logins`, compared case-insensitively).
+pub fn find_authorized_human_merge_approver(
+    pr_author: &str,
+    head_sha: &str,
+    reviews: &[PrReview],
+    write_authorized_logins: &BTreeSet<String>,
+) -> Option<String> {
+    human_merge_approval_candidates(pr_author, head_sha, reviews)
+        .into_iter()
+        .find(|candidate| {
+            write_authorized_logins
+                .iter()
+                .any(|authorized| authorized.trim().eq_ignore_ascii_case(candidate))
+        })
 }
 
 /// Resolves the authoritative `first_claimed_at` timestamp per ADR 0003 Section 5:
@@ -150,6 +235,7 @@ pub fn format_human_merge_handoff_comment(
     required_approvals: u8,
     checks_count: usize,
     assigned_to: Option<&str>,
+    manual_merge_only_reason: Option<&str>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "## Ready for Human Merge (`{LABEL_NEEDS_HUMAN}`)\n");
@@ -175,6 +261,9 @@ pub fn format_human_merge_handoff_comment(
             "- **Explicit label gate:** `{LABEL_REQUIRE_HUMAN_MERGE}` label present on PR or linked issue"
         );
     }
+    if let Some(reason) = manual_merge_only_reason {
+        let _ = writeln!(out, "- **Workflow permissions:** {reason}");
+    }
 
     let _ = writeln!(out, "\n### Verification Results\n");
     let _ = writeln!(
@@ -193,10 +282,33 @@ pub fn format_human_merge_handoff_comment(
         let _ = writeln!(out, "- **Assigned human owner:** @{owner}");
     }
 
+    let requires_manual_merge =
+        manual_merge_only_reason.is_some() || touches_github_workflows(&decision.matched_paths);
+    let _ = writeln!(out, "\n### Next Steps\n");
+    if requires_manual_merge {
+        let _ = writeln!(
+            out,
+            "Because this PR modifies `.github/workflows/**` (or the agent token lacks GitHub \
+             `workflows` permission), **manual merge is required**—approving and removing \
+             `{LABEL_NEEDS_HUMAN}` cannot allow the agent to merge workflow files automatically. \
+             Please review the changes and merge PR #{pr_number} manually."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- **Option 1 (automated merge + cleanup):** Approve PR #{pr_number} on commit \
+             `{head_sha}` and remove `{LABEL_NEEDS_HUMAN}` so the agent merges it, updates the \
+             central Backlog Issue, and runs Stage 7 follow-up discovery automatically."
+        );
+        let _ = writeln!(
+            out,
+            "- **Option 2 (manual merge):** Review and merge PR #{pr_number} manually \
+             (note: PRs modifying `.github/workflows/**` always require manual merge)."
+        );
+    }
     let _ = writeln!(
         out,
-        "\nPlease review the reserved-path changes and merge PR #{pr_number} manually. \
-         The local agent worktree has been cleaned up and Backlog `Outcome` was updated to \
+        "\nThe local agent worktree has been cleaned up and Backlog `Outcome` was updated to \
          `Ready for human merge: PR #{pr_number}`."
     );
     out
@@ -414,5 +526,180 @@ mod tests {
         assert!(body.contains("`abcdef1234`"));
         assert!(body.contains("`needs-triage`"));
         assert!(body.contains("PR #42 review comment"));
+    }
+
+    fn make_review(
+        id: u64,
+        author: &str,
+        state: &str,
+        commit_id: Option<&str>,
+        minute: u32,
+    ) -> PrReview {
+        PrReview {
+            id,
+            author: author.to_string(),
+            author_association: crate::attempt::AuthorAssociation::Member,
+            state: state.to_string(),
+            commit_id: commit_id.map(str::to_string),
+            body: String::new(),
+            submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, minute, 0).unwrap()),
+        }
+    }
+
+    #[test]
+    fn authorized_human_approval_on_exact_head_sha_satisfies_gate() {
+        let sha = "a".repeat(40);
+        let reviews = vec![
+            make_review(1, "agent-reviewer[bot]", "APPROVED", Some(&sha), 1),
+            make_review(2, "maintainer-alice", "APPROVED", Some(&sha), 2),
+            make_review(3, "maintainer-alice", "COMMENTED", Some(&sha), 3),
+        ];
+        let candidates = human_merge_approval_candidates("agent-author[bot]", &sha, &reviews);
+        assert_eq!(candidates, vec!["maintainer-alice".to_string()]);
+
+        let writers = BTreeSet::from(["Maintainer-Alice".to_string()]);
+        assert_eq!(
+            find_authorized_human_merge_approver("agent-author[bot]", &sha, &reviews, &writers),
+            Some("maintainer-alice".to_string())
+        );
+    }
+
+    #[test]
+    fn bot_author_and_non_write_approvals_do_not_satisfy_gate() {
+        let sha = "b".repeat(40);
+        let reviews = vec![
+            make_review(1, "agent-author", "APPROVED", Some(&sha), 1),
+            make_review(2, "fabrica-peer[bot]", "APPROVED", Some(&sha), 2),
+            make_review(3, "external-reader", "APPROVED", Some(&sha), 3),
+        ];
+        let candidates = human_merge_approval_candidates("agent-author", &sha, &reviews);
+        assert_eq!(candidates, vec!["external-reader".to_string()]);
+
+        let writers = BTreeSet::from(["maintainer-alice".to_string()]);
+        assert_eq!(
+            find_authorized_human_merge_approver("agent-author", &sha, &reviews, &writers),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_sha_or_later_changes_requested_or_dismissed_revokes_human_approval() {
+        let sha_old = "c".repeat(40);
+        let sha_new = "d".repeat(40);
+        let writers = BTreeSet::from(["maintainer-alice".to_string()]);
+
+        // Stale SHA after conflict resolution or feedback push
+        let stale_reviews = vec![make_review(
+            1,
+            "maintainer-alice",
+            "APPROVED",
+            Some(&sha_old),
+            1,
+        )];
+        assert_eq!(
+            find_authorized_human_merge_approver(
+                "agent-author",
+                &sha_new,
+                &stale_reviews,
+                &writers
+            ),
+            None
+        );
+
+        // Later CHANGES_REQUESTED (even without commit_id) revokes earlier approval on sha_new
+        let revoked_by_changes = vec![
+            make_review(1, "maintainer-alice", "APPROVED", Some(&sha_new), 1),
+            make_review(2, "maintainer-alice", "CHANGES_REQUESTED", None, 2),
+        ];
+        assert_eq!(
+            find_authorized_human_merge_approver(
+                "agent-author",
+                &sha_new,
+                &revoked_by_changes,
+                &writers
+            ),
+            None
+        );
+
+        // Later DISMISSED revokes earlier approval on sha_new
+        let revoked_by_dismiss = vec![
+            make_review(1, "maintainer-alice", "APPROVED", Some(&sha_new), 1),
+            make_review(2, "maintainer-alice", "DISMISSED", Some(&sha_new), 2),
+        ];
+        assert_eq!(
+            find_authorized_human_merge_approver(
+                "agent-author",
+                &sha_new,
+                &revoked_by_dismiss,
+                &writers
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn workflow_detection_and_missing_workflows_permission_error_matching() {
+        assert!(touches_github_workflows(&[
+            "src/lib.rs".to_string(),
+            "./.github/workflows/ci.yml".to_string()
+        ]));
+        assert!(!touches_github_workflows(&[
+            ".fabrica/config.yml".to_string(),
+            ".github/instructions/rust.instructions.md".to_string(),
+        ]));
+
+        assert!(is_missing_workflows_permission_error(
+            "HTTP 403: refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
+        ));
+        assert!(is_missing_workflows_permission_error(
+            "refusing to allow a Personal Access Token to create or update workflow `.github/workflows/release.yml` without `workflow` scope"
+        ));
+        assert!(!is_missing_workflows_permission_error(
+            "HTTP 405: Pull Request is not mergeable"
+        ));
+    }
+
+    #[test]
+    fn handoff_comment_documents_approve_and_unlabel_and_workflow_manual_merge() {
+        let decision = HumanMergeGateDecision {
+            requires_human_merge: true,
+            matched_paths: vec![".fabrica/config.yml".to_string()],
+            has_require_human_merge_label: false,
+        };
+        let comment = format_human_merge_handoff_comment(
+            72,
+            101,
+            "abcdef1234",
+            &decision,
+            1,
+            1,
+            3,
+            Some("maintainer-alice"),
+            None,
+        );
+        assert!(
+            comment.contains("Approve PR #101 on commit `abcdef1234` and remove `needs-human`")
+        );
+        assert!(comment.contains("Stage 7"));
+        assert!(comment.contains(".github/workflows/**"));
+
+        let wf_decision = HumanMergeGateDecision {
+            requires_human_merge: true,
+            matched_paths: vec![".github/workflows/ci.yml".to_string()],
+            has_require_human_merge_label: false,
+        };
+        let wf_comment = format_human_merge_handoff_comment(
+            72,
+            102,
+            "abcdef1234",
+            &wf_decision,
+            1,
+            1,
+            3,
+            Some("maintainer-alice"),
+            Some("PR modifies `.github/workflows/**`."),
+        );
+        assert!(wf_comment.contains("**manual merge is required**"));
+        assert!(wf_comment.contains("workflows"));
     }
 }
