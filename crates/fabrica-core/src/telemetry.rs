@@ -515,6 +515,7 @@ pub mod events {
     pub const TELEMETRY_SHIP_DROPPED: &str = "telemetry.ship_dropped";
     pub const STAGE_TRANSITION: &str = "stage.transition";
     pub const WORK_CLAIMED: &str = "work.claimed";
+    pub const WORK_CLAIM_LOST: &str = "work.claim_lost";
     pub const PROMPT_RENDERED: &str = "prompt.rendered";
     pub const PROMPT_TRUNCATED: &str = "prompt.truncated";
     pub const LOCK_ACQUIRED: &str = "lock.acquired";
