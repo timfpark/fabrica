@@ -87,14 +87,14 @@ The runner determines `ChangeClass` using strict precedence so higher-trust repo
   "regression_tests": [
     {
       "suite": "rust-workspace",
-      "test_id": "fabrica_core::backlog::tests::parse_row_handles_escaped_pipe",
+      "test_id": "fabrica-core/backlog::tests::parse_row_handles_escaped_pipe",
       "kind": "regression"
     }
   ],
   "intentional_test_removals": [
     {
       "suite": "rust-workspace",
-      "test_id": "fabrica_core::legacy::tests::old_parser_behavior",
+      "test_id": "fabrica-core/legacy::tests::old_parser_behavior",
       "reason": "Removed deprecated v0 parser replaced by ADR 0004 parser"
     }
   ]
@@ -108,7 +108,7 @@ The runner determines `ChangeClass` using strict precedence so higher-trust repo
 
 The runner never trusts declarations alone:
 
-1. Run each affected suite's `list_command` at `effective_base_sha` and `head_sha` to obtain canonical test ID sets `T_base` and `T_head`.
+1. Run each affected suite's `list_command` at `effective_base_sha` and `head_sha` to obtain canonical test ID sets `T_base` and `T_head`. For binary-scoped runners such as `cargo-nextest` (where `cargo nextest list --message-format json` keys testcases by `rust-suites` binary ID and `libtest-json` emits `<binary_id>$<test_name>`), `fabrica-core` normalizes every entry to the canonical `<binary_id>/<test_name>` ID (for example, `fabrica-core/backlog::tests::parse_row_handles_escaped_pipe` or `fabrica-core::cli/parses_config`).
 2. Compute `added_tests = T_head \ T_base` and `removed_tests = T_base \ T_head`.
 3. Validate that every declared `test_id` in `regression_tests` exists in `T_head`. Any declared ID missing from `T_head` fails with `invalid_declaration` (preventing hallucinated or misspelled names).
 4. Build the verification target set as the union of all declared `regression_tests` and all undeclared `added_tests` (so an agent cannot bypass verification by omitting a new test from its JSON output).
@@ -152,13 +152,15 @@ The feature worktree is **never** mutated, stashed, or reverted during test-vali
 
 #### Structured per-test results
 
-Exit codes alone are forbidden as proof of test execution. Every configured suite MUST emit a structured per-test report in one of the supported formats:
+Exit codes alone are forbidden as proof of test execution. Every configured suite MUST emit a structured per-test report in one of the supported formats, categorized by report transport:
 
-* `junit_xml` (universal fallback supported by `cargo-nextest`, Vitest, Jest, `pytest`, Go `gotestsum`, JUnit, NUnit)
-* `cargo_nextest_json` / `cargo_libtest_json`
-* `vitest_json`
-* `pytest_json`
-* `go_test_json`
+* **File-based formats** (suite writes the report to `{report_path}`, which `run_command` MUST include):
+  * `junit_xml` (universal fallback supported by `cargo-nextest`, Vitest, Jest, `pytest`, Go `gotestsum`, JUnit, NUnit)
+  * `vitest_json`
+  * `pytest_json`
+* **Stdout-based formats** (runner captures child `stdout` directly as the structured report; `{report_path}` is omitted from `run_command`):
+  * `cargo_libtest_json` (`cargo nextest run --message-format libtest-json` or `cargo test --format json` NDJSON; nextest's `<binary_id>$<test_name>` event names are normalized to `<binary_id>/<test_name>`)
+  * `go_test_json` (`go test -json` NDJSON)
 
 The pure parser in `fabrica-core` verifies that **every targeted `test_id` appears in the structured report** with an explicit executed status (`passed` or `failed`). If a command exits `0` with zero matching tests (for example, `cargo test <filter>` reporting `running 0 tests`) or omits any targeted test ID, the gate fails with `vacuous_zero_executed` or `missing_targeted_test`. When zero tests are targeted (for example, `exempt` paths), the gate reports verdict `skipped`—never `passed`.
 
@@ -211,9 +213,9 @@ Built-in skip/ignore/xfail patterns scanned on added (`+`) test lines cover Rust
 `checks.local_command` executes a static repository-owned string via `sh -c`. By contrast, test-validity commands pass agent-authored or diff-discovered `test_id` values. To eliminate command-injection and argument-injection vectors:
 
 * `list_command` and `run_command` MUST be specified as explicit `argv` arrays (`Vec<String>`), executed directly via `Command::new(&argv[0]).args(&argv[1..])` without a shell (`sh`, `bash`, `cmd`, or `powershell` wrappers are rejected by `fabrica doctor` and config validation).
-* `run_command` supports only two structured placeholders: `{test_id}` (expanded once per targeted test or joined as separate argv elements after `--`) and `{report_path}` (an ephemeral file path created by the runner inside `$TMPDIR` or the verification scratch directory).
-* Every `test_id` is validated by `fabrica-core` against a strict allowlist (`^[A-Za-z0-9_.:/\-\[\] ]{1,256}$`), rejecting control characters, NUL bytes, newlines, shell metacharacters, and leading `-` characters that could be parsed as flags.
-* Child processes inherit the same scrubbed environment as `SystemLocalCheckRunner` (removing `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_GITHUB_TOKEN`, `COPILOT_PROVIDER_*`, and setting `GIT_TERMINAL_PROMPT=0`).
+* `run_command` supports structured placeholders: `{test_id}` (the full canonical test ID) — or, for binary-scoped runners such as `cargo-nextest` using `<binary_id>/<test_name>` IDs, the pair `{binary_id}` and `{test_name}` derived by splitting `test_id` on its single `/` — plus `{report_path}` (an ephemeral file path created by the runner inside `$TMPDIR` or the verification scratch directory, required for file-based `report_format`s and omitted for stdout-based formats where the runner captures `stdout` directly).
+* Every `test_id` is validated by `fabrica-core` against a strict allowlist (`^[A-Za-z0-9_.:/\-\[\] ]{1,256}$`), rejecting control characters, NUL bytes, newlines, shell metacharacters, filter-expression operators (`(`, `)`, `&`, `|`, `~`, `=`), and leading `-` characters that could be parsed as flags. When a suite uses `{binary_id}` / `{test_name}`, the runner additionally verifies that `test_id` contains exactly one `/` separating non-empty `binary_id` and `test_name` components with no whitespace.
+* Child processes inherit the same scrubbed environment as `SystemLocalCheckRunner` (removing `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_GITHUB_TOKEN`, `COPILOT_PROVIDER_*`, and setting `GIT_TERMINAL_PROMPT=0`). A suite may declare an optional static `env` map (`BTreeMap<String, String>`, default empty) for non-secret runner flags (such as `NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1"`), applied after scrubbing; config validation and `fabrica doctor` reject blocked security-sensitive keys (`GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_*`, `LD_PRELOAD`, `DYLD_*`, `PATH`, `GIT_ASKPASS`, `GIT_SSH_COMMAND`).
 
 #### Execution boundary (preserving ADR 0003 read-only review)
 
@@ -255,7 +257,7 @@ checks:
 ```
 
 * **`fabrica init` impact:** `starter_config_yml` keeps `checks.test_validity` omitted (or commented with `mode: off`) so newly initialized repositories remain zero-config and parse identically to `FabricaConfig::default()`.
-* **`fabrica doctor` impact:** When `checks.test_validity.mode != off`, `fabrica doctor` validates that: (1) `suites` is non-empty with unique IDs, (2) every `list_command[0]` and `run_command[0]` executable resolves on `PATH` and is not a shell interpreter (`sh`, `bash`, `zsh`), (3) `run_command` contains `{test_id}` and `{report_path}`, (4) `report_format` is recognized, and (5) all path globs compile cleanly.
+* **`fabrica doctor` impact:** When `checks.test_validity.mode != off`, `fabrica doctor` validates that: (1) `suites` is non-empty with unique IDs, (2) every `list_command[0]` and `run_command[0]` executable resolves on `PATH` and is not a shell interpreter (`sh`, `bash`, `zsh`), (3) `run_command` contains `{test_id}` (or both `{binary_id}` and `{test_name}`), and contains `{report_path}` if and only if `report_format` is file-based (`junit_xml`, `vitest_json`, `pytest_json`; stdout-based formats `cargo_libtest_json` and `go_test_json` omit `{report_path}` and parse captured `stdout`), (4) `report_format` is recognized, (5) all path globs compile cleanly, and (6) any optional per-suite `env` keys are valid POSIX variable names excluding blocked security-sensitive variables.
 
 #### Enforcement modes and retry budget
 
@@ -276,9 +278,9 @@ checks:
 * **Commits:** base `1111111` → head `2222222`
 * **Suite integrity:** `rust-workspace`: 312 → 313 tests (+1 added, 0 removed, 0 new skip/ignore markers)
 
-| Suite          | Test ID                                                      | Source   | Base              | Head   | Flake rerun | Outcome      |
-|----------------|--------------------------------------------------------------|----------|-------------------|--------|-------------|--------------|
-| rust-workspace | `fabrica_core::backlog::tests::parse_row_handles_escaped_pipe` | declared | `assertion_failure` | `passed` | `passed` (1/1) | `red_to_green` |
+| Suite          | Test ID                                                       | Source   | Base                | Head     | Flake rerun    | Outcome        |
+|----------------|---------------------------------------------------------------|----------|---------------------|----------|----------------|----------------|
+| rust-workspace | `fabrica-core/backlog::tests::parse_row_handles_escaped_pipe` | declared | `assertion_failure` | `passed` | `passed` (1/1) | `red_to_green` |
 ```
 
 On Stage 5a/5b/5c pushes, the runner updates the `### Test Validity & Suite Integrity` section so Stage 4 reviewers always inspect evidence matching the current `headRefOid`.
@@ -334,6 +336,8 @@ checks:
           - crates/*/tests/**/*.rs
         inline_test_strategy: rust_cfg_test
         include_doctests: false
+        env:
+          NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1"
         list_command:
           - cargo
           - nextest
@@ -351,20 +355,19 @@ checks:
           - --no-fail-fast
           - --message-format
           - libtest-json
-          - --
-          - --exact
-          - "{test_id}"
+          - -E
+          - "binary_id(={binary_id}) & test(={test_name})"
         report_format: cargo_libtest_json
 ```
 
 Execution trace for a bug fix in `crates/fabrica-core/src/backlog.rs` (which contains both production code and an inline `#[cfg(test)] mod tests` block):
 
 1. Issue #142 carries label `bug` → runner resolves `ChangeClass::BugFix` (`trigger: label:bug`).
-2. Stage 3 fixes the parser bug in `crates/fabrica-core/src/backlog.rs`, adds `fn parse_row_handles_escaped_pipe()` inside `#[cfg(test)] mod tests`, commits, and declares it in `regression_tests`.
+2. Stage 3 fixes the parser bug in `crates/fabrica-core/src/backlog.rs`, adds `fn parse_row_handles_escaped_pipe()` inside `#[cfg(test)] mod tests`, commits, and declares `fabrica-core/backlog::tests::parse_row_handles_escaped_pipe` in `regression_tests`.
 3. `checks.local_command` (`./tools/check`) passes on `head`.
-4. Runner computes `effective_base_sha = git merge-base origin/main HEAD`, runs `list_command` at `base` and `head`, confirms `parse_row_handles_escaped_pipe` is in `T_head \ T_base` and `removed_tests` is empty, and scans `+` diff lines for new `#[ignore]` markers (0 found).
+4. Runner computes `effective_base_sha = git merge-base origin/main HEAD`, runs `list_command` at `base` and `head`, normalizes nextest's `rust-suites` entries to `<binary_id>/<test_name>`, confirms `fabrica-core/backlog::tests::parse_row_handles_escaped_pipe` is in `T_head \ T_base` and `removed_tests` is empty, and scans `+` diff lines for new `#[ignore]` markers (0 found).
 5. `fabrica-git` creates `<worktree_base>/<agent>/verify-issue-142-<sha>-<nonce>/` at `effective_base_sha`. `fabrica-core`'s `rust_cfg_test` splicer grafts only the `#[cfg(test)] mod tests` block from `head`'s `backlog.rs` into `base`'s `backlog.rs`, leaving `base`'s buggy parser intact.
-6. Runner executes `run_command` (argv-only, no shell) targeting `fabrica_core::backlog::tests::parse_row_handles_escaped_pipe` on the disposable worktree, parses `cargo_libtest_json`, and confirms `BaseOutcome::AssertionFailure`.
+6. Runner executes `run_command` (argv-only, no shell, injecting the suite's allowlisted `NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1` after credential scrubbing) targeting `binary_id=fabrica-core` and `test_name=backlog::tests::parse_row_handles_escaped_pipe` on the disposable worktree, captures `stdout` as the `cargo_libtest_json` report (normalizing `fabrica-core$backlog::tests::parse_row_handles_escaped_pipe` to the canonical ID), and confirms `BaseOutcome::AssertionFailure`.
 7. Runner executes the same targeted test on `head` (initial + 1 flake rerun) and confirms 2/2 `passed`.
 8. RAII drop removes the disposable worktree, the runner emits `test_validity.completed` (with `command.completed` events tagged `source: "test_validity"`), and renders the red→green table into the PR's `## Validation` section before pushing.
 
