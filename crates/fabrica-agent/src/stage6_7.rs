@@ -7,10 +7,12 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::{
-    LifecycleTimestamps, compute_lifecycle_durations, evaluate_human_merge_gate,
-    format_followup_issue_body, format_human_merge_handoff_comment,
-    format_stage6_backlog_fallback_note, format_stage7_validation_failure_note,
-    non_negative_duration_ms, resolve_first_claimed_at,
+    HumanMergeGateDecision, LifecycleTimestamps, compute_lifecycle_durations,
+    evaluate_human_merge_gate, find_authorized_human_merge_approver, format_followup_issue_body,
+    format_human_merge_handoff_comment, format_stage6_backlog_fallback_note,
+    format_stage7_validation_failure_note, human_merge_approval_candidates,
+    is_missing_workflows_permission_error, non_negative_duration_ms, resolve_first_claimed_at,
+    touches_github_workflows,
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
@@ -26,7 +28,7 @@ use fabrica_core::telemetry::{
     METRIC_PR_MERGED_COUNT, MetricRecord, events,
 };
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 pub(crate) struct Stage6Context {
@@ -45,6 +47,143 @@ pub(crate) struct Stage6Context {
 }
 
 impl IssueAgentRunner {
+    #[allow(clippy::too_many_arguments)]
+    async fn handoff_for_human_merge(
+        &self,
+        issue_number: u64,
+        pr_number: u64,
+        base_sha: &str,
+        head_sha: &str,
+        pr_author: &str,
+        reviews: &[PrReview],
+        total_checks: usize,
+        first_claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        gate_decision: HumanMergeGateDecision,
+        feature_worktree: Box<dyn WorktreeLease>,
+        manual_merge_only_reason: Option<&str>,
+    ) -> Result<CycleOutcome, AgentError> {
+        let mut handoff_corr = self.pr_corr(Some(issue_number), pr_number, None);
+        handoff_corr.base_sha = Some(base_sha.to_string());
+        handoff_corr.head_sha = Some(head_sha.to_string());
+
+        let human = self
+            .ports
+            .github
+            .resolve_human_owner(
+                &self.ctx.repo,
+                issue_number,
+                self.ctx.backlog_issue_number,
+                std::slice::from_ref(&self.ctx.agent_login),
+            )
+            .await?;
+
+        let approvals_count = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
+        let handoff_comment = self.redact(&format_human_merge_handoff_comment(
+            issue_number,
+            pr_number,
+            head_sha,
+            &gate_decision,
+            approvals_count,
+            self.config.review.required_approvals,
+            total_checks,
+            human.assignee.as_deref(),
+            manual_merge_only_reason,
+        ));
+
+        self.ports
+            .github
+            .comment_issue(&self.ctx.repo, pr_number, &handoff_comment)
+            .await?;
+        let _ = self
+            .ports
+            .github
+            .comment_issue(&self.ctx.repo, issue_number, &handoff_comment)
+            .await;
+
+        // Remove `needs-review` if present and apply `needs-human` on both PR and linked issue.
+        let _ = self
+            .ports
+            .github
+            .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
+            .await;
+        self.ports
+            .github
+            .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
+            .await?;
+        self.ports
+            .github
+            .add_issue_labels(
+                &self.ctx.repo,
+                issue_number,
+                &[LABEL_NEEDS_HUMAN.to_string()],
+            )
+            .await?;
+
+        // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
+        self.unassign_self_from_issue_if_user(issue_number).await;
+        if let Some(assignee) = &human.assignee {
+            self.ports
+                .github
+                .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
+                .await?;
+        }
+
+        // Update Backlog Issue under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
+        let release_mutation =
+            BacklogMutation::handoff_human_merge(issue_number, &self.ctx.agent_login, pr_number);
+        let _ = self
+            .ports
+            .backlog
+            .apply_mutation(
+                &self.ctx.repo,
+                self.ctx.backlog_issue_number,
+                &self.config,
+                &release_mutation,
+                &handoff_corr,
+            )
+            .await?;
+
+        let now = self.ports.runtime.now_utc();
+        let claim_to_handoff_ms = non_negative_duration_ms(first_claimed_at, Some(now));
+
+        let mut fields = Map::new();
+        fields.insert(
+            "matched_paths".to_string(),
+            json!(gate_decision.matched_paths),
+        );
+        fields.insert(
+            "has_label".to_string(),
+            json!(gate_decision.has_require_human_merge_label),
+        );
+        fields.insert("assigned_to".to_string(), json!(human.assignee));
+        fields.insert(
+            "claim_to_handoff_ms".to_string(),
+            json!(claim_to_handoff_ms),
+        );
+        if let Some(reason) = manual_merge_only_reason {
+            fields.insert("workflow_permission_fallback".to_string(), json!(true));
+            fields.insert("manual_merge_reason".to_string(), json!(reason));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::PR_HANDOFF_HUMAN_MERGE,
+            &handoff_corr,
+            now,
+            fields,
+        ));
+
+        // Clean up local worktree and local feature branch before returning to Stage 1.
+        let _ = feature_worktree.cleanup();
+
+        Ok(CycleOutcome::HandedOffForHumanMerge {
+            issue_number,
+            pr_number,
+            matched_paths: gate_decision.matched_paths,
+            has_label: gate_decision.has_require_human_merge_label,
+            assigned_to: human.assignee,
+        })
+    }
+
     /// Executes Stage 6 (Merge, Human Reserved-Path Gate, and Backlog Completion) followed
     /// unconditionally by Stage 7 (Follow-up Discovery and Cleanup) per ADRs 0002–0004.
     #[allow(clippy::too_many_lines)]
@@ -121,131 +260,76 @@ impl IssueAgentRunner {
             s6.merge_detail.created_at,
         );
 
+        let mut human_merge_approver: Option<String> = None;
         if gate_decision.requires_human_merge {
-            let mut handoff_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
-            handoff_corr.base_sha = Some(base_sha);
-            handoff_corr.head_sha = Some(head_sha.clone());
-
-            let human = self
-                .ports
-                .github
-                .resolve_human_owner(
-                    &self.ctx.repo,
-                    live_issue.number,
-                    self.ctx.backlog_issue_number,
-                    std::slice::from_ref(&self.ctx.agent_login),
-                )
-                .await?;
-
-            let approvals_count =
-                count_distinct_peer_approvals(&pr_author, &head_sha, &s6.reviews).len();
-            let handoff_comment = self.redact(&format_human_merge_handoff_comment(
-                live_issue.number,
-                pr_number,
-                &head_sha,
-                &gate_decision,
-                approvals_count,
-                self.config.review.required_approvals,
-                live_ci_summary.total_checks,
-                human.assignee.as_deref(),
-            ));
-
-            self.ports
-                .github
-                .comment_issue(&self.ctx.repo, pr_number, &handoff_comment)
-                .await?;
-            let _ = self
-                .ports
-                .github
-                .comment_issue(&self.ctx.repo, live_issue.number, &handoff_comment)
-                .await;
-
-            // Remove `needs-review` if present and apply `needs-human` on both PR and linked issue.
-            let _ = self
-                .ports
-                .github
-                .remove_issue_label(&self.ctx.repo, pr_number, LABEL_NEEDS_REVIEW)
-                .await;
-            self.ports
-                .github
-                .add_issue_labels(&self.ctx.repo, pr_number, &[LABEL_NEEDS_HUMAN.to_string()])
-                .await?;
-            self.ports
-                .github
-                .add_issue_labels(
-                    &self.ctx.repo,
-                    live_issue.number,
-                    &[LABEL_NEEDS_HUMAN.to_string()],
-                )
-                .await?;
-
-            // Unassign `@me` (when user actor) and assign the resolved human owner on the linked issue.
-            self.unassign_self_from_issue_if_user(live_issue.number)
-                .await;
-            if let Some(assignee) = &human.assignee {
-                self.ports
-                    .github
-                    .add_issue_assignees(
-                        &self.ctx.repo,
-                        live_issue.number,
-                        std::slice::from_ref(assignee),
-                    )
-                    .await?;
+            let candidates = human_merge_approval_candidates(&pr_author, &head_sha, &s6.reviews);
+            let mut perm_cache: HashMap<String, bool> = HashMap::new();
+            let mut write_authorized: BTreeSet<String> = BTreeSet::new();
+            for candidate in &candidates {
+                let key = candidate.to_ascii_lowercase();
+                let has_write = if let Some(&cached) = perm_cache.get(&key) {
+                    cached
+                } else {
+                    let allowed = self
+                        .ports
+                        .github
+                        .user_has_write_permission(&self.ctx.repo, candidate)
+                        .await?;
+                    perm_cache.insert(key, allowed);
+                    allowed
+                };
+                if has_write {
+                    write_authorized.insert(candidate.clone());
+                    break;
+                }
             }
 
-            // Update Backlog Issue under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
-            let release_mutation = BacklogMutation::handoff_human_merge(
-                live_issue.number,
-                &self.ctx.agent_login,
-                pr_number,
+            human_merge_approver = find_authorized_human_merge_approver(
+                &pr_author,
+                &head_sha,
+                &s6.reviews,
+                &write_authorized,
             );
-            let _ = self
-                .ports
-                .backlog
-                .apply_mutation(
-                    &self.ctx.repo,
-                    self.ctx.backlog_issue_number,
-                    &self.config,
-                    &release_mutation,
-                    &handoff_corr,
-                )
-                .await?;
 
-            let now = self.ports.runtime.now_utc();
-            let claim_to_handoff_ms = non_negative_duration_ms(first_claimed_at, Some(now));
+            if human_merge_approver.is_none() {
+                return self
+                    .handoff_for_human_merge(
+                        live_issue.number,
+                        pr_number,
+                        &base_sha,
+                        &head_sha,
+                        &pr_author,
+                        &s6.reviews,
+                        live_ci_summary.total_checks,
+                        first_claimed_at,
+                        gate_decision,
+                        s6.feature_worktree,
+                        None,
+                    )
+                    .await;
+            }
 
-            let mut fields = Map::new();
-            fields.insert(
-                "matched_paths".to_string(),
-                json!(gate_decision.matched_paths),
-            );
-            fields.insert(
-                "has_label".to_string(),
-                json!(gate_decision.has_require_human_merge_label),
-            );
-            fields.insert("assigned_to".to_string(), json!(human.assignee));
-            fields.insert(
-                "claim_to_handoff_ms".to_string(),
-                json!(claim_to_handoff_ms),
-            );
-            self.ports.telemetry.emit(LogRecord::new(
-                LogLevel::Info,
-                events::PR_HANDOFF_HUMAN_MERGE,
-                &handoff_corr,
-                now,
-                fields,
-            ));
-
-            // Clean up local worktree and local feature branch before returning to Stage 1.
-            let _ = s6.feature_worktree.cleanup();
-
-            return Ok(CycleOutcome::HandedOffForHumanMerge {
-                issue_number: live_issue.number,
-                pr_number,
-                matched_paths: gate_decision.matched_paths,
-                has_label: gate_decision.has_require_human_merge_label,
-                assigned_to: human.assignee,
-            });
+            if touches_github_workflows(&diff_snapshot.changed_files) {
+                return self
+                    .handoff_for_human_merge(
+                        live_issue.number,
+                        pr_number,
+                        &base_sha,
+                        &head_sha,
+                        &pr_author,
+                        &s6.reviews,
+                        live_ci_summary.total_checks,
+                        first_claimed_at,
+                        gate_decision,
+                        s6.feature_worktree,
+                        Some(
+                            "PR modifies `.github/workflows/**`, which requires manual merge \
+                             because GitHub App tokens without `workflows: write` cannot merge \
+                             workflow file changes.",
+                        ),
+                    )
+                    .await;
+            }
         }
 
         // ---------- Stage 6b: Merge PR, Confirm Issue Closed, Update Backlog ----------
@@ -263,6 +347,26 @@ impl IssueAgentRunner {
             .await
         {
             Ok(res) => res,
+            Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
+                return self
+                    .handoff_for_human_merge(
+                        live_issue.number,
+                        pr_number,
+                        &base_sha,
+                        &head_sha,
+                        &pr_author,
+                        &s6.reviews,
+                        live_ci_summary.total_checks,
+                        first_claimed_at,
+                        gate_decision,
+                        s6.feature_worktree,
+                        Some(
+                            "GitHub rejected automated merge due to missing `workflows` \
+                             permission on the agent token; manual merge is required.",
+                        ),
+                    )
+                    .await;
+            }
             Err(err) => {
                 let _ = s6.feature_worktree.cleanup();
                 return self
@@ -306,6 +410,9 @@ impl IssueAgentRunner {
             "pr_open_to_merge_ms".to_string(),
             json!(pr_open_to_merge_ms),
         );
+        if let Some(approver) = &human_merge_approver {
+            merged_fields.insert("human_merge_approver".to_string(), json!(approver));
+        }
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::PR_MERGED,

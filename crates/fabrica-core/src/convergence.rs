@@ -401,7 +401,7 @@ pub fn select_aggregate_ci_failure_class(
 
 // ---------- Review Approval, Changes-Requested & Round Counting ----------
 
-fn is_decisive_review_state(state: &str) -> bool {
+pub fn is_decisive_review_state(state: &str) -> bool {
     matches!(
         state.trim().to_ascii_uppercase().as_str(),
         "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"

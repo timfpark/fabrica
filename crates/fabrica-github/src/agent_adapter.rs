@@ -454,6 +454,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn user_has_write_permission<'a>(
+        &'a self,
+        repo: &'a str,
+        username: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .user_has_write_permission(repo, username)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn get_check_runs<'a>(
         &'a self,
         repo: &'a str,

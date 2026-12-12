@@ -906,6 +906,20 @@ impl GhExecutor for MultiAgentMockGh {
             }
         }
 
+        // GET /repos/{repo}/collaborators/{username}/permission
+        if method == "GET"
+            && let Some(rest) = endpoint
+                .strip_prefix("/repos/example-org/example-repo/collaborators/")
+                .and_then(|s| s.strip_suffix("/permission"))
+        {
+            let permission = if rest.eq_ignore_ascii_case("maintainer-alice") {
+                "admin"
+            } else {
+                "read"
+            };
+            return Ok(http_ok(json!({ "permission": permission })));
+        }
+
         panic!("unhandled mock gh request: {method} {endpoint} (args={args:?})");
     }
 }
