@@ -1,0 +1,25 @@
+[package]
+name = "fabrica-telemetry-postgres"
+description = "PostgreSQL 16+ TelemetryStore adapter, embedded migrations, and commit-safe seq watermark for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+fabrica-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx-core = { workspace = true, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "json"] }
+sqlx-postgres = { workspace = true, features = ["chrono", "json"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+uuid.workspace = true

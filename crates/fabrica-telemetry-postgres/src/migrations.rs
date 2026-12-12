@@ -1,0 +1,265 @@
+use fabrica_core::telemetry_api::TelemetryStoreError;
+use sqlx_core::{executor::Executor, row::Row};
+use sqlx_postgres::PgPool;
+
+/// Transaction-scoped PostgreSQL advisory lock key serializing schema migrations
+/// across concurrent API replicas during startup (`"fabrmig1"` in ASCII).
+pub const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x6661_6272_6d69_6731_i64;
+
+/// A single forward-only embedded SQL migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// Ordered forward-only PostgreSQL 16+ schema migrations.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "0001_init",
+    sql: include_str!("../migrations/0001_init.sql"),
+}];
+
+/// Highest embedded migration version.
+pub const LATEST_SCHEMA_VERSION: u32 = 1;
+
+/// Splits a PostgreSQL migration script into individual non-empty SQL statements,
+/// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single_quote = false;
+    let mut in_line_comment = false;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if in_single_quote {
+            current.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            in_line_comment = true;
+            continue;
+        }
+
+        if ch == '\'' {
+            in_single_quote = true;
+            current.push(ch);
+            continue;
+        }
+
+        if ch == ';' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_string());
+            }
+            current.clear();
+            continue;
+        }
+
+        current.push(ch);
+    }
+
+    let trailing = current.trim();
+    if !trailing.is_empty() {
+        statements.push(trailing.to_string());
+    }
+
+    statements
+}
+
+/// Runs all pending embedded forward-only migrations inside a transaction guarded by
+/// [`MIGRATION_ADVISORY_LOCK_KEY`] and returns the active schema version.
+pub async fn run_migrations(pool: &PgPool) -> Result<u32, TelemetryStoreError> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        TelemetryStoreError::Migration(format!("failed to begin migration tx: {e}"))
+    })?;
+
+    sqlx_core::query::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(MIGRATION_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            TelemetryStoreError::Migration(format!(
+                "failed to acquire migration advisory lock: {e}"
+            ))
+        })?;
+
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+    )
+    .await
+    .map_err(|e| {
+        TelemetryStoreError::Migration(format!("failed to ensure schema_migrations table: {e}"))
+    })?;
+
+    let applied_rows =
+        sqlx_core::query::query("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Migration(format!("failed to read applied migrations: {e}"))
+            })?;
+
+    let mut max_applied: u32 = 0;
+    for row in applied_rows {
+        let v: i32 = row.try_get("version").map_err(|e| {
+            TelemetryStoreError::Migration(format!("invalid schema_migrations.version: {e}"))
+        })?;
+        let v_u32 = u32::try_from(v).map_err(|_| {
+            TelemetryStoreError::Migration(format!("negative schema migration version: {v}"))
+        })?;
+        max_applied = max_applied.max(v_u32);
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version <= max_applied {
+            continue;
+        }
+
+        for stmt in split_sql_statements(migration.sql) {
+            tx.execute(stmt.as_str()).await.map_err(|e| {
+                TelemetryStoreError::Migration(format!(
+                    "migration {} (v{}) failed: {e}",
+                    migration.name, migration.version
+                ))
+            })?;
+        }
+
+        let version_i32 = i32::try_from(migration.version).map_err(|_| {
+            TelemetryStoreError::Migration(format!(
+                "migration version {} overflows i32",
+                migration.version
+            ))
+        })?;
+
+        sqlx_core::query::query(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())
+             ON CONFLICT (version) DO NOTHING",
+        )
+        .bind(version_i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            TelemetryStoreError::Migration(format!(
+                "failed to record migration v{}: {e}",
+                migration.version
+            ))
+        })?;
+
+        max_applied = migration.version;
+    }
+
+    tx.commit().await.map_err(|e| {
+        TelemetryStoreError::Migration(format!("failed to commit migration tx: {e}"))
+    })?;
+
+    Ok(max_applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_strictly_ascending_and_match_latest_version() {
+        assert_ne!(MIGRATIONS, []);
+        let mut prev = 0u32;
+        for m in MIGRATIONS {
+            assert!(
+                m.version > prev,
+                "migration versions must be strictly ascending"
+            );
+            assert_ne!(m.name, "");
+            assert_ne!(m.sql.trim(), "");
+            prev = m.version;
+        }
+        assert_eq!(prev, LATEST_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn init_migration_defines_all_phase1_tables_and_required_indexes() {
+        let init_sql = MIGRATIONS[0].sql;
+        let statements = split_sql_statements(init_sql);
+        assert!(
+            statements.len() >= 20,
+            "expected all Phase 1 tables and indexes in 0001_init.sql"
+        );
+
+        let required_tables = [
+            "CREATE TABLE IF NOT EXISTS schema_migrations",
+            "CREATE TABLE IF NOT EXISTS telemetry_events",
+            "CREATE TABLE IF NOT EXISTS telemetry_metrics",
+            "CREATE TABLE IF NOT EXISTS agent_fleet_state",
+            "CREATE TABLE IF NOT EXISTS github_timeline_events",
+            "CREATE TABLE IF NOT EXISTS issue_lifecycles",
+            "CREATE TABLE IF NOT EXISTS issue_participants",
+            "CREATE TABLE IF NOT EXISTS execution_baselines",
+        ];
+        for table in required_tables {
+            assert!(
+                init_sql.contains(table),
+                "0001_init.sql missing required table DDL: {table}"
+            );
+        }
+
+        let required_indexes = [
+            "ON telemetry_events (repo, issue_trace_id, ts)",
+            "ON telemetry_events (repo, agent, ts)",
+            "ON telemetry_events (agent, ts)",
+            "ON telemetry_events (event, ts)",
+            "ON telemetry_events (repo, head_sha)",
+            "ON telemetry_events (repo, merge_commit_sha)",
+            "ON agent_fleet_state (agent, last_seen_at DESC)",
+            "ON issue_participants (agent, last_seen_at DESC)",
+            "ON issue_participants (repo, issue_number)",
+        ];
+        for index in required_indexes {
+            assert!(
+                init_sql.contains(index),
+                "0001_init.sql missing required index DDL: {index}"
+            );
+        }
+
+        // Verify PostgreSQL 16+ commit-safe seq column and role check constraint
+        assert!(init_sql.contains("seq BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE"));
+        assert!(init_sql.contains("CHECK (role IN ('author', 'reviewer'))"));
+    }
+
+    #[test]
+    fn split_sql_statements_handles_comments_and_quoted_semicolons() {
+        let sample = "
+            -- leading comment with ; semicolon
+            CREATE TABLE foo (a TEXT DEFAULT 'a;b''c');
+            -- trailing comment
+            CREATE INDEX idx_foo ON foo (a);
+        ";
+        let stmts = split_sql_statements(sample);
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0], "CREATE TABLE foo (a TEXT DEFAULT 'a;b''c')");
+        assert_eq!(stmts[1], "CREATE INDEX idx_foo ON foo (a)");
+    }
+}
