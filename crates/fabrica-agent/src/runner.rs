@@ -1073,7 +1073,7 @@ impl IssueAgentRunner {
 
     /// Performs a bounded Stage 1 reconciliation pass over backlog rows whose linked
     /// GitHub issues were observed as `CLOSED` (`COMPLETED` or `null`), verifying each
-    /// uncached before applying `BacklogMutation::Complete` under `refs/fabrica/locks/backlog`.
+    /// uncached before applying `BacklogMutation::ReconcileComplete` under `refs/fabrica/locks/backlog`.
     async fn reconcile_closed_backlog_rows(
         &self,
         closed_items: &[ClosedBacklogItem],
@@ -1100,7 +1100,7 @@ impl IssueAgentRunner {
             }
 
             let corr = self.issue_corr(item.issue_number, None);
-            let mutation = BacklogMutation::complete(item.issue_number);
+            let mutation = BacklogMutation::reconcile_complete(item.issue_number);
             let status = self
                 .ports
                 .backlog
@@ -1139,7 +1139,9 @@ impl IssueAgentRunner {
                         ));
                     }
                 }
-                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                BacklogMutationStatus::AcquireExhaustedProceeded
+                | BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                | BacklogMutationStatus::VerificationFailedProceeded { .. }
                 | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. } => {
                     // Stop reconciling further rows this cycle to avoid hammering a contended lock.
                     break;
@@ -8969,7 +8971,7 @@ mod tests {
         );
 
         let mutations = backlog.recorded_mutations.lock().unwrap();
-        assert_eq!(mutations[0], BacklogMutation::complete(39));
+        assert_eq!(mutations[0], BacklogMutation::reconcile_complete(39));
         assert_eq!(mutations[1], BacklogMutation::claim(40, "agent-alice"));
 
         let events = telemetry.events.lock().unwrap();
@@ -9032,7 +9034,7 @@ mod tests {
         assert_eq!(outcome, CycleOutcome::Idle);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
-            vec![BacklogMutation::complete(52)]
+            vec![BacklogMutation::reconcile_complete(52)]
         );
         let events = telemetry.events.lock().unwrap();
         let reconciled = events
@@ -9147,7 +9149,7 @@ mod tests {
         );
 
         let mutations = backlog.recorded_mutations.lock().unwrap();
-        assert_eq!(mutations[0], BacklogMutation::complete(60));
+        assert_eq!(mutations[0], BacklogMutation::reconcile_complete(60));
         assert_eq!(mutations[1], BacklogMutation::claim(61, "agent-alice"));
         let events = telemetry.events.lock().unwrap();
         let reconciled = events
@@ -9205,7 +9207,7 @@ mod tests {
         assert_eq!(outcome, CycleOutcome::Idle);
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
-            vec![BacklogMutation::complete(70)]
+            vec![BacklogMutation::reconcile_complete(70)]
         );
         assert!(
             !telemetry
@@ -9322,11 +9324,147 @@ mod tests {
         assert_eq!(
             *backlog.recorded_mutations.lock().unwrap(),
             vec![
-                BacklogMutation::complete(90),
-                BacklogMutation::complete(91),
-                BacklogMutation::complete(92),
+                BacklogMutation::reconcile_complete(90),
+                BacklogMutation::reconcile_complete(91),
+                BacklogMutation::reconcile_complete(92),
             ],
             "reconciliation must cap mutations to MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_aborts_pass_without_commenting_on_acquire_exhausted() {
+        let mut gh_state = FakeGitHubState::default();
+        for num in [95, 96] {
+            let mut issue = base_issue(num, &[], &[]);
+            issue.state = "closed".to_string();
+            issue.state_reason = Some("completed".to_string());
+            gh_state.issues.insert(num, issue);
+        }
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                closed_items: vec![
+                    ClosedBacklogItem {
+                        issue_number: 95,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #210".to_string(),
+                    },
+                    ClosedBacklogItem {
+                        issue_number: 96,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #211".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::AcquireExhaustedProceeded],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::reconcile_complete(95)],
+            "reconciliation pass must abort after AcquireExhaustedProceeded without attempting #96"
+        );
+        assert!(
+            gh.0.lock().unwrap().comments.is_empty(),
+            "Stage 1 reconciliation must not post comments on closed issues"
+        );
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::BACKLOG_RECONCILED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_aborts_pass_without_commenting_on_verification_failed() {
+        let mut gh_state = FakeGitHubState::default();
+        for num in [97, 98] {
+            let mut issue = base_issue(num, &[], &[]);
+            issue.state = "closed".to_string();
+            issue.state_reason = Some("completed".to_string());
+            gh_state.issues.insert(num, issue);
+        }
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                closed_items: vec![
+                    ClosedBacklogItem {
+                        issue_number: 97,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #212".to_string(),
+                    },
+                    ClosedBacklogItem {
+                        issue_number: 98,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #213".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::VerificationFailedProceeded {
+                retries_attempted: 1,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::reconcile_complete(97)],
+            "reconciliation pass must abort after VerificationFailedProceeded without attempting #98"
+        );
+        assert!(
+            gh.0.lock().unwrap().comments.is_empty(),
+            "Stage 1 reconciliation must not post comments on closed issues"
+        );
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::BACKLOG_RECONCILED)
         );
     }
 

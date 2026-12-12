@@ -145,6 +145,9 @@ fn map_mutation_outcome(outcome: BacklogMutationOutcome) -> BacklogMutationStatu
         BacklogMutationOutcome::VerificationFailedClaimRolledBack { retries_attempted } => {
             BacklogMutationStatus::VerificationFailedClaimRolledBack { retries_attempted }
         }
+        BacklogMutationOutcome::VerificationFailedProceeded { retries_attempted } => {
+            BacklogMutationStatus::VerificationFailedProceeded { retries_attempted }
+        }
         BacklogMutationOutcome::VerificationFailedNotedOnIssue { retries_attempted } => {
             BacklogMutationStatus::VerificationFailedNotedOnIssue { retries_attempted }
         }

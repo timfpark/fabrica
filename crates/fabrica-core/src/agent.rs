@@ -232,6 +232,9 @@ pub enum BacklogMutationStatus {
     VerificationFailedClaimRolledBack {
         retries_attempted: u32,
     },
+    VerificationFailedProceeded {
+        retries_attempted: u32,
+    },
     VerificationFailedNotedOnIssue {
         retries_attempted: u32,
     },

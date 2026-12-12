@@ -1564,6 +1564,10 @@ pub enum BacklogMutation {
     },
     /// Stage 6 completion: idempotently remove row `#<n>` and strip `#<n>` from remaining valid rows' `Prerequisite` cells.
     Complete { issue_number: u64 },
+    /// Stage 1 best-effort closed-row reconciliation: idempotently remove row `#<n>` and strip
+    /// `#<n>` from remaining valid rows' `Prerequisite` cells without posting Stage 6 diagnostic
+    /// issue comments or sleeping for Stage 6 recovery on lock/verification failure.
+    ReconcileComplete { issue_number: u64 },
 }
 
 impl BacklogMutation {
@@ -1630,12 +1634,17 @@ impl BacklogMutation {
         Self::Complete { issue_number }
     }
 
+    pub const fn reconcile_complete(issue_number: u64) -> Self {
+        Self::ReconcileComplete { issue_number }
+    }
+
     pub const fn issue_number(&self) -> u64 {
         match self {
             Self::Claim { issue_number, .. }
             | Self::UpdateOutcome { issue_number, .. }
             | Self::Release { issue_number, .. }
-            | Self::Complete { issue_number } => *issue_number,
+            | Self::Complete { issue_number }
+            | Self::ReconcileComplete { issue_number } => *issue_number,
         }
     }
 
@@ -1644,7 +1653,7 @@ impl BacklogMutation {
             Self::Claim { .. } => LockPurpose::Claim,
             Self::UpdateOutcome { .. } => LockPurpose::Outcome,
             Self::Release { .. } => LockPurpose::Release,
-            Self::Complete { .. } => LockPurpose::Complete,
+            Self::Complete { .. } | Self::ReconcileComplete { .. } => LockPurpose::Complete,
         }
     }
 
@@ -1659,7 +1668,7 @@ impl BacklogMutation {
             Self::UpdateOutcome { outcome, .. } | Self::Release { outcome, .. } => {
                 Some(unescape_gfm_pipes(&sanitize_agent_outcome(outcome)))
             }
-            Self::Complete { .. } => None,
+            Self::Complete { .. } | Self::ReconcileComplete { .. } => None,
         }
     }
 }
@@ -2002,7 +2011,8 @@ pub fn patch_backlog_body_for_retry_with_conwip(
             replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
             expected_modified_indices.insert(idx);
         }
-        BacklogMutation::Complete { issue_number } => {
+        BacklogMutation::Complete { issue_number }
+        | BacklogMutation::ReconcileComplete { issue_number } => {
             // Fail safe if any row carrying target issue_number is malformed or duplicated.
             if let Some((_, row)) = doc.find_row_by_issue(*issue_number)
                 && let Some(malformed) = row.as_malformed()
@@ -2241,7 +2251,8 @@ pub fn verify_patch_invariants(
 
     // Confirm semantic verification predicate already holds on the candidate body.
     let verification = match mutation {
-        BacklogMutation::Complete { issue_number } => verify_complete_mutation(
+        BacklogMutation::Complete { issue_number }
+        | BacklogMutation::ReconcileComplete { issue_number } => verify_complete_mutation(
             candidate_body,
             repo,
             *issue_number,
@@ -2360,7 +2371,10 @@ pub fn verify_backlog_mutation(
                 },
             }
         }
-        BacklogMutation::Complete { issue_number } => verify_complete_doc(&doc, *issue_number, &[]),
+        BacklogMutation::Complete { issue_number }
+        | BacklogMutation::ReconcileComplete { issue_number } => {
+            verify_complete_doc(&doc, *issue_number, &[])
+        }
     }
 }
 
@@ -2554,16 +2568,19 @@ pub fn check_conflict_retry_precondition_with_conwip(
                 },
             }
         }
-        BacklogMutation::Complete { issue_number } => match doc.find_row_by_issue(*issue_number) {
-            Some((_, row)) if row.as_malformed().is_some() => {
-                ConflictPrecondition::HumanSuperseded {
-                    details: format!("row #{issue_number} became malformed"),
+        BacklogMutation::Complete { issue_number }
+        | BacklogMutation::ReconcileComplete { issue_number } => {
+            match doc.find_row_by_issue(*issue_number) {
+                Some((_, row)) if row.as_malformed().is_some() => {
+                    ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} became malformed"),
+                    }
                 }
+                _ => ConflictPrecondition::CanRetry {
+                    prerequisites: Vec::new(),
+                },
             }
-            _ => ConflictPrecondition::CanRetry {
-                prerequisites: Vec::new(),
-            },
-        },
+        }
     }
 }
 
