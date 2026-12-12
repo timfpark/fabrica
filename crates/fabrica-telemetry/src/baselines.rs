@@ -24,6 +24,10 @@ pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
 
 /// Projects a [`LogRecord`] (`command.completed`, `ci.check.completed`, or `ci.run.completed`)
 /// into a normalized [`ExecutionBaselineRecord`] for rolling baseline storage and queries.
+///
+/// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
+/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is
+/// absent) rather than individual check execution time.
 pub fn project_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
     if record.repo.trim().is_empty() || record.event_id.trim().is_empty() {
         return None;
@@ -324,9 +328,11 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
 
     /// Queries persisted CI baselines grouped by `(repo, check_name, runner_label, branch_context)`.
     ///
-    /// Defaults to `source = "ci_check"` so aggregate CI wait-time rows (`source = "ci_run"`)
-    /// are excluded from per-check duration baselines unless explicitly requested via
-    /// `filter.source`.
+    /// Defaults to `source = "ci_check"` (per-check execution duration) so aggregate CI wait-time
+    /// rows (`source = "ci_run"`) are excluded unless explicitly requested via `filter.source`.
+    /// When querying `source = "ci_run"`, reported `duration_ms` values represent aggregate CI
+    /// wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is absent)
+    /// rather than individual check execution time.
     pub async fn query_ci_baselines(
         &self,
         range: &TimeRangeQuery,

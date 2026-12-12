@@ -234,6 +234,10 @@ pub struct StoredGitHubTimelineEvent {
 }
 
 /// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
+///
+/// For `source = "ci_run"` rows projected from `ci.run.completed`, `duration_ms` stores the
+/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is
+/// absent) rather than individual check execution time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBaselineRecord {
     pub event_id: String,
