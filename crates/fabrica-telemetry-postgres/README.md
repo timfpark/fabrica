@@ -1,0 +1,40 @@
+---
+title: fabrica-telemetry-postgres
+description: Implementation crate providing the PostgreSQL 16+ TelemetryStore adapter, forward-only embedded migrations, and commit-safe SSE seq watermark
+author: Tim Park
+ms.date: 2026-12-11
+ms.topic: reference
+keywords:
+  - rust
+  - implementation
+  - telemetry
+  - postgres
+  - storage
+estimated_reading_time: 2
+---
+
+## Overview
+
+* **Crate kind:** Implementation (library only)
+* **Workspace dependencies:** `fabrica-core`
+
+`fabrica-telemetry-postgres` owns Fabrica's optional PostgreSQL 16+ implementation of `fabrica-core::TelemetryStore` per [ADR 0007](../../docs/adrs/0007-telemetry-database-state-ledger-and-outbox.md) using pure-Rust TLS (`rustls` via `sqlx`):
+
+* `migrations`: Embedded forward-only versioned SQL migrations (`migrations/NNNN_*.sql`) tracked in `schema_migrations(version, applied_at)`.
+* `watermark`: Commit-safe `seq` watermark strategies (`SeqWatermarkStrategy::AdvisoryLock` and `SeqWatermarkStrategy::SnapshotXmin`) preventing SSE `Last-Event-ID` consumers from permanently skipping events across concurrent out-of-order commits.
+* `projection`: Pure projection helpers mapping ingested `LogRecord` events into `agent_fleet_state`, `issue_participants`, and `execution_baselines`.
+* `query`: Keyset cursor encoding/decoding and multi-repo / per-agent SQL query builders.
+* `store`: `PostgresTelemetryStore` implementing `fabrica_core::TelemetryStore`.
+
+## Running PostgreSQL integration tests
+
+Unit tests (migration SQL validation, projections, cursor encoding, and query construction) always run via `cargo test -p fabrica-telemetry-postgres`.
+
+Live PostgreSQL integration tests in `tests/postgres_integration.rs` are automatically enabled when `FABRICA_TEST_POSTGRES_URL` is set in the environment (and skip cleanly with an informational message when unset):
+
+```bash
+export FABRICA_TEST_POSTGRES_URL="postgres://postgres:postgres@127.0.0.1:5432/fabrica_test"
+cargo test -p fabrica-telemetry-postgres --test postgres_integration -- --nocapture
+```
+
+Each integration test creates an isolated temporary PostgreSQL schema (`fabrica_test_<uuid>`), runs embedded migrations inside that schema, exercises all `TelemetryStore` operations (including multi-repo/per-agent queries, `issue_participants`, and concurrent out-of-order `seq` watermark visibility), and drops the temporary schema on completion.

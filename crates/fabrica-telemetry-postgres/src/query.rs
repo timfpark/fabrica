@@ -1,0 +1,888 @@
+use crate::watermark::SeqWatermarkStrategy;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use fabrica_core::config::LogLevel;
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStoreError,
+    TimeRangeQuery,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
+use std::str::FromStr;
+
+pub const DEFAULT_PAGE_LIMIT: usize = 50;
+pub const MAX_PAGE_LIMIT: usize = 500;
+
+/// Normalizes a requested page limit into `[1, MAX_PAGE_LIMIT]`.
+pub fn normalize_page_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsCursor {
+    pub ts: DateTime<Utc>,
+    pub seq: i64,
+}
+
+impl EventsCursor {
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        URL_SAFE_NO_PAD.encode(json)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, TelemetryStoreError> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw.trim())
+            .map_err(|e| TelemetryStoreError::Validation(format!("invalid events cursor: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| TelemetryStoreError::Validation(format!("invalid events cursor: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuesCursor {
+    pub updated_at: DateTime<Utc>,
+    pub repo: String,
+    pub issue_number: i64,
+}
+
+impl IssuesCursor {
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        URL_SAFE_NO_PAD.encode(json)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, TelemetryStoreError> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw.trim())
+            .map_err(|e| TelemetryStoreError::Validation(format!("invalid issues cursor: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| TelemetryStoreError::Validation(format!("invalid issues cursor: {e}")))
+    }
+}
+
+pub const fn log_level_as_str(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Warn => "warn",
+        LogLevel::Error => "error",
+    }
+}
+
+pub fn parse_log_level(raw: &str) -> Result<LogLevel, TelemetryStoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "debug" => Ok(LogLevel::Debug),
+        "info" => Ok(LogLevel::Info),
+        "warn" => Ok(LogLevel::Warn),
+        "error" => Ok(LogLevel::Error),
+        other => Err(TelemetryStoreError::Query(format!(
+            "unknown log level '{other}'"
+        ))),
+    }
+}
+
+pub const fn metric_kind_as_str(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::Counter => "counter",
+        MetricKind::Histogram => "histogram",
+    }
+}
+
+pub const fn issue_role_as_str(role: AgentIssueRole) -> &'static str {
+    match role {
+        AgentIssueRole::Author => "author",
+        AgentIssueRole::Reviewer => "reviewer",
+    }
+}
+
+pub fn parse_issue_role(raw: &str) -> Result<AgentIssueRole, TelemetryStoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "author" => Ok(AgentIssueRole::Author),
+        "reviewer" => Ok(AgentIssueRole::Reviewer),
+        other => Err(TelemetryStoreError::Query(format!(
+            "unknown issue participant role '{other}'"
+        ))),
+    }
+}
+
+pub const fn issue_status_as_str(status: IssueLifecycleStatus) -> &'static str {
+    match status {
+        IssueLifecycleStatus::Open => "open",
+        IssueLifecycleStatus::InProgress => "in_progress",
+        IssueLifecycleStatus::AwaitingReview => "awaiting_review",
+        IssueLifecycleStatus::AwaitingHumanMerge => "awaiting_human_merge",
+        IssueLifecycleStatus::Merged => "merged",
+        IssueLifecycleStatus::Closed => "closed",
+        IssueLifecycleStatus::Escalated => "escalated",
+    }
+}
+
+pub fn parse_issue_status(raw: &str) -> Result<IssueLifecycleStatus, TelemetryStoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok(IssueLifecycleStatus::Open),
+        "in_progress" => Ok(IssueLifecycleStatus::InProgress),
+        "awaiting_review" => Ok(IssueLifecycleStatus::AwaitingReview),
+        "awaiting_human_merge" => Ok(IssueLifecycleStatus::AwaitingHumanMerge),
+        "merged" => Ok(IssueLifecycleStatus::Merged),
+        "closed" => Ok(IssueLifecycleStatus::Closed),
+        "escalated" => Ok(IssueLifecycleStatus::Escalated),
+        other => Err(TelemetryStoreError::Query(format!(
+            "unknown issue lifecycle status '{other}'"
+        ))),
+    }
+}
+
+pub fn parse_runner_state(raw: &str) -> Result<RunnerState, TelemetryStoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "idle" => Ok(RunnerState::Idle),
+        "active" => Ok(RunnerState::Active),
+        "draining" => Ok(RunnerState::Draining),
+        other => Err(TelemetryStoreError::Query(format!(
+            "unknown runner state '{other}'"
+        ))),
+    }
+}
+
+pub fn u64_to_i64(value: u64, field: &str) -> Result<i64, TelemetryStoreError> {
+    i64::try_from(value)
+        .map_err(|_| TelemetryStoreError::Validation(format!("{field} overflows BIGINT: {value}")))
+}
+
+pub fn i64_to_u64(value: i64, field: &str) -> Result<u64, TelemetryStoreError> {
+    u64::try_from(value)
+        .map_err(|_| TelemetryStoreError::Query(format!("{field} is negative: {value}")))
+}
+
+pub fn u32_to_i32(value: u32, field: &str) -> Result<i32, TelemetryStoreError> {
+    i32::try_from(value)
+        .map_err(|_| TelemetryStoreError::Validation(format!("{field} overflows INTEGER: {value}")))
+}
+
+pub fn i32_to_u32(value: i32, field: &str) -> Result<u32, TelemetryStoreError> {
+    u32::try_from(value)
+        .map_err(|_| TelemetryStoreError::Query(format!("{field} is negative: {value}")))
+}
+
+const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
+    event, agent, repo, run_id, stage, issue_number, issue_trace_id, pr_number, base_sha, \
+    head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
+
+/// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
+pub fn build_list_fleet_agents_query<'a>(
+    repo: Option<&'a str>,
+    agent: Option<&'a str>,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, stage, \
+         stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
+         polling_interval_seconds, heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
+         FROM agent_fleet_state WHERE TRUE",
+    );
+    if let Some(r) = repo {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = agent {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    qb.push(" ORDER BY last_seen_at DESC, repo ASC, agent ASC");
+    qb
+}
+
+/// Builds the watermark-safe `list_events_after_seq` query for SSE `Last-Event-ID` replay.
+pub fn build_list_events_after_seq_query<'a>(
+    repo: Option<&'a str>,
+    agent: Option<&'a str>,
+    after_seq: i64,
+    limit: i64,
+    strategy: SeqWatermarkStrategy,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(TELEMETRY_EVENT_SELECT);
+    qb.push(" WHERE seq > ").push_bind(after_seq);
+    if let Some(predicate) = strategy.read_visibility_predicate() {
+        qb.push(" AND ").push(predicate);
+    }
+    if let Some(r) = repo {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = agent {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    qb.push(" ORDER BY seq ASC LIMIT ").push_bind(limit);
+    qb
+}
+
+/// Builds the cursor-paginated `list_agent_events` query (`ts DESC, seq DESC`).
+pub fn build_list_agent_events_query<'a>(
+    query: &'a TimeRangeQuery,
+    cursor: Option<&'a EventsCursor>,
+    fetch_limit: i64,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(TELEMETRY_EVENT_SELECT);
+    qb.push(" WHERE TRUE");
+    if let Some(r) = query.repo.as_deref() {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = query.agent.as_deref() {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    if let Some(from) = query.from {
+        qb.push(" AND ts >= ").push_bind(from);
+    }
+    if let Some(to) = query.to {
+        qb.push(" AND ts <= ").push_bind(to);
+    }
+    if let Some(cur) = cursor {
+        qb.push(" AND (ts, seq) < (")
+            .push_bind(cur.ts)
+            .push(", ")
+            .push_bind(cur.seq)
+            .push(")");
+    }
+    qb.push(" ORDER BY ts DESC, seq DESC LIMIT ")
+        .push_bind(fetch_limit);
+    qb
+}
+
+/// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
+/// `status`, `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
+pub fn build_list_issue_lifecycles_query<'a>(
+    query: &'a IssuesQuery,
+    cursor: Option<&'a IssuesCursor>,
+    fetch_limit: i64,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent, l.pr_number, \
+         l.issue_created_at, l.triage_completed_at, l.first_claimed_at, l.pr_opened_at, \
+         l.handoff_at, l.merged_at, l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms, \
+         l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms, l.active_agent_execution_ms, \
+         l.remote_ci_wait_ms, l.peer_review_queue_wait_ms, l.human_wait_ms, \
+         l.unattributed_gap_ms, l.rework_ms, l.rework_rounds, l.review_rounds, \
+         l.escalation_count, l.total_ai_credits, l.total_input_tokens, l.total_output_tokens, \
+         l.updated_at FROM issue_lifecycles l WHERE TRUE",
+    );
+    if let Some(r) = query.range.repo.as_deref() {
+        qb.push(" AND l.repo = ").push_bind(r);
+    }
+    if let Some(from) = query.range.from {
+        qb.push(" AND l.updated_at >= ").push_bind(from);
+    }
+    if let Some(to) = query.range.to {
+        qb.push(" AND l.updated_at <= ").push_bind(to);
+    }
+    if let Some(status) = query.status {
+        qb.push(" AND l.status = ")
+            .push_bind(issue_status_as_str(status));
+    }
+    if let Some(agent) = query.range.agent.as_deref() {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM issue_participants p \
+             WHERE p.repo = l.repo AND p.issue_number = l.issue_number AND p.agent = ",
+        )
+        .push_bind(agent);
+        match query.role.unwrap_or(AgentRoleFilter::Any) {
+            AgentRoleFilter::Any => {}
+            AgentRoleFilter::Author => {
+                qb.push(" AND p.role = 'author'");
+            }
+            AgentRoleFilter::Reviewer => {
+                qb.push(" AND p.role = 'reviewer'");
+            }
+        }
+        qb.push(")");
+    }
+    if let Some(cur) = cursor {
+        qb.push(" AND (l.updated_at < ")
+            .push_bind(cur.updated_at)
+            .push(" OR (l.updated_at = ")
+            .push_bind(cur.updated_at)
+            .push(" AND (l.repo > ")
+            .push_bind(cur.repo.as_str())
+            .push(" OR (l.repo = ")
+            .push_bind(cur.repo.as_str())
+            .push(" AND l.issue_number < ")
+            .push_bind(cur.issue_number)
+            .push("))))");
+    }
+    qb.push(" ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT ")
+        .push_bind(fetch_limit);
+    qb
+}
+
+/// Builds the `list_issue_participants` query with optional `repo`, `agent`, `role`, and time range.
+pub fn build_list_issue_participants_query(
+    query: &TimeRangeQuery,
+    role: Option<AgentIssueRole>,
+) -> QueryBuilder<'_, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at \
+         FROM issue_participants WHERE TRUE",
+    );
+    if let Some(r) = query.repo.as_deref() {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = query.agent.as_deref() {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    if let Some(role_val) = role {
+        qb.push(" AND role = ")
+            .push_bind(issue_role_as_str(role_val));
+    }
+    if let Some(from) = query.from {
+        qb.push(" AND last_seen_at >= ").push_bind(from);
+    }
+    if let Some(to) = query.to {
+        qb.push(" AND last_seen_at <= ").push_bind(to);
+    }
+    qb.push(" ORDER BY last_seen_at DESC, repo ASC, issue_number DESC, agent ASC, role ASC");
+    qb
+}
+
+/// Builds the `query_execution_baselines` query with optional `source`, `repo`, `agent`, and time range.
+pub fn build_query_execution_baselines_query<'a>(
+    source: Option<&'a str>,
+    query: &'a TimeRangeQuery,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT repo, source, category, command_fingerprint, check_name, cache_state, \
+         host_profile_hash, runner_label, branch_context, base_sha, head_sha, merge_commit_sha, \
+         duration_ms, exit_code, conclusion, ts FROM execution_baselines WHERE TRUE",
+    );
+    if let Some(src) = source {
+        qb.push(" AND source = ").push_bind(src);
+    }
+    if let Some(r) = query.repo.as_deref() {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = query.agent.as_deref() {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    if let Some(from) = query.from {
+        qb.push(" AND ts >= ").push_bind(from);
+    }
+    if let Some(to) = query.to {
+        qb.push(" AND ts <= ").push_bind(to);
+    }
+    qb.push(" ORDER BY ts DESC, event_id ASC");
+    qb
+}
+
+// ---------- Row mapping helpers ----------
+
+fn map_row_err(col: &str, err: &sqlx::Error) -> TelemetryStoreError {
+    TelemetryStoreError::Query(format!("failed to decode column '{col}': {err}"))
+}
+
+pub fn row_to_stored_event(row: &PgRow) -> Result<StoredTelemetryEvent, TelemetryStoreError> {
+    let seq: i64 = row.try_get("seq").map_err(|e| map_row_err("seq", &e))?;
+    let event_id: String = row
+        .try_get("event_id")
+        .map_err(|e| map_row_err("event_id", &e))?;
+    let schema_ver_i32: i32 = row
+        .try_get("telemetry_schema_version")
+        .map_err(|e| map_row_err("telemetry_schema_version", &e))?;
+    let telemetry_schema_version = i32_to_u32(schema_ver_i32, "telemetry_schema_version")?;
+    let ts: DateTime<Utc> = row.try_get("ts").map_err(|e| map_row_err("ts", &e))?;
+    let level_raw: String = row.try_get("level").map_err(|e| map_row_err("level", &e))?;
+    let level = parse_log_level(&level_raw)?;
+    let event: String = row.try_get("event").map_err(|e| map_row_err("event", &e))?;
+    let agent: String = row.try_get("agent").map_err(|e| map_row_err("agent", &e))?;
+    let repo: String = row.try_get("repo").map_err(|e| map_row_err("repo", &e))?;
+    let run_id: String = row
+        .try_get("run_id")
+        .map_err(|e| map_row_err("run_id", &e))?;
+    let stage_raw: Option<String> = row.try_get("stage").map_err(|e| map_row_err("stage", &e))?;
+    let stage = stage_raw
+        .as_deref()
+        .map(Stage::from_str)
+        .transpose()
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid stage: {e}")))?;
+    let issue_number_i64: Option<i64> = row
+        .try_get("issue_number")
+        .map_err(|e| map_row_err("issue_number", &e))?;
+    let issue_number = issue_number_i64
+        .map(|v| i64_to_u64(v, "issue_number"))
+        .transpose()?;
+    let issue_trace_id: Option<String> = row
+        .try_get("issue_trace_id")
+        .map_err(|e| map_row_err("issue_trace_id", &e))?;
+    let pr_number_i64: Option<i64> = row
+        .try_get("pr_number")
+        .map_err(|e| map_row_err("pr_number", &e))?;
+    let pr_number = pr_number_i64
+        .map(|v| i64_to_u64(v, "pr_number"))
+        .transpose()?;
+    let base_sha: Option<String> = row
+        .try_get("base_sha")
+        .map_err(|e| map_row_err("base_sha", &e))?;
+    let head_sha: Option<String> = row
+        .try_get("head_sha")
+        .map_err(|e| map_row_err("head_sha", &e))?;
+    let merge_commit_sha: Option<String> = row
+        .try_get("merge_commit_sha")
+        .map_err(|e| map_row_err("merge_commit_sha", &e))?;
+    let copilot_session_id: Option<String> = row
+        .try_get("copilot_session_id")
+        .map_err(|e| map_row_err("copilot_session_id", &e))?;
+    let fields_json: Value = row
+        .try_get("fields_json")
+        .map_err(|e| map_row_err("fields_json", &e))?;
+    let fields = match fields_json {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+
+    Ok(StoredTelemetryEvent {
+        seq,
+        record: LogRecord {
+            telemetry_schema_version,
+            event_id,
+            ts,
+            level,
+            event,
+            agent,
+            repo,
+            run_id,
+            stage,
+            issue_number,
+            issue_trace_id,
+            pr_number,
+            base_sha,
+            head_sha,
+            merge_commit_sha,
+            copilot_session_id,
+            fields,
+        },
+    })
+}
+
+pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, TelemetryStoreError> {
+    let host_profile_val: Value = row
+        .try_get("host_profile_json")
+        .map_err(|e| map_row_err("host_profile_json", &e))?;
+    let host_profile: HostProfile = serde_json::from_value(host_profile_val).map_err(|e| {
+        TelemetryStoreError::Query(format!("invalid host_profile_json payload: {e}"))
+    })?;
+    let reported_state_raw: String = row
+        .try_get("reported_state")
+        .map_err(|e| map_row_err("reported_state", &e))?;
+    let reported_state = parse_runner_state(&reported_state_raw)?;
+    let stage_raw: Option<String> = row.try_get("stage").map_err(|e| map_row_err("stage", &e))?;
+    let stage = stage_raw
+        .as_deref()
+        .map(Stage::from_str)
+        .transpose()
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid stage: {e}")))?;
+
+    let issue_number = row
+        .try_get::<Option<i64>, _>("issue_number")
+        .map_err(|e| map_row_err("issue_number", &e))?
+        .map(|v| i64_to_u64(v, "issue_number"))
+        .transpose()?;
+    let pr_number = row
+        .try_get::<Option<i64>, _>("pr_number")
+        .map_err(|e| map_row_err("pr_number", &e))?
+        .map(|v| i64_to_u64(v, "pr_number"))
+        .transpose()?;
+    let active_issue_count = i32_to_u32(
+        row.try_get("active_issue_count")
+            .map_err(|e| map_row_err("active_issue_count", &e))?,
+        "active_issue_count",
+    )?;
+    let polling_interval_seconds = i64_to_u64(
+        row.try_get("polling_interval_seconds")
+            .map_err(|e| map_row_err("polling_interval_seconds", &e))?,
+        "polling_interval_seconds",
+    )?;
+    let heartbeat_interval_seconds = i64_to_u64(
+        row.try_get("heartbeat_interval_seconds")
+            .map_err(|e| map_row_err("heartbeat_interval_seconds", &e))?,
+        "heartbeat_interval_seconds",
+    )?;
+
+    Ok(AgentFleetStateRecord {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        agent: row.try_get("agent").map_err(|e| map_row_err("agent", &e))?,
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| map_row_err("run_id", &e))?,
+        runner_version: row
+            .try_get("runner_version")
+            .map_err(|e| map_row_err("runner_version", &e))?,
+        host_profile,
+        reported_state,
+        stage,
+        stage_started_at: row
+            .try_get("stage_started_at")
+            .map_err(|e| map_row_err("stage_started_at", &e))?,
+        issue_number,
+        issue_trace_id: row
+            .try_get("issue_trace_id")
+            .map_err(|e| map_row_err("issue_trace_id", &e))?,
+        pr_number,
+        model: row.try_get("model").map_err(|e| map_row_err("model", &e))?,
+        active_issue_count,
+        polling_interval_seconds,
+        heartbeat_interval_seconds,
+        last_error: row
+            .try_get("last_error")
+            .map_err(|e| map_row_err("last_error", &e))?,
+        last_seen_at: row
+            .try_get("last_seen_at")
+            .map_err(|e| map_row_err("last_seen_at", &e))?,
+        stopped_at: row
+            .try_get("stopped_at")
+            .map_err(|e| map_row_err("stopped_at", &e))?,
+    })
+}
+
+pub fn row_to_github_timeline_event(
+    row: &PgRow,
+) -> Result<StoredGitHubTimelineEvent, TelemetryStoreError> {
+    let entity_number = i64_to_u64(
+        row.try_get("entity_number")
+            .map_err(|e| map_row_err("entity_number", &e))?,
+        "entity_number",
+    )?;
+    let pr_number = row
+        .try_get::<Option<i64>, _>("pr_number")
+        .map_err(|e| map_row_err("pr_number", &e))?
+        .map(|v| i64_to_u64(v, "pr_number"))
+        .transpose()?;
+
+    Ok(StoredGitHubTimelineEvent {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        entity_type: row
+            .try_get("entity_type")
+            .map_err(|e| map_row_err("entity_type", &e))?,
+        entity_number,
+        github_event_id: row
+            .try_get("github_event_id")
+            .map_err(|e| map_row_err("github_event_id", &e))?,
+        event_type: row
+            .try_get("event_type")
+            .map_err(|e| map_row_err("event_type", &e))?,
+        actor: row.try_get("actor").map_err(|e| map_row_err("actor", &e))?,
+        label_name: row
+            .try_get("label_name")
+            .map_err(|e| map_row_err("label_name", &e))?,
+        pr_number,
+        merge_commit_sha: row
+            .try_get("merge_commit_sha")
+            .map_err(|e| map_row_err("merge_commit_sha", &e))?,
+        state_reason: row
+            .try_get("state_reason")
+            .map_err(|e| map_row_err("state_reason", &e))?,
+        occurred_at: row
+            .try_get("occurred_at")
+            .map_err(|e| map_row_err("occurred_at", &e))?,
+    })
+}
+
+pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, TelemetryStoreError> {
+    let get_u64 = |col: &str| -> Result<u64, TelemetryStoreError> {
+        let v: i64 = row.try_get(col).map_err(|e| map_row_err(col, &e))?;
+        i64_to_u64(v, col)
+    };
+    let get_opt_u64 = |col: &str| -> Result<Option<u64>, TelemetryStoreError> {
+        let v: Option<i64> = row.try_get(col).map_err(|e| map_row_err(col, &e))?;
+        v.map(|n| i64_to_u64(n, col)).transpose()
+    };
+    let get_u32 = |col: &str| -> Result<u32, TelemetryStoreError> {
+        let v: i32 = row.try_get(col).map_err(|e| map_row_err(col, &e))?;
+        i32_to_u32(v, col)
+    };
+
+    let status_raw: String = row
+        .try_get("status")
+        .map_err(|e| map_row_err("status", &e))?;
+
+    Ok(IssueLifecycleSummary {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        issue_number: get_u64("issue_number")?,
+        issue_trace_id: row
+            .try_get("issue_trace_id")
+            .map_err(|e| map_row_err("issue_trace_id", &e))?,
+        status: parse_issue_status(&status_raw)?,
+        owner_agent: row
+            .try_get("owner_agent")
+            .map_err(|e| map_row_err("owner_agent", &e))?,
+        pr_number: get_opt_u64("pr_number")?,
+        issue_created_at: row
+            .try_get("issue_created_at")
+            .map_err(|e| map_row_err("issue_created_at", &e))?,
+        triage_completed_at: row
+            .try_get("triage_completed_at")
+            .map_err(|e| map_row_err("triage_completed_at", &e))?,
+        first_claimed_at: row
+            .try_get("first_claimed_at")
+            .map_err(|e| map_row_err("first_claimed_at", &e))?,
+        pr_opened_at: row
+            .try_get("pr_opened_at")
+            .map_err(|e| map_row_err("pr_opened_at", &e))?,
+        handoff_at: row
+            .try_get("handoff_at")
+            .map_err(|e| map_row_err("handoff_at", &e))?,
+        merged_at: row
+            .try_get("merged_at")
+            .map_err(|e| map_row_err("merged_at", &e))?,
+        closed_at: row
+            .try_get("closed_at")
+            .map_err(|e| map_row_err("closed_at", &e))?,
+        merged_by: row
+            .try_get("merged_by")
+            .map_err(|e| map_row_err("merged_by", &e))?,
+        lead_time_ms: get_opt_u64("lead_time_ms")?,
+        cycle_time_ms: get_opt_u64("cycle_time_ms")?,
+        pre_claim_triage_wait_ms: get_u64("pre_claim_triage_wait_ms")?,
+        pre_claim_backlog_wait_ms: get_u64("pre_claim_backlog_wait_ms")?,
+        active_agent_execution_ms: get_u64("active_agent_execution_ms")?,
+        remote_ci_wait_ms: get_u64("remote_ci_wait_ms")?,
+        peer_review_queue_wait_ms: get_u64("peer_review_queue_wait_ms")?,
+        human_wait_ms: get_u64("human_wait_ms")?,
+        unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
+        rework_ms: get_u64("rework_ms")?,
+        rework_rounds: get_u32("rework_rounds")?,
+        review_rounds: get_u32("review_rounds")?,
+        escalation_count: get_u32("escalation_count")?,
+        total_ai_credits: row
+            .try_get("total_ai_credits")
+            .map_err(|e| map_row_err("total_ai_credits", &e))?,
+        total_input_tokens: get_u64("total_input_tokens")?,
+        total_output_tokens: get_u64("total_output_tokens")?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| map_row_err("updated_at", &e))?,
+    })
+}
+
+pub fn row_to_issue_participant(
+    row: &PgRow,
+) -> Result<IssueParticipantRecord, TelemetryStoreError> {
+    let issue_number = i64_to_u64(
+        row.try_get("issue_number")
+            .map_err(|e| map_row_err("issue_number", &e))?,
+        "issue_number",
+    )?;
+    let role_raw: String = row.try_get("role").map_err(|e| map_row_err("role", &e))?;
+
+    Ok(IssueParticipantRecord {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        issue_number,
+        issue_trace_id: row
+            .try_get("issue_trace_id")
+            .map_err(|e| map_row_err("issue_trace_id", &e))?,
+        agent: row.try_get("agent").map_err(|e| map_row_err("agent", &e))?,
+        role: parse_issue_role(&role_raw)?,
+        first_seen_at: row
+            .try_get("first_seen_at")
+            .map_err(|e| map_row_err("first_seen_at", &e))?,
+        last_seen_at: row
+            .try_get("last_seen_at")
+            .map_err(|e| map_row_err("last_seen_at", &e))?,
+    })
+}
+
+pub fn row_to_execution_baseline(
+    row: &PgRow,
+) -> Result<ExecutionBaselineRecord, TelemetryStoreError> {
+    let duration_ms = i64_to_u64(
+        row.try_get("duration_ms")
+            .map_err(|e| map_row_err("duration_ms", &e))?,
+        "duration_ms",
+    )?;
+
+    Ok(ExecutionBaselineRecord {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        source: row
+            .try_get("source")
+            .map_err(|e| map_row_err("source", &e))?,
+        category: row
+            .try_get("category")
+            .map_err(|e| map_row_err("category", &e))?,
+        command_fingerprint: row
+            .try_get("command_fingerprint")
+            .map_err(|e| map_row_err("command_fingerprint", &e))?,
+        check_name: row
+            .try_get("check_name")
+            .map_err(|e| map_row_err("check_name", &e))?,
+        cache_state: row
+            .try_get("cache_state")
+            .map_err(|e| map_row_err("cache_state", &e))?,
+        host_profile_hash: row
+            .try_get("host_profile_hash")
+            .map_err(|e| map_row_err("host_profile_hash", &e))?,
+        runner_label: row
+            .try_get("runner_label")
+            .map_err(|e| map_row_err("runner_label", &e))?,
+        branch_context: row
+            .try_get("branch_context")
+            .map_err(|e| map_row_err("branch_context", &e))?,
+        base_sha: row
+            .try_get("base_sha")
+            .map_err(|e| map_row_err("base_sha", &e))?,
+        head_sha: row
+            .try_get("head_sha")
+            .map_err(|e| map_row_err("head_sha", &e))?,
+        merge_commit_sha: row
+            .try_get("merge_commit_sha")
+            .map_err(|e| map_row_err("merge_commit_sha", &e))?,
+        duration_ms,
+        exit_code: row
+            .try_get("exit_code")
+            .map_err(|e| map_row_err("exit_code", &e))?,
+        conclusion: row
+            .try_get("conclusion")
+            .map_err(|e| map_row_err("conclusion", &e))?,
+        ts: row.try_get("ts").map_err(|e| map_row_err("ts", &e))?,
+    })
+}
+
+/// Decodes an optional events cursor from [`PaginationQuery`].
+pub fn decode_events_cursor(
+    pagination: &PaginationQuery,
+) -> Result<Option<EventsCursor>, TelemetryStoreError> {
+    pagination
+        .cursor
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(EventsCursor::decode)
+        .transpose()
+}
+
+/// Decodes an optional issues cursor from [`PaginationQuery`].
+pub fn decode_issues_cursor(
+    pagination: &PaginationQuery,
+) -> Result<Option<IssuesCursor>, TelemetryStoreError> {
+    pagination
+        .cursor
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(IssuesCursor::decode)
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn cursors_round_trip_and_reject_corrupt_input() {
+        let ev_cur = EventsCursor {
+            ts: dt("2026-12-11T12:34:56.789Z"),
+            seq: 42,
+        };
+        let encoded = ev_cur.encode();
+        assert_eq!(EventsCursor::decode(&encoded).unwrap(), ev_cur);
+        assert!(matches!(
+            EventsCursor::decode("not-valid-base64!!!"),
+            Err(TelemetryStoreError::Validation(_))
+        ));
+
+        let issue_cur = IssuesCursor {
+            updated_at: dt("2026-12-11T12:34:56Z"),
+            repo: "octo/demo".to_string(),
+            issue_number: 49,
+        };
+        let encoded_issue = issue_cur.encode();
+        assert_eq!(IssuesCursor::decode(&encoded_issue).unwrap(), issue_cur);
+    }
+
+    #[test]
+    fn list_events_after_seq_query_applies_watermark_and_optional_filters() {
+        let qb_advisory = build_list_events_after_seq_query(
+            None,
+            Some("octo-agent-alejandro[bot]"),
+            10,
+            100,
+            SeqWatermarkStrategy::AdvisoryLock,
+        );
+        let sql_advisory = qb_advisory.sql();
+        assert!(sql_advisory.contains("WHERE seq > $1"));
+        assert!(!sql_advisory.contains("pg_snapshot_xmin"));
+        assert!(!sql_advisory.contains("AND repo ="));
+        assert!(sql_advisory.contains("AND agent = $2"));
+        assert!(sql_advisory.contains("ORDER BY seq ASC LIMIT $3"));
+
+        let qb_snapshot = build_list_events_after_seq_query(
+            Some("octo/demo"),
+            None,
+            10,
+            50,
+            SeqWatermarkStrategy::SnapshotXmin,
+        );
+        let sql_snapshot = qb_snapshot.sql();
+        assert!(sql_snapshot.contains("ingest_xid < pg_snapshot_xmin(pg_current_snapshot())"));
+        assert!(sql_snapshot.contains("AND repo = $2"));
+        assert!(!sql_snapshot.contains("AND agent ="));
+        assert!(sql_snapshot.contains("ORDER BY seq ASC LIMIT $3"));
+    }
+
+    #[test]
+    fn list_issue_lifecycles_query_joins_issue_participants_for_agent_and_role() {
+        let query = IssuesQuery {
+            range: TimeRangeQuery {
+                repo: None, // all-repo aggregation
+                agent: Some("octo-agent-beatriz[bot]".to_string()),
+                from: Some(dt("2026-12-01T00:00:00Z")),
+                to: Some(dt("2026-12-12T00:00:00Z")),
+            },
+            status: Some(IssueLifecycleStatus::Merged),
+            role: Some(AgentRoleFilter::Reviewer),
+        };
+        let cursor = IssuesCursor {
+            updated_at: dt("2026-12-10T00:00:00Z"),
+            repo: "octo/alpha".to_string(),
+            issue_number: 12,
+        };
+        let qb = build_list_issue_lifecycles_query(&query, Some(&cursor), 51);
+        let sql = qb.sql();
+
+        assert!(!sql.contains("AND l.repo ="));
+        assert!(sql.contains("AND l.updated_at >= $1"));
+        assert!(sql.contains("AND l.updated_at <= $2"));
+        assert!(sql.contains("AND l.status = $3"));
+        assert!(sql.contains("EXISTS (SELECT 1 FROM issue_participants p"));
+        assert!(sql.contains("AND p.agent = $4"));
+        assert!(sql.contains("AND p.role = 'reviewer'"));
+        assert!(sql.contains("ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT"));
+    }
+
+    #[test]
+    fn fleet_participants_and_baselines_queries_support_optional_repo_and_agent() {
+        let fleet_all = build_list_fleet_agents_query(None, None);
+        assert!(!fleet_all.sql().contains("AND repo ="));
+        assert!(!fleet_all.sql().contains("AND agent ="));
+
+        let fleet_both = build_list_fleet_agents_query(Some("octo/a"), Some("bot-a"));
+        assert!(fleet_both.sql().contains("AND repo = $1"));
+        assert!(fleet_both.sql().contains("AND agent = $2"));
+
+        let range = TimeRangeQuery {
+            repo: Some("octo/a".to_string()),
+            agent: Some("bot-a".to_string()),
+            from: None,
+            to: None,
+        };
+        let part_qb = build_list_issue_participants_query(&range, Some(AgentIssueRole::Author));
+        assert!(part_qb.sql().contains("AND repo = $1"));
+        assert!(part_qb.sql().contains("AND agent = $2"));
+        assert!(part_qb.sql().contains("AND role = $3"));
+
+        let base_qb = build_query_execution_baselines_query(Some("runner_gate"), &range);
+        assert!(base_qb.sql().contains("AND source = $1"));
+        assert!(base_qb.sql().contains("AND repo = $2"));
+        assert!(base_qb.sql().contains("AND agent = $3"));
+    }
+}

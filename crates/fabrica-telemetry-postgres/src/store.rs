@@ -1,0 +1,985 @@
+use crate::migrations::run_migrations;
+use crate::projection::{
+    FleetProjection, extract_execution_baseline, extract_fleet_projection,
+    extract_issue_participant, runner_state_as_str, unknown_host_profile,
+};
+use crate::query::{
+    EventsCursor, IssuesCursor, build_list_agent_events_query, build_list_events_after_seq_query,
+    build_list_fleet_agents_query, build_list_issue_lifecycles_query,
+    build_list_issue_participants_query, build_query_execution_baselines_query,
+    decode_events_cursor, decode_issues_cursor, issue_role_as_str, issue_status_as_str,
+    log_level_as_str, metric_kind_as_str, normalize_page_limit, row_to_execution_baseline,
+    row_to_fleet_state, row_to_github_timeline_event, row_to_issue_lifecycle,
+    row_to_issue_participant, row_to_stored_event, u32_to_i32, u64_to_i64,
+};
+use crate::watermark::{INGEST_SEQ_ADVISORY_LOCK_KEY, SeqWatermarkStrategy};
+use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{LogRecord, MetricRecord};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventsPageResponse, ExecutionBaselineRecord,
+    IngestResponse, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery,
+};
+use serde_json::Value;
+use sqlx::{
+    PgPool, Postgres, Row, Transaction,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::str::FromStr;
+use std::time::Duration;
+
+/// Configuration for [`PostgresTelemetryStore`].
+#[derive(Debug, Clone)]
+pub struct PostgresStoreConfig {
+    /// PostgreSQL connection URL (`postgres://...` or `postgresql://...`).
+    pub database_url: String,
+    /// Maximum number of pooled connections (default `16`).
+    pub max_connections: u32,
+    /// Connection acquisition timeout (default `10s`).
+    pub acquire_timeout: Duration,
+    /// Whether to run embedded forward-only migrations during [`PostgresTelemetryStore::connect`].
+    pub run_migrations: bool,
+    /// Commit-safe `seq` watermark strategy for SSE `Last-Event-ID` replay.
+    pub watermark_strategy: SeqWatermarkStrategy,
+}
+
+impl PostgresStoreConfig {
+    pub fn new(database_url: impl Into<String>) -> Self {
+        Self {
+            database_url: database_url.into(),
+            max_connections: 16,
+            acquire_timeout: Duration::from_secs(10),
+            run_migrations: true,
+            watermark_strategy: SeqWatermarkStrategy::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_max_connections(mut self, max_connections: u32) -> Self {
+        self.max_connections = max_connections;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
+        self.acquire_timeout = acquire_timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_run_migrations(mut self, run_migrations: bool) -> Self {
+        self.run_migrations = run_migrations;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_watermark_strategy(
+        mut self,
+        watermark_strategy: SeqWatermarkStrategy,
+    ) -> Self {
+        self.watermark_strategy = watermark_strategy;
+        self
+    }
+}
+
+/// PostgreSQL 16+ implementation of [`fabrica_core::TelemetryStore`] using pure-Rust TLS (`rustls`).
+#[derive(Debug, Clone)]
+pub struct PostgresTelemetryStore {
+    pool: PgPool,
+    watermark_strategy: SeqWatermarkStrategy,
+}
+
+impl PostgresTelemetryStore {
+    /// Connects to PostgreSQL using pure-Rust TLS (`rustls`), optionally runs embedded
+    /// forward-only migrations, and returns a ready [`PostgresTelemetryStore`].
+    pub async fn connect(config: PostgresStoreConfig) -> Result<Self, TelemetryStoreError> {
+        let connect_options = PgConnectOptions::from_str(&config.database_url).map_err(|e| {
+            TelemetryStoreError::Connection(format!("invalid PostgreSQL connection URL: {e}"))
+        })?;
+
+        let pool = PgPoolOptions::new()
+            .max_connections(config.max_connections.max(1))
+            .acquire_timeout(config.acquire_timeout)
+            .connect_with(connect_options)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Connection(format!("failed to connect to PostgreSQL: {e}"))
+            })?;
+
+        let store = Self {
+            pool,
+            watermark_strategy: config.watermark_strategy,
+        };
+        if config.run_migrations {
+            store.migrate().await?;
+        }
+        Ok(store)
+    }
+
+    /// Wraps an already-constructed [`PgPool`] (for custom pool tuning or isolated test schemas).
+    pub const fn from_pool(pool: PgPool, watermark_strategy: SeqWatermarkStrategy) -> Self {
+        Self {
+            pool,
+            watermark_strategy,
+        }
+    }
+
+    /// Runs all pending embedded forward-only migrations and returns the active schema version.
+    pub async fn migrate(&self) -> Result<u32, TelemetryStoreError> {
+        run_migrations(&self.pool).await
+    }
+
+    /// Returns the configured [`SeqWatermarkStrategy`].
+    pub const fn watermark_strategy(&self) -> SeqWatermarkStrategy {
+        self.watermark_strategy
+    }
+
+    /// Returns a reference to the underlying [`PgPool`].
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+async fn upsert_fleet_projection(
+    tx: &mut Transaction<'_, Postgres>,
+    projection: &FleetProjection,
+) -> Result<(), TelemetryStoreError> {
+    match projection {
+        FleetProjection::Heartbeat(state) => {
+            let host_profile_json = serde_json::to_value(&state.host_profile).map_err(|e| {
+                TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
+            })?;
+            let issue_number = state
+                .issue_number
+                .map(|n| u64_to_i64(n, "issue_number"))
+                .transpose()?;
+            let pr_number = state
+                .pr_number
+                .map(|n| u64_to_i64(n, "pr_number"))
+                .transpose()?;
+            let active_issue_count = u32_to_i32(state.active_issue_count, "active_issue_count")?;
+            let polling_interval_seconds =
+                u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
+            let heartbeat_interval_seconds = u64_to_i64(
+                state.heartbeat_interval_seconds,
+                "heartbeat_interval_seconds",
+            )?;
+
+            sqlx::query(
+                "INSERT INTO agent_fleet_state (
+                    repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                    stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                    active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                    last_error, last_seen_at, stopped_at
+                 ) VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10, $11, $12,
+                    $13, $14, $15,
+                    $16, $17, NULL
+                 )
+                 ON CONFLICT (repo, agent) DO UPDATE SET
+                    run_id = EXCLUDED.run_id,
+                    runner_version = EXCLUDED.runner_version,
+                    host_profile_json = EXCLUDED.host_profile_json,
+                    reported_state = EXCLUDED.reported_state,
+                    stage = EXCLUDED.stage,
+                    stage_started_at = EXCLUDED.stage_started_at,
+                    issue_number = EXCLUDED.issue_number,
+                    issue_trace_id = EXCLUDED.issue_trace_id,
+                    pr_number = EXCLUDED.pr_number,
+                    model = EXCLUDED.model,
+                    active_issue_count = EXCLUDED.active_issue_count,
+                    polling_interval_seconds = EXCLUDED.polling_interval_seconds,
+                    heartbeat_interval_seconds = EXCLUDED.heartbeat_interval_seconds,
+                    last_error = EXCLUDED.last_error,
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    stopped_at = NULL
+                 WHERE EXCLUDED.last_seen_at >= agent_fleet_state.last_seen_at",
+            )
+            .bind(&state.repo)
+            .bind(&state.agent)
+            .bind(&state.run_id)
+            .bind(&state.runner_version)
+            .bind(host_profile_json)
+            .bind(runner_state_as_str(state.reported_state))
+            .bind(state.stage.map(Stage::as_str))
+            .bind(state.stage_started_at)
+            .bind(issue_number)
+            .bind(&state.issue_trace_id)
+            .bind(pr_number)
+            .bind(&state.model)
+            .bind(active_issue_count)
+            .bind(polling_interval_seconds)
+            .bind(heartbeat_interval_seconds)
+            .bind(&state.last_error)
+            .bind(state.last_seen_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to upsert agent_fleet_state: {e}"))
+            })?;
+        }
+        FleetProjection::Stopped {
+            repo,
+            agent,
+            run_id,
+            stopped_at,
+        } => {
+            let placeholder_host = serde_json::to_value(unknown_host_profile()).map_err(|e| {
+                TelemetryStoreError::Validation(format!("failed to serialize host_profile: {e}"))
+            })?;
+
+            sqlx::query(
+                "INSERT INTO agent_fleet_state (
+                    repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                    active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                    last_seen_at, stopped_at
+                 ) VALUES (
+                    $1, $2, $3, 'unknown', $4, 'idle', 0, 0, 0, $5, $5
+                 )
+                 ON CONFLICT (repo, agent) DO UPDATE SET
+                    reported_state = 'idle',
+                    stage = NULL,
+                    stage_started_at = NULL,
+                    active_issue_count = 0,
+                    last_seen_at = GREATEST(agent_fleet_state.last_seen_at, EXCLUDED.last_seen_at),
+                    stopped_at = EXCLUDED.stopped_at
+                 WHERE EXCLUDED.stopped_at >= agent_fleet_state.last_seen_at",
+            )
+            .bind(repo)
+            .bind(agent)
+            .bind(run_id)
+            .bind(placeholder_host)
+            .bind(stopped_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to mark agent_fleet_state stopped: {e}"))
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn upsert_participant_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    participant: &IssueParticipantRecord,
+) -> Result<(), TelemetryStoreError> {
+    let issue_number = u64_to_i64(participant.issue_number, "issue_number")?;
+    sqlx::query(
+        "INSERT INTO issue_participants (
+            repo, issue_number, issue_trace_id, agent, role, first_seen_at, last_seen_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (repo, issue_number, agent, role) DO UPDATE SET
+            issue_trace_id = EXCLUDED.issue_trace_id,
+            first_seen_at = LEAST(issue_participants.first_seen_at, EXCLUDED.first_seen_at),
+            last_seen_at = GREATEST(issue_participants.last_seen_at, EXCLUDED.last_seen_at)",
+    )
+    .bind(&participant.repo)
+    .bind(issue_number)
+    .bind(&participant.issue_trace_id)
+    .bind(&participant.agent)
+    .bind(issue_role_as_str(participant.role))
+    .bind(participant.first_seen_at)
+    .bind(participant.last_seen_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| TelemetryStoreError::Query(format!("failed to upsert issue_participants: {e}")))?;
+
+    Ok(())
+}
+
+async fn insert_baseline_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: &str,
+    agent: &str,
+    baseline: &ExecutionBaselineRecord,
+) -> Result<(), TelemetryStoreError> {
+    let duration_ms = u64_to_i64(baseline.duration_ms, "duration_ms")?;
+    sqlx::query(
+        "INSERT INTO execution_baselines (
+            event_id, repo, agent, source, category, command_fingerprint, check_name,
+            cache_state, host_profile_hash, runner_label, branch_context,
+            base_sha, head_sha, merge_commit_sha, duration_ms, exit_code, conclusion, ts
+         ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11,
+            $12, $13, $14, $15, $16, $17, $18
+         )
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(&baseline.repo)
+    .bind(agent)
+    .bind(&baseline.source)
+    .bind(&baseline.category)
+    .bind(&baseline.command_fingerprint)
+    .bind(&baseline.check_name)
+    .bind(&baseline.cache_state)
+    .bind(&baseline.host_profile_hash)
+    .bind(&baseline.runner_label)
+    .bind(&baseline.branch_context)
+    .bind(&baseline.base_sha)
+    .bind(&baseline.head_sha)
+    .bind(&baseline.merge_commit_sha)
+    .bind(duration_ms)
+    .bind(baseline.exit_code)
+    .bind(&baseline.conclusion)
+    .bind(baseline.ts)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| {
+        TelemetryStoreError::Query(format!("failed to insert execution_baselines: {e}"))
+    })?;
+
+    Ok(())
+}
+
+impl TelemetryStore for PostgresTelemetryStore {
+    fn backend_name(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+        Box::pin(async move {
+            let row =
+                sqlx::query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        TelemetryStoreError::Query(format!("failed to query schema_version: {e}"))
+                    })?;
+            let version: i32 = row.try_get("version").map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to decode schema_version: {e}"))
+            })?;
+            u32::try_from(version).map_err(|_| {
+                TelemetryStoreError::Query(format!("negative schema_version: {version}"))
+            })
+        })
+    }
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            if events.is_empty() {
+                return Ok(IngestResponse::default());
+            }
+
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to begin ingest_events tx: {e}"))
+            })?;
+
+            if self.watermark_strategy.uses_ingest_advisory_lock() {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(INGEST_SEQ_ADVISORY_LOCK_KEY)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        TelemetryStoreError::Query(format!(
+                            "failed to acquire ingest seq advisory lock: {e}"
+                        ))
+                    })?;
+            }
+
+            let mut response = IngestResponse::default();
+
+            for record in events {
+                if record.event_id.trim().is_empty()
+                    || record.event.trim().is_empty()
+                    || record.telemetry_schema_version != TELEMETRY_SCHEMA_VERSION
+                {
+                    response.rejected += 1;
+                    continue;
+                }
+
+                let schema_ver =
+                    u32_to_i32(record.telemetry_schema_version, "telemetry_schema_version")?;
+                let issue_number = record
+                    .issue_number
+                    .map(|n| u64_to_i64(n, "issue_number"))
+                    .transpose()?;
+                let pr_number = record
+                    .pr_number
+                    .map(|n| u64_to_i64(n, "pr_number"))
+                    .transpose()?;
+                let fields_json = Value::Object(record.fields.clone());
+
+                let inserted = sqlx::query(
+                    "INSERT INTO telemetry_events (
+                        event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                        run_id, stage, issue_number, issue_trace_id, pr_number,
+                        base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+                     ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7,
+                        $8, $9, $10, $11, $12,
+                        $13, $14, $15, $16, $17
+                     )
+                     ON CONFLICT (event_id) DO NOTHING
+                     RETURNING seq",
+                )
+                .bind(&record.event_id)
+                .bind(schema_ver)
+                .bind(record.ts)
+                .bind(log_level_as_str(record.level))
+                .bind(&record.event)
+                .bind(&record.agent)
+                .bind(&record.repo)
+                .bind(&record.run_id)
+                .bind(record.stage.map(Stage::as_str))
+                .bind(issue_number)
+                .bind(&record.issue_trace_id)
+                .bind(pr_number)
+                .bind(&record.base_sha)
+                .bind(&record.head_sha)
+                .bind(&record.merge_commit_sha)
+                .bind(&record.copilot_session_id)
+                .bind(fields_json)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed to insert telemetry_events: {e}"))
+                })?;
+
+                if inserted.is_none() {
+                    response.duplicates += 1;
+                    continue;
+                }
+
+                response.accepted += 1;
+
+                if let Some(fleet_proj) = extract_fleet_projection(record) {
+                    upsert_fleet_projection(&mut tx, &fleet_proj).await?;
+                }
+                if let Some(participant) = extract_issue_participant(record) {
+                    upsert_participant_tx(&mut tx, &participant).await?;
+                }
+                if let Some(baseline) = extract_execution_baseline(record) {
+                    insert_baseline_tx(&mut tx, &record.event_id, &record.agent, &baseline).await?;
+                }
+            }
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to commit ingest_events tx: {e}"))
+            })?;
+
+            Ok(response)
+        })
+    }
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            if metrics.is_empty() {
+                return Ok(IngestResponse::default());
+            }
+
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to begin ingest_metrics tx: {e}"))
+            })?;
+
+            let mut response = IngestResponse::default();
+
+            for metric in metrics {
+                if metric.event_id.trim().is_empty()
+                    || metric.name.trim().is_empty()
+                    || !metric.value.is_finite()
+                    || metric.telemetry_schema_version != TELEMETRY_SCHEMA_VERSION
+                {
+                    response.rejected += 1;
+                    continue;
+                }
+
+                let schema_ver =
+                    u32_to_i32(metric.telemetry_schema_version, "telemetry_schema_version")?;
+                let repo = metric.labels.get("repo").map_or("", String::as_str);
+                let agent = metric.labels.get("agent").map_or("", String::as_str);
+                let labels_json = serde_json::to_value(&metric.labels).map_err(|e| {
+                    TelemetryStoreError::Validation(format!(
+                        "failed to serialize metric labels: {e}"
+                    ))
+                })?;
+
+                let result = sqlx::query(
+                    "INSERT INTO telemetry_metrics (
+                        metric_id, telemetry_schema_version, name, kind, value, ts,
+                        repo, agent, labels_json
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (metric_id) DO NOTHING",
+                )
+                .bind(&metric.event_id)
+                .bind(schema_ver)
+                .bind(&metric.name)
+                .bind(metric_kind_as_str(metric.kind))
+                .bind(metric.value)
+                .bind(metric.ts)
+                .bind(repo)
+                .bind(agent)
+                .bind(labels_json)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed to insert telemetry_metrics: {e}"))
+                })?;
+
+                if result.rows_affected() == 0 {
+                    response.duplicates += 1;
+                } else {
+                    response.accepted += 1;
+                }
+            }
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to commit ingest_metrics tx: {e}"))
+            })?;
+
+            Ok(response)
+        })
+    }
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            if events.is_empty() {
+                return Ok(0);
+            }
+
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to begin upsert_github_timeline_events tx: {e}"
+                ))
+            })?;
+
+            let mut upserted = 0usize;
+            for ev in events {
+                let entity_number = u64_to_i64(ev.entity_number, "entity_number")?;
+                let pr_number = ev
+                    .pr_number
+                    .map(|n| u64_to_i64(n, "pr_number"))
+                    .transpose()?;
+
+                sqlx::query(
+                    "INSERT INTO github_timeline_events (
+                        repo, entity_type, entity_number, github_event_id, event_type,
+                        actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     ON CONFLICT (repo, entity_type, entity_number, github_event_id) DO UPDATE SET
+                        event_type = EXCLUDED.event_type,
+                        actor = EXCLUDED.actor,
+                        label_name = EXCLUDED.label_name,
+                        pr_number = EXCLUDED.pr_number,
+                        merge_commit_sha = EXCLUDED.merge_commit_sha,
+                        state_reason = EXCLUDED.state_reason,
+                        occurred_at = EXCLUDED.occurred_at",
+                )
+                .bind(&ev.repo)
+                .bind(&ev.entity_type)
+                .bind(entity_number)
+                .bind(&ev.github_event_id)
+                .bind(&ev.event_type)
+                .bind(&ev.actor)
+                .bind(&ev.label_name)
+                .bind(pr_number)
+                .bind(&ev.merge_commit_sha)
+                .bind(&ev.state_reason)
+                .bind(ev.occurred_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    TelemetryStoreError::Query(format!(
+                        "failed to upsert github_timeline_events: {e}"
+                    ))
+                })?;
+
+                upserted += 1;
+            }
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to commit upsert_github_timeline_events tx: {e}"
+                ))
+            })?;
+
+            Ok(upserted)
+        })
+    }
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut qb = build_list_fleet_agents_query(repo, agent);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_fleet_agents: {e}"))
+            })?;
+            rows.iter().map(row_to_fleet_state).collect()
+        })
+    }
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut qb = build_list_events_after_seq_query(
+                repo,
+                agent,
+                after_seq,
+                limit_i64,
+                self.watermark_strategy,
+            );
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_events_after_seq: {e}"))
+            })?;
+            rows.iter().map(row_to_stored_event).collect()
+        })
+    }
+
+    fn list_agent_events<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let limit = normalize_page_limit(pagination.limit);
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let cursor = decode_events_cursor(pagination)?;
+
+            let mut qb = build_list_agent_events_query(query, cursor.as_ref(), fetch_limit);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_agent_events: {e}"))
+            })?;
+
+            let mut events: Vec<StoredTelemetryEvent> = rows
+                .iter()
+                .map(row_to_stored_event)
+                .collect::<Result<_, _>>()?;
+            let has_more = events.len() > limit;
+            if has_more {
+                events.truncate(limit);
+            }
+            let next_cursor = if has_more {
+                events.last().map(|last| {
+                    EventsCursor {
+                        ts: last.record.ts,
+                        seq: last.seq,
+                    }
+                    .encode()
+                })
+            } else {
+                None
+            };
+
+            Ok(EventsPageResponse {
+                events,
+                next_cursor,
+            })
+        })
+    }
+
+    fn get_issue_events<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo, \
+                 run_id, stage, issue_number, issue_trace_id, pr_number, base_sha, head_sha, \
+                 merge_commit_sha, copilot_session_id, fields_json \
+                 FROM telemetry_events \
+                 WHERE repo = $1 AND issue_trace_id = $2 \
+                 ORDER BY ts ASC, seq ASC",
+            )
+            .bind(repo)
+            .bind(issue_trace_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| TelemetryStoreError::Query(format!("failed to get_issue_events: {e}")))?;
+
+            rows.iter().map(row_to_stored_event).collect()
+        })
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
+            let rows = sqlx::query(
+                "SELECT repo, entity_type, entity_number, github_event_id, event_type, \
+                 actor, label_name, pr_number, merge_commit_sha, state_reason, occurred_at \
+                 FROM github_timeline_events \
+                 WHERE repo = $1 AND entity_type = 'issue' AND entity_number = $2 \
+                 ORDER BY occurred_at ASC, github_event_id ASC",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to get_issue_github_timeline: {e}"))
+            })?;
+
+            rows.iter().map(row_to_github_timeline_event).collect()
+        })
+    }
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a IssuesQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        Box::pin(async move {
+            let limit = normalize_page_limit(pagination.limit);
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let cursor = decode_issues_cursor(pagination)?;
+
+            let mut qb = build_list_issue_lifecycles_query(query, cursor.as_ref(), fetch_limit);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_issue_lifecycles: {e}"))
+            })?;
+
+            let mut issues: Vec<IssueLifecycleSummary> = rows
+                .iter()
+                .map(row_to_issue_lifecycle)
+                .collect::<Result<_, _>>()?;
+            let has_more = issues.len() > limit;
+            if has_more {
+                issues.truncate(limit);
+            }
+            let next_cursor = if has_more {
+                issues
+                    .last()
+                    .map(|last| -> Result<String, TelemetryStoreError> {
+                        Ok(IssuesCursor {
+                            updated_at: last.updated_at,
+                            repo: last.repo.clone(),
+                            issue_number: u64_to_i64(last.issue_number, "issue_number")?,
+                        }
+                        .encode())
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+
+            Ok(IssuesListResponse {
+                issues,
+                next_cursor,
+            })
+        })
+    }
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let issue_number = u64_to_i64(summary.issue_number, "issue_number")?;
+            let pr_number = summary
+                .pr_number
+                .map(|n| u64_to_i64(n, "pr_number"))
+                .transpose()?;
+            let lead_time_ms = summary
+                .lead_time_ms
+                .map(|n| u64_to_i64(n, "lead_time_ms"))
+                .transpose()?;
+            let cycle_time_ms = summary
+                .cycle_time_ms
+                .map(|n| u64_to_i64(n, "cycle_time_ms"))
+                .transpose()?;
+
+            sqlx::query(
+                "INSERT INTO issue_lifecycles (
+                    repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                    issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+                    handoff_at, merged_at, closed_at, merged_by,
+                    lead_time_ms, cycle_time_ms,
+                    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                    active_agent_execution_ms, remote_ci_wait_ms,
+                    peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                    rework_ms, rework_rounds, review_rounds, escalation_count,
+                    total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+                 ) VALUES (
+                    $1, $2, $3, $4, $5, $6,
+                    $7, $8, $9, $10,
+                    $11, $12, $13, $14,
+                    $15, $16,
+                    $17, $18,
+                    $19, $20,
+                    $21, $22, $23,
+                    $24, $25, $26, $27,
+                    $28, $29, $30, $31
+                 )
+                 ON CONFLICT (repo, issue_number) DO UPDATE SET
+                    issue_trace_id = EXCLUDED.issue_trace_id,
+                    status = EXCLUDED.status,
+                    owner_agent = EXCLUDED.owner_agent,
+                    pr_number = EXCLUDED.pr_number,
+                    issue_created_at = EXCLUDED.issue_created_at,
+                    triage_completed_at = EXCLUDED.triage_completed_at,
+                    first_claimed_at = EXCLUDED.first_claimed_at,
+                    pr_opened_at = EXCLUDED.pr_opened_at,
+                    handoff_at = EXCLUDED.handoff_at,
+                    merged_at = EXCLUDED.merged_at,
+                    closed_at = EXCLUDED.closed_at,
+                    merged_by = EXCLUDED.merged_by,
+                    lead_time_ms = EXCLUDED.lead_time_ms,
+                    cycle_time_ms = EXCLUDED.cycle_time_ms,
+                    pre_claim_triage_wait_ms = EXCLUDED.pre_claim_triage_wait_ms,
+                    pre_claim_backlog_wait_ms = EXCLUDED.pre_claim_backlog_wait_ms,
+                    active_agent_execution_ms = EXCLUDED.active_agent_execution_ms,
+                    remote_ci_wait_ms = EXCLUDED.remote_ci_wait_ms,
+                    peer_review_queue_wait_ms = EXCLUDED.peer_review_queue_wait_ms,
+                    human_wait_ms = EXCLUDED.human_wait_ms,
+                    unattributed_gap_ms = EXCLUDED.unattributed_gap_ms,
+                    rework_ms = EXCLUDED.rework_ms,
+                    rework_rounds = EXCLUDED.rework_rounds,
+                    review_rounds = EXCLUDED.review_rounds,
+                    escalation_count = EXCLUDED.escalation_count,
+                    total_ai_credits = EXCLUDED.total_ai_credits,
+                    total_input_tokens = EXCLUDED.total_input_tokens,
+                    total_output_tokens = EXCLUDED.total_output_tokens,
+                    updated_at = EXCLUDED.updated_at",
+            )
+            .bind(&summary.repo)
+            .bind(issue_number)
+            .bind(&summary.issue_trace_id)
+            .bind(issue_status_as_str(summary.status))
+            .bind(&summary.owner_agent)
+            .bind(pr_number)
+            .bind(summary.issue_created_at)
+            .bind(summary.triage_completed_at)
+            .bind(summary.first_claimed_at)
+            .bind(summary.pr_opened_at)
+            .bind(summary.handoff_at)
+            .bind(summary.merged_at)
+            .bind(summary.closed_at)
+            .bind(&summary.merged_by)
+            .bind(lead_time_ms)
+            .bind(cycle_time_ms)
+            .bind(u64_to_i64(
+                summary.pre_claim_triage_wait_ms,
+                "pre_claim_triage_wait_ms",
+            )?)
+            .bind(u64_to_i64(
+                summary.pre_claim_backlog_wait_ms,
+                "pre_claim_backlog_wait_ms",
+            )?)
+            .bind(u64_to_i64(
+                summary.active_agent_execution_ms,
+                "active_agent_execution_ms",
+            )?)
+            .bind(u64_to_i64(summary.remote_ci_wait_ms, "remote_ci_wait_ms")?)
+            .bind(u64_to_i64(
+                summary.peer_review_queue_wait_ms,
+                "peer_review_queue_wait_ms",
+            )?)
+            .bind(u64_to_i64(summary.human_wait_ms, "human_wait_ms")?)
+            .bind(u64_to_i64(
+                summary.unattributed_gap_ms,
+                "unattributed_gap_ms",
+            )?)
+            .bind(u64_to_i64(summary.rework_ms, "rework_ms")?)
+            .bind(u32_to_i32(summary.rework_rounds, "rework_rounds")?)
+            .bind(u32_to_i32(summary.review_rounds, "review_rounds")?)
+            .bind(u32_to_i32(summary.escalation_count, "escalation_count")?)
+            .bind(summary.total_ai_credits)
+            .bind(u64_to_i64(
+                summary.total_input_tokens,
+                "total_input_tokens",
+            )?)
+            .bind(u64_to_i64(
+                summary.total_output_tokens,
+                "total_output_tokens",
+            )?)
+            .bind(summary.updated_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to upsert issue_lifecycles: {e}"))
+            })?;
+
+            Ok(())
+        })
+    }
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            if participants.is_empty() {
+                return Ok(0);
+            }
+
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to begin upsert_issue_participants tx: {e}"
+                ))
+            })?;
+
+            let mut upserted = 0usize;
+            for participant in participants {
+                upsert_participant_tx(&mut tx, participant).await?;
+                upserted += 1;
+            }
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to commit upsert_issue_participants tx: {e}"
+                ))
+            })?;
+
+            Ok(upserted)
+        })
+    }
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut qb = build_list_issue_participants_query(query, role);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_issue_participants: {e}"))
+            })?;
+            rows.iter().map(row_to_issue_participant).collect()
+        })
+    }
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<&'a str>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut qb = build_query_execution_baselines_query(source, query);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to query_execution_baselines: {e}"))
+            })?;
+            rows.iter().map(row_to_execution_baseline).collect()
+        })
+    }
+}
