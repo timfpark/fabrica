@@ -15,6 +15,9 @@ pub const DEFAULT_POOL_ROSTER_COUNT: usize = 3;
 /// Schema version for `pool.json` files compatible with `tools/agent-pool`.
 pub const POOL_FILE_VERSION: u32 = 1;
 
+/// Default GitHub web base URL used for App manifest registration and installation redirects.
+pub const DEFAULT_GITHUB_WEB_BASE_URL: &str = "https://github.com";
+
 /// One entry in the deterministic Spanish alternating male/female A–Z roster (ADR 0006).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosterEntry {
@@ -207,6 +210,9 @@ pub enum PoolError {
 
     #[error("no provisioned agents found in pool")]
     NoAgentsProvisioned,
+
+    #[error("{0}")]
+    ConflictingFlags(String),
 }
 
 /// A resolved agent target from either the built-in Spanish roster or a custom `--name`.
@@ -351,6 +357,52 @@ pub enum PoolEnvFormat {
     #[default]
     Shell,
     Dotenv,
+}
+
+/// Pure input parameters for computing a [`ProvisionPlan`].
+#[derive(Debug, Clone)]
+pub struct ProvisionPlanRequest<'a> {
+    pub repo: &'a str,
+    pub org: Option<&'a str>,
+    pub per_repo: bool,
+    pub prefix: Option<&'a str>,
+    pub pool_dir: &'a Path,
+    pub count: Option<usize>,
+    pub name: Option<&'a str>,
+    pub readonly_only: bool,
+    pub skip_readonly: bool,
+}
+
+/// Planned GitHub App entry within a [`ProvisionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionAppPlan {
+    pub display_name: String,
+    pub slug_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    pub is_read_only: bool,
+    pub app_name: String,
+    pub key_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_provisioned_app_id: Option<String>,
+}
+
+/// Complete dry-run and execution plan for `fabrica pool provision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionPlan {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    pub prefix: String,
+    pub pool_dir: PathBuf,
+    pub pool_json_path: PathBuf,
+    pub registration_host: String,
+    pub browser_identity_hint: String,
+    pub agents: Vec<ProvisionAppPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_app: Option<ProvisionAppPlan>,
 }
 
 fn is_valid_repo_segment(segment: &str) -> bool {
@@ -640,6 +692,297 @@ pub fn build_read_only_app_manifest(
         default_permissions,
         default_events: Vec::new(),
     }
+}
+
+/// Returns human-readable browser identity guidance for App creation and installation.
+pub fn describe_browser_identity(repo: &str, org: Option<&str>) -> String {
+    if let Some(org_name) = org.filter(|o| !o.trim().is_empty()) {
+        return format!(
+            "GitHub account that owns org '{}' and has admin access to {repo} (NOT a separate Copilot-only login)",
+            org_name.trim()
+        );
+    }
+    let owner = repo.split('/').next().unwrap_or(repo);
+    format!(
+        "GitHub account with admin access to {repo} (e.g., '{owner}', who will own these Apps — NOT a separate Copilot-only login)"
+    )
+}
+
+/// Builds the GitHub App Manifest creation form action URL for a personal account or organization.
+pub fn manifest_creation_action_url(web_base_url: &str, org: Option<&str>, state: &str) -> String {
+    let base = web_base_url.trim_end_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(base) {
+        let pushed = parsed
+            .path_segments_mut()
+            .map(|mut segments| {
+                if let Some(org_name) = org.filter(|o| !o.trim().is_empty()) {
+                    segments.push("organizations");
+                    segments.push(org_name.trim());
+                }
+                segments.push("settings");
+                segments.push("apps");
+                segments.push("new");
+            })
+            .is_ok();
+        if pushed {
+            parsed.query_pairs_mut().append_pair("state", state);
+            return parsed.into();
+        }
+    }
+    if let Some(org_name) = org.filter(|o| !o.trim().is_empty()) {
+        format!(
+            "{base}/organizations/{}/settings/apps/new?state={state}",
+            org_name.trim()
+        )
+    } else {
+        format!("{base}/settings/apps/new?state={state}")
+    }
+}
+
+/// Builds the GitHub App repository installation page URL for `app_slug`.
+pub fn app_installation_url(web_base_url: &str, app_slug: &str) -> String {
+    let base = web_base_url.trim_end_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(base) {
+        let pushed = parsed
+            .path_segments_mut()
+            .map(|mut segments| {
+                segments.push("apps");
+                segments.push(app_slug.trim());
+                segments.push("installations");
+                segments.push("new");
+            })
+            .is_ok();
+        if pushed {
+            return parsed.into();
+        }
+    }
+    format!("{base}/apps/{}/installations/new", app_slug.trim())
+}
+
+/// Escapes special HTML characters for safe interpolation inside HTML text and attribute values.
+pub fn escape_html_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Renders the auto-submitting HTML manifest form served at `GET /start`.
+pub fn render_manifest_start_html(
+    app_name: &str,
+    action_url: &str,
+    manifest: &GitHubAppManifest,
+) -> String {
+    let manifest_json = serde_json::to_string(manifest).expect("manifest JSON serialization");
+    let escaped_name = escape_html_attr(app_name);
+    let escaped_action = escape_html_attr(action_url);
+    let escaped_manifest = escape_html_attr(&manifest_json);
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head><meta charset=\"utf-8\"><title>Create Fabrica Agent App: {escaped_name}</title></head>\n\
+<body style=\"font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 2rem;\">\n\
+  <h2>Creating GitHub App <code>{escaped_name}</code>…</h2>\n\
+  <p>Redirecting to GitHub's App confirmation page.</p>\n\
+  <form id=\"manifest-form\" method=\"post\" action=\"{escaped_action}\">\n\
+    <input type=\"hidden\" name=\"manifest\" value=\"{escaped_manifest}\" />\n\
+    <noscript><button type=\"submit\">Continue to GitHub</button></noscript>\n\
+  </form>\n\
+  <script>document.getElementById(\"manifest-form\").submit();</script>\n\
+</body>\n\
+</html>"
+    )
+}
+
+/// Renders the HTML error page returned if manifest code conversion fails.
+pub fn render_manifest_error_html(app_name: &str, error_message: &str) -> String {
+    let escaped_name = escape_html_attr(app_name);
+    let escaped_msg = escape_html_attr(error_message);
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head><meta charset=\"utf-8\"><title>Fabrica Agent Registration Failed</title></head>\n\
+<body style=\"font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 2rem;\">\n\
+  <h2>Failed to register <code>{escaped_name}</code></h2>\n\
+  <p><code>{escaped_msg}</code></p>\n\
+  <p>Return to your terminal for details.</p>\n\
+</body>\n\
+</html>"
+    )
+}
+
+/// Computes the deterministic [`ProvisionPlan`] for `fabrica pool provision`.
+pub fn build_provision_plan<F>(
+    req: &ProvisionPlanRequest<'_>,
+    existing_pool: &PoolFile,
+    key_exists: F,
+) -> Result<ProvisionPlan, PoolError>
+where
+    F: Fn(&str) -> bool,
+{
+    if req.readonly_only && req.skip_readonly {
+        return Err(PoolError::ConflictingFlags(
+            "cannot combine --readonly-only and --skip-readonly".to_string(),
+        ));
+    }
+    if req.readonly_only && req.name.is_some() {
+        return Err(PoolError::ConflictingFlags(
+            "cannot combine --readonly-only and --name".to_string(),
+        ));
+    }
+
+    validate_repo_slug(req.repo)?;
+    let normalized_org = req.org.map(str::trim).filter(|o| !o.is_empty());
+    let prefix = derive_prefix(req.repo, normalized_org, req.per_repo, req.prefix)?;
+
+    let requested_agents = if req.readonly_only {
+        Vec::new()
+    } else {
+        resolve_requested_agents(req.name, req.count)?
+    };
+
+    let agents = requested_agents
+        .into_iter()
+        .map(|entry| {
+            let app_name = build_app_name(&prefix, &entry.slug);
+            let existing = existing_pool
+                .agents
+                .get(&entry.slug)
+                .filter(|rec| key_exists(&rec.key_file));
+            let key_path = existing.map_or_else(
+                || req.pool_dir.join(format!("{}.pem", entry.slug)),
+                |rec| PathBuf::from(&rec.key_file),
+            );
+            ProvisionAppPlan {
+                display_name: entry.name,
+                slug_key: entry.slug,
+                letter: Some(entry.letter),
+                gender: Some(entry.gender),
+                is_read_only: false,
+                app_name,
+                key_path,
+                already_provisioned_app_id: existing.map(|rec| rec.app_id.clone()),
+            }
+        })
+        .collect();
+
+    let read_only_app = if req.skip_readonly {
+        None
+    } else {
+        let app_name = build_app_name(&prefix, READ_ONLY_APP_SLUG_KEY);
+        let existing = existing_pool
+            .read_only_app
+            .as_ref()
+            .filter(|rec| key_exists(&rec.key_file));
+        let key_path = existing.map_or_else(
+            || req.pool_dir.join(format!("{READ_ONLY_APP_SLUG_KEY}.pem")),
+            |rec| PathBuf::from(&rec.key_file),
+        );
+        Some(ProvisionAppPlan {
+            display_name: "Read-only".to_string(),
+            slug_key: READ_ONLY_APP_SLUG_KEY.to_string(),
+            letter: None,
+            gender: None,
+            is_read_only: true,
+            app_name,
+            key_path,
+            already_provisioned_app_id: existing.map(|rec| rec.app_id.clone()),
+        })
+    };
+
+    let registration_host = normalized_org.map_or_else(
+        || "personal account".to_string(),
+        |org| format!("org '{org}'"),
+    );
+
+    Ok(ProvisionPlan {
+        repo: req.repo.to_string(),
+        org: normalized_org.map(ToString::to_string),
+        prefix,
+        pool_dir: req.pool_dir.to_path_buf(),
+        pool_json_path: pool_json_path(req.pool_dir),
+        registration_host,
+        browser_identity_hint: describe_browser_identity(req.repo, normalized_org),
+        agents,
+        read_only_app,
+    })
+}
+
+/// Renders the human-readable `fabrica pool provision --dry-run` preview.
+pub fn format_provision_dry_run(plan: &ProvisionPlan) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "[dry-run] Target repository: {}", plan.repo);
+    let _ = writeln!(
+        out,
+        "[dry-run] Pool directory:    {}",
+        plan.pool_dir.display()
+    );
+    let _ = writeln!(
+        out,
+        "[dry-run] Pool manifest:     {}",
+        plan.pool_json_path.display()
+    );
+    let _ = writeln!(
+        out,
+        "[dry-run] Registration host: {}",
+        plan.registration_host
+    );
+    let _ = writeln!(
+        out,
+        "[dry-run] Browser identity:  {}\n",
+        plan.browser_identity_hint
+    );
+
+    for agent in &plan.agents {
+        let status = agent.already_provisioned_app_id.as_ref().map_or_else(
+            || "would register via GitHub App Manifest flow".to_string(),
+            |app_id| format!("already provisioned (app_id={app_id})"),
+        );
+        let gender = agent.gender.as_deref().unwrap_or("custom");
+        let _ = writeln!(
+            out,
+            "  - {} ({gender}): app='{}' key='{}' -> {status}",
+            agent.display_name,
+            agent.app_name,
+            agent.key_path.display()
+        );
+    }
+
+    if let Some(ro) = &plan.read_only_app {
+        let status = ro.already_provisioned_app_id.as_ref().map_or_else(
+            || "would register via GitHub App Manifest flow".to_string(),
+            |app_id| format!("already provisioned (app_id={app_id})"),
+        );
+        let _ = writeln!(
+            out,
+            "  - Read-only (shared): app='{}' key='{}' -> {status}",
+            ro.app_name,
+            ro.key_path.display()
+        );
+    }
+
+    if !plan.agents.is_empty() {
+        out.push_str(
+            "\n[dry-run] Agent write permissions:     contents=write, issues=write, pull_requests=write, actions=write, metadata=read\n",
+        );
+    }
+    if plan.read_only_app.is_some() {
+        if plan.agents.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(
+            "[dry-run] Read-only App permissions:   metadata=read, contents=read, issues=read, pull_requests=read, actions=read, checks=read\n",
+        );
+    }
+    out
 }
 
 /// Renders the human-readable `fabrica pool status` report.
@@ -1082,5 +1425,113 @@ mod tests {
         assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_ID=\"10001\""));
         assert!(full_shell.contains("FABRICA_AGENT_APP_ID=\"20001\""));
         assert!(full_shell.contains("fabrica doctor\n"));
+    }
+
+    #[test]
+    fn builds_manifest_urls_and_escaped_auto_submit_html() {
+        let personal_url =
+            manifest_creation_action_url(DEFAULT_GITHUB_WEB_BASE_URL, None, "abc123");
+        assert_eq!(
+            personal_url,
+            "https://github.com/settings/apps/new?state=abc123"
+        );
+
+        let org_url =
+            manifest_creation_action_url(DEFAULT_GITHUB_WEB_BASE_URL, Some("my-org"), "xyz789");
+        assert_eq!(
+            org_url,
+            "https://github.com/organizations/my-org/settings/apps/new?state=xyz789"
+        );
+
+        let install_url = app_installation_url(DEFAULT_GITHUB_WEB_BASE_URL, "acme-agent-alejandro");
+        assert_eq!(
+            install_url,
+            "https://github.com/apps/acme-agent-alejandro/installations/new"
+        );
+
+        let manifest = build_agent_app_manifest(
+            "acme-agent-alejandro",
+            "acme/demo",
+            "http://127.0.0.1:4321/callback",
+        );
+        let html = render_manifest_start_html("acme-agent-alejandro", &org_url, &manifest);
+        assert!(html.contains(
+            "action=\"https://github.com/organizations/my-org/settings/apps/new?state=xyz789\""
+        ));
+        assert!(html.contains("name=\"manifest\""));
+        assert!(html.contains("&quot;contents&quot;:&quot;write&quot;"));
+        assert!(html.contains("document.getElementById(\"manifest-form\").submit()"));
+    }
+
+    #[test]
+    fn builds_provision_plan_and_dry_run_output_and_rejects_flag_conflicts() {
+        let mut pool = PoolFile::empty("acme/demo");
+        pool.agents.insert(
+            "alejandro".to_string(),
+            PoolAppRecord {
+                letter: Some("A".to_string()),
+                display_name: "Alejandro".to_string(),
+                slug_key: "alejandro".to_string(),
+                gender: Some("M".to_string()),
+                app_id: "20001".to_string(),
+                app_slug: "acme-agent-alejandro".to_string(),
+                app_name: "acme-agent-alejandro".to_string(),
+                bot_login: "acme-agent-alejandro[bot]".to_string(),
+                key_file: "/keys/alejandro.pem".to_string(),
+                html_url: String::new(),
+                created_at: String::new(),
+            },
+        );
+
+        let plan = build_provision_plan(
+            &ProvisionPlanRequest {
+                repo: "acme/demo",
+                org: Some("acme-org"),
+                per_repo: false,
+                prefix: None,
+                pool_dir: Path::new("/keys"),
+                count: Some(2),
+                name: None,
+                readonly_only: false,
+                skip_readonly: false,
+            },
+            &pool,
+            |p| p == "/keys/alejandro.pem",
+        )
+        .unwrap();
+
+        assert_eq!(plan.registration_host, "org 'acme-org'");
+        assert_eq!(plan.agents.len(), 2);
+        assert_eq!(
+            plan.agents[0].already_provisioned_app_id.as_deref(),
+            Some("20001")
+        );
+        assert_eq!(plan.agents[1].already_provisioned_app_id, None);
+        assert!(plan.read_only_app.is_some());
+
+        let preview = format_provision_dry_run(&plan);
+        assert!(preview.contains("[dry-run] Target repository: acme/demo"));
+        assert!(preview.contains("[dry-run] Registration host: org 'acme-org'"));
+        assert!(preview.contains("already provisioned (app_id=20001)"));
+        assert!(preview.contains("would register via GitHub App Manifest flow"));
+        assert!(preview.contains("Agent write permissions:"));
+        assert!(preview.contains("Read-only App permissions:"));
+
+        let conflict = build_provision_plan(
+            &ProvisionPlanRequest {
+                repo: "acme/demo",
+                org: None,
+                per_repo: false,
+                prefix: None,
+                pool_dir: Path::new("/keys"),
+                count: None,
+                name: None,
+                readonly_only: true,
+                skip_readonly: true,
+            },
+            &pool,
+            |_| false,
+        );
+        assert!(matches!(conflict, Err(PoolError::ConflictingFlags(_))));
     }
 }

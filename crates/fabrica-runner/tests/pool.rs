@@ -355,3 +355,80 @@ fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
     assert!(stderr.contains("error:"));
     assert!(stderr.contains("issues"));
 }
+
+#[test]
+fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_conflicts() {
+    let tmp = tempdir().unwrap();
+    let pool_dir = tmp.path().join("uncreated-pool");
+
+    let dry_run_out = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--count",
+            "2",
+            "--org",
+            "acme-org",
+            "--pool-dir",
+            &pool_dir.display().to_string(),
+            "--no-browser",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run fabrica pool provision --dry-run");
+    assert!(
+        dry_run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run_out.stderr)
+    );
+    assert!(!pool_dir.exists(), "--dry-run must not create pool_dir");
+
+    let stdout = String::from_utf8_lossy(&dry_run_out.stdout);
+    assert!(stdout.contains("[dry-run] Target repository: acme/demo"));
+    assert!(stdout.contains("[dry-run] Registration host: org 'acme-org'"));
+    assert!(stdout.contains("acme-org-agent-alejandro"));
+    assert!(stdout.contains("acme-org-agent-beatriz"));
+    assert!(stdout.contains("acme-org-agent-readonly"));
+    assert!(stdout.contains("Agent write permissions:"));
+    assert!(stdout.contains("Read-only App permissions:"));
+
+    // Single-agent --name + --skip-readonly dry-run
+    let single_out = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--name",
+            "eduardo",
+            "--skip-readonly",
+            "--per-repo",
+            "--pool-dir",
+            &pool_dir.display().to_string(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run fabrica pool provision --name eduardo --dry-run");
+    assert!(single_out.status.success());
+    let single_stdout = String::from_utf8_lossy(&single_out.stdout);
+    assert!(single_stdout.contains("acme-demo-eduardo"));
+    assert!(!single_stdout.contains("Read-only (shared)"));
+    assert!(!pool_dir.exists());
+
+    // Conflicting flags (--readonly-only + --skip-readonly) rejected by CLI
+    let conflict = fabrica_bin()
+        .args([
+            "pool",
+            "provision",
+            "--repo",
+            "acme/demo",
+            "--readonly-only",
+            "--skip-readonly",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert!(!conflict.status.success());
+}
