@@ -145,6 +145,10 @@ pub enum CycleOutcome {
         issue_number: u64,
         reason_code: String,
     },
+    UpdateAvailable {
+        baseline_sha: String,
+        remote_sha: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +217,33 @@ impl IssueAgentRunner {
 
     /// Runs continuous Stage 1 polling until graceful shutdown (`SIGTERM`/`SIGINT`).
     pub async fn run_loop(&mut self) -> Result<AgentRunSummary, AgentError> {
+        self.run_loop_inner(false, None).await
+    }
+
+    /// Runs Stage 1 polling like [`Self::run_loop`], checking `origin/main` at each safe
+    /// phase/idle boundary and exiting cleanly with [`CycleOutcome::UpdateAvailable`] when
+    /// `origin/main` advances ahead of `baseline_sha` (or the startup `origin/main` SHA).
+    pub async fn run_until_main_update(
+        &mut self,
+        baseline_sha: Option<String>,
+    ) -> Result<AgentRunSummary, AgentError> {
+        self.run_loop_inner(true, baseline_sha).await
+    }
+
+    async fn run_loop_inner(
+        &mut self,
+        exit_on_main_update: bool,
+        baseline_sha: Option<String>,
+    ) -> Result<AgentRunSummary, AgentError> {
+        let mut tracked_baseline = if exit_on_main_update {
+            baseline_sha
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.ports.git.fetch_origin_main_sha().ok().flatten())
+        } else {
+            None
+        };
+
         let mut cycles_executed = 0u64;
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -232,6 +263,28 @@ impl IssueAgentRunner {
                     cycles_executed,
                     last_outcome: CycleOutcome::Shutdown,
                 });
+            }
+
+            if exit_on_main_update
+                && let Ok(Some(remote_sha)) = self.ports.git.fetch_origin_main_sha()
+            {
+                let remote_trimmed = remote_sha.trim();
+                if !remote_trimmed.is_empty() {
+                    if let Some(ref baseline) = tracked_baseline {
+                        if !shas_match(baseline, remote_trimmed) {
+                            self.set_heartbeat_state(RunnerState::Draining);
+                            return Ok(AgentRunSummary {
+                                cycles_executed,
+                                last_outcome: CycleOutcome::UpdateAvailable {
+                                    baseline_sha: baseline.clone(),
+                                    remote_sha: remote_trimmed.to_string(),
+                                },
+                            });
+                        }
+                    } else {
+                        tracked_baseline = Some(remote_trimmed.to_string());
+                    }
+                }
             }
 
             if outcome == CycleOutcome::Idle {
@@ -2428,6 +2481,21 @@ impl IssueAgentRunner {
     }
 }
 
+fn shas_match(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == b.len() {
+        a == b
+    } else if a.len() >= 7 && b.len() >= 7 {
+        a.starts_with(&b) || b.starts_with(&a)
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2606,6 +2674,9 @@ mod tests {
         closed_issues: Vec<u64>,
         merged_prs: Vec<(u64, MergeStrategy, String, String, bool)>,
         merge_pr_error: Option<String>,
+        /// Optional queued outcomes for `merge_pull_request` (`Some(err)` fails with `AgentPortError::GitHub(err)`).
+        merge_pr_errors: VecDeque<Option<String>>,
+        merge_pr_attempts: u32,
         write_permission_users: HashSet<String>,
         permission_checks: Vec<String>,
         created_issues: Vec<CreatedIssueRecord>,
@@ -3149,6 +3220,10 @@ mod tests {
         ) -> BoxFuture<'a, Result<MergePullRequestResult, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                guard.merge_pr_attempts = guard.merge_pr_attempts.saturating_add(1);
+                if let Some(Some(err_msg)) = guard.merge_pr_errors.pop_front() {
+                    return Err(AgentPortError::GitHub(err_msg));
+                }
                 if let Some(err) = guard.merge_pr_error.clone() {
                     return Err(AgentPortError::GitHub(err));
                 }
@@ -3346,8 +3421,10 @@ mod tests {
         head_shas: Mutex<VecDeque<String>>,
         pr_diff: Mutex<PrDiffSnapshot>,
         origin_main_ancestors: Mutex<VecDeque<bool>>,
+        origin_main_shas: Mutex<VecDeque<Result<Option<String>, String>>>,
         merge_results: Mutex<VecDeque<MergeOriginMainResult>>,
         merge_aborted_count: AtomicUsize,
+        reconstructed_worktree_count: AtomicUsize,
     }
 
     impl FakeGitWorkspace {
@@ -3363,8 +3440,10 @@ mod tests {
                     changed_files: vec!["src/lib.rs".to_string()],
                 }),
                 origin_main_ancestors: Mutex::new(VecDeque::new()),
+                origin_main_shas: Mutex::new(VecDeque::new()),
                 merge_results: Mutex::new(VecDeque::new()),
                 merge_aborted_count: AtomicUsize::new(0),
+                reconstructed_worktree_count: AtomicUsize::new(0),
             })
         }
 
@@ -3376,6 +3455,14 @@ mod tests {
     impl GitWorkspacePort for FakeGitWorkspace {
         fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
             Ok(self.refreshed_config_yaml.lock().unwrap().clone())
+        }
+
+        fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
+            match self.origin_main_shas.lock().unwrap().pop_front() {
+                Some(Ok(sha)) => Ok(sha),
+                Some(Err(msg)) => Err(AgentPortError::Git(msg)),
+                None => Ok(None),
+            }
         }
 
         fn load_prompt_overrides(
@@ -3448,6 +3535,8 @@ mod tests {
             &self,
             remote_branch: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
+            self.reconstructed_worktree_count
+                .fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeWorktreeLease::new(
                 PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}")),
                 "a".repeat(40),
@@ -6752,6 +6841,514 @@ mod tests {
         let evs = telemetry.events();
         assert!(evs.iter().any(|e| e.event == events::PR_MERGED));
         assert!(evs.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage6_merge_conflict_race_reenters_stage5c_and_resolves_without_escalating() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+        );
+        // Simulate concurrent merge to `main` right before Stage 6b PUT /pulls/75/merge.
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request has merge conflicts","documentation_url":"https://docs.github.com/rest/pulls/pulls#merge-a-pull-request","status":"405"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        // 1st check (before race): true -> enters Stage 6b -> 405 merge conflicts
+        // 2nd check (retry iteration): false -> enters Stage 5c conflict_resolution
+        // 3rd check (post-merge invariant in 5c): true
+        // 4th check (after push on sha_2): true -> enters Stage 6b -> merges cleanly!
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, false, true, true]);
+        *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::Conflicts {
+            conflict_files: vec!["crates/fabrica-agent/src/runner.rs".to_string()],
+        }]);
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+
+        let gh_for_cb = github.clone();
+        let sha_2_cb = sha_2.clone();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::ConflictResolution);
+                let mut g = gh_for_cb.0.lock().unwrap();
+                if let Some(p) = g.open_prs.iter_mut().find(|p| p.number == 75) {
+                    p.head_sha = sha_2_cb.clone();
+                }
+                g.pr_mergeable.insert(
+                    75,
+                    (
+                        Some(true),
+                        Some("clean".to_string()),
+                        Some("APPROVED".to_string()),
+                    ),
+                );
+                Ok(ok_stage_result(
+                    StageOutput::ConflictResolution(ConflictResolutionOutput {
+                        schema_version: 1,
+                        stage: Stage::ConflictResolution,
+                        summary: "Merged origin/main and resolved runner.rs conflict.".to_string(),
+                        status: ConflictResolutionStatus::Resolved,
+                        resolved_files: vec![ResolvedFile {
+                            path: "crates/fabrica-agent/src/runner.rs".to_string(),
+                            resolution_summary: "Preserved both Stage 1 and Stage 6 changes."
+                                .to_string(),
+                        }],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Followup);
+                Ok(ok_stage_result(
+                    StageOutput::Followup(FollowupOutput {
+                        schema_version: 1,
+                        stage: Stage::Followup,
+                        summary: "No follow-ups needed.".to_string(),
+                        proposals: vec![],
+                    }),
+                    0.1,
+                ))
+            }),
+        ]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog.clone(),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.reconstructed_worktree_count.load(Ordering::SeqCst),
+            1,
+            "base-conflict retry must reuse existing worktree instead of tearing down"
+        );
+
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.merged_prs[0].2, sha_2);
+        assert!(
+            !g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
+            "must NOT escalate to needs-human on recoverable Stage 6b merge conflict"
+        );
+        assert!(
+            telemetry.events().iter().any(|e| {
+                e.event == events::RETRY_CHECKED
+                    && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                    && e.fields.get("exceeded") == Some(&json!(false))
+            }),
+            "must emit retry.checked telemetry for Stage 6 merge race"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6_merge_permanent_error_escalates_immediately_without_retrying() {
+        let sha_1 = "3".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.merge_pr_errors = VecDeque::from([Some(
+            r#"GitHub API returned HTTP 405: {"message":"Squash merges are not allowed on this repository","status":"405"}"#
+                .to_string(),
+        )]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 72,
+                reason_code: "pr_merge_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        let g = github.0.lock().unwrap();
+        assert_eq!(
+            g.merge_pr_attempts, 1,
+            "permanent merge failure must not retry"
+        );
+        assert!(g.issues[&72].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn stage6_merge_race_retry_cap_escalates_cleanly_when_unrecoverable() {
+        let sha_1 = "4".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        let err = r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+            .to_string();
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(err.clone()),
+            Some(err.clone()),
+            Some(err.clone()),
+            Some(err),
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true, true, true]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 72,
+                reason_code: "pr_merge_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        let g = github.0.lock().unwrap();
+        assert_eq!(
+            g.merge_pr_attempts, 3,
+            "expected initial attempt plus 2 bounded merge-race retries before escalating"
+        );
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::RETRY_CHECKED
+                && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
+                && e.fields.get("exceeded") == Some(&json!(true))
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage6_head_branch_modified_409_reconstructs_worktree_and_reconverges() {
+        let sha_1 = "5".repeat(40);
+        let sha_2 = "6".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(72, base_issue(72, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 72, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            75,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_2.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 19, 25, 16).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+        );
+        // 1st get_pr_uncached (Tier 1c): sha_1
+        // 2nd get_pr_uncached (Stage 5 iter 0): sha_1
+        // 3rd get_pr_uncached (Stage 5 iter 1 after 409): sha_2
+        gh_state.pr_head_sha_on_get.insert(
+            75,
+            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_2.clone()]),
+        );
+        gh_state.merge_pr_errors = VecDeque::from([
+            Some(
+                r#"GitHub API returned HTTP 409: {"message":"Head branch was modified. Review and try the merge again.","status":"409"}"#
+                    .to_string(),
+            ),
+            None,
+        ]);
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([72]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true, true]);
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 72,
+                pr_number: 75,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(
+            git.reconstructed_worktree_count.load(Ordering::SeqCst),
+            2,
+            "409 Head branch modified must clean up stale worktree and reconstruct from remote branch"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 2);
+        assert_eq!(g.merged_prs[0].2, sha_2);
+    }
+
+    #[tokio::test]
+    async fn run_until_main_update_continues_when_unchanged_and_exits_when_main_advances() {
+        let sha_v1 = "a".repeat(40);
+        let sha_v2 = "b".repeat(40);
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 0,
+                active_owner_issues: BTreeSet::new(),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        // Cycle 1: unchanged -> stays alive and sleeps poll interval
+        // Cycle 2: transient git fetch error -> ignored, stays alive
+        // Cycle 3: origin/main advanced to sha_v2 -> exits cleanly with UpdateAvailable
+        *git.origin_main_shas.lock().unwrap() = VecDeque::from([
+            Ok(Some(sha_v1.clone())),
+            Err("transient network error".to_string()),
+            Ok(Some(sha_v2.clone())),
+        ]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git,
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let summary = runner
+            .run_until_main_update(Some(sha_v1.clone()))
+            .await
+            .unwrap();
+        assert_eq!(summary.cycles_executed, 3);
+        assert_eq!(
+            summary.last_outcome,
+            CycleOutcome::UpdateAvailable {
+                baseline_sha: sha_v1,
+                remote_sha: sha_v2,
+            }
+        );
     }
 
     #[tokio::test]

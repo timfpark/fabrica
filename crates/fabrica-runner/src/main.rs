@@ -11,7 +11,7 @@ use doctor::{
     AgentAppEnvConfig, DoctorOptions, effective_log_format, resolve_agent_app_env, run_doctor,
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
-use fabrica_agent::runner::{IssueAgentRunner, RunnerContext, RunnerPorts};
+use fabrica_agent::runner::{CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts};
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
@@ -45,6 +45,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
+
+const UPDATE_AVAILABLE_EXIT_CODE: u8 = 75;
 
 #[derive(Debug, Serialize)]
 struct VersionInfo {
@@ -479,7 +481,13 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     fields.insert("host_profile".to_string(), json!(host_profile));
     fields.insert(
         "mode".to_string(),
-        json!(if args.once { "once" } else { "continuous" }),
+        json!(if args.once {
+            "once"
+        } else if args.exit_on_main_update {
+            "exit_on_main_update"
+        } else {
+            "continuous"
+        }),
     );
     logger.emit(LogRecord::new(
         LogLevel::Info,
@@ -517,6 +525,11 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         env_overrides,
     };
 
+    let mut git_adapter = GitWorkspaceAdapter::new(&repo_root, worktree_manager);
+    if let Some(update_dir) = &args.update_repo_dir {
+        git_adapter = git_adapter.with_update_repo_root(update_dir);
+    }
+
     let runner_ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
         backlog: Arc::new(GitHubBacklogAdapter::new(
@@ -527,7 +540,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             run_id,
             Some(default_branch),
         )),
-        git: Arc::new(GitWorkspaceAdapter::new(&repo_root, worktree_manager)),
+        git: Arc::new(git_adapter),
         stage_runner: Arc::new(CopilotStageRunner::new(harness, shutdown_rx.clone())),
         local_checks: Arc::new(SystemLocalCheckRunner::new(
             shared_redactor.clone(),
@@ -542,9 +555,14 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
         .with_heartbeat(heartbeat_reporter.clone());
     let run_result = if args.once {
-        runner.run_once().await.map(|_| ())
+        runner.run_once().await
+    } else if args.exit_on_main_update {
+        runner
+            .run_until_main_update(args.update_baseline_sha.clone())
+            .await
+            .map(|summary| summary.last_outcome)
     } else {
-        runner.run_loop().await.map(|_| ())
+        runner.run_loop().await.map(|summary| summary.last_outcome)
     };
 
     let _ = heartbeat_stop_tx.send(true);
@@ -554,9 +572,13 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
 
     let (stop_reason, exit_code) = match &run_result {
         Err(_) => (RunnerStopReason::FatalError, 1),
-        Ok(()) if *shutdown_rx.borrow() => (RunnerStopReason::Signal, 0),
-        Ok(()) if args.once => (RunnerStopReason::CompletedOnce, 0),
-        Ok(()) => (RunnerStopReason::Signal, 0),
+        Ok(_) if *shutdown_rx.borrow() => (RunnerStopReason::Signal, 0),
+        Ok(CycleOutcome::UpdateAvailable { .. }) => (
+            RunnerStopReason::CompletedOnce,
+            i32::from(UPDATE_AVAILABLE_EXIT_CODE),
+        ),
+        Ok(_) if args.once => (RunnerStopReason::CompletedOnce, 0),
+        Ok(_) => (RunnerStopReason::Signal, 0),
     };
     let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     heartbeat_reporter.emit_stopped(stop_reason, exit_code, uptime_ms, Utc::now());
@@ -566,7 +588,18 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     }
 
     match run_result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(CycleOutcome::UpdateAvailable {
+            baseline_sha,
+            remote_sha,
+        }) => {
+            let short_base = &baseline_sha[..baseline_sha.len().min(12)];
+            let short_remote = &remote_sha[..remote_sha.len().min(12)];
+            eprintln!(
+                "origin/main updated ({short_base} -> {short_remote}); exiting with code {UPDATE_AVAILABLE_EXIT_CODE} for restart."
+            );
+            ExitCode::from(UPDATE_AVAILABLE_EXIT_CODE)
+        }
+        Ok(_) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!(
                 "{}",

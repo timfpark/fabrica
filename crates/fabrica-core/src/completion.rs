@@ -385,6 +385,68 @@ pub fn format_stage7_validation_failure_note(
     out
 }
 
+/// Classification of a Stage 6b `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrMergeFailureKind {
+    /// Concurrent merge to the base branch, merge conflicts, out-of-date branch, or transient
+    /// mergeability race (GitHub HTTP 405/409). Recoverable by returning to Stage 5c to refresh
+    /// `origin/main` and merge/resolve conflicts.
+    BaseConflictOrOutOfDate,
+    /// PR head branch advanced remotely (`expected_head_sha` mismatch, GitHub HTTP 409).
+    /// Recoverable by reconstructing the remote PR worktree and re-entering Stage 5.
+    HeadBranchModified,
+    /// Permanent or policy failure (403 permissions, 404, 422, disallowed merge method,
+    /// draft PR, branch-protection policy error, etc.). Must escalate immediately.
+    Permanent,
+}
+
+/// Classifies an error string returned from Stage 6b `merge_pull_request` into a recoverable
+/// concurrent-merge race or a permanent failure.
+pub fn classify_pr_merge_failure(err_msg: &str) -> PrMergeFailureKind {
+    const RECOVERABLE_BASE_MARKERS: &[&str] = &[
+        "pull request has merge conflicts",
+        "merge conflict",
+        "base branch was modified",
+        "pull request is not mergeable",
+        "not up to date",
+        "out of date",
+        "out-of-date",
+        "must be up to date with base",
+        "branch is behind",
+        "mergeable state",
+        "mergeability",
+    ];
+
+    let lower = err_msg.to_ascii_lowercase();
+    let is_405 = lower.contains("http 405")
+        || lower.contains("\"status\":\"405\"")
+        || lower.contains("\"status\": \"405\"");
+    let is_409 = lower.contains("http 409")
+        || lower.contains("\"status\":\"409\"")
+        || lower.contains("\"status\": \"409\"");
+
+    if !is_405 && !is_409 {
+        return PrMergeFailureKind::Permanent;
+    }
+
+    if is_409
+        && (lower.contains("head branch was modified")
+            || lower.contains("expected head sha")
+            || lower.contains("does not match"))
+    {
+        return PrMergeFailureKind::HeadBranchModified;
+    }
+
+    if RECOVERABLE_BASE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return PrMergeFailureKind::BaseConflictOrOutOfDate;
+    }
+
+    PrMergeFailureKind::Permanent
+}
+
 /// Formats the brief diagnostic note posted on the closed issue when Stage 6 Backlog Issue cleanup
 /// cannot be applied (e.g. schema/malformed error) so cleanup continues unconditionally to Stage 7.
 pub fn format_stage6_backlog_fallback_note(pr_number: u64, detail: &str) -> String {
@@ -526,6 +588,66 @@ mod tests {
         assert!(body.contains("`abcdef1234`"));
         assert!(body.contains("`needs-triage`"));
         assert!(body.contains("PR #42 review comment"));
+    }
+
+    #[test]
+    fn classify_pr_merge_failure_identifies_recoverable_races_and_permanent_errors() {
+        // Exact GitHub 405 conflict response when a concurrent PR merges to `main`.
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub operation failed: GitHub API returned HTTP 405: {"message":"Pull Request has merge conflicts","documentation_url":"https://docs.github.com/rest/pulls/pulls#merge-a-pull-request","status":"405"}"#
+            ),
+            PrMergeFailureKind::BaseConflictOrOutOfDate
+        );
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub API returned HTTP 405: {"message":"Base branch was modified. Review and try the merge again.","status":"405"}"#
+            ),
+            PrMergeFailureKind::BaseConflictOrOutOfDate
+        );
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub API returned HTTP 405: {"message":"Pull Request is not mergeable","status":"405"}"#
+            ),
+            PrMergeFailureKind::BaseConflictOrOutOfDate
+        );
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub API returned HTTP 405: {"message":"Required status check failed: branch is out-of-date with base branch","status":"405"}"#
+            ),
+            PrMergeFailureKind::BaseConflictOrOutOfDate
+        );
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub API returned HTTP 409: {"message":"Merge conflict","status":"409"}"#
+            ),
+            PrMergeFailureKind::BaseConflictOrOutOfDate
+        );
+        assert_eq!(
+            classify_pr_merge_failure(
+                r#"GitHub API returned HTTP 409: {"message":"Head branch was modified. Review and try the merge again.","status":"409"}"#
+            ),
+            PrMergeFailureKind::HeadBranchModified
+        );
+
+        // Permanent errors must NOT trigger Stage 5 retries.
+        for permanent in [
+            r#"GitHub API returned HTTP 403: {"message":"refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission","status":"403"}"#,
+            r#"GitHub API returned HTTP 404: {"message":"Not Found","status":"404"}"#,
+            r#"GitHub API returned HTTP 422: {"message":"Invalid merge_method","status":"422"}"#,
+            r#"GitHub API returned HTTP 405: {"message":"Squash merges are not allowed on this repository","status":"405"}"#,
+            r#"GitHub API returned HTTP 405: {"message":"Draft pull requests cannot be merged","status":"405"}"#,
+            r#"GitHub API returned HTTP 405: {"message":"Pull Request is not open","status":"405"}"#,
+            r#"GitHub API returned HTTP 405: {"message":"At least 1 approving review is required by reviewers with write access.","status":"405"}"#,
+            r#"GitHub API returned HTTP 405: {"message":"Required status check \"CI\" is expected.","status":"405"}"#,
+            "failed to spawn gh CLI: No such file or directory",
+        ] {
+            assert_eq!(
+                classify_pr_merge_failure(permanent),
+                PrMergeFailureKind::Permanent,
+                "expected Permanent for: {permanent}"
+            );
+        }
     }
 
     fn make_review(

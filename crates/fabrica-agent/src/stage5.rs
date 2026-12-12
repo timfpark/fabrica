@@ -1,7 +1,7 @@
 use crate::runner::{
     AgentError, CycleOutcome, IssueAgentRunner, LocalGateOutcome, StageAttemptOutcome,
 };
-use crate::stage6_7::Stage6Context;
+use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
@@ -36,6 +36,7 @@ use std::time::Duration;
 
 const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
 const MAX_MERGEABILITY_RETRIES: u32 = 3;
+const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
 impl IssueAgentRunner {
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
@@ -43,7 +44,7 @@ impl IssueAgentRunner {
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn execute_stage5_convergence(
         &self,
-        issue: AgentIssue,
+        mut issue: AgentIssue,
         initial_pr_detail: AgentPullRequestDetail,
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
@@ -99,7 +100,7 @@ impl IssueAgentRunner {
         }
 
         // Reconstruct local feature worktree directly from the remote PR branch (resilient to restarts).
-        let worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
+        let mut worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
             Ok(wt) => wt,
             Err(err) => {
                 return self
@@ -120,7 +121,7 @@ impl IssueAgentRunner {
             .github
             .get_issue_comments(&self.ctx.repo, issue.number)
             .await?;
-        let issue_comment_entries: Vec<CommentEntry> = issue_comments_raw
+        let mut issue_comment_entries: Vec<CommentEntry> = issue_comments_raw
             .iter()
             .map(|c| CommentEntry {
                 id: c.id.clone(),
@@ -132,6 +133,7 @@ impl IssueAgentRunner {
 
         let mut seen_completed_checks: HashSet<(String, u64, u32)> = HashSet::new();
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
+        let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut prev_stage: Option<Stage> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
@@ -1179,7 +1181,11 @@ impl IssueAgentRunner {
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
             if !is_pr_behind_or_conflicted(&merge_detail, origin_main_is_ancestor) {
-                return self
+                let merge_race_retries = merge_race_retries_by_head
+                    .get(&current_head_sha)
+                    .copied()
+                    .unwrap_or(0);
+                match self
                     .execute_stage6_and_stage7(Stage6Context {
                         issue,
                         merge_detail,
@@ -1191,10 +1197,56 @@ impl IssueAgentRunner {
                         review_rounds,
                         ci_fix_attempts: counts.ci_fix_attempts,
                         sync_attempts: counts.sync_attempts,
+                        merge_race_retries,
+                        max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
                         issue_budget,
                         prev_stage,
                     })
-                    .await;
+                    .await?
+                {
+                    Stage6Outcome::Completed(outcome) => return Ok(outcome),
+                    Stage6Outcome::RetryConvergence(retry) => {
+                        merge_race_retries_by_head
+                            .insert(current_head_sha, merge_race_retries.saturating_add(1));
+                        issue = retry.issue;
+                        issue_comment_entries = retry.issue_comment_entries;
+                        issue_budget = retry.issue_budget;
+                        prev_stage = retry.prev_stage;
+
+                        if self
+                            .ports
+                            .runtime
+                            .sleep_or_shutdown(Duration::from_secs(2))
+                            .await
+                        {
+                            if let Some(wt) = retry.feature_worktree {
+                                let _ = wt.cleanup();
+                            }
+                            return Ok(CycleOutcome::Shutdown);
+                        }
+
+                        worktree = match retry.feature_worktree {
+                            Some(wt) => wt,
+                            None => match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)
+                            {
+                                Ok(wt) => wt,
+                                Err(err) => {
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            pr_number,
+                                            Stage::ConflictResolution,
+                                            "worktree_reconstruct_failed",
+                                            &err.to_string(),
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                            },
+                        };
+                        continue;
+                    }
+                }
             }
 
             let mut sync_corr = self.pr_corr(

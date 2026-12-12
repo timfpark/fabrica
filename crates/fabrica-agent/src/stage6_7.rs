@@ -7,12 +7,12 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::{
-    HumanMergeGateDecision, LifecycleTimestamps, compute_lifecycle_durations,
-    evaluate_human_merge_gate, find_authorized_human_merge_approver, format_followup_issue_body,
-    format_human_merge_handoff_comment, format_stage6_backlog_fallback_note,
-    format_stage7_validation_failure_note, human_merge_approval_candidates,
-    is_missing_workflows_permission_error, non_negative_duration_ms, resolve_first_claimed_at,
-    touches_github_workflows,
+    HumanMergeGateDecision, LifecycleTimestamps, PrMergeFailureKind, classify_pr_merge_failure,
+    compute_lifecycle_durations, evaluate_human_merge_gate, find_authorized_human_merge_approver,
+    format_followup_issue_body, format_human_merge_handoff_comment,
+    format_stage6_backlog_fallback_note, format_stage7_validation_failure_note,
+    human_merge_approval_candidates, is_missing_workflows_permission_error,
+    non_negative_duration_ms, resolve_first_claimed_at, touches_github_workflows,
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
@@ -42,8 +42,23 @@ pub(crate) struct Stage6Context {
     pub review_rounds: u32,
     pub ci_fix_attempts: u32,
     pub sync_attempts: u32,
+    pub merge_race_retries: u32,
+    pub max_merge_race_retries: u32,
     pub issue_budget: IssueCreditBudget,
     pub prev_stage: Option<Stage>,
+}
+
+pub(crate) struct Stage6RetryState {
+    pub issue: AgentIssue,
+    pub feature_worktree: Option<Box<dyn WorktreeLease>>,
+    pub issue_comment_entries: Vec<CommentEntry>,
+    pub issue_budget: IssueCreditBudget,
+    pub prev_stage: Option<Stage>,
+}
+
+pub(crate) enum Stage6Outcome {
+    Completed(CycleOutcome),
+    RetryConvergence(Box<Stage6RetryState>),
 }
 
 impl IssueAgentRunner {
@@ -61,7 +76,7 @@ impl IssueAgentRunner {
         gate_decision: HumanMergeGateDecision,
         feature_worktree: Box<dyn WorktreeLease>,
         manual_merge_only_reason: Option<&str>,
-    ) -> Result<CycleOutcome, AgentError> {
+    ) -> Result<Stage6Outcome, AgentError> {
         let mut handoff_corr = self.pr_corr(Some(issue_number), pr_number, None);
         handoff_corr.base_sha = Some(base_sha.to_string());
         handoff_corr.head_sha = Some(head_sha.to_string());
@@ -175,13 +190,15 @@ impl IssueAgentRunner {
         // Clean up local worktree and local feature branch before returning to Stage 1.
         let _ = feature_worktree.cleanup();
 
-        Ok(CycleOutcome::HandedOffForHumanMerge {
-            issue_number,
-            pr_number,
-            matched_paths: gate_decision.matched_paths,
-            has_label: gate_decision.has_require_human_merge_label,
-            assigned_to: human.assignee,
-        })
+        Ok(Stage6Outcome::Completed(
+            CycleOutcome::HandedOffForHumanMerge {
+                issue_number,
+                pr_number,
+                matched_paths: gate_decision.matched_paths,
+                has_label: gate_decision.has_require_human_merge_label,
+                assigned_to: human.assignee,
+            },
+        ))
     }
 
     /// Executes Stage 6 (Merge, Human Reserved-Path Gate, and Backlog Completion) followed
@@ -190,7 +207,7 @@ impl IssueAgentRunner {
     pub(crate) async fn execute_stage6_and_stage7(
         &self,
         mut s6: Stage6Context,
-    ) -> Result<CycleOutcome, AgentError> {
+    ) -> Result<Stage6Outcome, AgentError> {
         let pr_number = s6.merge_detail.pr.number;
         let head_sha = s6.merge_detail.pr.head_sha.clone();
         let base_sha = s6.feature_worktree.base_sha().to_string();
@@ -227,11 +244,11 @@ impl IssueAgentRunner {
         );
         if live_ci_summary.status != CiCheckStatus::Passed || !approvals_met {
             let _ = s6.feature_worktree.cleanup();
-            return Ok(CycleOutcome::PrAwaitingReview {
+            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
                 issue_number: live_issue.number,
                 pr_number,
                 head_sha,
-            });
+            }));
         }
 
         // Compute PR diff and changed files from the feature worktree before merging/cleaning up.
@@ -368,6 +385,44 @@ impl IssueAgentRunner {
                     .await;
             }
             Err(err) => {
+                let failure_kind = classify_pr_merge_failure(&err.to_string());
+                if failure_kind != PrMergeFailureKind::Permanent {
+                    let exceeded = s6.merge_race_retries >= s6.max_merge_race_retries;
+                    let mut retry_corr = self.pr_corr(
+                        Some(live_issue.number),
+                        pr_number,
+                        Some(Stage::ConflictResolution),
+                    );
+                    retry_corr.head_sha = Some(head_sha.clone());
+                    self.emit_retry_checked(
+                        &retry_corr,
+                        "stage6_merge_race",
+                        s6.merge_race_retries,
+                        s6.max_merge_race_retries,
+                        exceeded,
+                    );
+                    if !exceeded {
+                        let feature_worktree = match failure_kind {
+                            PrMergeFailureKind::BaseConflictOrOutOfDate => {
+                                Some(s6.feature_worktree)
+                            }
+                            PrMergeFailureKind::HeadBranchModified => {
+                                let _ = s6.feature_worktree.cleanup();
+                                None
+                            }
+                            PrMergeFailureKind::Permanent => unreachable!(),
+                        };
+                        return Ok(Stage6Outcome::RetryConvergence(Box::new(
+                            Stage6RetryState {
+                                issue: live_issue,
+                                feature_worktree,
+                                issue_comment_entries: s6.issue_comment_entries,
+                                issue_budget: s6.issue_budget,
+                                prev_stage: s6.prev_stage,
+                            },
+                        )));
+                    }
+                }
                 let _ = s6.feature_worktree.cleanup();
                 return self
                     .escalate_pr_to_human(
@@ -378,7 +433,8 @@ impl IssueAgentRunner {
                         &format!("Failed to merge PR #{pr_number}: {err}"),
                         &s6.issue_budget,
                     )
-                    .await;
+                    .await
+                    .map(Stage6Outcome::Completed);
             }
         };
 
@@ -646,13 +702,15 @@ impl IssueAgentRunner {
             ));
         }
 
-        Ok(CycleOutcome::PrMergedAndCompleted {
-            issue_number: live_issue.number,
-            pr_number,
-            merge_commit_sha,
-            backlog_updated,
-            followup_issues_filed: followup_issue_numbers.len(),
-        })
+        Ok(Stage6Outcome::Completed(
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: live_issue.number,
+                pr_number,
+                merge_commit_sha,
+                backlog_updated,
+                followup_issues_filed: followup_issue_numbers.len(),
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
