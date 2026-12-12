@@ -1,7 +1,7 @@
 use crate::attempt::{
     NeedsHumanUnlabelEvent, PrConversationComment, TraceAnchor, parse_trace_anchor,
 };
-use crate::backlog::{BacklogMutation, BacklogSchemaError, RowMalformedReason};
+use crate::backlog::{BacklogMutation, BacklogSchemaError, IssueStateReason, RowMalformedReason};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
@@ -69,6 +69,8 @@ pub struct AgentIssue {
     pub title: String,
     pub body: String,
     pub state: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
     pub author: Option<Actor>,
     pub labels: Vec<String>,
@@ -79,6 +81,17 @@ pub struct AgentIssue {
 impl AgentIssue {
     pub fn is_open(&self) -> bool {
         self.state.eq_ignore_ascii_case("open")
+    }
+
+    /// Returns `true` when this is an issue (not a PR) in `CLOSED` state with a
+    /// completed or legacy unspecified `state_reason` (ADR 0004 Section 3).
+    pub fn is_closed_completed(&self) -> bool {
+        !self.is_pull_request
+            && self.state.eq_ignore_ascii_case("closed")
+            && matches!(
+                IssueStateReason::from_github_str(self.state_reason.as_deref()),
+                None | Some(IssueStateReason::Completed)
+            )
     }
 
     pub fn has_assignee(&self, login: &str) -> bool {
@@ -152,11 +165,22 @@ pub struct EligibleBacklogItem {
     pub subsystems: Vec<String>,
 }
 
+/// A valid backlog row whose linked GitHub issue was observed as `CLOSED` (`COMPLETED` or `null`)
+/// during Stage 1 scanning and is a candidate for bounded `BacklogMutation::Complete` cleanup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedBacklogItem {
+    pub issue_number: u64,
+    pub had_owner: bool,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogScanSnapshot {
     pub active_owner_count: usize,
     pub active_owner_issues: BTreeSet<u64>,
     pub eligible_items: Vec<EligibleBacklogItem>,
+    #[serde(default)]
+    pub closed_items: Vec<ClosedBacklogItem>,
     pub malformed_row_count: usize,
 }
 
@@ -1153,6 +1177,7 @@ mod tests {
             title: format!("Issue #{number}"),
             body: "Spec".to_string(),
             state: "open".to_string(),
+            state_reason: None,
             created_at: None,
             author: Some(Actor::human("alice")),
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
@@ -1267,6 +1292,7 @@ mod tests {
             active_owner_count: 2,
             active_owner_issues: BTreeSet::from([10, 11]),
             eligible_items: vec![],
+            closed_items: vec![],
             malformed_row_count: 0,
         };
         let prs = vec![
@@ -1474,5 +1500,28 @@ mod tests {
         let adr_md =
             "# Title\n\n## Decision summary\n\n* Rule A\n* Rule B\n\n## Context\n\nMore text\n";
         assert_eq!(extract_decision_summary(adr_md), "* Rule A\n* Rule B");
+    }
+
+    #[test]
+    fn is_closed_completed_matches_adr_0004_rules() {
+        let mut issue = make_issue(10, &[], &[]);
+        assert!(!issue.is_closed_completed());
+
+        issue.state = "closed".to_string();
+        issue.state_reason = None;
+        assert!(issue.is_closed_completed());
+
+        issue.state_reason = Some("completed".to_string());
+        assert!(issue.is_closed_completed());
+
+        issue.state_reason = Some("not_planned".to_string());
+        assert!(!issue.is_closed_completed());
+
+        issue.state_reason = Some("duplicate".to_string());
+        assert!(!issue.is_closed_completed());
+
+        issue.state_reason = Some("completed".to_string());
+        issue.is_pull_request = true;
+        assert!(!issue.is_closed_completed());
     }
 }

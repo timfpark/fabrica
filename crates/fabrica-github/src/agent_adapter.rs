@@ -6,11 +6,15 @@ use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
-    BacklogPort, BacklogScanResult, BacklogScanSnapshot, CreatedIssue, CreatedPullRequest,
-    EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent, MergePullRequestResult,
+    BacklogPort, BacklogScanResult, BacklogScanSnapshot, ClosedBacklogItem, CreatedIssue,
+    CreatedPullRequest, EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent,
+    MergePullRequestResult,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
-use fabrica_core::backlog::{BacklogMutation, parse_backlog_document};
+use fabrica_core::backlog::{
+    BacklogMutation, PrerequisiteStateEvaluation, evaluate_live_prerequisite_state,
+    parse_backlog_document,
+};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, PrReview, PrReviewThread, ReviewSubmissionOutcome,
@@ -32,6 +36,7 @@ fn map_issue(raw: GhIssue) -> AgentIssue {
         title: raw.title,
         body: raw.body.unwrap_or_default(),
         state: raw.state,
+        state_reason: raw.state_reason,
         created_at: raw.created_at,
         author,
         labels: raw.labels.into_iter().map(|l| l.name).collect(),
@@ -660,6 +665,26 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 .await
                 .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
 
+            let mut closed_items = Vec::new();
+            let mut closed_issue_numbers = BTreeSet::new();
+            for (_, valid) in doc.valid_rows() {
+                let live_state = resolver
+                    .resolve_issue_state(valid.issue_number)
+                    .await
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+                if matches!(
+                    evaluate_live_prerequisite_state(&live_state),
+                    PrerequisiteStateEvaluation::Satisfied
+                ) {
+                    closed_issue_numbers.insert(valid.issue_number);
+                    closed_items.push(ClosedBacklogItem {
+                        issue_number: valid.issue_number,
+                        had_owner: valid.owner.is_some(),
+                        outcome: valid.outcome.clone(),
+                    });
+                }
+            }
+
             let active_owner_issues: BTreeSet<u64> = doc
                 .rows
                 .iter()
@@ -670,6 +695,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             let eligible_items = report
                 .eligible_issues
                 .into_iter()
+                .filter(|issue_number| !closed_issue_numbers.contains(issue_number))
                 .map(|issue_number| {
                     let subsystems = doc
                         .find_valid_row(issue_number)
@@ -685,6 +711,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 active_owner_count: report.active_owner_count,
                 active_owner_issues,
                 eligible_items,
+                closed_items,
                 malformed_row_count: report.malformed_row_count,
             }))
         })

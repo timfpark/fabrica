@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentRuntimePort, BacklogMutationStatus, BacklogPort,
-    BacklogScanResult, GitHubAgentPort, GitWorkspacePort, LABEL_NEEDS_CLARIFICATION,
-    LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort, LocalGateCommandResult,
-    OwnershipVerification, StageRunError, StageRunRequest, StageRunResult, StageRunnerPort,
-    TIER1_EXCLUDED_LABELS, count_conwip_active_items, extract_decision_summary,
+    BacklogScanResult, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
+    LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
+    LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, extract_decision_summary,
     extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
     format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier3_claim,
@@ -44,6 +44,12 @@ use std::time::Duration;
 
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
+const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
+
+enum ClosedBacklogReconcileOutcome {
+    Shutdown,
+    Completed { reconciled_any: bool },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -723,7 +729,7 @@ impl IssueAgentRunner {
         }
 
         let base_corr = self.base_corr();
-        let scan = match self
+        let mut scan = match self
             .ports
             .backlog
             .scan_backlog(&self.ctx.repo, self.ctx.backlog_issue_number, &base_corr)
@@ -732,6 +738,33 @@ impl IssueAgentRunner {
             BacklogScanResult::SchemaError(_) => return Ok(CycleOutcome::Idle),
             BacklogScanResult::Ready(snapshot) => snapshot,
         };
+
+        // Reconcile stale closed/human-merged backlog rows before CONWIP and Tier 3 selection
+        // so freed CONWIP slots and newly unblocked downstream rows take effect immediately.
+        if !scan.closed_items.is_empty() {
+            match self
+                .reconcile_closed_backlog_rows(&scan.closed_items)
+                .await?
+            {
+                ClosedBacklogReconcileOutcome::Shutdown => return Ok(CycleOutcome::Shutdown),
+                ClosedBacklogReconcileOutcome::Completed {
+                    reconciled_any: true,
+                } => {
+                    scan = match self
+                        .ports
+                        .backlog
+                        .scan_backlog(&self.ctx.repo, self.ctx.backlog_issue_number, &base_corr)
+                        .await?
+                    {
+                        BacklogScanResult::SchemaError(_) => return Ok(CycleOutcome::Idle),
+                        BacklogScanResult::Ready(snapshot) => snapshot,
+                    };
+                }
+                ClosedBacklogReconcileOutcome::Completed {
+                    reconciled_any: false,
+                } => {}
+            }
+        }
 
         // Enforce repo-wide CONWIP cap (`limits.max_active_backlog_items`).
         let active_conwip = count_conwip_active_items(&scan, &open_prs);
@@ -871,6 +904,86 @@ impl IssueAgentRunner {
         }
 
         Ok(CycleOutcome::Idle)
+    }
+
+    /// Performs a bounded Stage 1 reconciliation pass over backlog rows whose linked
+    /// GitHub issues were observed as `CLOSED` (`COMPLETED` or `null`), verifying each
+    /// uncached before applying `BacklogMutation::Complete` under `refs/fabrica/locks/backlog`.
+    async fn reconcile_closed_backlog_rows(
+        &self,
+        closed_items: &[ClosedBacklogItem],
+    ) -> Result<ClosedBacklogReconcileOutcome, AgentError> {
+        let mut reconciled_any = false;
+
+        for item in closed_items
+            .iter()
+            .take(MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE)
+        {
+            if self.ports.runtime.is_shutdown() {
+                return Ok(ClosedBacklogReconcileOutcome::Shutdown);
+            }
+
+            // Re-verify live issue state uncached to guard against stale ETag caches,
+            // reopened issues, NOT_PLANNED/DUPLICATE closures, or active agent races.
+            let live_issue = self
+                .ports
+                .github
+                .get_issue_uncached(&self.ctx.repo, item.issue_number)
+                .await?;
+            if !live_issue.is_closed_completed() {
+                continue;
+            }
+
+            let corr = self.issue_corr(item.issue_number, None);
+            let mutation = BacklogMutation::complete(item.issue_number);
+            let status = self
+                .ports
+                .backlog
+                .apply_mutation(
+                    &self.ctx.repo,
+                    self.ctx.backlog_issue_number,
+                    &self.config,
+                    &mutation,
+                    &corr,
+                )
+                .await?;
+
+            match status {
+                BacklogMutationStatus::Updated {
+                    verify_retries,
+                    no_op,
+                } => {
+                    reconciled_any = true;
+                    if !no_op {
+                        let mut fields = Map::new();
+                        fields.insert(
+                            "backlog_issue".to_string(),
+                            json!(self.ctx.backlog_issue_number),
+                        );
+                        fields.insert("issue_number".to_string(), json!(item.issue_number));
+                        fields.insert("had_owner".to_string(), json!(item.had_owner));
+                        fields.insert("previous_outcome".to_string(), json!(item.outcome));
+                        fields.insert("state_reason".to_string(), json!(live_issue.state_reason));
+                        fields.insert("verify_retries".to_string(), json!(verify_retries));
+                        self.ports.telemetry.emit(LogRecord::new(
+                            LogLevel::Info,
+                            events::BACKLOG_RECONCILED,
+                            &corr,
+                            self.ports.runtime.now_utc(),
+                            fields,
+                        ));
+                    }
+                }
+                BacklogMutationStatus::AcquireExhaustedNotedOnIssue
+                | BacklogMutationStatus::VerificationFailedNotedOnIssue { .. } => {
+                    // Stop reconciling further rows this cycle to avoid hammering a contended lock.
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(ClosedBacklogReconcileOutcome::Completed { reconciled_any })
     }
 
     pub(crate) fn is_bot_actor(&self) -> bool {
@@ -2996,7 +3109,8 @@ mod tests {
     }
 
     struct FakeBacklog {
-        scan_result: Mutex<BacklogScanResult>,
+        scan_results: Mutex<VecDeque<BacklogScanResult>>,
+        fallback_scan: Mutex<BacklogScanResult>,
         mutation_statuses: Mutex<VecDeque<BacklogMutationStatus>>,
         recorded_mutations: Mutex<Vec<BacklogMutation>>,
     }
@@ -3004,7 +3118,21 @@ mod tests {
     impl FakeBacklog {
         fn new(scan: BacklogScanSnapshot, statuses: Vec<BacklogMutationStatus>) -> Arc<Self> {
             Arc::new(Self {
-                scan_result: Mutex::new(BacklogScanResult::Ready(scan)),
+                scan_results: Mutex::new(VecDeque::new()),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
+                mutation_statuses: Mutex::new(statuses.into()),
+                recorded_mutations: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_scans(
+            scans: Vec<BacklogScanSnapshot>,
+            statuses: Vec<BacklogMutationStatus>,
+        ) -> Arc<Self> {
+            let fallback = scans.last().cloned().unwrap_or_default();
+            Arc::new(Self {
+                scan_results: Mutex::new(scans.into_iter().map(BacklogScanResult::Ready).collect()),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
                 mutation_statuses: Mutex::new(statuses.into()),
                 recorded_mutations: Mutex::new(Vec::new()),
             })
@@ -3018,7 +3146,13 @@ mod tests {
             _backlog_issue_number: u64,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
-            Box::pin(async move { Ok(self.scan_result.lock().unwrap().clone()) })
+            Box::pin(async move {
+                if let Some(next) = self.scan_results.lock().unwrap().pop_front() {
+                    Ok(next)
+                } else {
+                    Ok(self.fallback_scan.lock().unwrap().clone())
+                }
+            })
         }
 
         fn apply_mutation<'a>(
@@ -3363,6 +3497,7 @@ mod tests {
             title: format!("Implement feature #{number}"),
             body: "## Context\n\nDetails\n\n## Subsystems\n\n`agent`\n".to_string(),
             state: "open".to_string(),
+            state_reason: None,
             created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
             author: Some(Actor::human("maintainer-alice")),
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
@@ -3473,6 +3608,7 @@ mod tests {
                     issue_number: 11,
                     subsystems: vec!["agent".to_string()],
                 }],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -3661,6 +3797,7 @@ mod tests {
                 active_owner_count: 0,
                 active_owner_issues: BTreeSet::new(),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -3765,6 +3902,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([11]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -3878,6 +4016,7 @@ mod tests {
                 active_owner_count: 1,
                 active_owner_issues: BTreeSet::from([11]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -3985,6 +4124,7 @@ mod tests {
                 active_owner_count: 1,
                 active_owner_issues: BTreeSet::from([12]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -4324,6 +4464,7 @@ mod tests {
                     issue_number: 11,
                     subsystems: vec!["agent".to_string()],
                 }],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -4376,6 +4517,7 @@ mod tests {
                         subsystems: vec![],
                     },
                 ],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![BacklogMutationStatus::AcquireExhaustedClaimRolledBack],
@@ -4438,6 +4580,7 @@ mod tests {
                 active_owner_count: 1,
                 active_owner_issues: BTreeSet::from([11]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -4574,6 +4717,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([11]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -4643,6 +4787,7 @@ mod tests {
                 active_owner_count: 0,
                 active_owner_issues: BTreeSet::new(),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -4683,6 +4828,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([11]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -4713,6 +4859,7 @@ mod tests {
                     issue_number: 11,
                     subsystems: vec![],
                 }],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -4845,6 +4992,7 @@ mod tests {
                 active_owner_count: 2,
                 active_owner_issues: BTreeSet::from([10, 12]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -5028,6 +5176,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -5100,6 +5249,7 @@ mod tests {
                     active_owner_count: 0,
                     active_owner_issues: BTreeSet::new(),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -5183,6 +5333,7 @@ mod tests {
                     active_owner_count: 0,
                     active_owner_issues: BTreeSet::new(),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -5320,6 +5471,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -5464,6 +5616,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![BacklogMutationStatus::Updated {
@@ -5609,6 +5762,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -5763,6 +5917,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -5834,6 +5989,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -5891,6 +6047,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -5941,6 +6098,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -5987,6 +6145,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -6116,6 +6275,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([12]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -6192,6 +6352,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -6328,6 +6489,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -6396,6 +6558,7 @@ mod tests {
                 active_owner_count: 1,
                 active_owner_issues: BTreeSet::from([13]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![],
@@ -6529,6 +6692,7 @@ mod tests {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([13]),
                     eligible_items: vec![],
+                    closed_items: vec![],
                     malformed_row_count: 0,
                 },
                 vec![],
@@ -6643,6 +6807,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([13]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -6714,6 +6879,7 @@ mod tests {
                 active_owner_count: 1,
                 active_owner_issues: BTreeSet::from([13]),
                 eligible_items: vec![],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![BacklogMutationStatus::AcquireExhaustedNotedOnIssue],
@@ -6803,6 +6969,7 @@ mod tests {
                     issue_number: 36,
                     subsystems: vec!["agent".to_string()],
                 }],
+                closed_items: vec![],
                 malformed_row_count: 0,
             },
             vec![
@@ -6967,6 +7134,7 @@ mod tests {
                         active_owner_count: 1,
                         active_owner_issues: BTreeSet::from([36]),
                         eligible_items: vec![],
+                        closed_items: vec![],
                         malformed_row_count: 0,
                     },
                     vec![],
@@ -7007,6 +7175,490 @@ mod tests {
                 && b.contains("fabrica:review-claim")
                 && b.contains("state=released")),
             "bot reviewer must post released review-claim marker after review"
+        );
+    }
+
+    fn test_ctx() -> RunnerContext {
+        RunnerContext {
+            repo: "example-org/example-repo".to_string(),
+            default_branch: "main".to_string(),
+            backlog_issue_number: 1,
+            agent_login: "agent-alice".to_string(),
+            run_id: "run-reconcile".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            copilot_home: None,
+            gh_token: None,
+            explicit_config_path: None,
+            cli_overrides: CliOverrides::default(),
+            env_overrides: EnvOverrides::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciles_human_merged_row_and_unblocks_downstream_issue() {
+        let mut gh_state = FakeGitHubState::default();
+        let mut closed_issue = base_issue(39, &[], &[LABEL_NEEDS_HUMAN]);
+        closed_issue.state = "closed".to_string();
+        closed_issue.state_reason = Some("completed".to_string());
+        gh_state.issues.insert(39, closed_issue);
+        gh_state.issues.insert(40, base_issue(40, &[], &[]));
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::with_scans(
+            vec![
+                // Initial scan sees #39 closed (human-merged) and #40 still blocked on #39.
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![],
+                    closed_items: vec![ClosedBacklogItem {
+                        issue_number: 39,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #99".to_string(),
+                    }],
+                    malformed_row_count: 0,
+                },
+                // Post-reconciliation rescan sees #39 removed and #40 newly eligible.
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![EligibleBacklogItem {
+                        issue_number: 40,
+                        subsystems: vec!["agent".to_string()],
+                    }],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+            ],
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Readiness);
+            Ok(ok_stage_result(
+                StageOutput::Readiness(ReadinessOutput {
+                    schema_version: 1,
+                    stage: Stage::Readiness,
+                    summary: "Needs human clarification".to_string(),
+                    verdict: ReadinessVerdict::NeedsClarification,
+                    questions: vec![ReadinessQuestion {
+                        id: "q1".to_string(),
+                        topic: "Scope".to_string(),
+                        question: "Clarify?".to_string(),
+                        file_refs: vec![],
+                        suggested_default: None,
+                    }],
+                    resolution_evidence: vec![],
+                    complexity_rationale: None,
+                    suggested_subtasks: vec![],
+                    acceptance_criteria_checked: vec![],
+                    assumptions: vec![],
+                }),
+                0.2,
+            ))
+        })]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::ReadinessBounced {
+                issue_number: 40,
+                verdict: ReadinessVerdict::NeedsClarification,
+            }
+        );
+
+        let mutations = backlog.recorded_mutations.lock().unwrap();
+        assert_eq!(mutations[0], BacklogMutation::complete(39));
+        assert_eq!(mutations[1], BacklogMutation::claim(40, "agent-alice"));
+
+        let events = telemetry.events.lock().unwrap();
+        let reconciled = events
+            .iter()
+            .find(|r| r.event == events::BACKLOG_RECONCILED)
+            .expect("expected backlog.reconciled event");
+        assert_eq!(reconciled.issue_number, Some(39));
+        assert_eq!(reconciled.fields["had_owner"], json!(false));
+        assert_eq!(
+            reconciled.fields["previous_outcome"],
+            json!("Ready for human merge: PR #99")
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciles_escalated_then_closed_row() {
+        let mut gh_state = FakeGitHubState::default();
+        let mut closed_issue = base_issue(52, &["maintainer-alice"], &[LABEL_NEEDS_HUMAN]);
+        closed_issue.state = "closed".to_string();
+        closed_issue.state_reason = None;
+        gh_state.issues.insert(52, closed_issue);
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::with_scans(
+            vec![
+                BacklogScanSnapshot {
+                    closed_items: vec![ClosedBacklogItem {
+                        issue_number: 52,
+                        had_owner: false,
+                        outcome: "Needs human".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                BacklogScanSnapshot::default(),
+            ],
+            vec![BacklogMutationStatus::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh,
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::complete(52)]
+        );
+        let events = telemetry.events.lock().unwrap();
+        let reconciled = events
+            .iter()
+            .find(|r| r.event == events::BACKLOG_RECONCILED)
+            .expect("expected backlog.reconciled event");
+        assert_eq!(reconciled.fields["previous_outcome"], json!("Needs human"));
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciles_closed_row_with_leftover_owner_to_free_conwip_slot() {
+        let mut gh_state = FakeGitHubState::default();
+        let mut stale_owned = base_issue(60, &["agent-bob"], &[]);
+        stale_owned.state = "closed".to_string();
+        stale_owned.state_reason = Some("completed".to_string());
+        gh_state.issues.insert(60, stale_owned);
+        gh_state.issues.insert(61, base_issue(61, &[], &[]));
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::with_scans(
+            vec![
+                // Repo-wide CONWIP is full (1/1) solely due to closed issue #60's leftover Owner.
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([60]),
+                    eligible_items: vec![EligibleBacklogItem {
+                        issue_number: 61,
+                        subsystems: vec!["agent".to_string()],
+                    }],
+                    closed_items: vec![ClosedBacklogItem {
+                        issue_number: 60,
+                        had_owner: true,
+                        outcome: "In progress".to_string(),
+                    }],
+                    malformed_row_count: 0,
+                },
+                // After reconciling #60, CONWIP drops to 0/1 so #61 can be claimed.
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![EligibleBacklogItem {
+                        issue_number: 61,
+                        subsystems: vec!["agent".to_string()],
+                    }],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+            ],
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(ok_stage_result(
+                StageOutput::Readiness(ReadinessOutput {
+                    schema_version: 1,
+                    stage: Stage::Readiness,
+                    summary: "Already done".to_string(),
+                    verdict: ReadinessVerdict::AlreadyResolved,
+                    questions: vec![],
+                    resolution_evidence: vec![ResolutionEvidence {
+                        criterion: "Done".to_string(),
+                        evidence: "On main".to_string(),
+                        refs: vec![],
+                    }],
+                    complexity_rationale: None,
+                    suggested_subtasks: vec![],
+                    acceptance_criteria_checked: vec![],
+                    assumptions: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_active_backlog_items = 1;
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            cfg,
+            test_ctx(),
+            RunnerPorts {
+                github: gh,
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::ReadinessBounced {
+                issue_number: 61,
+                verdict: ReadinessVerdict::AlreadyResolved,
+            }
+        );
+
+        let mutations = backlog.recorded_mutations.lock().unwrap();
+        assert_eq!(mutations[0], BacklogMutation::complete(60));
+        assert_eq!(mutations[1], BacklogMutation::claim(61, "agent-alice"));
+        let events = telemetry.events.lock().unwrap();
+        let reconciled = events
+            .iter()
+            .find(|r| r.event == events::BACKLOG_RECONCILED)
+            .expect("expected backlog.reconciled event");
+        assert_eq!(reconciled.fields["had_owner"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_is_idempotent_when_peer_already_removed_row() {
+        let mut gh_state = FakeGitHubState::default();
+        let mut closed_issue = base_issue(70, &[], &[]);
+        closed_issue.state = "closed".to_string();
+        closed_issue.state_reason = Some("completed".to_string());
+        gh_state.issues.insert(70, closed_issue);
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::with_scans(
+            vec![
+                BacklogScanSnapshot {
+                    closed_items: vec![ClosedBacklogItem {
+                        issue_number: 70,
+                        had_owner: false,
+                        outcome: "Ready for human merge: PR #120".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                BacklogScanSnapshot::default(),
+            ],
+            // Another agent already removed #70 before we acquired the lock.
+            vec![BacklogMutationStatus::Updated {
+                verify_retries: 0,
+                no_op: true,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh,
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![BacklogMutation::complete(70)]
+        );
+        assert!(
+            !telemetry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::BACKLOG_RECONCILED),
+            "no-op reconciliation must not emit duplicate backlog.reconciled event"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_skips_reopened_or_not_planned_issues_on_uncached_check() {
+        let mut gh_state = FakeGitHubState::default();
+        // #80 was reopened before uncached check.
+        gh_state
+            .issues
+            .insert(80, base_issue(80, &["agent-bob"], &[]));
+        // #81 was closed as NOT_PLANNED (must not silently unblock downstream rows).
+        let mut not_planned = base_issue(81, &[], &[]);
+        not_planned.state = "closed".to_string();
+        not_planned.state_reason = Some("not_planned".to_string());
+        gh_state.issues.insert(81, not_planned);
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                closed_items: vec![
+                    ClosedBacklogItem {
+                        issue_number: 80,
+                        had_owner: true,
+                        outcome: "In progress".to_string(),
+                    },
+                    ClosedBacklogItem {
+                        issue_number: 81,
+                        had_owner: false,
+                        outcome: "Needs human".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![],
+        );
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh,
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert!(
+            backlog.recorded_mutations.lock().unwrap().is_empty(),
+            "reopened and not_planned issues must not trigger BacklogMutation::Complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_reconciliation_bounds_work_per_poll_cycle() {
+        let mut gh_state = FakeGitHubState::default();
+        let mut closed_items = Vec::new();
+        for num in 90..95 {
+            let mut issue = base_issue(num, &[], &[]);
+            issue.state = "closed".to_string();
+            issue.state_reason = Some("completed".to_string());
+            gh_state.issues.insert(num, issue);
+            closed_items.push(ClosedBacklogItem {
+                issue_number: num,
+                had_owner: false,
+                outcome: "Ready for human merge: PR #200".to_string(),
+            });
+        }
+
+        let gh = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::with_scans(
+            vec![
+                BacklogScanSnapshot {
+                    closed_items,
+                    ..Default::default()
+                },
+                BacklogScanSnapshot::default(),
+            ],
+            vec![],
+        );
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(),
+            RunnerPorts {
+                github: gh,
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert_eq!(
+            *backlog.recorded_mutations.lock().unwrap(),
+            vec![
+                BacklogMutation::complete(90),
+                BacklogMutation::complete(91),
+                BacklogMutation::complete(92),
+            ],
+            "reconciliation must cap mutations to MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE"
         );
     }
 }
