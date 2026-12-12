@@ -14,9 +14,14 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 ## Review rules
 
 * Check correctness, edge cases, security/credential hygiene, test validity, ADR compliance, and adherence to repository conventions.
-* Classify every finding as `blocking` (must be fixed before merge: bugs, missing acceptance criteria, broken invariants, security issues, missing tests for new behavior) or `non_blocking` (optional improvements).
+* **High-signal bar:** Zero findings (`findings: []`) is the expected and ideal outcome on a clean PR. Do not invent comments to fill out a review.
+* Omit optional style preferences, redundant-but-harmless defensive guards, minor doc polish, and speculative future-caller hypotheticals.
+* Classify findings strictly:
+  * `blocking`: must be fixed before merge (real bugs, regressions, missing acceptance criteria, broken invariants, security/credential issues, ADR violations, or missing tests for new behavior). Promote genuinely important defects to `blocking` rather than softening them to `non_blocking`.
+  * `non_blocking`: reserve strictly for rare, substantive informational notes that do not require another commit. When `verdict` is `"approve"`, any `non_blocking` findings are folded into the review summary body rather than posted as inline threads.
 * Use `verdict: "approve"` **only** when there are **zero** `blocking` findings.
 * Use `verdict: "request_changes"` when there is **at least one** `blocking` finding.
+* **Re-reviews:** When prior review threads are present below, scope your review to verifying prior fixes/dispositions and checking for newly introduced regressions. Do not repeat already-addressed points, contradict earlier rounds, or introduce unrelated optional nits.
 * Pin each finding to exact `path`, `line`, optional `end_line`, and `side` (`RIGHT` or `LEFT`, defaulting to `RIGHT`).
 * You may inspect full files in the local read-only worktree and query CI check statuses via read-only `gh` if configured.
 
@@ -65,3 +70,7 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 ### Pull request diff
 
 {{pr_diff}}
+
+### Prior review threads
+
+{{review_threads}}

@@ -12,7 +12,7 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
     actionable_unresolved_review_threads, are_required_approvals_met, check_run_duration_ms,
-    classify_ci_failure, count_review_rounds, format_ci_fix_comment,
+    classify_ci_failure, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_active_changes_requested,
     is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
@@ -173,7 +173,12 @@ impl IssueAgentRunner {
                 &unlabel_events,
                 &[],
             );
-            let review_rounds = count_review_rounds(&pr_author, &reviews, counts.reset_at);
+            let review_rounds = effective_feedback_review_round(
+                &pr_author,
+                &reviews,
+                counts.feedback_attempts,
+                counts.reset_at,
+            );
 
             let has_needs_review = has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
             let unresolved_threads = actionable_unresolved_review_threads(&pr_author, &threads);
@@ -187,31 +192,30 @@ impl IssueAgentRunner {
 
                 let max_rounds = self.config.limits.max_review_rounds;
                 let exceeded = review_rounds > max_rounds;
-                if changes_requested || exceeded {
-                    self.emit_retry_checked(
-                        &fb_corr,
-                        "review_rounds",
-                        review_rounds,
-                        max_rounds,
-                        exceeded,
-                    );
-                    if exceeded {
-                        let _ = worktree.cleanup();
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                pr_number,
-                                Stage::Feedback,
-                                "max_review_rounds_exceeded",
-                                &format!(
-                                    "PR #{pr_number} exceeded limits.max_review_rounds ({review_rounds} > {max_rounds})."
-                                ),
-                                &issue_budget,
-                            )
-                            .await;
-                    }
+                self.emit_retry_checked(
+                    &fb_corr,
+                    "review_rounds",
+                    review_rounds,
+                    max_rounds,
+                    exceeded,
+                );
+                if exceeded {
+                    let _ = worktree.cleanup();
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            pr_number,
+                            Stage::Feedback,
+                            "max_review_rounds_exceeded",
+                            &format!(
+                                "PR #{pr_number} exceeded limits.max_review_rounds ({review_rounds} > {max_rounds})."
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
                 }
 
+                let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
 
@@ -280,7 +284,7 @@ impl IssueAgentRunner {
                     review_threads: thread_entries,
                     head_branch: Some(pr_branch.clone()),
                     head_sha: Some(prior_head_sha.clone()),
-                    review_round: Some(review_rounds.max(1)),
+                    review_round: Some(review_rounds),
                     max_review_rounds: Some(self.config.limits.max_review_rounds),
                     ..Default::default()
                 };
@@ -483,17 +487,34 @@ impl IssueAgentRunner {
                         non_thread_dispositions.push(disp);
                     }
                 }
-                if !non_thread_dispositions.is_empty() || real_thread_ids.is_empty() {
-                    let summary_comment = self.redact(&format_feedback_summary_comment(
-                        &fb_output,
-                        review_rounds.max(1),
-                        &non_thread_dispositions,
-                    ));
-                    self.ports
-                        .github
-                        .comment_issue(&self.ctx.repo, pr_number, &summary_comment)
-                        .await?;
-                }
+                // Always post a feedback summary comment carrying the canonical `type=feedback`
+                // attempt marker so all Stage 5a cycles are durably bounded by `limits.max_review_rounds`
+                // even without `CHANGES_REQUESTED`.
+                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                fb_corr.head_sha = Some(new_head_sha.clone());
+                let now = self.ports.runtime.now_utc();
+                let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
+                let marker = AttemptMarker {
+                    v: 1,
+                    attempt_type: AttemptType::Feedback,
+                    count: review_rounds,
+                    head: new_head_sha.clone(),
+                    from: Some(prior_head_sha.clone()),
+                    agent: Some(self.ctx.agent_login.clone()),
+                    at: Some(now),
+                    credits: (delta_credits > 0.0).then_some(delta_credits),
+                };
+                let marker_line = marker.format_comment_line().unwrap_or_default();
+                let summary_comment = self.redact(&format_feedback_summary_comment(
+                    &fb_output,
+                    review_rounds,
+                    &non_thread_dispositions,
+                    &marker_line,
+                ));
+                self.ports
+                    .github
+                    .comment_issue(&self.ctx.repo, pr_number, &summary_comment)
+                    .await?;
 
                 // Emit `feedback.completed` event & `fabrica.feedback.dispositions.count` metric.
                 let implemented_count = fb_output
@@ -511,9 +532,6 @@ impl IssueAgentRunner {
                     .iter()
                     .filter(|d| d.action == DispositionAction::Deferred)
                     .count();
-                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
-                fb_corr.head_sha = Some(new_head_sha.clone());
-                let now = self.ports.runtime.now_utc();
 
                 let mut fb_fields = Map::new();
                 fb_fields.insert("status".to_string(), json!("addressed"));
@@ -521,7 +539,7 @@ impl IssueAgentRunner {
                 fb_fields.insert("declined_count".to_string(), json!(declined_count));
                 fb_fields.insert("deferred_count".to_string(), json!(deferred_count));
                 fb_fields.insert("commits_created".to_string(), json!(actual_commits_created));
-                fb_fields.insert("review_round".to_string(), json!(review_rounds.max(1)));
+                fb_fields.insert("review_round".to_string(), json!(review_rounds));
                 self.ports.telemetry.emit(LogRecord::new(
                     LogLevel::Info,
                     events::FEEDBACK_COMPLETED,

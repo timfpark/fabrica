@@ -23,6 +23,7 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 impl IssueAgentRunner {
     pub(crate) fn pr_corr(
@@ -156,6 +157,32 @@ impl IssueAgentRunner {
             .git
             .load_scoped_guides(&diff_snapshot.changed_files)
             .ok();
+        let prior_threads = self
+            .ports
+            .github
+            .get_pr_review_threads(&self.ctx.repo, pr.number)
+            .await
+            .unwrap_or_default();
+        let review_thread_entries: Vec<CommentEntry> = prior_threads
+            .iter()
+            .map(|thread| {
+                let loc = match (&thread.path, thread.line) {
+                    (Some(p), Some(l)) => format!("{p}:{l}"),
+                    (Some(p), None) => p.clone(),
+                    _ => "(general)".to_string(),
+                };
+                let mut body = String::new();
+                let _ = writeln!(body, "Review thread `{}` ({loc}):", thread.id);
+                for c in &thread.comments {
+                    let _ = writeln!(body, "- @{}: {}", c.author, c.body);
+                }
+                CommentEntry {
+                    id: thread.id.clone(),
+                    resolved: thread.is_resolved,
+                    body,
+                }
+            })
+            .collect();
 
         let prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),
@@ -176,6 +203,7 @@ impl IssueAgentRunner {
             head_branch: Some(pr.head_ref.clone()),
             head_sha: Some(reviewed_head_sha.clone()),
             scoped_guide_sources,
+            review_threads: review_thread_entries,
             ..Default::default()
         };
 

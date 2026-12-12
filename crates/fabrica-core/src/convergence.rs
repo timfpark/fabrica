@@ -497,6 +497,21 @@ pub fn count_review_rounds(
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// Computes the effective 1-based Stage 5a review round for the upcoming feedback cycle by
+/// combining `CHANGES_REQUESTED` reviews with completed `feedback` attempt cycles after `reset_at`.
+///
+/// This prevents repeated feedback cycles on `APPROVED` or `COMMENTED` PRs from bypassing
+/// `limits.max_review_rounds`.
+pub fn effective_feedback_review_round(
+    pr_author: &str,
+    reviews: &[PrReview],
+    feedback_attempts: u32,
+    reset_at: Option<DateTime<Utc>>,
+) -> u32 {
+    let changes_requested_rounds = count_review_rounds(pr_author, reviews, reset_at);
+    changes_requested_rounds.max(feedback_attempts.saturating_add(1))
+}
+
 /// Determines whether required peer approvals are currently satisfied after a push or before merge.
 pub fn are_required_approvals_met(
     pr_author: &str,
@@ -963,8 +978,13 @@ fn format_finding_inline_body(finding: &ReviewFinding) -> String {
 
 /// Builds a `commit_id`-pinned GitHub Reviews API submission payload from `ReviewOutput`.
 ///
-/// Any finding outside the PR diff hunk (or all findings when `fold_all == true` after HTTP 422)
-/// is deterministically folded into a structured `## Findings` section in `body`.
+/// When `output.verdict == ReviewVerdict::Approve`, all findings are folded into an informational
+/// `## Non-blocking notes` section in `body` (leaving `comments` empty) so approvals never create
+/// unresolved inline review threads that force another Stage 5a cycle.
+///
+/// For `ReviewVerdict::RequestChanges`, any finding outside the PR diff hunk (or all findings when
+/// `fold_all == true` after HTTP 422) is deterministically folded into a structured `## Findings`
+/// section in `body`.
 pub fn build_review_submission(
     output: &ReviewOutput,
     head_sha: &str,
@@ -973,9 +993,12 @@ pub fn build_review_submission(
 ) -> ReviewSubmissionRequest {
     let mut inline_comments = Vec::new();
     let mut folded_findings = Vec::new();
+    let fold_for_approve = output.verdict == ReviewVerdict::Approve;
 
     for finding in &output.findings {
-        let can_inline = !fold_all && diff_map.is_some_and(|dm| dm.supports_finding(finding));
+        let can_inline = !fold_all
+            && !fold_for_approve
+            && diff_map.is_some_and(|dm| dm.supports_finding(finding));
         if can_inline {
             let normalized_path = normalize_diff_path(&finding.path);
             let (line, start_line, start_side) = match finding.end_line {
@@ -1001,7 +1024,12 @@ pub fn build_review_submission(
     }
 
     if !folded_findings.is_empty() {
-        let _ = writeln!(body, "\n\n## Findings\n");
+        let heading = if fold_for_approve {
+            "## Non-blocking notes"
+        } else {
+            "## Findings"
+        };
+        let _ = writeln!(body, "\n\n{heading}\n");
         for finding in folded_findings {
             let severity = match finding.severity {
                 FindingSeverity::Blocking => "blocking",
@@ -1110,6 +1138,7 @@ pub fn format_feedback_summary_comment(
     output: &FeedbackOutput,
     review_round: u32,
     non_thread_dispositions: &[&FeedbackDisposition],
+    marker_line: &str,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "## Review Feedback Addressed (Round {review_round})\n");
@@ -1124,6 +1153,10 @@ pub fn format_feedback_summary_comment(
                 format_feedback_thread_reply(disp)
             );
         }
+        let _ = writeln!(out);
+    }
+    if !marker_line.trim().is_empty() {
+        let _ = writeln!(out, "{}", marker_line.trim());
     }
     out
 }
@@ -1358,6 +1391,21 @@ mod tests {
         assert!(!has_active_changes_requested("agent-author", &reviews));
         assert_eq!(count_review_rounds("agent-author", &reviews, None), 1);
         assert_eq!(count_review_rounds("agent-author", &reviews, Some(t1)), 0);
+        // Effective Stage 5a round combines CHANGES_REQUESTED reviews and completed feedback cycles.
+        assert_eq!(
+            effective_feedback_review_round("agent-author", &reviews, 0, None),
+            1
+        );
+        assert_eq!(
+            effective_feedback_review_round("agent-author", &reviews, 2, None),
+            3
+        );
+        // Even with zero CHANGES_REQUESTED reviews (e.g., APPROVED PR + inline threads), feedback
+        // cycles still advance the round counter so limits.max_review_rounds cannot be bypassed.
+        assert_eq!(
+            effective_feedback_review_round("agent-author", &reviews, 3, Some(t1)),
+            4
+        );
     }
 
     #[test]
@@ -1425,6 +1473,36 @@ index 1111111..2222222 100644
         assert_eq!(folded_req.comments.len(), 0);
         assert!(folded_req.body.contains("src/lib.rs:11-13"));
         assert!(folded_req.body.contains("src/other.rs:50"));
+
+        // On APPROVE, even in-diff non-blocking findings are folded into `## Non-blocking notes`
+        // with zero inline comments so approvals never create unresolved inline review threads.
+        let approve_review = ReviewOutput {
+            schema_version: 1,
+            stage: Stage::Review,
+            summary: "Looks good with one informational note.".to_string(),
+            verdict: ReviewVerdict::Approve,
+            review_body: "LGTM overall.".to_string(),
+            findings: vec![ReviewFinding {
+                severity: FindingSeverity::NonBlocking,
+                path: "src/lib.rs".to_string(),
+                line: 11,
+                end_line: None,
+                side: DiffSide::Right,
+                comment: "Informational note about follow-up cleanup.".to_string(),
+                suggestion: Some("Track separately if needed.".to_string()),
+            }],
+        };
+        let approve_req = build_review_submission(&approve_review, SHA_1, Some(&diff_map), false);
+        assert_eq!(approve_req.event, ReviewSubmissionEvent::Approve);
+        assert_eq!(approve_req.comments, Vec::<ReviewInlineComment>::new());
+        assert!(approve_req.body.contains("## Non-blocking notes"));
+        assert!(!approve_req.body.contains("## Findings"));
+        assert!(approve_req.body.contains("src/lib.rs:11"));
+        assert!(
+            approve_req
+                .body
+                .contains("Informational note about follow-up cleanup.")
+        );
     }
 
     #[test]
