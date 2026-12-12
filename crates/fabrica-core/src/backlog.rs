@@ -1796,13 +1796,16 @@ pub fn patch_backlog_body(
     repo: Option<&str>,
     mutation: &BacklogMutation,
 ) -> Result<PatchedBacklog, BacklogPatchError> {
-    patch_backlog_body_with_unblocked(raw_body, repo, mutation, &[])
+    patch_backlog_body_for_retry(raw_body, repo, mutation, &[])
 }
 
-/// Applies a surgical row patch to `raw_body` while carrying forward any dependent issue numbers
-/// previously unblocked by an earlier attempt of `BacklogMutation::Complete` (used during
-/// post-write conflict retries so a partial revert of an unblocked row's `Outcome` is re-applied).
-pub fn patch_backlog_body_with_unblocked(
+/// Applies a surgical row patch to `raw_body` during a post-write conflict retry, carrying
+/// forward any dependent issue numbers previously unblocked by an earlier attempt of
+/// `BacklogMutation::Complete` so a partial revert of an unblocked row's `Outcome` is re-applied.
+///
+/// `previously_unblocked` only affects `BacklogMutation::Complete` and is ignored for all other
+/// mutation variants.
+pub fn patch_backlog_body_for_retry(
     raw_body: &str,
     repo: Option<&str>,
     mutation: &BacklogMutation,
@@ -3011,7 +3014,7 @@ Footer line.
     }
 
     #[test]
-    fn patch_backlog_body_with_unblocked_reapplies_outcome_on_conflict_retry() {
+    fn patch_backlog_body_for_retry_reapplies_outcome_on_conflict_retry() {
         let partial_revert_body = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
@@ -3020,7 +3023,7 @@ Footer line.
 | 24 | #24 Regained prereq | `agent` | | Blocked on prerequisites | #30 |
 | 28 | #28 Unrelated stale | `agent` | | Blocked on prerequisites | None |
 ";
-        let patched = patch_backlog_body_with_unblocked(
+        let patched = patch_backlog_body_for_retry(
             partial_revert_body,
             None,
             &BacklogMutation::complete(19),
