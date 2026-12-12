@@ -706,6 +706,10 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 self.telemetry.as_ref(),
                 corr.clone(),
             );
+            resolver
+                .prefetch_for_backlog(&doc)
+                .await
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
             let report = resolver
                 .evaluate_backlog(&doc)
                 .await
@@ -852,5 +856,156 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
             }
             Ok(owned)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh::{GhCommandOutput, GhError};
+    use fabrica_core::secret::SecretRedactor;
+    use fabrica_core::telemetry::{NoopMetricsSinkPort, NoopTelemetrySink};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct ScanBacklogExecutor {
+        backlog_body: String,
+        graphql_response: serde_json::Value,
+        endpoints: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GhExecutor for ScanBacklogExecutor {
+        fn exec(
+            &self,
+            args: &[String],
+            _cwd: Option<&Path>,
+            _env_overrides: &[(String, String)],
+            _env_removals: &[String],
+        ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            let endpoint = args
+                .iter()
+                .find(|a| a.starts_with("/repos/") || a.as_str() == "/graphql")
+                .cloned()
+                .unwrap_or_default();
+            self.endpoints.lock().unwrap().push(endpoint.clone());
+
+            let body = if endpoint == "/repos/example-org/example-repo/issues/1" {
+                json!({
+                    "number": 1,
+                    "title": "Backlog",
+                    "body": self.backlog_body,
+                    "state": "open",
+                    "labels": [],
+                    "assignees": []
+                })
+            } else if endpoint == "/graphql" {
+                self.graphql_response.clone()
+            } else {
+                panic!("unexpected sequential per-row REST call during scan_backlog: {endpoint}");
+            };
+
+            std::future::ready(Ok(GhCommandOutput {
+                status_code: 0,
+                stdout: format!(
+                    "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 22:00:00 GMT\r\n\r\n{body}"
+                ),
+                stderr: String::new(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_backlog_batches_row_and_prereq_lookups_in_one_graphql_request() {
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Open eligible after completed prereq | `core` | | Ready | #100 |
+| 11 | #11 Closed completed row (reconcilable) | `core` | `@agent-alpha` | In progress | None |
+| 12 | #12 Closed legacy null row (reconcilable) | `core` | | Ready | None |
+| 13 | #13 Closed not_planned row (not reconcilable) | `core` | | Ready | None |
+| 14 | #14 Blocked by PR prereq | `core` | | Blocked | #101 |
+| 15 | #15 Blocked by missing prereq | `core` | | Blocked | #102 |
+";
+        let graphql_response = json!({
+            "data": {
+                "repository": {
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
+                    "i11": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": null },
+                    "i13": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED" },
+                    "i14": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
+                    "i15": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i101": { "__typename": "PullRequest" },
+                    "i102": null
+                }
+            }
+        });
+
+        let endpoints = Arc::new(Mutex::new(Vec::new()));
+        let gh = Arc::new(
+            GhClient::with_executor(
+                ScanBacklogExecutor {
+                    backlog_body: backlog_body.to_string(),
+                    graphql_response,
+                    endpoints: Arc::clone(&endpoints),
+                },
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep(),
+        );
+
+        let adapter = GitHubBacklogAdapter::new(
+            gh,
+            Arc::new(NoopTelemetrySink),
+            Arc::new(NoopMetricsSinkPort),
+            "agent-alpha",
+            "run-scan-1",
+            Some("main".to_string()),
+        );
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: "example-org/example-repo".to_string(),
+            run_id: "run-scan-1".to_string(),
+            ..Default::default()
+        };
+
+        let result = adapter
+            .scan_backlog("example-org/example-repo", 1, &corr)
+            .await
+            .unwrap();
+
+        let BacklogScanResult::Ready(snapshot) = result else {
+            panic!("expected BacklogScanResult::Ready");
+        };
+
+        // Only #10 and #13 are eligible open/non-reconcilable unclaimed rows (#12 is closed completed/null so excluded).
+        let eligible_numbers: Vec<u64> = snapshot
+            .eligible_items
+            .iter()
+            .map(|i| i.issue_number)
+            .collect();
+        assert_eq!(eligible_numbers, vec![10, 13]);
+
+        // #11 (CLOSED COMPLETED) and #12 (CLOSED null) are reconcilable; #13 (NOT_PLANNED) is not.
+        let closed_numbers: Vec<u64> = snapshot
+            .closed_items
+            .iter()
+            .map(|i| i.issue_number)
+            .collect();
+        assert_eq!(closed_numbers, vec![11, 12]);
+        assert!(snapshot.closed_items[0].had_owner);
+        assert!(!snapshot.closed_items[1].had_owner);
+
+        // Exactly 2 calls total: 1 GET for the backlog issue + 1 batched POST /graphql.
+        let recorded = endpoints.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "/repos/example-org/example-repo/issues/1".to_string(),
+                "/graphql".to_string(),
+            ]
+        );
     }
 }
