@@ -12,8 +12,8 @@ use fabrica_core::agent::{
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
-    BacklogMutation, PrerequisiteStateEvaluation, evaluate_live_prerequisite_state,
-    parse_backlog_document,
+    BacklogMutation, ClaimConwipLimit, PrerequisiteStateEvaluation,
+    evaluate_live_prerequisite_state, parse_backlog_document,
 };
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
@@ -29,7 +29,7 @@ use serde_json::{Map, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-fn map_issue(raw: GhIssue) -> AgentIssue {
+pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
     let author = raw.author();
     AgentIssue {
         number: raw.number,
@@ -96,6 +96,36 @@ fn map_mutation_outcome(outcome: BacklogMutationOutcome) -> BacklogMutationStatu
         BacklogMutationOutcome::AbortedRowNotFound { issue_number } => {
             BacklogMutationStatus::AbortedRowNotFound { issue_number }
         }
+        BacklogMutationOutcome::AbortedAlreadyClaimed {
+            current_owner,
+            claim_rolled_back,
+        } => BacklogMutationStatus::AbortedAlreadyClaimed {
+            current_owner,
+            claim_rolled_back,
+        },
+        BacklogMutationOutcome::AbortedIneligible {
+            reason,
+            claim_rolled_back,
+        } => BacklogMutationStatus::AbortedIneligible {
+            reason,
+            claim_rolled_back,
+        },
+        BacklogMutationOutcome::AbortedConwipCapReached {
+            active,
+            max,
+            claim_rolled_back,
+        } => BacklogMutationStatus::AbortedConwipCapReached {
+            active,
+            max,
+            claim_rolled_back,
+        },
+        BacklogMutationOutcome::AbortedNotOwned {
+            issue_number,
+            current_owner,
+        } => BacklogMutationStatus::AbortedNotOwned {
+            issue_number,
+            current_owner,
+        },
         BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
             details,
             claim_rolled_back,
@@ -725,8 +755,20 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+        self.apply_claim_mutation(repo, backlog_issue_number, config, mutation, 0, corr)
+    }
+
+    fn apply_claim_mutation<'a>(
+        &'a self,
+        repo: &'a str,
+        backlog_issue_number: u64,
+        config: &'a FabricaConfig,
+        mutation: &'a BacklogMutation,
+        extra_pr_only_count: usize,
+        corr: &'a CorrelationContext,
+    ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
         Box::pin(async move {
-            let coordinator = BacklogCoordinator::with_runtime(
+            let mut coordinator = BacklogCoordinator::with_runtime(
                 &self.gh,
                 repo,
                 backlog_issue_number,
@@ -739,6 +781,12 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 corr.clone(),
                 self.runtime.clone(),
             );
+            if matches!(mutation, BacklogMutation::Claim { .. }) {
+                coordinator = coordinator.with_claim_conwip(ClaimConwipLimit {
+                    max_active_backlog_items: config.limits.max_active_backlog_items as usize,
+                    extra_pr_only_count,
+                });
+            }
             let outcome = coordinator
                 .apply_mutation(mutation)
                 .await

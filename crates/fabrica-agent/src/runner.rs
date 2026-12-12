@@ -4,12 +4,12 @@ use fabrica_core::agent::{
     BacklogScanResult, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
     LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
     LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, extract_decision_summary,
-    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
-    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
-    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier3_claim,
-    is_issue_resumable_in_tier1, pr_links_issue, resolve_pr_title, select_relevant_adr_paths,
-    verify_sole_ownership,
+    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
+    extract_decision_summary, extract_subsystems_from_issue_body, format_escalation_comment,
+    format_pr_body, format_readiness_already_resolved_comment,
+    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
+    is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
+    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
@@ -767,6 +767,7 @@ impl IssueAgentRunner {
         }
 
         // Enforce repo-wide CONWIP cap (`limits.max_active_backlog_items`).
+        let extra_pr_only_count = count_extra_conwip_pr_items(&scan, &open_prs);
         let active_conwip = count_conwip_active_items(&scan, &open_prs);
         if active_conwip >= self.config.limits.max_active_backlog_items as usize {
             return Ok(CycleOutcome::Idle);
@@ -846,11 +847,12 @@ impl IssueAgentRunner {
             let status = self
                 .ports
                 .backlog
-                .apply_mutation(
+                .apply_claim_mutation(
                     &self.ctx.repo,
                     self.ctx.backlog_issue_number,
                     &self.config,
                     &claim_mutation,
+                    extra_pr_only_count,
                     &claim_corr,
                 )
                 .await?;
@@ -884,6 +886,59 @@ impl IssueAgentRunner {
                         claimed_at,
                     ))
                     .await;
+                }
+                BacklogMutationStatus::AbortedAlreadyClaimed {
+                    current_owner,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "already_claimed",
+                        Some(&current_owner),
+                        None,
+                        None,
+                    );
+                }
+                BacklogMutationStatus::AbortedIneligible {
+                    reason,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "ineligible",
+                        None,
+                        Some(&reason),
+                        None,
+                    );
+                }
+                BacklogMutationStatus::AbortedConwipCapReached {
+                    active,
+                    max,
+                    claim_rolled_back,
+                } => {
+                    if !claim_rolled_back {
+                        self.unassign_self_from_issue_if_user(candidate.issue_number)
+                            .await;
+                    }
+                    self.emit_work_claim_lost(
+                        &claim_corr,
+                        candidate.issue_number,
+                        "conwip_cap_reached",
+                        None,
+                        None,
+                        Some((active, max)),
+                    );
+                    return Ok(CycleOutcome::Idle);
                 }
                 // Coordinator already rolled back individual issue assignee without escalating.
                 BacklogMutationStatus::AcquireExhaustedClaimRolledBack
@@ -2227,6 +2282,37 @@ impl IssueAgentRunner {
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::WORK_CLAIMED,
+            corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_work_claim_lost(
+        &self,
+        corr: &CorrelationContext,
+        issue_number: u64,
+        reason: &str,
+        current_owner: Option<&str>,
+        detail: Option<&str>,
+        conwip: Option<(usize, usize)>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("issue_number".to_string(), json!(issue_number));
+        fields.insert("reason".to_string(), json!(reason));
+        if let Some(owner) = current_owner {
+            fields.insert("current_owner".to_string(), json!(owner));
+        }
+        if let Some(detail) = detail {
+            fields.insert("detail".to_string(), json!(self.redact(detail)));
+        }
+        if let Some((active, max)) = conwip {
+            fields.insert("active".to_string(), json!(active));
+            fields.insert("max".to_string(), json!(max));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIM_LOST,
             corr,
             self.ports.runtime.now_utc(),
             fields,
@@ -7660,5 +7746,716 @@ mod tests {
             ],
             "reconciliation must cap mutations to MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE"
         );
+    }
+
+    /// Synchronized in-memory [`BacklogPort`] simulating the atomic `refs/fabrica/locks/backlog`
+    /// critical section across multiple concurrent bot runners using the real `fabrica-core`
+    /// claim precondition, CONWIP check, owner fencing, and in-lock live issue eligibility check.
+    struct SharedAtomicBacklog {
+        body: Mutex<String>,
+        github: Arc<FakeGitHub>,
+        stale_scan: Option<BacklogScanSnapshot>,
+        recorded_order: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SharedAtomicBacklog {
+        fn new(
+            initial_body: &str,
+            github: Arc<FakeGitHub>,
+            stale_scan: Option<BacklogScanSnapshot>,
+            recorded_order: Arc<Mutex<Vec<String>>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                body: Mutex::new(initial_body.to_string()),
+                github,
+                stale_scan,
+                recorded_order,
+            })
+        }
+
+        fn body(&self) -> String {
+            self.body.lock().unwrap().clone()
+        }
+    }
+
+    impl BacklogPort for SharedAtomicBacklog {
+        fn scan_backlog<'a>(
+            &'a self,
+            _repo: &'a str,
+            _backlog_issue_number: u64,
+            _corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
+            Box::pin(async move {
+                if let Some(stale) = &self.stale_scan {
+                    return Ok(BacklogScanResult::Ready(stale.clone()));
+                }
+                let raw = self.body.lock().unwrap().clone();
+                let doc = fabrica_core::backlog::parse_backlog_document(&raw, None)
+                    .map_err(|e| AgentPortError::Backlog(e.to_string()))?;
+                let active_owner_issues: BTreeSet<u64> = doc
+                    .rows
+                    .iter()
+                    .filter(|r| r.conwip_owner.is_some())
+                    .filter_map(fabrica_core::backlog::BacklogRow::parsed_issue_number)
+                    .collect();
+                let eligible_items = doc
+                    .valid_rows()
+                    .filter(|(_, v)| v.owner.is_none() && v.prerequisites.is_empty())
+                    .map(|(_, v)| EligibleBacklogItem {
+                        issue_number: v.issue_number,
+                        subsystems: v.subsystems.clone(),
+                    })
+                    .collect();
+                Ok(BacklogScanResult::Ready(BacklogScanSnapshot {
+                    active_owner_count: doc.count_active_backlog_items(),
+                    active_owner_issues,
+                    eligible_items,
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                }))
+            })
+        }
+
+        fn apply_mutation<'a>(
+            &'a self,
+            repo: &'a str,
+            backlog_issue_number: u64,
+            config: &'a FabricaConfig,
+            mutation: &'a BacklogMutation,
+            corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+            self.apply_claim_mutation(repo, backlog_issue_number, config, mutation, 0, corr)
+        }
+
+        fn apply_claim_mutation<'a>(
+            &'a self,
+            _repo: &'a str,
+            _backlog_issue_number: u64,
+            config: &'a FabricaConfig,
+            mutation: &'a BacklogMutation,
+            extra_pr_only_count: usize,
+            _corr: &'a CorrelationContext,
+        ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
+            Box::pin(async move {
+                let mut body_guard = self.body.lock().unwrap();
+                let conwip_limit = matches!(mutation, BacklogMutation::Claim { .. }).then_some(
+                    fabrica_core::backlog::ClaimConwipLimit {
+                        max_active_backlog_items: config.limits.max_active_backlog_items as usize,
+                        extra_pr_only_count,
+                    },
+                );
+
+                if let BacklogMutation::Release { issue_number, .. } = mutation {
+                    // Snapshot live issue labels/assignees at the exact moment Release executes
+                    // to verify the escalation ordering invariant.
+                    let gh_guard = self.github.0.lock().unwrap();
+                    let issue = gh_guard.issues.get(issue_number).cloned();
+                    drop(gh_guard);
+                    if let Some(issue) = issue {
+                        self.recorded_order.lock().unwrap().push(format!(
+                            "release:#{issue_number}:labels={:?}:assignees={:?}",
+                            issue.labels, issue.assignees
+                        ));
+                    }
+                }
+
+                let patched = match fabrica_core::backlog::patch_backlog_body_with_conwip(
+                    &body_guard,
+                    None,
+                    mutation,
+                    conwip_limit,
+                ) {
+                    Ok(p) => p,
+                    Err(fabrica_core::backlog::BacklogPatchError::AlreadyClaimed {
+                        current_owner,
+                        ..
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedAlreadyClaimed {
+                            current_owner,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    Err(fabrica_core::backlog::BacklogPatchError::ConwipCapReached {
+                        active,
+                        max,
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedConwipCapReached {
+                            active,
+                            max,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    Err(fabrica_core::backlog::BacklogPatchError::NotOwnedByAgent {
+                        issue_number,
+                        current_owner,
+                        ..
+                    }) => {
+                        return Ok(BacklogMutationStatus::AbortedNotOwned {
+                            issue_number,
+                            current_owner,
+                        });
+                    }
+                    Err(other) => return Err(AgentPortError::Backlog(other.to_string())),
+                };
+
+                if let BacklogMutation::Claim {
+                    issue_number,
+                    agent,
+                } = mutation
+                {
+                    let live = self
+                        .github
+                        .0
+                        .lock()
+                        .unwrap()
+                        .issues
+                        .get(issue_number)
+                        .cloned()
+                        .ok_or_else(|| {
+                            AgentPortError::GitHub(format!("issue #{issue_number} not found"))
+                        })?;
+                    if let Err(reason) =
+                        fabrica_core::agent::check_issue_eligible_for_in_lock_claim(&live, agent)
+                    {
+                        return Ok(BacklogMutationStatus::AbortedIneligible {
+                            reason,
+                            claim_rolled_back: true,
+                        });
+                    }
+                }
+
+                *body_guard = patched.body;
+                Ok(BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: !patched.changed,
+                })
+            })
+        }
+    }
+
+    fn bot_ctx(login: &str) -> RunnerContext {
+        let mut ctx = test_ctx();
+        ctx.agent_login = login.to_string();
+        ctx
+    }
+
+    fn ready_and_impl_stage_runner() -> Arc<FakeStageRunner> {
+        FakeStageRunner::new(vec![
+            Box::new(|_, req, budget| {
+                assert_eq!(req.stage, Stage::Readiness);
+                budget.record_spend(1.0);
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec!["AC1".to_string()],
+                        assumptions: vec![],
+                    }),
+                    1.0,
+                ))
+            }),
+            Box::new(|_, req, budget| {
+                assert_eq!(req.stage, Stage::Implementation);
+                budget.record_spend(1.0);
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: Some("feat(agent): implement".to_string()),
+                        pr_title: Some("feat(agent): implement".to_string()),
+                        pr_summary_bullets: vec!["Implemented feature".to_string()],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ])
+    }
+
+    #[tokio::test]
+    async fn concurrent_bot_claim_race_same_row_allows_only_one_winner_and_loser_advances() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Timeline | `agent` | | Ready for implementation | None |
+| 46 | #46 Followup | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.issues.insert(46, base_issue(46, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        let gh = FakeGitHub::new(gh_state);
+
+        // Both bots observe the same pre-claim stale scan containing [#45, #46].
+        let stale_scan = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![
+                EligibleBacklogItem {
+                    issue_number: 45,
+                    subsystems: vec!["agent".to_string()],
+                },
+                EligibleBacklogItem {
+                    issue_number: 46,
+                    subsystems: vec!["agent".to_string()],
+                },
+            ],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            Some(stale_scan),
+            Arc::new(Mutex::new(vec![])),
+        );
+
+        let beatriz_telemetry = RecordingTelemetry::new();
+        let mut beatriz = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: beatriz_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        // Beatriz wins #45 first.
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Alejandro runs with the stale scan listing #45 first: loses #45 without overwriting
+        // Beatriz's Owner or escalating #45, emits `work.claim_lost`, and advances to #46!
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(matches!(
+            alejandro_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 46,
+                ..
+            }
+        ));
+
+        let final_body = shared_backlog.body();
+        assert!(
+            final_body.contains("`@fabrica-beatriz[bot]`"),
+            "Beatriz must retain ownership of #45: {final_body}"
+        );
+        assert!(
+            final_body.contains("`@fabrica-alejandro[bot]`"),
+            "Alejandro must claim #46 instead: {final_body}"
+        );
+        assert!(
+            !gh.0.lock().unwrap().issues[&45].has_any_label(&[LABEL_NEEDS_HUMAN]),
+            "losing a claim race must never escalate #45 to needs-human"
+        );
+        assert!(
+            alejandro_telemetry.events().iter().any(|e| {
+                e.event == events::WORK_CLAIM_LOST
+                    && e.fields["issue_number"] == json!(45)
+                    && e.fields["reason"] == json!("already_claimed")
+                    && e.fields["current_owner"] == json!("fabrica-beatriz[bot]")
+            }),
+            "Alejandro must emit structured work.claim_lost event for #45"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_bot_claim_race_different_rows_cannot_exceed_conwip_cap() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 First | `agent` | | Ready for implementation | None |
+| 46 | #46 Second | `agent` | | Ready for implementation | None |
+| 47 | #47 Third | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.issues.insert(46, base_issue(46, &[], &[]));
+        gh_state.issues.insert(47, base_issue(47, &[], &[]));
+        let gh = FakeGitHub::new(gh_state);
+
+        let stale_scan_beatriz = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![EligibleBacklogItem {
+                issue_number: 45,
+                subsystems: vec!["agent".to_string()],
+            }],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let stale_scan_alejandro = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![
+                EligibleBacklogItem {
+                    issue_number: 46,
+                    subsystems: vec!["agent".to_string()],
+                },
+                EligibleBacklogItem {
+                    issue_number: 47,
+                    subsystems: vec!["agent".to_string()],
+                },
+            ],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+
+        let shared_body = Arc::new(SharedAtomicBacklog {
+            body: Mutex::new(initial_backlog.to_string()),
+            github: gh.clone(),
+            stale_scan: Some(stale_scan_beatriz),
+            recorded_order: Arc::new(Mutex::new(vec![])),
+        });
+
+        let mut config = FabricaConfig::default();
+        config.limits.max_active_backlog_items = 1;
+
+        let mut beatriz = IssueAgentRunner::new(
+            config.clone(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_body.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Alejandro now runs with a stale scan showing active_owner_count = 0 and candidates [#46, #47].
+        // Inside the lock, #45 is already active so CONWIP cap (1) is reached -> returns Idle immediately.
+        let alejandro_backlog = SharedAtomicBacklog::new(
+            &shared_body.body(),
+            gh.clone(),
+            Some(stale_scan_alejandro),
+            Arc::new(Mutex::new(vec![])),
+        );
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let alejandro_stages = FakeStageRunner::new(vec![]);
+        let mut alejandro = IssueAgentRunner::new(
+            config,
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: alejandro_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: alejandro_stages.clone(),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert_eq!(alejandro_outcome, CycleOutcome::Idle);
+        assert!(
+            alejandro_stages.invoked_stages.lock().unwrap().is_empty(),
+            "Alejandro must not start Stage 2 when CONWIP cap is reached"
+        );
+        let doc =
+            fabrica_core::backlog::parse_backlog_document(&alejandro_backlog.body(), None).unwrap();
+        assert_eq!(
+            doc.count_active_backlog_items(),
+            1,
+            "active backlog items must never exceed limits.max_active_backlog_items"
+        );
+        assert!(alejandro_telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(46)
+                && e.fields["reason"] == json!("conwip_cap_reached")
+                && e.fields["active"] == json!(1)
+                && e.fields["max"] == json!(1)
+        }));
+    }
+
+    #[tokio::test]
+    async fn escalation_applies_blocking_label_before_release_preventing_racing_bot_reclaim() {
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Escalating | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        let gh = FakeGitHub::new(gh_state);
+        let order_log = Arc::new(Mutex::new(vec![]));
+
+        let stale_scan = BacklogScanSnapshot {
+            active_owner_count: 0,
+            active_owner_issues: BTreeSet::new(),
+            eligible_items: vec![EligibleBacklogItem {
+                issue_number: 45,
+                subsystems: vec!["agent".to_string()],
+            }],
+            closed_items: vec![],
+            malformed_row_count: 0,
+        };
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            Some(stale_scan),
+            order_log.clone(),
+        );
+
+        // Beatriz claims #45, then Stage 2 returns `needs_clarification` (bounce_readiness).
+        let mut beatriz = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-beatriz[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+                    assert_eq!(req.stage, Stage::Readiness);
+                    budget.record_spend(1.0);
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Need clarification".to_string(),
+                            verdict: ReadinessVerdict::NeedsClarification,
+                            questions: vec![ReadinessQuestion {
+                                id: "q1".to_string(),
+                                topic: "Spec".to_string(),
+                                question: "Which option?".to_string(),
+                                file_refs: vec![],
+                                suggested_default: None,
+                            }],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        1.0,
+                    ))
+                })]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let beatriz_outcome = beatriz.run_once().await.unwrap();
+        assert!(matches!(
+            beatriz_outcome,
+            CycleOutcome::ReadinessBounced {
+                issue_number: 45,
+                ..
+            }
+        ));
+
+        // Verify the escalation ordering invariant: blocking label AND human assignee were
+        // already present on #45 BEFORE `Release` cleared `Owner` in `#1`.
+        let logged = order_log.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1);
+        assert!(
+            logged[0].contains("needs-clarification") && logged[0].contains("maintainer-tim"),
+            "blocking label and human assignee must be applied before BacklogMutation::Release: {}",
+            logged[0]
+        );
+
+        // Verify that an in-lock claim attempt by a racing bot against the post-escalation state
+        // is rejected as `AbortedIneligible` without mutating `#1`, even though `Owner` is empty.
+        let in_lock_status = shared_backlog
+            .apply_claim_mutation(
+                "example-org/example-repo",
+                1,
+                &FabricaConfig::default(),
+                &BacklogMutation::claim(45, "fabrica-alejandro[bot]"),
+                0,
+                &CorrelationContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                in_lock_status,
+                BacklogMutationStatus::AbortedIneligible {
+                    claim_rolled_back: true,
+                    ..
+                }
+            ),
+            "expected AbortedIneligible after Beatriz escalated #45, got {in_lock_status:?}"
+        );
+        assert!(
+            !shared_backlog.body().contains("`@fabrica-alejandro[bot]`"),
+            "racing bot must not reclaim an escalated issue"
+        );
+
+        // Also verify the runner's handling when the race happens between pre-lock fetch and
+        // in-lock check: emits `work.claim_lost` with `reason: "ineligible"`, does not escalate,
+        // and continues to the next eligible candidate (#46).
+        let mut gh_race = FakeGitHubState::default();
+        gh_race.issues.insert(45, base_issue(45, &[], &[]));
+        gh_race.issues.insert(46, base_issue(46, &[], &[]));
+        let gh_race = FakeGitHub::new(gh_race);
+        let race_backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![
+                    EligibleBacklogItem {
+                        issue_number: 45,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 46,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![
+                in_lock_status,
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let alejandro_telemetry = RecordingTelemetry::new();
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh_race,
+                backlog: race_backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: alejandro_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(matches!(
+            alejandro_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 46,
+                ..
+            }
+        ));
+        assert!(alejandro_telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(45)
+                && e.fields["reason"] == json!("ineligible")
+        }));
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_abort_with_coordinator_rollback_does_not_unassign_twice() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(45, base_issue(45, &[], &[]));
+        let gh = FakeGitHub::new(gh_state);
+
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 45,
+                    subsystems: vec!["agent".to_string()],
+                }],
+                ..Default::default()
+            },
+            vec![BacklogMutationStatus::AbortedAlreadyClaimed {
+                current_owner: "agent-beta".to_string(),
+                claim_rolled_back: true,
+            }],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(), // non-bot user actor "agent-alpha"
+            RunnerPorts {
+                github: gh.clone(),
+                backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+
+        // Because the coordinator returned `claim_rolled_back: true`, the runner must NOT call
+        // `remove_issue_assignees` again.
+        let unassign_count = gh.0.lock().unwrap().timelines.get(&45).map_or(0, |tl| {
+            tl.iter()
+                .filter(|e| e.event_type == AssignmentEventType::Unassigned)
+                .count()
+        });
+        assert_eq!(
+            unassign_count, 0,
+            "runner must not unassign a second time when coordinator reports claim_rolled_back: true"
+        );
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::WORK_CLAIM_LOST
+                && e.fields["issue_number"] == json!(45)
+                && e.fields["reason"] == json!("already_claimed")
+        }));
     }
 }
