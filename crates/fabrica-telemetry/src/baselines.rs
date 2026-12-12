@@ -280,7 +280,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
     }
 
     /// Queries persisted command baselines grouped by
-    /// `(command_fingerprint, cache_state, host_profile_hash, branch_context)`.
+    /// `(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`.
     pub async fn query_command_baselines(
         &self,
         range: &TimeRangeQuery,
@@ -322,7 +322,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         })
     }
 
-    /// Queries persisted CI baselines grouped by `(check_name, runner_label, branch_context)`.
+    /// Queries persisted CI baselines grouped by `(repo, check_name, runner_label, branch_context)`.
     ///
     /// Defaults to `source = "ci_check"` so aggregate CI wait-time rows (`source = "ci_run"`)
     /// are excluded from per-check duration baselines unless explicitly requested via
@@ -570,7 +570,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ci_run_resp.groups.len(), 1);
+        assert_eq!(ci_run_resp.groups[0].repo, "octo/demo");
         assert_eq!(ci_run_resp.groups[0].check_name, "ci_run");
         assert_eq!(ci_run_resp.groups[0].distribution.p50_ms, Some(45_000.0));
+    }
+
+    #[tokio::test]
+    async fn all_repos_baseline_queries_keep_distinct_repos_separate() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store);
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+
+        let events = vec![
+            sample_command_event(
+                "cmd-alpha",
+                "octo/alpha",
+                "cmd:shared",
+                "warm",
+                &host,
+                "pr",
+                1_000,
+                0,
+                dt("2026-12-11T10:00:00Z"),
+            ),
+            sample_command_event(
+                "cmd-beta",
+                "octo/beta",
+                "cmd:shared",
+                "warm",
+                &host,
+                "pr",
+                5_000,
+                0,
+                dt("2026-12-11T10:05:00Z"),
+            ),
+            sample_ci_check_event(
+                "ci-alpha",
+                "octo/alpha",
+                "rust-test",
+                "ubuntu-latest",
+                "pr",
+                "success",
+                10_000,
+                dt("2026-12-11T10:01:00Z"),
+            ),
+            sample_ci_check_event(
+                "ci-beta",
+                "octo/beta",
+                "rust-test",
+                "ubuntu-latest",
+                "pr",
+                "success",
+                40_000,
+                dt("2026-12-11T10:06:00Z"),
+            ),
+        ];
+
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        let all_repos = TimeRangeQuery {
+            repo: None,
+            from: None,
+            to: None,
+        };
+
+        let cmd_resp = baselines
+            .query_command_baselines(
+                &all_repos,
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.groups.len(), 2);
+        assert_eq!(cmd_resp.groups[0].repo, "octo/alpha");
+        assert_eq!(cmd_resp.groups[0].distribution.p50_ms, Some(1_000.0));
+        assert_eq!(cmd_resp.groups[1].repo, "octo/beta");
+        assert_eq!(cmd_resp.groups[1].distribution.p50_ms, Some(5_000.0));
+
+        let ci_resp = baselines
+            .query_ci_baselines(
+                &all_repos,
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci_resp.groups.len(), 2);
+        assert_eq!(ci_resp.groups[0].repo, "octo/alpha");
+        assert_eq!(ci_resp.groups[0].distribution.p50_ms, Some(10_000.0));
+        assert_eq!(ci_resp.groups[1].repo, "octo/beta");
+        assert_eq!(ci_resp.groups[1].distribution.p50_ms, Some(40_000.0));
     }
 }

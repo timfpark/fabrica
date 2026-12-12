@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use fabrica_core::telemetry::{
     HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, events,
     truncate_error_for_heartbeat,
@@ -10,6 +10,14 @@ use fabrica_core::telemetry_api::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Minimum lead time (in seconds) required before a heartbeat from a different `run_id`
+/// can replace an existing non-stopped snapshot for the same `(repo, agent)`.
+///
+/// Prevents a leftover process from an earlier run (for example, during a container restart
+/// overlap or minor clock skew) from overwriting the active run's snapshot, while allowing a
+/// restarted run to take over promptly after an ungraceful crash.
+pub const RUN_TAKEOVER_GRACE_SECONDS: i64 = 5;
 
 /// Classifies effective fleet liveness deterministically from `agent_fleet_state` and
 /// server time `now` per ADR 0007 Section 2.
@@ -24,7 +32,9 @@ pub fn classify_fleet_liveness(
 /// existing [`AgentFleetStateRecord`] for the same `(repo, agent)` key.
 ///
 /// Returns `Some(updated)` when the event advances or replaces the agent's live snapshot, or
-/// `None` when the event is unrelated, malformed, or strictly older than `existing.last_seen_at`.
+/// `None` when the event is unrelated, malformed, strictly older than `existing.last_seen_at`,
+/// or an overlapping heartbeat from a different `run_id` within [`RUN_TAKEOVER_GRACE_SECONDS`]
+/// of a non-stopped snapshot.
 pub fn project_fleet_event(
     existing: Option<&AgentFleetStateRecord>,
     record: &LogRecord,
@@ -48,9 +58,12 @@ fn project_heartbeat(
         if record.ts < prev.last_seen_at {
             return None;
         }
-        if let Some(stopped_at) = prev.stopped_at
-            && record.run_id == prev.run_id
-            && record.ts <= stopped_at
+        if let Some(stopped_at) = prev.stopped_at {
+            if record.run_id == prev.run_id && record.ts <= stopped_at {
+                return None;
+            }
+        } else if record.run_id != prev.run_id
+            && record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)
         {
             return None;
         }
@@ -422,6 +435,78 @@ mod tests {
         assert_eq!(
             classify_fleet_liveness(&restarted[0], t + ChronoDuration::seconds(5)),
             FleetAgentStatus::Idle
+        );
+    }
+
+    #[test]
+    fn overlapping_different_run_heartbeat_ignored_within_grace_window_and_accepted_after() {
+        let t0 = dt("2026-12-11T12:00:00Z");
+
+        let active_run2 = sample_heartbeat_event(
+            "hb-run2",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-2",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(t0),
+            30,
+            t0,
+        );
+
+        // Leftover run-1 heartbeat at exact same timestamp must be ignored.
+        let overlap_same_ts = sample_heartbeat_event(
+            "hb-run1-same",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t0,
+        );
+
+        // Leftover run-1 heartbeat within RUN_TAKEOVER_GRACE_SECONDS must also be ignored.
+        let overlap_in_grace = sample_heartbeat_event(
+            "hb-run1-grace",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t0 + ChronoDuration::seconds(RUN_TAKEOVER_GRACE_SECONDS),
+        );
+
+        let states =
+            project_fleet_states(&[active_run2.clone(), overlap_same_ts, overlap_in_grace]);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].run_id, "run-2");
+        assert_eq!(states[0].reported_state, RunnerState::Active);
+        assert_eq!(states[0].last_seen_at, t0);
+
+        // A genuinely newer run strictly past RUN_TAKEOVER_GRACE_SECONDS replaces the snapshot.
+        let takeover_after_grace = sample_heartbeat_event(
+            "hb-run3-takeover",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-3",
+            RunnerState::Idle,
+            None,
+            None,
+            30,
+            t0 + ChronoDuration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1),
+        );
+
+        let taken_over = project_fleet_states(&[active_run2, takeover_after_grace]);
+        assert_eq!(taken_over.len(), 1);
+        assert_eq!(taken_over[0].run_id, "run-3");
+        assert_eq!(taken_over[0].reported_state, RunnerState::Idle);
+        assert_eq!(
+            taken_over[0].last_seen_at,
+            t0 + ChronoDuration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1)
         );
     }
 }

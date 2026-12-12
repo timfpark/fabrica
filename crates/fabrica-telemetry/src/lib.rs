@@ -10,7 +10,8 @@ pub use baselines::{
     compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
 };
 pub use fleet::{
-    FleetLivenessService, classify_fleet_liveness, project_fleet_event, project_fleet_states,
+    FleetLivenessService, RUN_TAKEOVER_GRACE_SECONDS, classify_fleet_liveness, project_fleet_event,
+    project_fleet_states,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,

@@ -498,6 +498,7 @@ pub struct CommandBaselineSample {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandBaselineGroup {
+    pub repo: String,
     pub command_fingerprint: String,
     pub cache_state: String,
     pub host_profile_hash: String,
@@ -525,6 +526,7 @@ pub struct CiBaselineSample {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CiBaselineGroup {
+    pub repo: String,
     pub check_name: String,
     pub runner_label: String,
     pub branch_context: String,
@@ -1020,20 +1022,24 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
     }
 }
 
-/// Groups command baseline records by `(command_fingerprint, cache_state, host_profile_hash, branch_context)`
+/// Groups command baseline records by
+/// `(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`
 /// and computes rolling duration distributions and most-recent samples.
 pub fn compute_command_baselines(
     records: &[ExecutionBaselineRecord],
     max_recent_samples: usize,
 ) -> Vec<CommandBaselineGroup> {
-    let mut grouped: BTreeMap<(String, String, String, String), Vec<&ExecutionBaselineRecord>> =
-        BTreeMap::new();
+    let mut grouped: BTreeMap<
+        (String, String, String, String, String),
+        Vec<&ExecutionBaselineRecord>,
+    > = BTreeMap::new();
 
     for rec in records {
         let Some(fp) = rec.command_fingerprint.as_deref() else {
             continue;
         };
         let key = (
+            rec.repo.clone(),
             fp.to_string(),
             rec.cache_state
                 .clone()
@@ -1051,7 +1057,10 @@ pub fn compute_command_baselines(
     grouped
         .into_iter()
         .map(
-            |((command_fingerprint, cache_state, host_profile_hash, branch_context), mut items)| {
+            |(
+                (repo, command_fingerprint, cache_state, host_profile_hash, branch_context),
+                mut items,
+            )| {
                 items.sort_by_key(|r| std::cmp::Reverse(r.ts));
                 let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
                 let distribution = compute_duration_distribution(&durations);
@@ -1067,6 +1076,7 @@ pub fn compute_command_baselines(
                     })
                     .collect();
                 CommandBaselineGroup {
+                    repo,
                     command_fingerprint,
                     cache_state,
                     host_profile_hash,
@@ -1079,13 +1089,13 @@ pub fn compute_command_baselines(
         .collect()
 }
 
-/// Groups CI baseline records by `(check_name, runner_label, branch_context)`
+/// Groups CI baseline records by `(repo, check_name, runner_label, branch_context)`
 /// and computes rolling duration distributions and most-recent samples.
 pub fn compute_ci_baselines(
     records: &[ExecutionBaselineRecord],
     max_recent_samples: usize,
 ) -> Vec<CiBaselineGroup> {
-    let mut grouped: BTreeMap<(String, String, String), Vec<&ExecutionBaselineRecord>> =
+    let mut grouped: BTreeMap<(String, String, String, String), Vec<&ExecutionBaselineRecord>> =
         BTreeMap::new();
 
     for rec in records {
@@ -1093,6 +1103,7 @@ pub fn compute_ci_baselines(
             continue;
         };
         let key = (
+            rec.repo.clone(),
             check_name.to_string(),
             rec.runner_label
                 .clone()
@@ -1106,29 +1117,32 @@ pub fn compute_ci_baselines(
 
     grouped
         .into_iter()
-        .map(|((check_name, runner_label, branch_context), mut items)| {
-            items.sort_by_key(|r| std::cmp::Reverse(r.ts));
-            let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
-            let distribution = compute_duration_distribution(&durations);
-            let recent_samples = items
-                .into_iter()
-                .take(max_recent_samples)
-                .map(|r| CiBaselineSample {
-                    ts: r.ts,
-                    duration_ms: r.duration_ms,
-                    head_sha: r.head_sha.clone(),
-                    merge_commit_sha: r.merge_commit_sha.clone(),
-                    conclusion: r.conclusion.clone(),
-                })
-                .collect();
-            CiBaselineGroup {
-                check_name,
-                runner_label,
-                branch_context,
-                distribution,
-                recent_samples,
-            }
-        })
+        .map(
+            |((repo, check_name, runner_label, branch_context), mut items)| {
+                items.sort_by_key(|r| std::cmp::Reverse(r.ts));
+                let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
+                let distribution = compute_duration_distribution(&durations);
+                let recent_samples = items
+                    .into_iter()
+                    .take(max_recent_samples)
+                    .map(|r| CiBaselineSample {
+                        ts: r.ts,
+                        duration_ms: r.duration_ms,
+                        head_sha: r.head_sha.clone(),
+                        merge_commit_sha: r.merge_commit_sha.clone(),
+                        conclusion: r.conclusion.clone(),
+                    })
+                    .collect();
+                CiBaselineGroup {
+                    repo,
+                    check_name,
+                    runner_label,
+                    branch_context,
+                    distribution,
+                    recent_samples,
+                }
+            },
+        )
         .collect()
 }
 
@@ -1674,6 +1688,7 @@ mod tests {
 
         let cmd_groups = compute_command_baselines(&records, 1);
         assert_eq!(cmd_groups.len(), 1);
+        assert_eq!(cmd_groups[0].repo, "octo/demo");
         assert_eq!(cmd_groups[0].distribution.count, 2);
         assert_eq!(cmd_groups[0].distribution.mean_ms, Some(1000.0));
         assert_eq!(cmd_groups[0].recent_samples.len(), 1);
@@ -1684,6 +1699,7 @@ mod tests {
 
         let ci_groups = compute_ci_baselines(&records, 5);
         assert_eq!(ci_groups.len(), 1);
+        assert_eq!(ci_groups[0].repo, "octo/demo");
         assert_eq!(ci_groups[0].check_name, "rust-test");
         assert_eq!(ci_groups[0].runner_label, "ubuntu-latest");
         assert_eq!(ci_groups[0].distribution.p50_ms, Some(45_000.0));
