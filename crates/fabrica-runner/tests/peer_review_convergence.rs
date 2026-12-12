@@ -373,6 +373,37 @@ impl GhExecutor for MultiAgentMockGh {
                     }
                 })));
             }
+            if query.contains("issueOrPullRequest") {
+                let mut repo_obj = serde_json::Map::new();
+                for token in query.split_whitespace() {
+                    if let Some(alias) = token.strip_suffix(':')
+                        && let Some(num_str) = alias.strip_prefix('i')
+                        && let Ok(num) = num_str.parse::<u64>()
+                    {
+                        let node = if st.prs.iter().any(|pr| pr.number == num) {
+                            json!({ "__typename": "PullRequest" })
+                        } else if st.closed_issues.contains(&num) {
+                            json!({
+                                "__typename": "Issue",
+                                "state": "CLOSED",
+                                "stateReason": "COMPLETED"
+                            })
+                        } else if st.issues.contains_key(&num) {
+                            json!({
+                                "__typename": "Issue",
+                                "state": "OPEN",
+                                "stateReason": null
+                            })
+                        } else {
+                            Value::Null
+                        };
+                        repo_obj.insert(alias.to_string(), node);
+                    }
+                }
+                return Ok(http_ok(json!({
+                    "data": { "repository": repo_obj }
+                })));
+            }
         }
 
         // Open PRs list

@@ -424,6 +424,47 @@ impl GhExecutor for MockGitHubApiExecutor {
                 guard.lock_ref_sha = None;
                 Self::http(204, "No Content", "")
             }
+            ("POST", "/graphql") => {
+                let query = input_json
+                    .as_ref()
+                    .and_then(|p| p["query"].as_str())
+                    .unwrap_or("");
+                let mut repo_obj = serde_json::Map::new();
+                for token in query.split_whitespace() {
+                    if let Some(alias) = token.strip_suffix(':')
+                        && let Some(num_str) = alias.strip_prefix('i')
+                        && let Ok(num) = num_str.parse::<u64>()
+                    {
+                        let node = if let Some(issue) = guard.issues.get(&num) {
+                            if issue.get("pull_request").is_some() {
+                                json!({ "__typename": "PullRequest" })
+                            } else {
+                                let state = issue["state"]
+                                    .as_str()
+                                    .unwrap_or("open")
+                                    .to_ascii_uppercase();
+                                let state_reason = issue
+                                    .get("state_reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_ascii_uppercase);
+                                json!({
+                                    "__typename": "Issue",
+                                    "state": state,
+                                    "stateReason": state_reason,
+                                })
+                            }
+                        } else {
+                            Value::Null
+                        };
+                        repo_obj.insert(alias.to_string(), node);
+                    }
+                }
+                Self::http(
+                    200,
+                    "OK",
+                    &json!({ "data": { "repository": repo_obj } }).to_string(),
+                )
+            }
             ("POST", ep) if ep.ends_with("/pulls") => {
                 let payload = input_json.unwrap();
                 guard.created_pr = Some(payload.clone());
