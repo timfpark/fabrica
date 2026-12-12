@@ -129,8 +129,11 @@ handle_signal() {
 }
 
 acquire_update_lock() {
-  local git_common_dir
-  git_common_dir="$(git -C "$REPO_ROOT" rev-parse --git-common-dir)"
+  local git_common_dir=""
+  if ! git_common_dir="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null)" || [[ -z "$git_common_dir" ]]; then
+    err "Failed to locate Git common directory for ${REPO_ROOT}."
+    return 1
+  fi
   if [[ "$git_common_dir" != /* ]]; then
     git_common_dir="${REPO_ROOT}/${git_common_dir}"
   fi
@@ -187,7 +190,20 @@ prune_cached_bins() {
   done
 }
 
-# Outputs two lines via global variables: STAGED_BIN and BASELINE_SHA.
+binary_matches_sha() {
+  local bin_path="$1"
+  local expected_sha="$2"
+  local version_out=""
+  if ! version_out="$("$bin_path" version 2>/dev/null)"; then
+    return 1
+  fi
+  local first_line="${version_out%%$'\n'*}"
+  [[ "$first_line" == *"(${expected_sha},"* ]]
+}
+
+# Outputs two values via global variables: STAGED_BIN and BASELINE_SHA.
+# Note: called inside `if ! prepare_binary; then`, where Bash disables `set -e`,
+# so every fallible command below is checked explicitly.
 prepare_binary() {
   STAGED_BIN=""
   BASELINE_SHA=""
@@ -220,8 +236,12 @@ prepare_binary() {
     fi
   fi
 
-  local head_sha short_sha dirty_after
-  head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  local head_sha="" short_sha="" dirty_after=""
+  if ! head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" || [[ -z "$head_sha" ]]; then
+    err "Failed to resolve HEAD commit SHA in ${REPO_ROOT}."
+    release_update_lock
+    return 1
+  fi
   short_sha="${head_sha:0:12}"
   dirty_after="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)"
 
@@ -234,20 +254,44 @@ prepare_binary() {
   fi
 
   local cache_dir="${target_dir}/fabrica-agent-bins"
-  mkdir -p "$cache_dir"
+  if ! mkdir -p "$cache_dir"; then
+    err "Failed to create binary cache directory: ${cache_dir}"
+    release_update_lock
+    return 1
+  fi
 
   cleanup_temp_dirty_bin
 
-  if [[ -z "$dirty_after" && -x "${cache_dir}/fabrica-${short_sha}" ]]; then
-    STAGED_BIN="${cache_dir}/fabrica-${short_sha}"
+  local cached_bin="${cache_dir}/fabrica-${short_sha}"
+  local use_cached=0
+  if [[ -z "$dirty_after" && -x "$cached_bin" ]]; then
+    if binary_matches_sha "$cached_bin" "$short_sha"; then
+      use_cached=1
+    else
+      log "Cached binary ${cached_bin} does not match commit ${short_sha}; removing and rebuilding..."
+      rm -f "$cached_bin" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$use_cached" -eq 1 ]]; then
+    STAGED_BIN="$cached_bin"
     log "Using cached release binary for ${short_sha}."
   else
     log "Building fabrica release binary for ${short_sha}${dirty_after:+ (dirty)}..."
-    cargo build \
+    if ! FABRICA_GIT_SHA="$short_sha" cargo build \
       --release \
       --manifest-path "${REPO_ROOT}/Cargo.toml" \
       --package fabrica-runner \
-      --bin fabrica >&2
+      --bin fabrica >&2; then
+      err "cargo build failed for ${short_sha}; not caching stale binary."
+      release_update_lock
+      return 1
+    fi
+
+    if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+      release_update_lock
+      return 1
+    fi
 
     if [[ ! -x "$release_bin" ]]; then
       err "Built CLI binary not found or not executable: ${release_bin}"
@@ -255,18 +299,30 @@ prepare_binary() {
       return 1
     fi
 
+    if ! binary_matches_sha "$release_bin" "$short_sha"; then
+      err "Built binary ${release_bin} did not report expected commit ${short_sha}; refusing to cache."
+      release_update_lock
+      return 1
+    fi
+
     if [[ -z "$dirty_after" ]]; then
-      local dest="${cache_dir}/fabrica-${short_sha}"
-      local tmp="${dest}.tmp.$$"
-      cp "$release_bin" "$tmp"
-      chmod 0755 "$tmp"
-      mv -f "$tmp" "$dest"
-      prune_cached_bins "$cache_dir" "$dest"
-      STAGED_BIN="$dest"
+      local tmp="${cached_bin}.tmp.$$"
+      if ! cp "$release_bin" "$tmp" || ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$cached_bin"; then
+        rm -f "$tmp" 2>/dev/null || true
+        err "Failed to stage cached release binary: ${cached_bin}"
+        release_update_lock
+        return 1
+      fi
+      prune_cached_bins "$cache_dir" "$cached_bin"
+      STAGED_BIN="$cached_bin"
     else
       TEMP_DIRTY_BIN="${cache_dir}/fabrica-${short_sha}-dirty-$$"
-      cp "$release_bin" "$TEMP_DIRTY_BIN"
-      chmod 0755 "$TEMP_DIRTY_BIN"
+      if ! cp "$release_bin" "$TEMP_DIRTY_BIN" || ! chmod 0755 "$TEMP_DIRTY_BIN"; then
+        cleanup_temp_dirty_bin
+        err "Failed to stage dirty release binary."
+        release_update_lock
+        return 1
+      fi
       STAGED_BIN="$TEMP_DIRTY_BIN"
     fi
   fi
