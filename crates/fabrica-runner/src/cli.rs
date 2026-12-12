@@ -185,6 +185,9 @@ pub enum PoolCommand {
     /// List the Spanish A-Z agent roster and derived GitHub App names.
     Roster(PoolRosterArgs),
 
+    /// Provision per-agent GitHub Apps and the shared read-only context App via the Manifest flow.
+    Provision(PoolProvisionArgs),
+
     /// Verify installed GitHub Apps (write agents + shared read-only App) on the target repository.
     Status(PoolStatusArgs),
 
@@ -193,6 +196,61 @@ pub enum PoolCommand {
 
     /// Emit shell or `.env` exports for agent and shared read-only GitHub App credentials.
     Env(PoolEnvArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PoolProvisionArgs {
+    /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Number of agents to provision from the A-Z roster (1-26, default: 3).
+    #[arg(long)]
+    pub count: Option<usize>,
+
+    /// Target a single agent name (for example: `alejandro`, `beatriz`, or a custom name).
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Provision or install only the shared read-only context App (upgrades an existing pool).
+    #[arg(long, conflicts_with_all = ["skip_readonly", "name"])]
+    pub readonly_only: bool,
+
+    /// Skip provisioning the shared read-only context App for live read-only `gh` in Copilot stages.
+    #[arg(long)]
+    pub skip_readonly: bool,
+
+    /// Register GitHub Apps under an organization instead of your personal account.
+    #[arg(long)]
+    pub org: Option<String>,
+
+    /// Use a dedicated per-repository pool (`~/.config/fabrica/pools/<owner>-<repo>`, prefix `<owner>-<repo>`).
+    #[arg(long)]
+    pub per_repo: bool,
+
+    /// Explicit GitHub App name prefix override.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
+    #[arg(long)]
+    pub pool_dir: Option<PathBuf>,
+
+    /// Preview planned agent Apps, shared read-only App, permissions, and paths without mutating GitHub or disk.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Automatically launch printed URLs in your default system browser.
+    #[arg(long, conflicts_with = "no_browser")]
+    pub open_browser: bool,
+
+    /// Do not launch a browser automatically (default; accepted for compatibility).
+    #[arg(long)]
+    pub no_browser: bool,
+
+    /// Do not poll waiting for repository installation during provisioning.
+    #[arg(long)]
+    pub skip_install_wait: bool,
 }
 
 #[derive(Debug, Args)]

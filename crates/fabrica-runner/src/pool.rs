@@ -1,5 +1,6 @@
 use crate::cli::{
-    PoolArgs, PoolCommand, PoolEnvArgs, PoolMintArgs, PoolRosterArgs, PoolStatusArgs,
+    PoolArgs, PoolCommand, PoolEnvArgs, PoolMintArgs, PoolProvisionArgs, PoolRosterArgs,
+    PoolStatusArgs,
 };
 use fabrica_core::pool::{
     build_roster_output, default_pool_dir, format_pool_env, format_pool_status_text,
@@ -9,7 +10,8 @@ use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree;
 use fabrica_github::app::DEFAULT_GITHUB_API_BASE_URL;
 use fabrica_github::pool::{
-    check_pool_status_with_base_url, load_pool_file, mint_pool_token_with_base_url,
+    ProvisionOptions, check_pool_status_with_base_url, load_pool_file,
+    mint_pool_token_with_base_url, provision_pool,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,6 +19,7 @@ use std::process::ExitCode;
 pub async fn handle_pool(args: &PoolArgs) -> ExitCode {
     match &args.command {
         PoolCommand::Roster(roster_args) => handle_roster(roster_args),
+        PoolCommand::Provision(provision_args) => handle_provision(provision_args).await,
         PoolCommand::Status(status_args) => handle_status(status_args).await,
         PoolCommand::Mint(mint_args) => handle_mint(mint_args).await,
         PoolCommand::Env(env_args) => handle_env(env_args),
@@ -102,6 +105,46 @@ fn handle_roster(args: &PoolRosterArgs) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
+    let redactor = build_redactor();
+    let repo = match resolve_target_repo(args.repo.as_deref()) {
+        Ok(repo) => repo,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
+    let pool_dir = match resolve_pool_dir(&repo, args.per_repo, args.pool_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut opts = ProvisionOptions::new(repo, pool_dir);
+    opts.org.clone_from(&args.org);
+    opts.per_repo = args.per_repo;
+    opts.prefix.clone_from(&args.prefix);
+    opts.count = args.count;
+    opts.name.clone_from(&args.name);
+    opts.readonly_only = args.readonly_only;
+    opts.skip_readonly = args.skip_readonly;
+    opts.dry_run = args.dry_run;
+    opts.open_browser = args.open_browser && !args.no_browser;
+    opts.skip_install_wait = args.skip_install_wait;
+    opts.api_base_url = resolve_github_api_base_url();
+
+    let mut stdout = std::io::stdout();
+    match provision_pool(&opts, &redactor, &mut stdout).await {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err.to_string()));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
