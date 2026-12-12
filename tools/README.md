@@ -24,7 +24,7 @@ The `tools/` directory contains standalone shell scripts for provisioning, valid
 | Tool                           | Purpose                                                                           |
 |--------------------------------|-----------------------------------------------------------------------------------|
 | [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   |
-| [agent-pool](./agent-pool)     | Provisions and manages per-agent GitHub App identities with Spanish A–Z names     |
+| [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           |
 | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
 | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
 | [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances  |
@@ -72,9 +72,9 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 ./tools/setup --repo owner/name
 ```
 
-## `tools/agent-pool`
+## `tools/agent-pool` (deprecated)
 
-`tools/agent-pool` provisions and manages per-agent GitHub App identities per [ADR 0006](../docs/adrs/0006-github-app-agent-identities.md) using GitHub's official App Manifest flow and a deterministic Spanish alternating male/female A–Z roster (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, `Fernanda`, ...):
+`tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Prefer invoking `fabrica pool` (or `./tools/cli pool` during local development) directly per [ADR 0006](../docs/adrs/0006-github-app-agent-identities.md):
 
 * `roster`: lists the Spanish A–Z agent identities and derived GitHub App names for the target repository.
 * `provision`: registers a pool (`--count <n>`, default `3`) or single identity (`--name <name>`) **plus one shared strictly read-only context App** (`<prefix>-readonly`, stored as `readonly.pem`; opt out with `--skip-readonly` or upgrade an existing pool with `--readonly-only`) via a temporary `127.0.0.1` loopback manifest callback and an unauthenticated `POST https://api.github.com/app-manifests/{code}/conversions` request, writes mode-`0400` private keys and `pool.json` (`0600`) outside Git (centralized shared pool at `~/.config/fabrica/pools/shared/` with prefix `<org-or-owner>-agent` by default, or pass `--per-repo` for a dedicated `~/.config/fabrica/pools/<owner>-<repo>/` pool), prints each URL in the terminal with repository-admin identity guidance (pass `--open-browser` to auto-launch), redirects the callback tab directly to the repository installation page, and verifies required write permissions (`contents`, `issues`, `pull_requests`, `actions`) and strictly read-only permissions (`metadata`, `contents`, `issues`, `pull_requests`, `actions`, `checks`).
@@ -84,24 +84,24 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 ### Agent pool prerequisites
 
-* `node` (standard library only, zero npm dependencies)
+* Installed `fabrica` binary on `PATH` (or Rust toolchain via `./tools/cli`)
 * `git` (for default remote discovery; or pass `--repo <owner/repo>`)
 
 ### Agent pool usage
 
 ```bash
-./tools/agent-pool roster --count 4
-./tools/agent-pool provision --count 4 --dry-run
-./tools/agent-pool provision --count 4
-./tools/agent-pool provision --readonly-only
-./tools/agent-pool provision --repo owner/other-repo --count 4
-./tools/agent-pool provision --per-repo --count 3
-./tools/agent-pool provision --name eduardo
-./tools/agent-pool status
-eval "$(./tools/agent-pool env --name alejandro)"
-./tools/agent-pool env --format dotenv > deploy/.env
-GH_TOKEN="$(./tools/agent-pool mint --name alejandro)" gh api repos/:owner/:repo
-GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
+fabrica pool roster --count 4
+fabrica pool provision --count 4 --dry-run
+fabrica pool provision --count 4
+fabrica pool provision --readonly-only
+fabrica pool provision --repo owner/other-repo --count 4
+fabrica pool provision --per-repo --count 3
+fabrica pool provision --name eduardo
+fabrica pool status
+eval "$(fabrica pool env --name alejandro)"
+fabrica pool env --format dotenv > deploy/.env
+GH_TOKEN="$(fabrica pool mint --name alejandro)" gh api repos/:owner/:repo
+GH_TOKEN="$(fabrica pool mint --name readonly)" gh api repos/:owner/:repo
 ```
 
 ## `tools/backlog-lock`
@@ -174,7 +174,7 @@ GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
 ### Run-agent prerequisites
 
 * `bash`, `git`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
-* Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to `tools/agent-pool env`)
+* Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to `fabrica pool env` / `./tools/cli pool env`)
 
 ### Run-agent usage
 
@@ -183,7 +183,7 @@ GH_TOKEN="$(./tools/agent-pool mint --name readonly)" gh api repos/:owner/:repo
 ./tools/run-agent --agent beatriz --log-format pretty
 
 # Run using credentials already exported in the current shell
-eval "$(./tools/agent-pool env --name alejandro)"
+eval "$(./tools/cli pool env --name alejandro)"
 ./tools/run-agent --log-format pretty
 
 # Forward additional flags to `fabrica run`

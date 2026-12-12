@@ -22,7 +22,7 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-10); amended by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md), [ADR 0008](./0008-observability-web-ui-and-dashboard.md), and [ADR 0009](./0009-webapp-implementation-architecture.md); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees
+* Status: Accepted (2026-12-10); amended by [ADR 0006](./0006-github-app-agent-identities.md), [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md), [ADR 0008](./0008-observability-web-ui-and-dashboard.md), and [ADR 0009](./0009-webapp-implementation-architecture.md); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees
 * Subsystems: `repo`, `agent`, `devcontainer`
 * Fabrica implements the deterministic outer Issue Agent runner in **Rust** inside a unified Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`, `crates/fabrica-core`, `crates/fabrica-runner`), positioning shared domain, configuration, and telemetry schemas (`fabrica-core`) for compile-time reuse with the planned Rust telemetry API service (Issues #19 and #22) while giving the runner a single static binary, exhaustive state-machine typing, type-enforced secret redaction, and RAII cleanup of ephemeral credential directories.
 * Fabrica distributes two complementary runtime artifacts on every SemVer release: (1) cross-platform static `fabrica` CLI binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`) on GitHub Releases with SHA-256 checksums and build provenance attestations for local development, `fabrica init`, and `fabrica doctor`, and (2) multi-arch OCI container images (`ghcr.io/<owner>/fabrica-agent:<semver>`, `linux/amd64` and `linux/arm64`) bundling `git`, `gh`, `copilot`, and `/usr/local/bin/fabrica`. Adopting repositories keep a minimal declarative footprint on `main` (`.fabrica/config.yml`, optional `.fabrica/prompts/`, issue templates, and labels) and can layer project toolchains either `FROM fabrica-agent` or via `COPY --from=fabrica-agent /usr/local/bin/fabrica`.
@@ -88,14 +88,15 @@ OCI image design rules:
 
 The `fabrica` binary exposes a focused subcommand interface:
 
-| Command           | Purpose                                                                                                                                                      |
-|-------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `fabrica run`     | Start the deterministic seven-stage Issue Agent loop against the resolved target repository (supports `--once` for single-cycle smoke tests)                 |
-| `fabrica init`    | Idempotently provision ADR 0002 labels, central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml` (supports `--dry-run`)           |
-| `fabrica doctor`  | Execute startup health checks (`git`/`gh`/`copilot` versions and flags, auth decoupling, config validation, Backlog Issue discovery) without mutating GitHub |
-| `fabrica version` | Print SemVer, commit SHA, target triple, and supported `.fabrica/config.yml` / telemetry schema versions                                                     |
+| Command           | Purpose                                                                                                                                                                                |
+|-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `fabrica run`     | Start the deterministic seven-stage Issue Agent loop against the resolved target repository (supports `--once` for single-cycle smoke tests)                                           |
+| `fabrica init`    | Idempotently provision ADR 0002 labels, central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml` (supports `--dry-run`)                                     |
+| `fabrica doctor`  | Execute startup health checks (`git`/`gh`/`copilot` versions and flags, auth decoupling, config validation, Backlog Issue discovery) without mutating GitHub                           |
+| `fabrica pool`    | Manage per-agent GitHub App identity pools and the shared read-only context App (`roster`, `provision`, `status`, `mint`, `env`) per [ADR 0006](./0006-github-app-agent-identities.md) |
+| `fabrica version` | Print SemVer, commit SHA, target triple, and supported `.fabrica/config.yml` / telemetry schema versions                                                                               |
 
-Once `fabrica init` is implemented, it becomes the canonical onboarding entrypoint for external repositories; Fabrica's own [tools/setup](../../tools/setup) script remains functional for zero-binary bootstrap in this repository and may later delegate to `fabrica init`.
+Once `fabrica init` is implemented, it becomes the canonical onboarding entrypoint for external repositories; Fabrica's own [tools/setup](../../tools/setup) script remains functional for zero-binary bootstrap in this repository and may later delegate to `fabrica init`. Likewise, `fabrica pool` is the canonical operator entrypoint for managing GitHub App identity pools per [ADR 0006](./0006-github-app-agent-identities.md), with [tools/agent-pool](../../tools/agent-pool) retained as a deprecated wrapper delegating to `fabrica pool`.
 
 #### Downstream repository footprint and read-only GitHub App onboarding
 

@@ -432,3 +432,83 @@ fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_c
         .expect("run conflicting flags");
     assert!(!conflict.status.success());
 }
+
+#[test]
+fn tools_agent_pool_delegates_to_fabrica_pool_with_deprecation_notice() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let wrapper = repo_root.join("tools").join("agent-pool");
+    let fabrica_exe = env!("CARGO_BIN_EXE_fabrica");
+
+    // 1. Delegates `roster --json` with clean JSON stdout and deprecation notice on stderr.
+    let roster_out = Command::new(&wrapper)
+        .env("FABRICA_BIN", fabrica_exe)
+        .args(["roster", "--repo", "acme/demo", "--count", "3", "--json"])
+        .output()
+        .expect("run tools/agent-pool roster --json");
+    assert!(
+        roster_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&roster_out.stderr)
+    );
+    let roster_stderr = String::from_utf8_lossy(&roster_out.stderr);
+    assert!(
+        roster_stderr.contains("deprecated") && roster_stderr.contains("fabrica pool"),
+        "expected deprecation warning on stderr, got: {roster_stderr}"
+    );
+    let parsed: Value =
+        serde_json::from_slice(&roster_out.stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["repo"], "acme/demo");
+    assert_eq!(parsed["agents"].as_array().unwrap().len(), 3);
+
+    // 2. Delegates `env` with clean shell exports on stdout (safe for `eval "$(...)"`).
+    let pool_dir = tempdir().unwrap();
+    let alejandro_key = pool_dir.path().join("alejandro.pem");
+    let readonly_key = pool_dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "fake-key").unwrap();
+    std::fs::write(&readonly_key, "fake-ro-key").unwrap();
+    write_legacy_pool_json(pool_dir.path(), &alejandro_key, &readonly_key);
+
+    let env_out = Command::new(&wrapper)
+        .env("FABRICA_BIN", fabrica_exe)
+        .args([
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &pool_dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+        ])
+        .output()
+        .expect("run tools/agent-pool env");
+    assert!(
+        env_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_stdout = String::from_utf8_lossy(&env_out.stdout);
+    assert!(env_stdout.contains("export FABRICA_AGENT_APP_ID="));
+    assert!(env_stdout.contains("export FABRICA_GITHUB_READ_APP_ID="));
+    assert!(!env_stdout.contains("deprecated"));
+
+    // 3. Delegates `--help` cleanly via PATH lookup (without FABRICA_BIN).
+    let bin_dir = Path::new(fabrica_exe).parent().expect("bin dir");
+    let original_path = std::env::var("PATH").unwrap_or_default();
+    let combined_path = format!("{}:{original_path}", bin_dir.display());
+    let help_out = Command::new(&wrapper)
+        .env_remove("FABRICA_BIN")
+        .env("PATH", combined_path)
+        .arg("--help")
+        .output()
+        .expect("run tools/agent-pool --help via PATH");
+    assert!(help_out.status.success());
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_stdout.contains("roster"));
+    assert!(help_stdout.contains("provision"));
+    let help_stderr = String::from_utf8_lossy(&help_out.stderr);
+    assert!(help_stderr.contains("deprecated"));
+}

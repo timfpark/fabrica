@@ -114,29 +114,29 @@ Fabrica strictly separates GitHub Copilot CLI authentication from per-agent repo
 
 2. **Provision and size your agent identity pool:** Run a minimum of `review.required_approvals + 1` distinct actor identities (at least **2** when `review.required_approvals: 1`; recommended starter pool of **3–5** identities paired with `limits.max_active_backlog_items: 3`) so peers can review each other's PRs without self-approval conflicts.
 
-   **Automated centralized GitHub App pool (recommended per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md)):** By default, [tools/agent-pool](./tools/agent-pool) creates one reusable, repo-agnostic pool (`~/.config/fabrica/pools/shared/`, App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent identities (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, ...) **plus one shared strictly read-only context App** (`<owner>-agent-readonly`, for live read-only `gh` queries inside Copilot stages) via GitHub's App Manifest flow, stores mode-`0400` private keys outside Git, verifies write and read-only installation permissions, and auto-refreshes single-repository-scoped 1-hour tokens at runtime.
+   **Automated centralized GitHub App pool (recommended per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md)):** By default, `fabrica pool` creates one reusable, repo-agnostic pool (`~/.config/fabrica/pools/shared/`, App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent identities (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, ...) **plus one shared strictly read-only context App** (`<owner>-agent-readonly`, for live read-only `gh` queries inside Copilot stages) via GitHub's App Manifest flow, stores mode-`0400` private keys outside Git, verifies write and read-only installation permissions, and auto-refreshes single-repository-scoped 1-hour tokens at runtime.
 
    Preview the pool first (optional), then provision 4 agents (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`) plus the shared read-only context App and install them on your target repository. Open each printed URL in a browser signed into the GitHub account that has **admin access to your target repository** (not a separate GitHub Copilot-only login):
 
    ```bash
-   ./tools/agent-pool provision --count 4 --dry-run
-   ./tools/agent-pool provision --count 4
+   fabrica pool provision --count 4 --dry-run
+   fabrica pool provision --count 4
    ```
 
    Verify the pool and load an agent's environment (including `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) for `fabrica doctor` / `fabrica run`:
 
    ```bash
-   ./tools/agent-pool status
-   eval "$(./tools/agent-pool env --name alejandro)"
+   fabrica pool status
+   eval "$(fabrica pool env --name alejandro)"
    ```
 
    To reuse the same centralized pool on another repository later (skipping App creation and simply adding the new repository to each existing App's installation):
 
    ```bash
-   ./tools/agent-pool provision --repo <owner>/<other-repo> --count 4
+   fabrica pool provision --repo <owner>/<other-repo> --count 4
    ```
 
-   *(If you already provisioned an agent pool before read-only provisioning became default, add the shared read-only App anytime without touching existing agents via `./tools/agent-pool provision --readonly-only`. Pass `--skip-readonly` if you prefer Copilot stages without live read-only `gh` access, or pass `--per-repo`—or custom `--prefix` and `--pool-dir` flags—for strict key and App isolation per repository in `~/.config/fabrica/pools/<owner>-<repo>/`. You can also preview names or add one agent anytime with `./tools/agent-pool roster --count 6` or `./tools/agent-pool provision --name eduardo`.)*
+   *(If you already provisioned an agent pool before read-only provisioning became default, add the shared read-only App anytime without touching existing agents via `fabrica pool provision --readonly-only`. Pass `--skip-readonly` if you prefer Copilot stages without live read-only `gh` access, or pass `--per-repo`—or custom `--prefix` and `--pool-dir` flags—for strict key and App isolation per repository in `~/.config/fabrica/pools/<owner>-<repo>/`. You can also preview names or add one agent anytime with `fabrica pool roster --count 6` or `fabrica pool provision --name eduardo`. In a local checkout without `fabrica` installed globally, substitute `./tools/cli pool`.)*
 
    **Manual machine-user / read-only token alternative:** If you prefer dedicated GitHub user accounts instead of GitHub Apps, export a per-agent fine-grained PAT (`GH_TOKEN`, never exposed to `copilot` subprocesses) with repository write permissions for Contents, Issues, Pull Requests, and Actions, and optionally supply a separate strictly read-only GitHub App ([deploy/github-app-manifest.readonly.json](./deploy/github-app-manifest.readonly.json)) or read-only fine-grained PAT (`FABRICA_GITHUB_READ_TOKEN`, `github_pat_`; classic `ghp_` and OAuth `gho_` tokens are rejected by `fabrica doctor`):
 

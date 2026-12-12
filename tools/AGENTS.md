@@ -19,9 +19,9 @@ estimated_reading_time: 2
 | Tool                           | Purpose                                                                           | When to run                                                                       |
 |--------------------------------|-----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
 | [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing ADR 0002 coordination labels and the central Backlog Issue      |
-| [agent-pool](./agent-pool)     | Provisions and verifies per-agent GitHub App identities with Spanish A–Z names    | When bootstrapping, inspecting, or minting tokens for a multi-agent identity pool |
+| [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           | Only for legacy scripts; prefer `fabrica pool` directly                           |
 | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease | Around every edit to the central Backlog Issue (supports `--gh-user <login>`)     |
-| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and executes it with forwarded arguments   | During local development (for example, `./tools/cli doctor` or `version`)         |
+| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and executes it with forwarded arguments   | During local development (for example, `./tools/cli pool status` or `doctor`)     |
 | [run-agent](./run-agent)       | Runs a local agent, pulling `main` and rebuilding between phases on `main` update | During active local development prior to switching to versioned releases          |
 | [check](./check)               | Validates branch, Conventional Commits, Markdown, and Cargo fmt/build/clippy/test | Before committing changes or opening a pull request                               |
 | [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review                     |

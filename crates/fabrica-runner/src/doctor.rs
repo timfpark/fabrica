@@ -357,7 +357,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
                 checks.push(CheckResult {
                     name: "gh_token_identity".to_string(),
                     status: CheckStatus::Fail,
-                    detail: "no agent GitHub identity configured; set FABRICA_AGENT_APP_ID + FABRICA_AGENT_APP_KEY_FILE (recommended: run './tools/agent-pool provision') or set a per-agent GH_TOKEN".to_string(),
+                    detail: "no agent GitHub identity configured; set FABRICA_AGENT_APP_ID + FABRICA_AGENT_APP_KEY_FILE (recommended: run 'fabrica pool provision') or set a per-agent GH_TOKEN".to_string(),
                 });
             } else {
                 match gh_client.whoami().await {
@@ -803,7 +803,7 @@ async fn check_read_only_github_credential(
     CheckResult {
         name,
         status: CheckStatus::Pass,
-        detail: "not configured (Copilot stages will run without live read-only gh access; run './tools/agent-pool provision --readonly-only' to enable)"
+        detail: "not configured (Copilot stages will run without live read-only gh access; run 'fabrica pool provision --readonly-only' to enable)"
             .to_string(),
     }
 }
