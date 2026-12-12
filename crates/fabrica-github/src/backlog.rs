@@ -78,12 +78,14 @@ pub enum BacklogMutationOutcome {
     },
     /// Stage 1 claim failed acquisition exhaustion and rolled back individual issue assignee.
     AcquireExhaustedClaimRolledBack,
-    /// Stage 3 outcome update hit acquisition exhaustion; logged and proceeded.
+    /// Stage 3 outcome update or Stage 1 best-effort reconciliation hit acquisition exhaustion; logged and proceeded without commenting on the issue.
     AcquireExhaustedProceeded,
     /// Stage 2/3–5 release or Stage 6 complete hit acquisition exhaustion and posted diagnostic note.
     AcquireExhaustedNotedOnIssue,
     /// Stage 1 claim failed verification after bounded retries and rolled back individual issue assignee.
     VerificationFailedClaimRolledBack { retries_attempted: u32 },
+    /// Stage 1 best-effort reconciliation failed verification after bounded retries; logged and proceeded without commenting on the issue.
+    VerificationFailedProceeded { retries_attempted: u32 },
     /// Stages 2–6 failed verification after bounded retries and posted concise diagnostic note.
     VerificationFailedNotedOnIssue { retries_attempted: u32 },
 }
@@ -333,7 +335,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 }
             }
 
-            if matches!(mutation, BacklogMutation::Complete { .. }) {
+            if matches!(
+                mutation,
+                BacklogMutation::Complete { .. } | BacklogMutation::ReconcileComplete { .. }
+            ) {
                 for (row_index, raw_issue, reason) in &patched.preserved_malformed_rows {
                     self.emit_row_malformed(
                         *row_index,
@@ -403,12 +408,15 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 let fresh_body = fresh_issue.body.unwrap_or_default();
 
                 let verification = match mutation {
-                    BacklogMutation::Complete { issue_number } => verify_complete_mutation(
-                        &fresh_body,
-                        Some(&self.repo),
-                        *issue_number,
-                        &unblocked_issues,
-                    ),
+                    BacklogMutation::Complete { issue_number }
+                    | BacklogMutation::ReconcileComplete { issue_number } => {
+                        verify_complete_mutation(
+                            &fresh_body,
+                            Some(&self.repo),
+                            *issue_number,
+                            &unblocked_issues,
+                        )
+                    }
                     _ => verify_backlog_mutation(&fresh_body, Some(&self.repo), mutation),
                 };
 
@@ -501,7 +509,8 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                     retry_body = reacquired_issue.body.unwrap_or_default();
 
                                     let reacquired_verification = match mutation {
-                                        BacklogMutation::Complete { issue_number } => {
+                                        BacklogMutation::Complete { issue_number }
+                                        | BacklogMutation::ReconcileComplete { issue_number } => {
                                             verify_complete_mutation(
                                                 &retry_body,
                                                 Some(&self.repo),
@@ -704,7 +713,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 }
                 Ok(BacklogMutationOutcome::AcquireExhaustedClaimRolledBack)
             }
-            BacklogMutation::UpdateOutcome { .. } => {
+            BacklogMutation::UpdateOutcome { .. } | BacklogMutation::ReconcileComplete { .. } => {
                 Ok(BacklogMutationOutcome::AcquireExhaustedProceeded)
             }
             BacklogMutation::Release { issue_number, .. } => {
@@ -814,6 +823,9 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     .comment_issue(&self.repo, *issue_number, &note)
                     .await?;
                 Ok(BacklogMutationOutcome::VerificationFailedNotedOnIssue { retries_attempted })
+            }
+            BacklogMutation::ReconcileComplete { .. } => {
+                Ok(BacklogMutationOutcome::VerificationFailedProceeded { retries_attempted })
             }
         }
     }
@@ -1450,6 +1462,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage1_reconcile_complete_acquire_exhausted_skips_comment_and_stage6_sleep() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+        let active_meta = LockCommitMetadata::new(
+            "beta-lock",
+            "agent-beta",
+            "run-b",
+            fabrica_core::backlog_lock::LockPurpose::Claim,
+            Some(5),
+            now,
+            60,
+        )
+        .format_message();
+
+        let locks = LocksConfig {
+            max_acquire_attempts: 1,
+            ..LocksConfig::default()
+        };
+
+        // Single acquire attempt fails against unexpired lock; no 10s Stage 6 retry and no comment.
+        let responses = vec![
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"commit":{"tree":{"sha":"tree-1"}}}"#,
+            ),
+            http_resp(
+                201,
+                "Created",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"sha":"my-1","message":"ok","committer":{"date":"2026-12-10T18:30:00Z"}}"#,
+            ),
+            http_resp(422, "Unprocessable Entity", "Thu, 10 Dec 2026 18:30:00 GMT", "{}"),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                r#"{"object":{"sha":"beta-sha"}}"#,
+            ),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                &json!({"sha":"beta-sha","message":active_meta,"committer":{"date":"2026-12-10T18:30:00Z"}}).to_string(),
+            ),
+        ];
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            locks,
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::reconcile_complete(9))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BacklogMutationOutcome::AcquireExhaustedProceeded);
+        assert!(
+            coord.lock_client().runtime().sleeps().is_empty(),
+            "Stage 1 reconciliation must not perform Stage 6 10s sleep"
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "POST" && c.endpoint.ends_with("/comments")),
+            "Stage 1 reconciliation must not post diagnostic comments on closed issues"
+        );
+
+        let events = sink.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::LOCK_ACQUIRE_EXHAUSTED)
+        );
+    }
+
+    #[tokio::test]
     async fn fails_safe_without_mutating_on_malformed_target_row_and_releases_lock() {
         let malformed_body = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
@@ -1870,6 +1975,85 @@ mod tests {
             calls
                 .iter()
                 .any(|c| c.method == "POST" && c.endpoint.ends_with("/issues/19/comments"))
+        );
+
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_VERIFICATION_FAILED
+                && e.fields["retries_attempted"] == json!(0)
+                && e.fields["action"] == json!("complete")
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage1_reconcile_complete_verification_failed_skips_comment() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `agent` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | #19 |
+";
+        let reverted_outcome = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Dependent story | `agent` | | Blocked on prerequisites | None |
+";
+
+        let locks = LocksConfig {
+            max_verify_retries: 0,
+            ..LocksConfig::default()
+        };
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET sees reverted Outcome on unblocked row #22; no comment posted.
+        responses.push(issue_resp(1, reverted_outcome));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            locks,
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::reconcile_complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::VerificationFailedProceeded {
+                retries_attempted: 0
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.method == "POST" && c.endpoint.ends_with("/comments")),
+            "Stage 1 reconciliation must not post diagnostic comments on verification failure"
         );
 
         let events = sink.events();
