@@ -992,7 +992,7 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
         let _ = writeln!(out, "No provisioned agents found in {}.", report.pool_dir);
         let _ = writeln!(
             out,
-            "Run './tools/agent-pool provision --count 3 --repo {}' to create a pool.",
+            "Run 'fabrica pool provision --count 3 --repo {}' to create a pool.",
             report.repo
         );
         return out;
@@ -1020,7 +1020,7 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
         );
     } else {
         out.push_str(
-            "  [INFO] Read-only context App: not configured (run './tools/agent-pool provision --readonly-only' to enable live read-only gh inside Copilot stages)\n",
+            "  [INFO] Read-only context App: not configured (run 'fabrica pool provision --readonly-only' to enable live read-only gh inside Copilot stages)\n",
         );
     }
     out

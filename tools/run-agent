@@ -46,7 +46,7 @@ release binary, and restarts the agent without interrupting in-flight work. Mult
 concurrent agents may run from the same checkout safely.
 
 Wrapper options:
-  --agent <name>         Load pooled agent env via `tools/agent-pool env --name <name>`
+  --agent <name>         Load pooled agent env via `fabrica pool env --name <name>`
   --remote <name>        Git remote to pull from (default: origin)
   --branch <name>        Git branch to pull (default: default branch, usually `main`)
   --no-pull              Skip `git pull` and disable automatic restart on `main` updates
@@ -58,7 +58,7 @@ Any unrecognized options (or options after `--`) are forwarded verbatim to `fabr
 
 Examples:
   ./tools/run-agent --agent beatriz --log-format pretty
-  eval "$(./tools/agent-pool env --name alejandro)" && ./tools/run-agent --log-format pretty
+  eval "$(./tools/cli pool env --name alejandro)" && ./tools/run-agent --log-format pretty
   ./tools/run-agent --agent beatriz -- --repo owner/name --log-format json
 EOF
 }
@@ -486,7 +486,12 @@ main() {
   fi
 
   if [[ -n "$AGENT_NAME" ]]; then
-    local env_cmd=("${REPO_ROOT}/tools/agent-pool" env --name "$AGENT_NAME")
+    local env_cmd
+    if command -v fabrica >/dev/null 2>&1; then
+      env_cmd=(fabrica pool env --name "$AGENT_NAME")
+    else
+      env_cmd=("${REPO_ROOT}/tools/cli" pool env --name "$AGENT_NAME")
+    fi
     if [[ -n "$FORWARDED_REPO" ]]; then
       env_cmd+=(--repo "$FORWARDED_REPO")
     fi

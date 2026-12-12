@@ -1,8 +1,8 @@
 ---
 title: "ADR 0006: GitHub App Agent Pool Identities, Bot-Safe Claiming, and Automated Provisioning"
-description: Defines per-agent GitHub App identities with auto-refreshing installation tokens, bot-safe Stage 1 and Stage 4 claiming, and automated Spanish A-Z pool provisioning via tools/agent-pool
+description: Defines per-agent GitHub App identities with auto-refreshing installation tokens, bot-safe Stage 1 and Stage 4 claiming, and automated Spanish A-Z pool provisioning via fabrica pool
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ms.topic: concept
 subsystems:
   - agent
@@ -21,14 +21,14 @@ estimated_reading_time: 8
 
 ## Decision summary
 
-* Status: Accepted (2026-12-11); amends [ADR 0002](./0002-issue-agent-lifecycle.md) and [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md)
+* Status: Accepted (2026-12-11); amended 2026-12-12 to establish `fabrica pool` as the canonical operator CLI entrypoint (delegating `tools/agent-pool` to `fabrica pool`); amends [ADR 0002](./0002-issue-agent-lifecycle.md) and [ADR 0005](./0005-outer-runner-runtime-packaging-and-adoption.md)
 * Subsystems: `agent`, `backlog`, `config`, `tools`
 * Fabrica Issue Agents support **per-agent GitHub App identities** (`FABRICA_AGENT_APP_ID` + `FABRICA_AGENT_APP_KEY_FILE`, mode `0400`) as the primary automated pool identity model alongside existing `GH_TOKEN` machine-user accounts.
 * For GitHub App agents, `fabrica-github` resolves actor identity via `GET /app` (`<slug>[bot]`), verifies required repository write permissions (`contents: write`, `issues: write`, `pull_requests: write`, `actions: write`), proactively caches and refreshes repository-scoped installation tokens (`ghs_...`) five minutes before their one-hour expiry, registers every refreshed token with the `SecretRedactor`, and injects the live token into both `gh` subprocesses and `GIT_ASKPASS` (`x-access-token`) Git pushes.
 * Because GitHub rejects assigning ordinary `[bot]` accounts to issues or pull requests, `[bot]` actors use a **bot-safe claiming protocol** while preserving native GitHub `assignees` for human escalations (`needs-human`, `needs-clarification`, Stage 6 human merge gate) and `GH_TOKEN` user accounts:
   * **Stage 1 Tier 3 (issue claim):** `[bot]` actors skip `POST /issues/{n}/assignees` and claim directly under the atomic `refs/fabrica/locks/backlog` lease (`Owner: @<slug>[bot]`), discovering owned active issues from the Backlog Issue table and authored open PRs from `pr.author`.
   * **Stage 1 Tier 2 & Stage 4 (peer PR review claim):** `[bot]` actors claim and release peer reviews using canonical single-line PR conversation comments (`<!-- fabrica:review-claim v=1 agent=<login> sha=<40-hex> state=<claimed|released> -->`), resolving races via jitter + earliest active (unreleased, non-expired within `polling.review_claim_timeout_seconds`) marker.
-* `tools/agent-pool` automates provisioning, verification, token minting, and `.env` generation for single identities or multi-agent pools using GitHub's official App Manifest flow (`POST /app-manifests/{code}/conversions`) and a deterministic Spanish alternating male/female A→Z roster (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, `Fernanda`, ...).
+* `fabrica pool` (`roster`, `provision`, `status`, `mint`, `env`) is the canonical operator CLI entrypoint automating provisioning, verification, token minting, and `.env` generation for single identities or multi-agent pools using GitHub's official App Manifest flow (`POST /app-manifests/{code}/conversions`) and a deterministic Spanish alternating male/female A→Z roster (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, `Fernanda`, ...), preserving full backward compatibility with existing `~/.config/fabrica/pools/` `pool.json` files and mode-`0400` `*.pem` keys. [tools/agent-pool](../../tools/agent-pool) delegates cleanly to `fabrica pool` with a deprecation notice.
 
 ## Context
 
@@ -79,9 +79,9 @@ When the authenticated actor login ends with `[bot]` (case-insensitive):
 
 `GH_TOKEN` user-account agents retain the exact existing native assignee protocol from [ADR 0002](./0002-issue-agent-lifecycle.md).
 
-### 3. Automated pool provisioning (`tools/agent-pool`) and Spanish A→Z roster
+### 3. Automated pool provisioning (`fabrica pool`) and Spanish A→Z roster
 
-`tools/agent-pool` is a standalone, zero-dependency Node.js CLI providing:
+`fabrica pool` is a first-class subcommand of the static `fabrica` CLI binary (requiring no external runtime such as Node.js) providing:
 
 * `roster`: Lists deterministic agent identities following the repository's Spanish factory theme, starting at `A` and alternating male and female names (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, `Fernanda`, `Gabriel`, `Helena`, `Ignacio`, `Julia`, `Kiko`, `Lucia`, `Mateo`, `Natalia`, `Oscar`, `Paula`, `Quique`, `Rosa`, `Santiago`, `Teresa`, `Ulises`, `Valeria`, `Walter`, `Ximena`, `Yago`, `Zoe`).
 * `provision`: Creates a pool (`--count <n>`, default `3`) or single identity (`--name <name>`) **plus one shared strictly read-only context App** (`<prefix>-readonly`, stored as `readonly.pem` for live read-only `gh` access inside Copilot stages; opt out with `--skip-readonly` or upgrade an existing pool with `--readonly-only`) via GitHub's official App Manifest flow: starts a local `127.0.0.1` loopback HTTP server, serves an auto-submitting manifest form (`contents: write`, `issues: write`, `pull_requests: write`, `actions: write`, `metadata: read`, `public: false` for write agents; `metadata`, `contents`, `issues`, `pull_requests`, `actions`, `checks` all `read` for the shared read-only App), prints the local start URL and repository-admin GitHub identity guidance in the terminal (without auto-launching a browser unless `--open-browser` is passed), exchanges `?code=...` inside `/callback` via an unauthenticated `POST https://api.github.com/app-manifests/{code}/conversions` request (without an `Authorization` header so fine-grained `GH_TOKEN` values are never rejected), redirects that same browser tab straight to the repository installation page, and stores private keys (`0400`) and `pool.json` (`0600`) outside Git (centralized reusable pool at `~/.config/fabrica/pools/shared/` with prefix `<org-or-owner>-agent` by default, or pass `--per-repo` for a dedicated `~/.config/fabrica/pools/<owner>-<repo>/` pool).
@@ -89,7 +89,7 @@ When the authenticated actor login ends with `[bot]` (case-insensitive):
 * `mint`: Mints a short-lived repository-scoped installation token (`GH_TOKEN`) on demand for debugging or `gh` CLI use (`--name <agent>` or `--name readonly`).
 * `env`: Emits shell or `.env` configuration mapping each agent to `FABRICA_AGENT_APP_ID` and `FABRICA_AGENT_APP_KEY_FILE`, plus `FABRICA_GITHUB_READ_APP_ID` and `FABRICA_GITHUB_READ_APP_KEY_FILE` (or `FABRICA_RO_APP_KEY_PATH` in `--format dotenv`) whenever the shared read-only App is provisioned.
 
-Because GitHub App slugs are globally unique across `github.com`, `tools/agent-pool` prefixes App names by default with `<org-or-owner>-agent` for centralized pools (or `<owner>-<repo>` when `--per-repo` is passed; customizable via `--prefix`).
+Because GitHub App slugs are globally unique across `github.com`, `fabrica pool` prefixes App names by default with `<org-or-owner>-agent` for centralized pools (or `<owner>-<repo>` when `--per-repo` is passed; customizable via `--prefix`). Existing `~/.config/fabrica/pools/` directories, `pool.json` files (schema `version: 1`), and mode-`0400` `*.pem` keys created by the earlier Node.js script remain fully compatible. [tools/agent-pool](../../tools/agent-pool) is retained as a thin, deprecated wrapper that prints a deprecation notice to `stderr` and delegates to `fabrica pool` (or `./tools/cli pool` in a local checkout).
 
 ## Alternatives considered
 
@@ -103,6 +103,6 @@ GitHub's partner Agent Apps can be assigned directly to issues, but require ente
 
 ## Consequences
 
-* Teams can spin up a 3–5 agent Fabrica pool in minutes with `./tools/agent-pool provision --count 3` instead of managing machine-user accounts and PAT rotation.
+* Teams can spin up a 3–5 agent Fabrica pool in minutes with `fabrica pool provision --count 3` instead of managing machine-user accounts and PAT rotation.
 * Active bot-claimed issues and PRs appear in the central Backlog Issue `Owner` column and structured PR review-claim comments rather than GitHub's `Assignees` sidebar; human-escalated issues still use native GitHub `Assignees`.
 * Repositories whose branch protection enforces `CODEOWNERS` approval on every PR path (not just generic write-access approvals) must either restrict `CODEOWNERS` to human-merge paths or continue using `GH_TOKEN` machine-user accounts.
