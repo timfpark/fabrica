@@ -496,18 +496,33 @@ impl IssueAgentRunner {
             merged_at,
         ));
 
-        // Confirm linked issue closed via `Closes #<n>`; explicitly close if still open.
+        // Confirm linked issue closed via `Closes #<n>`; explicitly close if still open,
+        // and best-effort remove any stale `needs-human` label left from a human-merge handoff.
         if let Ok(post_merge_issue) = self
             .ports
             .github
             .get_issue_uncached(&self.ctx.repo, live_issue.number)
             .await
-            && post_merge_issue.is_open()
         {
+            if post_merge_issue.is_open() {
+                let _ = self
+                    .ports
+                    .github
+                    .close_issue(&self.ctx.repo, live_issue.number)
+                    .await;
+            }
+            if post_merge_issue.has_any_label(&[LABEL_NEEDS_HUMAN]) {
+                let _ = self
+                    .ports
+                    .github
+                    .remove_issue_label(&self.ctx.repo, live_issue.number, LABEL_NEEDS_HUMAN)
+                    .await;
+            }
+        } else if live_issue.has_any_label(&[LABEL_NEEDS_HUMAN]) {
             let _ = self
                 .ports
                 .github
-                .close_issue(&self.ctx.repo, live_issue.number)
+                .remove_issue_label(&self.ctx.repo, live_issue.number, LABEL_NEEDS_HUMAN)
                 .await;
         }
 
