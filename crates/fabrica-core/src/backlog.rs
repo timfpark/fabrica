@@ -1664,6 +1664,16 @@ impl BacklogMutation {
     }
 }
 
+/// Optional repo-wide CONWIP limit enforced during `BacklogMutation::Claim` on an unowned row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimConwipLimit {
+    /// Maximum allowed repo-wide active backlog items (`limits.max_active_backlog_items`).
+    pub max_active_backlog_items: usize,
+    /// Open `issue/<n>-...` PRs whose linked issue is not owned in the backlog table
+    /// (the same extra term `count_conwip_active_items` uses).
+    pub extra_pr_only_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BacklogPatchError {
     #[error("backlog schema error: {0}")]
@@ -1678,6 +1688,24 @@ pub enum BacklogPatchError {
         row_index: usize,
         raw_issue: String,
         reason: RowMalformedReason,
+    },
+
+    #[error("target issue #{issue_number} is already claimed by '{current_owner}'")]
+    AlreadyClaimed {
+        issue_number: u64,
+        current_owner: String,
+    },
+
+    #[error("repo-wide CONWIP cap reached ({active} active >= {max} max)")]
+    ConwipCapReached { active: usize, max: usize },
+
+    #[error(
+        "target issue #{issue_number} is not owned by '{agent}' (current owner: {current_owner:?})"
+    )]
+    NotOwnedByAgent {
+        issue_number: u64,
+        agent: String,
+        current_owner: Option<String>,
     },
 
     #[error("invalid agent login '{agent}' for backlog owner cell")]
@@ -1792,6 +1820,73 @@ fn rewrite_row_with_cell_edits(raw: &str, row: &RawRowSpan, edits: &[(usize, Str
     out
 }
 
+/// Pure, I/O-free claim precondition evaluated against a freshly parsed [`BacklogDocument`]
+/// (ADR 0004).
+///
+/// - Rejects with [`BacklogPatchError::AlreadyClaimed`] when the target row's `Owner` is set to
+///   a different actor (compared case-insensitively after [`normalize_login_for_compare`]).
+/// - Allows same-actor claims to proceed as an idempotent no-op.
+/// - Rejects unowned rows with [`BacklogPatchError::ConwipCapReached`] when
+///   `doc.count_active_backlog_items() + conwip_limit.extra_pr_only_count >= conwip_limit.max_active_backlog_items`.
+/// - Never inspects `Outcome` prose.
+pub fn check_claim_precondition(
+    doc: &BacklogDocument,
+    issue_number: u64,
+    agent: &str,
+    conwip_limit: Option<ClaimConwipLimit>,
+) -> Result<(), BacklogPatchError> {
+    let (_, row) = require_valid_target_row(doc, issue_number)?;
+    let valid = row
+        .as_valid()
+        .expect("require_valid_target_row guarantees a valid row");
+    let expected_agent = normalize_login_for_compare(agent);
+
+    if let Some(current_owner) = valid.owner.as_deref() {
+        if current_owner.eq_ignore_ascii_case(&expected_agent) {
+            return Ok(());
+        }
+        return Err(BacklogPatchError::AlreadyClaimed {
+            issue_number,
+            current_owner: current_owner.to_string(),
+        });
+    }
+
+    if let Some(limit) = conwip_limit {
+        let active = doc
+            .count_active_backlog_items()
+            .saturating_add(limit.extra_pr_only_count);
+        if active >= limit.max_active_backlog_items {
+            return Err(BacklogPatchError::ConwipCapReached {
+                active,
+                max: limit.max_active_backlog_items,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn check_owner_fencing(
+    valid: &ValidBacklogRow,
+    issue_number: u64,
+    agent: &str,
+) -> Result<(), BacklogPatchError> {
+    let expected_agent = normalize_login_for_compare(agent);
+    if valid
+        .owner
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case(&expected_agent))
+    {
+        Ok(())
+    } else {
+        Err(BacklogPatchError::NotOwnedByAgent {
+            issue_number,
+            agent: expected_agent,
+            current_owner: valid.owner.clone(),
+        })
+    }
+}
+
 /// Applies a surgical row patch to `raw_body` and runs the ADR 0004 Section 2 pre-write
 /// invariant self-check before returning.
 pub fn patch_backlog_body(
@@ -1799,7 +1894,18 @@ pub fn patch_backlog_body(
     repo: Option<&str>,
     mutation: &BacklogMutation,
 ) -> Result<PatchedBacklog, BacklogPatchError> {
-    patch_backlog_body_for_retry(raw_body, repo, mutation, &[])
+    patch_backlog_body_with_conwip(raw_body, repo, mutation, None)
+}
+
+/// Applies a surgical row patch to `raw_body` with an optional repo-wide CONWIP limit for
+/// `BacklogMutation::Claim`.
+pub fn patch_backlog_body_with_conwip(
+    raw_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    conwip_limit: Option<ClaimConwipLimit>,
+) -> Result<PatchedBacklog, BacklogPatchError> {
+    patch_backlog_body_for_retry_with_conwip(raw_body, repo, mutation, &[], conwip_limit)
 }
 
 /// Applies a surgical row patch to `raw_body` during a post-write conflict retry, carrying
@@ -1813,6 +1919,18 @@ pub fn patch_backlog_body_for_retry(
     repo: Option<&str>,
     mutation: &BacklogMutation,
     previously_unblocked: &[u64],
+) -> Result<PatchedBacklog, BacklogPatchError> {
+    patch_backlog_body_for_retry_with_conwip(raw_body, repo, mutation, previously_unblocked, None)
+}
+
+/// Applies a surgical row patch to `raw_body` during a post-write conflict retry with an optional
+/// repo-wide CONWIP limit for `BacklogMutation::Claim`.
+pub fn patch_backlog_body_for_retry_with_conwip(
+    raw_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    previously_unblocked: &[u64],
+    conwip_limit: Option<ClaimConwipLimit>,
 ) -> Result<PatchedBacklog, BacklogPatchError> {
     let doc = parse_backlog_document(raw_body, repo)?;
 
@@ -1830,6 +1948,7 @@ pub fn patch_backlog_body_for_retry(
             agent,
         } => {
             let formatted_owner = format_agent_owner_cell(agent)?;
+            check_claim_precondition(&doc, *issue_number, agent, conwip_limit)?;
             let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
             let rewritten = rewrite_row_with_cell_edits(
                 raw_body,
@@ -1844,10 +1963,14 @@ pub fn patch_backlog_body_for_retry(
         }
         BacklogMutation::UpdateOutcome {
             issue_number,
+            agent,
             outcome,
-            ..
         } => {
             let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let valid = row
+                .as_valid()
+                .expect("require_valid_target_row guarantees a valid row");
+            check_owner_fencing(valid, *issue_number, agent)?;
             let sanitized = sanitize_agent_outcome(outcome);
             let rewritten = rewrite_row_with_cell_edits(
                 raw_body,
@@ -1859,10 +1982,14 @@ pub fn patch_backlog_body_for_retry(
         }
         BacklogMutation::Release {
             issue_number,
+            agent,
             outcome,
-            ..
         } => {
             let (idx, row) = require_valid_target_row(&doc, *issue_number)?;
+            let valid = row
+                .as_valid()
+                .expect("require_valid_target_row guarantees a valid row");
+            check_owner_fencing(valid, *issue_number, agent)?;
             let sanitized = sanitize_agent_outcome(outcome);
             let rewritten = rewrite_row_with_cell_edits(
                 raw_body,
@@ -2294,6 +2421,8 @@ pub enum ConflictPrecondition {
     CanRetry { prerequisites: Vec<u64> },
     /// A human explicitly superseded the row; abort without retrying (`reason_code: "human_superseded"`).
     HumanSuperseded { details: String },
+    /// Repo-wide CONWIP cap was reached on the freshly fetched body during a `Claim` conflict retry.
+    ConwipCapReached { active: usize, max: usize },
     /// The newly fetched body has a table-level schema error.
     SchemaError(BacklogSchemaError),
 }
@@ -2304,39 +2433,63 @@ pub fn check_conflict_retry_precondition(
     repo: Option<&str>,
     mutation: &BacklogMutation,
 ) -> ConflictPrecondition {
+    check_conflict_retry_precondition_with_conwip(body, repo, mutation, None)
+}
+
+/// Evaluates ADR 0004 Section 5 precondition re-checks after post-write verification fails,
+/// including optional repo-wide CONWIP enforcement for `BacklogMutation::Claim`.
+pub fn check_conflict_retry_precondition_with_conwip(
+    body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    conwip_limit: Option<ClaimConwipLimit>,
+) -> ConflictPrecondition {
     let doc = match parse_backlog_document(body, repo) {
         Ok(d) => d,
         Err(e) => return ConflictPrecondition::SchemaError(e),
     };
 
     match mutation {
-        BacklogMutation::Claim { issue_number, .. } => match doc.find_row_by_issue(*issue_number) {
-            None => ConflictPrecondition::HumanSuperseded {
+        BacklogMutation::Claim {
+            issue_number,
+            agent,
+        } => match check_claim_precondition(&doc, *issue_number, agent, conwip_limit) {
+            Err(BacklogPatchError::RowNotFound { .. }) => ConflictPrecondition::HumanSuperseded {
                 details: format!("row #{issue_number} was deleted"),
             },
-            Some((_, row)) => match row.as_valid() {
-                None => ConflictPrecondition::HumanSuperseded {
+            Err(BacklogPatchError::MalformedTargetRow { .. }) => {
+                ConflictPrecondition::HumanSuperseded {
                     details: format!("row #{issue_number} became malformed"),
-                },
-                Some(valid) if valid.owner.is_some() => ConflictPrecondition::HumanSuperseded {
-                    details: format!(
-                        "row #{issue_number} is now owned by {:?}",
-                        valid.owner.as_deref().unwrap_or_default()
-                    ),
-                },
-                Some(valid) => {
-                    let cycles = detect_prerequisite_cycles(&doc);
-                    if cycles.contains_key(issue_number) {
-                        ConflictPrecondition::HumanSuperseded {
-                            details: format!("row #{issue_number} gained cyclic prerequisites"),
-                        }
-                    } else {
-                        ConflictPrecondition::CanRetry {
-                            prerequisites: valid.prerequisites.clone(),
-                        }
+                }
+            }
+            Err(BacklogPatchError::AlreadyClaimed { current_owner, .. }) => {
+                ConflictPrecondition::HumanSuperseded {
+                    details: format!("row #{issue_number} is now owned by {current_owner:?}"),
+                }
+            }
+            Err(BacklogPatchError::ConwipCapReached { active, max }) => {
+                ConflictPrecondition::ConwipCapReached { active, max }
+            }
+            Err(_) => ConflictPrecondition::HumanSuperseded {
+                details: format!("row #{issue_number} failed claim precondition"),
+            },
+            Ok(()) => {
+                let Some((_, _, valid)) = doc.find_valid_row(*issue_number) else {
+                    return ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} was deleted"),
+                    };
+                };
+                let cycles = detect_prerequisite_cycles(&doc);
+                if cycles.contains_key(issue_number) {
+                    ConflictPrecondition::HumanSuperseded {
+                        details: format!("row #{issue_number} gained cyclic prerequisites"),
+                    }
+                } else {
+                    ConflictPrecondition::CanRetry {
+                        prerequisites: valid.prerequisites.clone(),
                     }
                 }
-            },
+            }
         },
         BacklogMutation::UpdateOutcome {
             issue_number,
@@ -3168,5 +3321,186 @@ Footer line.
             verify_complete_mutation(with_unrelated_stale, None, 19, &[22, 28]),
             VerificationOutcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn claim_precondition_rejects_different_owner_keeps_same_actor_idempotent_and_ignores_outcome()
+    {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Already claimed | `agent` | `@agent-beatriz[bot]` | In progress | None |
+| 46 | #46 Human unblocked | `agent` | | Needs clarification | None |
+";
+        // Different actor is rejected without mutating.
+        assert_eq!(
+            patch_backlog_body(
+                body,
+                None,
+                &BacklogMutation::claim(45, "agent-alejandro[bot]")
+            ),
+            Err(BacklogPatchError::AlreadyClaimed {
+                issue_number: 45,
+                current_owner: "agent-beatriz[bot]".to_string(),
+            })
+        );
+
+        // Same actor (case-insensitive) remains an idempotent no-op, even when CONWIP is at cap.
+        let same_actor = patch_backlog_body_with_conwip(
+            body,
+            None,
+            &BacklogMutation::claim(45, "Agent-Beatriz[bot]"),
+            Some(ClaimConwipLimit {
+                max_active_backlog_items: 1,
+                extra_pr_only_count: 0,
+            }),
+        )
+        .unwrap();
+        assert!(same_actor.body.contains("`@Agent-Beatriz[bot]`") || !same_actor.changed);
+
+        let exact_same = patch_backlog_body_with_conwip(
+            body,
+            None,
+            &BacklogMutation::claim(45, "agent-beatriz[bot]"),
+            Some(ClaimConwipLimit {
+                max_active_backlog_items: 1,
+                extra_pr_only_count: 0,
+            }),
+        )
+        .unwrap();
+        assert!(!exact_same.changed);
+        assert_eq!(exact_same.body, body);
+
+        // Unowned row with Outcome prose "Needs clarification" stays claimable (Outcome never parsed).
+        let unblocked = patch_backlog_body(
+            body,
+            None,
+            &BacklogMutation::claim(46, "agent-alejandro[bot]"),
+        )
+        .unwrap();
+        assert!(unblocked.changed);
+        assert!(unblocked.body.contains(
+            "| 46 | #46 Human unblocked | `agent` | `@agent-alejandro[bot]` | In progress | None |"
+        ));
+    }
+
+    #[test]
+    fn claim_precondition_enforces_conwip_cap_including_extra_pr_count_and_conflict_retry() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Active | `agent` | `@agent-beatriz[bot]` | In progress | None |
+| 46 | #46 Next | `agent` | | Ready for implementation | None |
+";
+        // 1 active row + 1 extra PR-only item == cap 2 -> rejected.
+        assert_eq!(
+            patch_backlog_body_with_conwip(
+                body,
+                None,
+                &BacklogMutation::claim(46, "agent-alejandro[bot]"),
+                Some(ClaimConwipLimit {
+                    max_active_backlog_items: 2,
+                    extra_pr_only_count: 1,
+                }),
+            ),
+            Err(BacklogPatchError::ConwipCapReached { active: 2, max: 2 })
+        );
+
+        // Same check on conflict-retry path.
+        assert_eq!(
+            check_conflict_retry_precondition_with_conwip(
+                body,
+                None,
+                &BacklogMutation::claim(46, "agent-alejandro[bot]"),
+                Some(ClaimConwipLimit {
+                    max_active_backlog_items: 2,
+                    extra_pr_only_count: 1,
+                }),
+            ),
+            ConflictPrecondition::ConwipCapReached { active: 2, max: 2 }
+        );
+
+        // Below cap (1 active + 0 extra < 2) -> allowed.
+        let allowed = patch_backlog_body_with_conwip(
+            body,
+            None,
+            &BacklogMutation::claim(46, "agent-alejandro[bot]"),
+            Some(ClaimConwipLimit {
+                max_active_backlog_items: 2,
+                extra_pr_only_count: 0,
+            }),
+        )
+        .unwrap();
+        assert!(allowed.changed);
+    }
+
+    #[test]
+    fn release_and_update_outcome_enforce_owner_fencing() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 45 | #45 Owned by Beatriz | `agent` | `@agent-beatriz[bot]` | In progress | None |
+| 46 | #46 Unowned | `agent` | | Ready | None |
+";
+        // Different agent cannot Release or UpdateOutcome on Beatriz's row.
+        assert_eq!(
+            patch_backlog_body(
+                body,
+                None,
+                &BacklogMutation::escalate_needs_human(45, "agent-alejandro[bot]"),
+            ),
+            Err(BacklogPatchError::NotOwnedByAgent {
+                issue_number: 45,
+                agent: "agent-alejandro[bot]".to_string(),
+                current_owner: Some("agent-beatriz[bot]".to_string()),
+            })
+        );
+        assert_eq!(
+            patch_backlog_body(
+                body,
+                None,
+                &BacklogMutation::pr_opened(45, "agent-alejandro[bot]", 99),
+            ),
+            Err(BacklogPatchError::NotOwnedByAgent {
+                issue_number: 45,
+                agent: "agent-alejandro[bot]".to_string(),
+                current_owner: Some("agent-beatriz[bot]".to_string()),
+            })
+        );
+
+        // Unowned row cannot be released or updated either.
+        assert_eq!(
+            patch_backlog_body(
+                body,
+                None,
+                &BacklogMutation::escalate_needs_human(46, "agent-alejandro[bot]"),
+            ),
+            Err(BacklogPatchError::NotOwnedByAgent {
+                issue_number: 46,
+                agent: "agent-alejandro[bot]".to_string(),
+                current_owner: None,
+            })
+        );
+
+        // Owning agent succeeds (case-insensitive).
+        let updated = patch_backlog_body(
+            body,
+            None,
+            &BacklogMutation::pr_opened(45, "Agent-Beatriz[bot]", 99),
+        )
+        .unwrap();
+        assert!(updated.body.contains("PR #99 awaiting checks/review"));
+
+        let released = patch_backlog_body(
+            &updated.body,
+            None,
+            &BacklogMutation::escalate_needs_human(45, "agent-beatriz[bot]"),
+        )
+        .unwrap();
+        assert!(
+            released
+                .body
+                .contains("| 45 | #45 Owned by Beatriz | `agent` | | Needs human | None |")
+        );
     }
 }
