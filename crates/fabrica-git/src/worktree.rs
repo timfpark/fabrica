@@ -186,6 +186,16 @@ pub fn resolve_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
     Ok(PathBuf::from(raw))
 }
 
+/// Resolves `<owner>/<repo>` from the local Git `origin` remote URL.
+pub fn resolve_origin_repo(dir: &Path) -> Result<String, WorktreeError> {
+    let url = run_git(dir, &["remote", "get-url", "origin"])?;
+    fabrica_core::pool::parse_owner_repo_from_git_url(&url).ok_or_else(|| {
+        WorktreeError::InvariantViolation(format!(
+            "could not parse <owner>/<repo> from git remote 'origin' URL '{url}'"
+        ))
+    })
+}
+
 /// Returns the current `HEAD` commit SHA in `workdir`.
 pub fn current_head_sha(workdir: &Path) -> Result<String, WorktreeError> {
     run_git(workdir, &["rev-parse", "HEAD"])

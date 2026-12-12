@@ -2,6 +2,7 @@ mod cli;
 mod config_loader;
 mod doctor;
 mod init;
+mod pool;
 
 use chrono::Utc;
 use clap::Parser;
@@ -67,6 +68,7 @@ async fn main() -> ExitCode {
         Command::RenderPrompt(args) => handle_render_prompt(&args),
         Command::Run(args) => handle_run(&args).await,
         Command::Init(args) => handle_init(&args).await,
+        Command::Pool(args) => pool::handle_pool(&args).await,
     }
 }
 

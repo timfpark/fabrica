@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod http;
 pub mod init;
 pub mod output;
+pub mod pool;
 pub mod prompt;
 pub mod routing;
 pub mod secret;
