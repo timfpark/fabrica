@@ -22,7 +22,7 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-10); amended by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md), [ADR 0008](./0008-observability-web-ui-and-dashboard.md), and [ADR 0009](./0009-webapp-implementation-architecture.md); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees
+* Status: Accepted (2026-12-10); amended 2026-12-11 by [ADR 0006](./0006-github-app-agent-identities.md) (per-agent GitHub App identities and `tools/agent-pool` provisioning); amended 2026-12-11 by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (adds `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`); amended 2026-12-11 by [ADR 0008](./0008-observability-web-ui-and-dashboard.md) (adds `ghcr.io/<owner>/fabrica-telemetry-api` container packaging); amended 2026-12-12 by [ADR 0009](./0009-webapp-implementation-architecture.md) (expands `.devcontainer/` Node.js LTS to also build and test `webapp/`); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees
 * Subsystems: `repo`, `agent`, `devcontainer`
 * Fabrica implements the deterministic outer Issue Agent runner in **Rust** inside a unified Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`, `crates/fabrica-core`, `crates/fabrica-runner`), positioning shared domain, configuration, and telemetry schemas (`fabrica-core`) for compile-time reuse with the planned Rust telemetry API service (Issues #19 and #22) while giving the runner a single static binary, exhaustive state-machine typing, type-enforced secret redaction, and RAII cleanup of ephemeral credential directories.
 * Fabrica distributes two complementary runtime artifacts on every SemVer release: (1) cross-platform static `fabrica` CLI binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`) on GitHub Releases with SHA-256 checksums and build provenance attestations for local development, `fabrica init`, and `fabrica doctor`, and (2) multi-arch OCI container images (`ghcr.io/<owner>/fabrica-agent:<semver>`, `linux/amd64` and `linux/arm64`) bundling `git`, `gh`, `copilot`, and `/usr/local/bin/fabrica`. Adopting repositories keep a minimal declarative footprint on `main` (`.fabrica/config.yml`, optional `.fabrica/prompts/`, issue templates, and labels) and can layer project toolchains either `FROM fabrica-agent` or via `COPY --from=fabrica-agent /usr/local/bin/fabrica`.
@@ -139,7 +139,10 @@ fabrica/
 │   │                               #   prompt/output contracts, telemetry events, SecretString redactor
 │   ├── fabrica-runner/             # Outer runner binary (`fabrica`): CLI, gh/git/worktree wrappers,
 │   │                               #   lock client, Copilot CLI harness, Stages 1–7 state machine
-│   └── fabrica-telemetry-api/      # Reserved future workspace member (added only when ADR #19 lands)
+│   ├── fabrica-telemetry/          # Added by ADR 0007: telemetry ingestion, fleet liveness, baselines
+│   ├── fabrica-telemetry-sqlite/   # Added by ADR 0007: SQLite (WAL) TelemetryStore adapter
+│   ├── fabrica-telemetry-postgres/ # Added by ADR 0007: PostgreSQL 16+ TelemetryStore adapter
+│   └── fabrica-telemetry-api/      # Reserved future workspace member (governed by ADR 0007)
 ├── deploy/                         # Added when container packaging lands:
 │   ├── Dockerfile                  #   Multi-stage build for ghcr.io/<owner>/fabrica-agent
 │   └── compose.example.yml         #   Reference multi-agent local pool template
@@ -153,7 +156,7 @@ Boundary rules across the workspace:
 
 * `crates/fabrica-core` contains **pure, I/O-free** domain logic and serializable contracts (`.fabrica/config.yml` parsing/merging, Backlog Issue parser and surgical row patcher, prerequisite cycle detection, attempt-marker parser, stage output envelope validation, `SecretString` redactor, and `telemetry_schema_version: 1` NDJSON event structs). Because it has no subprocess or HTTP server dependencies, both `fabrica-runner` and the future `fabrica-telemetry-api` depend on it directly with fast unit tests and zero schema duplication.
 * `crates/fabrica-runner` owns all side effects: `git`, `gh`, and `copilot` subprocess execution, HTTP/TLS calls for GitHub App token minting and optional OTLP export, filesystem worktrees, signal handling, and the seven-stage state machine.
-* `crates/fabrica-telemetry-api` is **not** scaffolded until ADR #19 is accepted, preserving [ADR 0001](./0001-monorepo-structure.md)'s rule that directories earn their place through their governing ADR.
+* `crates/fabrica-telemetry-api` (alongside `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`, added by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)) is **not** scaffolded until its governing ADR is accepted, preserving [ADR 0001](./0001-monorepo-structure.md)'s rule that directories earn their place through their governing ADR.
 * `./tools/check` remains the single canonical local verification entrypoint (`checks.local_command: ./tools/check`). Once `Cargo.toml` lands in Issue #8, `./tools/check` runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` alongside Git branch, Conventional Commit, and Markdown checks; `.github/workflows/ci.yml` runs parallel Rust build/clippy/test jobs cached via `Swatinem/rust-cache`.
 
 ### 4. Devcontainer updates and registry proxy compatibility
