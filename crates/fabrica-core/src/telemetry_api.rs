@@ -32,6 +32,14 @@ pub struct IngestResponse {
     pub rejected: usize,
 }
 
+/// Result of persisting a validated event batch into [`TelemetryStore`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestEventsOutcome {
+    pub response: IngestResponse,
+    /// `event_id`s of records newly inserted (non-duplicate) by this call.
+    pub accepted_event_ids: Vec<String>,
+}
+
 // ---------- Fleet liveness model (ADR 0007 Section 2) ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -459,8 +467,13 @@ pub struct StoredGitHubTimelineEvent {
 }
 
 /// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
+///
+/// For `source = "ci_run"` rows projected from `ci.run.completed`, `duration_ms` stores the
+/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is
+/// absent) rather than individual check execution time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBaselineRecord {
+    pub event_id: String,
     pub repo: String,
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,6 +735,7 @@ pub struct CommandBaselineSample {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandBaselineGroup {
+    pub repo: String,
     pub command_fingerprint: String,
     pub cache_state: String,
     pub host_profile_hash: String,
@@ -749,6 +763,7 @@ pub struct CiBaselineSample {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CiBaselineGroup {
+    pub repo: String,
     pub check_name: String,
     pub runner_label: String,
     pub branch_context: String,
@@ -1244,20 +1259,24 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
     }
 }
 
-/// Groups command baseline records by `(command_fingerprint, cache_state, host_profile_hash, branch_context)`
+/// Groups command baseline records by
+/// `(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`
 /// and computes rolling duration distributions and most-recent samples.
 pub fn compute_command_baselines(
     records: &[ExecutionBaselineRecord],
     max_recent_samples: usize,
 ) -> Vec<CommandBaselineGroup> {
-    let mut grouped: BTreeMap<(String, String, String, String), Vec<&ExecutionBaselineRecord>> =
-        BTreeMap::new();
+    let mut grouped: BTreeMap<
+        (String, String, String, String, String),
+        Vec<&ExecutionBaselineRecord>,
+    > = BTreeMap::new();
 
     for rec in records {
         let Some(fp) = rec.command_fingerprint.as_deref() else {
             continue;
         };
         let key = (
+            rec.repo.clone(),
             fp.to_string(),
             rec.cache_state
                 .clone()
@@ -1275,7 +1294,10 @@ pub fn compute_command_baselines(
     grouped
         .into_iter()
         .map(
-            |((command_fingerprint, cache_state, host_profile_hash, branch_context), mut items)| {
+            |(
+                (repo, command_fingerprint, cache_state, host_profile_hash, branch_context),
+                mut items,
+            )| {
                 items.sort_by_key(|r| std::cmp::Reverse(r.ts));
                 let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
                 let distribution = compute_duration_distribution(&durations);
@@ -1291,6 +1313,7 @@ pub fn compute_command_baselines(
                     })
                     .collect();
                 CommandBaselineGroup {
+                    repo,
                     command_fingerprint,
                     cache_state,
                     host_profile_hash,
@@ -1303,13 +1326,13 @@ pub fn compute_command_baselines(
         .collect()
 }
 
-/// Groups CI baseline records by `(check_name, runner_label, branch_context)`
+/// Groups CI baseline records by `(repo, check_name, runner_label, branch_context)`
 /// and computes rolling duration distributions and most-recent samples.
 pub fn compute_ci_baselines(
     records: &[ExecutionBaselineRecord],
     max_recent_samples: usize,
 ) -> Vec<CiBaselineGroup> {
-    let mut grouped: BTreeMap<(String, String, String), Vec<&ExecutionBaselineRecord>> =
+    let mut grouped: BTreeMap<(String, String, String, String), Vec<&ExecutionBaselineRecord>> =
         BTreeMap::new();
 
     for rec in records {
@@ -1317,6 +1340,7 @@ pub fn compute_ci_baselines(
             continue;
         };
         let key = (
+            rec.repo.clone(),
             check_name.to_string(),
             rec.runner_label
                 .clone()
@@ -1330,29 +1354,32 @@ pub fn compute_ci_baselines(
 
     grouped
         .into_iter()
-        .map(|((check_name, runner_label, branch_context), mut items)| {
-            items.sort_by_key(|r| std::cmp::Reverse(r.ts));
-            let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
-            let distribution = compute_duration_distribution(&durations);
-            let recent_samples = items
-                .into_iter()
-                .take(max_recent_samples)
-                .map(|r| CiBaselineSample {
-                    ts: r.ts,
-                    duration_ms: r.duration_ms,
-                    head_sha: r.head_sha.clone(),
-                    merge_commit_sha: r.merge_commit_sha.clone(),
-                    conclusion: r.conclusion.clone(),
-                })
-                .collect();
-            CiBaselineGroup {
-                check_name,
-                runner_label,
-                branch_context,
-                distribution,
-                recent_samples,
-            }
-        })
+        .map(
+            |((repo, check_name, runner_label, branch_context), mut items)| {
+                items.sort_by_key(|r| std::cmp::Reverse(r.ts));
+                let durations: Vec<u64> = items.iter().map(|r| r.duration_ms).collect();
+                let distribution = compute_duration_distribution(&durations);
+                let recent_samples = items
+                    .into_iter()
+                    .take(max_recent_samples)
+                    .map(|r| CiBaselineSample {
+                        ts: r.ts,
+                        duration_ms: r.duration_ms,
+                        head_sha: r.head_sha.clone(),
+                        merge_commit_sha: r.merge_commit_sha.clone(),
+                        conclusion: r.conclusion.clone(),
+                    })
+                    .collect();
+                CiBaselineGroup {
+                    repo,
+                    check_name,
+                    runner_label,
+                    branch_context,
+                    distribution,
+                    recent_samples,
+                }
+            },
+        )
         .collect()
 }
 
@@ -1373,16 +1400,23 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
-/// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in `fabrica-telemetry`.
+/// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
+/// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 pub trait TelemetryStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
     fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>>;
 
+    /// Persists validated [`LogRecord`] events idempotently by `event_id`
+    /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
+    ///
+    /// Adapters may persist raw events and their projections atomically within a single
+    /// storage transaction; otherwise callers rely on [`TelemetryStore`] projection methods
+    /// and re-projection on retry or recovery.
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>>;
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>>;
 
     fn ingest_metrics<'a>(
         &'a self,
@@ -1393,6 +1427,24 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         events: &'a [StoredGitHubTimelineEvent],
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>>;
+
+    /// Upserts the latest [`AgentFleetStateRecord`] snapshot keyed by `(repo, agent)`.
+    ///
+    /// Adapters MUST enforce monotonic `last_seen_at` semantics when updating an existing
+    /// row—only overwriting when the incoming `last_seen_at` is greater than or equal to
+    /// the stored `last_seen_at` (for example,
+    /// `ON CONFLICT (repo, agent) DO UPDATE SET ... WHERE excluded.last_seen_at >= agent_fleet_state.last_seen_at`)
+    /// so concurrent writers cannot regress a newer snapshot to an older one.
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
     fn list_fleet_agents<'a>(
         &'a self,
@@ -1448,6 +1500,17 @@ pub trait TelemetryStore: Send + Sync {
         role: Option<AgentIssueRole>,
     ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>;
 
+    /// Persists normalized [`ExecutionBaselineRecord`] rows idempotently keyed by
+    /// `event_id`.
+    ///
+    /// Adapters MUST deduplicate by `event_id` (for example,
+    /// `ON CONFLICT (event_id) DO NOTHING`) and return only the count of newly inserted
+    /// rows so retries and crash-recovery reprojections never double-count baseline
+    /// samples.
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
     fn query_execution_baselines<'a>(
         &'a self,
         source: Option<&'a str>,
@@ -1820,6 +1883,7 @@ mod tests {
 
         let records = vec![
             ExecutionBaselineRecord {
+                event_id: "evt-cmd-1".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
@@ -1838,6 +1902,7 @@ mod tests {
                 ts: dt("2026-12-11T10:00:00Z"),
             },
             ExecutionBaselineRecord {
+                event_id: "evt-cmd-2".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
@@ -1856,6 +1921,7 @@ mod tests {
                 ts: dt("2026-12-11T11:00:00Z"),
             },
             ExecutionBaselineRecord {
+                event_id: "evt-ci-1".to_string(),
                 repo: "octo/demo".to_string(),
                 source: "ci_check".to_string(),
                 category: None,
@@ -1877,6 +1943,7 @@ mod tests {
 
         let cmd_groups = compute_command_baselines(&records, 1);
         assert_eq!(cmd_groups.len(), 1);
+        assert_eq!(cmd_groups[0].repo, "octo/demo");
         assert_eq!(cmd_groups[0].distribution.count, 2);
         assert_eq!(cmd_groups[0].distribution.mean_ms, Some(1000.0));
         assert_eq!(cmd_groups[0].recent_samples.len(), 1);
@@ -1887,6 +1954,7 @@ mod tests {
 
         let ci_groups = compute_ci_baselines(&records, 5);
         assert_eq!(ci_groups.len(), 1);
+        assert_eq!(ci_groups[0].repo, "octo/demo");
         assert_eq!(ci_groups[0].check_name, "rust-test");
         assert_eq!(ci_groups[0].runner_label, "ubuntu-latest");
         assert_eq!(ci_groups[0].distribution.p50_ms, Some(45_000.0));
