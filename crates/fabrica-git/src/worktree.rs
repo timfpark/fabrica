@@ -1,13 +1,74 @@
+use chrono::Utc;
 use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::worktree::{
-    WorktreeHolder, WorktreePathError, issue_branch_name, validate_worktree_base_dir,
+    ReapedWorktree, WorktreeHolder, WorktreeOwnerMetadata, WorktreePathError, WorktreeReapReason,
+    agent_logins_match, issue_branch_name, parse_issue_number_from_branch,
+    validate_worktree_base_dir,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const HOLDER_METADATA_FILE: &str = "fabrica-holder";
+const OWNER_METADATA_DIR: &str = "fabrica-worktrees";
+
+type PidLivenessFn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// Checks whether `pid` currently corresponds to a live OS process without using `unsafe`.
+///
+/// Fail-safe: returns `true` on indeterminate errors so a live worktree is never mistakenly reaped.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    is_pid_alive_os(pid)
+}
+
+#[cfg(unix)]
+fn is_pid_alive_os(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat"))
+            && let Some(after_comm) = stat.rfind(')')
+            && let Some(state) = stat[after_comm + 1..].split_whitespace().next()
+        {
+            return state != "Z" && state != "X";
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(output) = Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return true;
+        };
+        if output.status.success() {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        // ESRCH ("no such process") means definitely dead; EPERM ("operation not permitted")
+        // means alive under another user. Any other indeterminate error fails safe (alive).
+        !stderr.contains("no such process")
+    }
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive_os(_pid: u32) -> bool {
+    true
+}
 
 /// Structured conflict details when a pre-existing branch or worktree blocks setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +364,8 @@ pub struct WorktreeGuard {
     path: PathBuf,
     branch: Option<String>,
     base_sha: String,
+    metadata_path: Option<PathBuf>,
+    reaped_worktrees: Vec<ReapedWorktree>,
     worktree_created: bool,
     branch_created: bool,
     cleaned: bool,
@@ -315,18 +378,28 @@ impl WorktreeGuard {
             path,
             branch: None,
             base_sha,
+            metadata_path: None,
+            reaped_worktrees: Vec::new(),
             worktree_created: true,
             branch_created: false,
             cleaned: false,
         }
     }
 
-    fn armed_branch(repo_root: PathBuf, path: PathBuf, branch: String, base_sha: String) -> Self {
+    fn armed_branch(
+        repo_root: PathBuf,
+        path: PathBuf,
+        branch: String,
+        base_sha: String,
+        reaped_worktrees: Vec<ReapedWorktree>,
+    ) -> Self {
         Self {
             repo_root,
             path,
             branch: Some(branch),
             base_sha,
+            metadata_path: None,
+            reaped_worktrees,
             worktree_created: true,
             branch_created: true,
             cleaned: false,
@@ -344,6 +417,11 @@ impl WorktreeGuard {
     /// Exact base commit SHA recorded when the worktree was created (used for Stage 3/5 invariants).
     pub fn base_sha(&self) -> &str {
         &self.base_sha
+    }
+
+    /// Stale Fabrica-owned worktrees that were automatically reaped before creating this worktree.
+    pub fn reaped_worktrees(&self) -> &[ReapedWorktree] {
+        &self.reaped_worktrees
     }
 
     /// Verifies read-only stage invariants: working tree is clean and `HEAD` matches `expected_sha`.
@@ -397,6 +475,10 @@ impl WorktreeGuard {
             let _ = run_git(&self.repo_root, &["branch", "-D", branch]);
         }
 
+        if let Some(meta_path) = &self.metadata_path {
+            let _ = std::fs::remove_file(meta_path);
+        }
+
         Ok(())
     }
 }
@@ -408,11 +490,22 @@ impl Drop for WorktreeGuard {
 }
 
 /// Manages creation and lifecycle of isolated Git worktrees outside trusted parent folders.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorktreeManager {
     repo_root: PathBuf,
     base_dir: PathBuf,
     holder: Option<WorktreeHolder>,
+    pid_liveness: PidLivenessFn,
+}
+
+impl std::fmt::Debug for WorktreeManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorktreeManager")
+            .field("repo_root", &self.repo_root)
+            .field("base_dir", &self.base_dir)
+            .field("holder", &self.holder)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorktreeManager {
@@ -431,19 +524,52 @@ impl WorktreeManager {
             repo_root,
             base_dir,
             holder: None,
+            pid_liveness: Arc::new(is_pid_alive),
         })
     }
 
-    /// Attaches holder metadata (`agent_login`, `run_id`, `pid`) written into each created
-    /// worktree's Git admin directory for peer diagnostics.
+    /// Attaches holder metadata (`agent_login`, `run_id`, `pid`) written into `<git-common-dir>/fabrica-worktrees/`
+    /// and the worktree's Git admin directory for peer diagnostics and stale-worktree reaping.
     #[must_use]
     pub fn with_holder(mut self, holder: WorktreeHolder) -> Self {
         self.holder = Some(holder);
         self
     }
 
+    /// Overrides the PID liveness probe (primarily for deterministic testing).
+    #[must_use]
+    pub fn with_pid_liveness_check<F>(mut self, check: F) -> Self
+    where
+        F: Fn(u32) -> bool + Send + Sync + 'static,
+    {
+        self.pid_liveness = Arc::new(check);
+        self
+    }
+
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    /// Prunes dead/orphaned Fabrica-owned worktrees belonging to the current agent identity
+    /// (dead PID or missing directory) and runs `git worktree prune`.
+    ///
+    /// Live worktrees, sibling agents' worktrees, and unmanaged/human worktrees are left untouched.
+    pub fn reap_stale_own_worktrees(&self) -> Result<Vec<ReapedWorktree>, WorktreeError> {
+        let mut reaped = Vec::new();
+        if let Some(holder) = &self.holder {
+            for (meta_path, meta) in self.load_all_owner_metadata() {
+                if !agent_logins_match(&meta.agent, &holder.agent_login) {
+                    continue;
+                }
+                if let Some(reason) = self.classify_reap_reason(meta.pid, &meta.worktree_path)
+                    && let Ok(entry) = self.reap_worktree_entry(Some(&meta_path), &meta, reason)
+                {
+                    reaped.push(entry);
+                }
+            }
+        }
+        let _ = run_git(&self.repo_root, &["worktree", "prune"]);
+        Ok(reaped)
     }
 
     /// Creates a detached read-only worktree at `origin/main` (Stages 2 & 7).
@@ -473,7 +599,7 @@ impl WorktreeManager {
 
         let mut guard =
             WorktreeGuard::armed_detached(self.repo_root.clone(), dir.clone(), String::new());
-        self.write_holder_metadata(&dir)?;
+        guard.metadata_path = self.write_owner_metadata(&dir, None, None)?;
         guard.base_sha = run_git(&dir, &["rev-parse", "HEAD"])?;
         Ok(guard)
     }
@@ -492,8 +618,9 @@ impl WorktreeManager {
     /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/main`
     /// and records the exact `base_sha`.
     ///
-    /// Never deletes a pre-existing local branch or worktree; returns [`WorktreeError::AlreadyExists`]
-    /// with conflicting owner/path diagnostics instead.
+    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target branch
+    /// (dead PID or missing directory), while preserving live sibling-agent and unmanaged/human
+    /// worktrees or branches (returning [`WorktreeError::AlreadyExists`]).
     pub fn create_feature_worktree(
         &self,
         issue_number: u64,
@@ -503,7 +630,7 @@ impl WorktreeManager {
         let branch = issue_branch_name(issue_number, title_or_slug);
         let dir = self.unique_worktree_dir(&format!("issue-{issue_number}"));
 
-        self.check_branch_conflict(&branch)?;
+        let reaped = self.resolve_or_reap_branch_conflict(&branch)?;
         check_path_conflict(&dir)?;
 
         let dir_str = dir.display().to_string();
@@ -514,16 +641,22 @@ impl WorktreeManager {
             return Err(self.classify_worktree_add_error(Some(&branch), &dir, err));
         }
 
-        let guard =
-            WorktreeGuard::armed_branch(self.repo_root.clone(), dir.clone(), branch, base_sha);
-        self.write_holder_metadata(&dir)?;
+        let mut guard = WorktreeGuard::armed_branch(
+            self.repo_root.clone(),
+            dir.clone(),
+            branch.clone(),
+            base_sha,
+            reaped,
+        );
+        guard.metadata_path = self.write_owner_metadata(&dir, Some(&branch), Some(issue_number))?;
         Ok(guard)
     }
 
     /// Reconstructs a local worktree from a remote PR branch after a restart (Stage 1 / Stage 5).
     ///
-    /// Never deletes a pre-existing local branch or worktree; returns [`WorktreeError::AlreadyExists`]
-    /// with conflicting owner/path diagnostics instead.
+    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target branch
+    /// (dead PID or missing directory), while preserving live sibling-agent and unmanaged/human
+    /// worktrees or branches (returning [`WorktreeError::AlreadyExists`]).
     pub fn reconstruct_remote_pr_worktree(
         &self,
         remote_branch: &str,
@@ -535,7 +668,7 @@ impl WorktreeManager {
         let remote_ref = format!("refs/remotes/origin/{remote_branch}");
         let dir = self.unique_worktree_dir("pr-resume");
 
-        self.check_branch_conflict(remote_branch)?;
+        let reaped = self.resolve_or_reap_branch_conflict(remote_branch)?;
         check_path_conflict(&dir)?;
 
         let dir_str = dir.display().to_string();
@@ -559,25 +692,258 @@ impl WorktreeManager {
             dir.clone(),
             remote_branch.to_string(),
             String::new(),
+            reaped,
         );
-        self.write_holder_metadata(&dir)?;
+        let issue_number = parse_issue_number_from_branch(remote_branch);
+        guard.metadata_path = self.write_owner_metadata(&dir, Some(remote_branch), issue_number)?;
         guard.base_sha = run_git(&dir, &["merge-base", "refs/remotes/origin/main", "HEAD"])
             .or_else(|_| run_git(&dir, &["rev-parse", "HEAD"]))?;
         Ok(guard)
     }
 
-    fn write_holder_metadata(&self, worktree_path: &Path) -> Result<(), WorktreeError> {
+    fn write_owner_metadata(
+        &self,
+        worktree_path: &Path,
+        branch: Option<&str>,
+        issue_number: Option<u64>,
+    ) -> Result<Option<PathBuf>, WorktreeError> {
         let Some(holder) = &self.holder else {
-            return Ok(());
+            return Ok(None);
         };
         let git_dir = resolve_worktree_git_dir(worktree_path)?;
         std::fs::write(git_dir.join(HOLDER_METADATA_FILE), holder.format_metadata())?;
-        Ok(())
+
+        let meta_dir = resolve_owner_metadata_dir(&self.repo_root)?;
+        std::fs::create_dir_all(&meta_dir)?;
+        let meta = WorktreeOwnerMetadata {
+            agent: holder.agent_login.clone(),
+            pid: holder.pid,
+            run_id: holder.run_id.clone(),
+            worktree_path: canonicalize_best_effort(worktree_path),
+            branch: branch.map(ToString::to_string),
+            issue_number,
+            created_at: Utc::now(),
+        };
+        let file_name = format!("{}.json", Uuid::new_v4().simple());
+        let meta_path = meta_dir.join(file_name);
+        let serialized = meta.to_json().map_err(|e| {
+            WorktreeError::InvariantViolation(format!("failed to serialize owner metadata: {e}"))
+        })?;
+        std::fs::write(&meta_path, serialized)?;
+        Ok(Some(meta_path))
+    }
+
+    fn load_all_owner_metadata(&self) -> Vec<(PathBuf, WorktreeOwnerMetadata)> {
+        let Ok(meta_dir) = resolve_owner_metadata_dir(&self.repo_root) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&meta_dir) else {
+            return Vec::new();
+        };
+        let mut records = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(meta) = WorktreeOwnerMetadata::from_json(&raw)
+            {
+                records.push((path, meta));
+            }
+        }
+        records
+    }
+
+    fn classify_reap_reason(&self, pid: u32, worktree_path: &Path) -> Option<WorktreeReapReason> {
+        if !(self.pid_liveness)(pid) {
+            Some(WorktreeReapReason::DeadPid)
+        } else if !worktree_path.exists() {
+            Some(WorktreeReapReason::MissingDirectory)
+        } else {
+            None
+        }
+    }
+
+    fn reap_worktree_entry(
+        &self,
+        meta_file: Option<&Path>,
+        meta: &WorktreeOwnerMetadata,
+        reason: WorktreeReapReason,
+    ) -> Result<ReapedWorktree, WorktreeError> {
+        if paths_equivalent(&meta.worktree_path, &self.repo_root) {
+            return Err(WorktreeError::InvariantViolation(format!(
+                "refusing to reap main repository root '{}'",
+                self.repo_root.display()
+            )));
+        }
+
+        let path_str = meta.worktree_path.display().to_string();
+        if run_git(
+            &self.repo_root,
+            &["worktree", "remove", "--force", &path_str],
+        )
+        .is_err()
+            && meta.worktree_path.exists()
+        {
+            std::fs::remove_dir_all(&meta.worktree_path)?;
+        }
+        let _ = run_git(&self.repo_root, &["worktree", "prune"]);
+
+        if let Some(branch) = &meta.branch
+            && find_worktree_for_branch(&self.repo_root, branch).is_none()
+            && local_branch_exists(&self.repo_root, branch)
+        {
+            let _ = run_git(&self.repo_root, &["branch", "-D", branch]);
+        }
+
+        if let Some(path) = meta_file {
+            let _ = std::fs::remove_file(path);
+        }
+        // Also remove any duplicate metadata files referencing the same reaped worktree path.
+        for (other_path, other_meta) in self.load_all_owner_metadata() {
+            if paths_equivalent(&other_meta.worktree_path, &meta.worktree_path) {
+                let _ = std::fs::remove_file(other_path);
+            }
+        }
+
+        Ok(ReapedWorktree {
+            worktree_path: meta.worktree_path.clone(),
+            branch: meta.branch.clone(),
+            owner_agent: meta.agent.clone(),
+            owner_pid: meta.pid,
+            owner_run_id: meta.run_id.clone(),
+            issue_number: meta.issue_number,
+            reason,
+        })
+    }
+
+    fn resolve_or_reap_branch_conflict(
+        &self,
+        branch: &str,
+    ) -> Result<Vec<ReapedWorktree>, WorktreeError> {
+        let mut reaped = Vec::new();
+
+        if let Some(existing_path) = find_worktree_for_branch(&self.repo_root, branch) {
+            if paths_equivalent(&existing_path, &self.repo_root) {
+                return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+                    branch: Some(branch.to_string()),
+                    existing_worktree_path: Some(existing_path.clone()),
+                    owner: None,
+                    detail: format!(
+                        "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: unknown); left untouched",
+                        existing_path.display()
+                    ),
+                })));
+            }
+
+            let matched = self
+                .load_all_owner_metadata()
+                .into_iter()
+                .find(|(_, meta)| paths_equivalent(&meta.worktree_path, &existing_path));
+
+            let fallback_meta = if matched.is_none() {
+                read_worktree_holder(&existing_path).map(|holder| WorktreeOwnerMetadata {
+                    agent: holder.agent_login,
+                    pid: holder.pid,
+                    run_id: holder.run_id,
+                    worktree_path: existing_path.clone(),
+                    branch: Some(branch.to_string()),
+                    issue_number: parse_issue_number_from_branch(branch),
+                    created_at: Utc::now(),
+                })
+            } else {
+                None
+            };
+
+            let owner_record = matched
+                .map(|(p, mut m)| {
+                    if m.branch.is_none() {
+                        m.branch = Some(branch.to_string());
+                    }
+                    (Some(p), m)
+                })
+                .or_else(|| fallback_meta.map(|m| (None, m)));
+
+            if let Some((meta_file, meta)) = owner_record {
+                if let Some(reason) = self.classify_reap_reason(meta.pid, &existing_path) {
+                    let entry = self.reap_worktree_entry(meta_file.as_deref(), &meta, reason)?;
+                    reaped.push(entry);
+                } else {
+                    let holder = meta.to_holder();
+                    let detail = format!(
+                        "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: {}); left untouched",
+                        existing_path.display(),
+                        holder.display_summary()
+                    );
+                    return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+                        branch: Some(branch.to_string()),
+                        existing_worktree_path: Some(existing_path),
+                        owner: Some(holder),
+                        detail,
+                    })));
+                }
+            } else {
+                let detail = format!(
+                    "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: unknown); left untouched",
+                    existing_path.display()
+                );
+                return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+                    branch: Some(branch.to_string()),
+                    existing_worktree_path: Some(existing_path),
+                    owner: None,
+                    detail,
+                })));
+            }
+        }
+
+        if local_branch_exists(&self.repo_root, branch) {
+            let matched = self
+                .load_all_owner_metadata()
+                .into_iter()
+                .find(|(_, meta)| meta.branch.as_deref() == Some(branch));
+
+            if let Some((meta_file, meta)) = matched {
+                if let Some(reason) = self.classify_reap_reason(meta.pid, &meta.worktree_path) {
+                    let entry = self.reap_worktree_entry(Some(&meta_file), &meta, reason)?;
+                    reaped.push(entry);
+                } else {
+                    let holder = meta.to_holder();
+                    let detail = format!(
+                        "pre-existing local branch '{branch}' already exists (owner: {}); left untouched",
+                        holder.display_summary()
+                    );
+                    return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+                        branch: Some(branch.to_string()),
+                        existing_worktree_path: Some(meta.worktree_path),
+                        owner: Some(holder),
+                        detail,
+                    })));
+                }
+            } else {
+                let detail = format!(
+                    "pre-existing local branch '{branch}' already exists (no attached worktree, owner: unknown); left untouched"
+                );
+                return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+                    branch: Some(branch.to_string()),
+                    existing_worktree_path: None,
+                    owner: None,
+                    detail,
+                })));
+            }
+        }
+
+        Ok(reaped)
     }
 
     fn check_branch_conflict(&self, branch: &str) -> Result<(), WorktreeError> {
         if let Some(existing_path) = find_worktree_for_branch(&self.repo_root, branch) {
-            let owner = read_worktree_holder(&existing_path);
+            let owner = self
+                .load_all_owner_metadata()
+                .into_iter()
+                .find(|(_, meta)| paths_equivalent(&meta.worktree_path, &existing_path))
+                .map(|(_, meta)| meta.to_holder())
+                .or_else(|| read_worktree_holder(&existing_path));
             let owner_desc = owner
                 .as_ref()
                 .map_or_else(|| "unknown".to_string(), WorktreeHolder::display_summary);
@@ -669,6 +1035,24 @@ fn resolve_worktree_git_dir(worktree_path: &Path) -> Result<PathBuf, WorktreeErr
     } else {
         Ok(worktree_path.join(path))
     }
+}
+
+fn resolve_git_common_dir(repo_root: &Path) -> Result<PathBuf, WorktreeError> {
+    let raw = run_git(repo_root, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(repo_root.join(path))
+    }
+}
+
+fn resolve_owner_metadata_dir(repo_root: &Path) -> Result<PathBuf, WorktreeError> {
+    Ok(resolve_git_common_dir(repo_root)?.join(OWNER_METADATA_DIR))
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    canonicalize_best_effort(a) == canonicalize_best_effort(b)
 }
 
 fn read_worktree_holder(worktree_path: &Path) -> Option<WorktreeHolder> {
@@ -932,12 +1316,12 @@ mod tests {
         let beta_holder = WorktreeHolder {
             agent_login: "agent-beta[bot]".to_string(),
             run_id: "run-beta-1".to_string(),
-            pid: 2222,
+            pid: std::process::id(),
         };
         let alpha_holder = WorktreeHolder {
             agent_login: "agent-alpha[bot]".to_string(),
             run_id: "run-alpha-1".to_string(),
-            pid: 1111,
+            pid: std::process::id(),
         };
 
         let beta_mgr = WorktreeManager::new(
@@ -969,8 +1353,14 @@ mod tests {
         let beta_path = beta_wt.path().to_path_buf();
         let beta_branch = beta_wt.branch().unwrap().to_string();
 
-        // Holder metadata lives in `<git-dir>/fabrica-holder`, so the worktree stays clean.
+        // Owner metadata lives outside the tracked working tree, so the worktree stays clean.
         beta_wt.verify_clean_and_at_sha(beta_wt.base_sha()).unwrap();
+        let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&meta_dir).unwrap().count(),
+            1,
+            "owner metadata file must be recorded under <git-common-dir>/fabrica-worktrees/"
+        );
 
         // Simulate live in-progress edits in Beta's worktree.
         let wip_file = beta_path.join("wip.rs");
@@ -1006,11 +1396,350 @@ mod tests {
             "peer local branch must survive"
         );
 
-        // Beta can still commit and clean up its own worktree normally.
+        // Beta can still commit and clean up its own worktree normally, removing metadata.
         git(&beta_path, &["add", "wip.rs"]);
         git(&beta_path, &["commit", "-m", "feat: beta wip"]);
         beta_wt.cleanup().unwrap();
         assert!(!beta_path.exists());
+        assert_eq!(
+            std::fs::read_dir(&meta_dir).unwrap().count(),
+            0,
+            "normal cleanup must remove owner metadata file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_pid_liveness_detects_self_alive_zero_dead_and_exited_child_dead() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let child_pid = child.id();
+        let _ = child.wait().expect("reap child");
+        assert!(!is_pid_alive(child_pid));
+    }
+
+    #[test]
+    fn startup_reaps_only_dead_own_worktrees_and_preserves_live_and_sibling_worktrees() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let live_pid = 10_001u32;
+        let dead_own_pid = 20_002u32;
+        let dead_sibling_pid = 30_003u32;
+
+        // 1. Crashed previous run of agent-alpha leaves behind an orphaned worktree.
+        let crashed_alpha_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-crashed".to_string(),
+            pid: dead_own_pid,
+        });
+        let dead_alpha_wt = crashed_alpha_mgr
+            .create_feature_worktree(90, "Crashed alpha work")
+            .unwrap();
+        let dead_alpha_path = dead_alpha_wt.path().to_path_buf();
+        let dead_alpha_branch = dead_alpha_wt.branch().unwrap().to_string();
+        std::mem::forget(dead_alpha_wt); // Simulate SIGKILL (Drop never runs).
+
+        // 2. Another crashed sibling agent (agent-beta) also has a dead worktree.
+        let crashed_beta_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-beta[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-beta[bot]".to_string(),
+            run_id: "beta-crashed".to_string(),
+            pid: dead_sibling_pid,
+        });
+        let dead_beta_wt = crashed_beta_mgr
+            .create_feature_worktree(91, "Crashed beta work")
+            .unwrap();
+        let dead_beta_path = dead_beta_wt.path().to_path_buf();
+        let dead_beta_branch = dead_beta_wt.branch().unwrap().to_string();
+        std::mem::forget(dead_beta_wt);
+
+        // 3. A live worktree for agent-alpha also exists (must be preserved).
+        let live_alpha_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-live".to_string(),
+            pid: live_pid,
+        })
+        .with_pid_liveness_check(move |pid| pid == live_pid);
+        let live_alpha_wt = live_alpha_mgr
+            .create_feature_worktree(92, "Live alpha work")
+            .unwrap();
+        let live_alpha_path = live_alpha_wt.path().to_path_buf();
+
+        // Startup reaping for agent-alpha reaps ONLY dead_alpha_wt.
+        let reaped = live_alpha_mgr.reap_stale_own_worktrees().unwrap();
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].worktree_path, dead_alpha_path);
+        assert_eq!(
+            reaped[0].branch.as_deref(),
+            Some(dead_alpha_branch.as_str())
+        );
+        assert_eq!(reaped[0].owner_agent, "agent-alpha[bot]");
+        assert_eq!(reaped[0].owner_pid, dead_own_pid);
+        assert_eq!(reaped[0].issue_number, Some(90));
+        assert_eq!(reaped[0].reason, WorktreeReapReason::DeadPid);
+
+        assert!(!dead_alpha_path.exists());
+        assert_eq!(git(&clone, &["branch", "--list", &dead_alpha_branch]), "");
+        assert!(live_alpha_path.exists(), "live own worktree must survive");
+        assert!(
+            dead_beta_path.exists(),
+            "sibling worktree must not be reaped by another agent's startup pass"
+        );
+        assert_ne!(git(&clone, &["branch", "--list", &dead_beta_branch]), "");
+
+        // Cleanup live_alpha_wt and let beta's startup pass reap dead_beta_wt.
+        live_alpha_wt.cleanup().unwrap();
+        let restarted_beta = crashed_beta_mgr.with_pid_liveness_check(move |pid| pid == live_pid);
+        let beta_reaped = restarted_beta.reap_stale_own_worktrees().unwrap();
+        assert_eq!(beta_reaped.len(), 1);
+        assert!(!dead_beta_path.exists());
+        assert_eq!(git(&clone, &["branch", "--list", &dead_beta_branch]), "");
+    }
+
+    #[test]
+    fn create_feature_worktree_reaps_dead_same_agent_and_dead_sibling_worktrees() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let live_pid = 55_000u32;
+        let dead_pid = 55_999u32;
+
+        // 1. Same-agent crash leaves orphaned worktree for issue #90.
+        let alpha_crashed = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-crash-1".to_string(),
+            pid: dead_pid,
+        });
+        let orphaned = alpha_crashed
+            .create_feature_worktree(90, "Reap stale worktrees")
+            .unwrap();
+        let orphaned_path = orphaned.path().to_path_buf();
+        let branch = orphaned.branch().unwrap().to_string();
+        std::fs::write(orphaned_path.join("unpushed.txt"), "discard me\n").unwrap();
+        std::mem::forget(orphaned);
+
+        // 2. Restarted alpha retries issue #90: reaps dead worktree and succeeds cleanly.
+        let alpha_restarted = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-retry-2".to_string(),
+            pid: live_pid,
+        })
+        .with_pid_liveness_check(move |pid| pid == live_pid);
+
+        let retry_wt = alpha_restarted
+            .create_feature_worktree(90, "Reap stale worktrees")
+            .unwrap();
+        assert!(!orphaned_path.exists());
+        assert_eq!(retry_wt.branch(), Some(branch.as_str()));
+        assert_eq!(retry_wt.reaped_worktrees().len(), 1);
+        assert_eq!(
+            retry_wt.reaped_worktrees()[0].owner_agent,
+            "agent-alpha[bot]"
+        );
+        assert_eq!(
+            retry_wt.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        assert!(!retry_wt.path().join("unpushed.txt").exists());
+        retry_wt.cleanup().unwrap();
+
+        // 3. Sibling agent (beta) crashes holding issue #95; alpha reaps beta's dead worktree.
+        let beta_crashed = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-beta[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-beta[bot]".to_string(),
+            run_id: "beta-crash-1".to_string(),
+            pid: dead_pid,
+        });
+        let beta_orphan = beta_crashed
+            .create_feature_worktree(95, "Sibling crash recovery")
+            .unwrap();
+        let beta_orphan_path = beta_orphan.path().to_path_buf();
+        std::mem::forget(beta_orphan);
+
+        let alpha_takeover = alpha_restarted
+            .create_feature_worktree(95, "Sibling crash recovery")
+            .unwrap();
+        assert!(!beta_orphan_path.exists());
+        assert_eq!(alpha_takeover.reaped_worktrees().len(), 1);
+        assert_eq!(
+            alpha_takeover.reaped_worktrees()[0].owner_agent,
+            "agent-beta[bot]"
+        );
+        alpha_takeover.cleanup().unwrap();
+    }
+
+    #[test]
+    fn reconstruct_remote_pr_worktree_reaps_dead_fabrica_worktree_and_missing_dir_orphan() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let live_pid = 66_000u32;
+        let dead_pid = 66_999u32;
+
+        // Seed a remote PR branch on origin.
+        let seed_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "seed-run".to_string(),
+            pid: dead_pid,
+        });
+        let seed_wt = seed_mgr
+            .create_feature_worktree(96, "Reconstruct after crash")
+            .unwrap();
+        let pr_branch = seed_wt.branch().unwrap().to_string();
+        std::fs::write(seed_wt.path().join("pr.txt"), "pushed\n").unwrap();
+        git(seed_wt.path(), &["add", "pr.txt"]);
+        git(seed_wt.path(), &["commit", "-m", "feat: pushed commit"]);
+        git(seed_wt.path(), &["push", "-u", "origin", &pr_branch]);
+        let seed_path = seed_wt.path().to_path_buf();
+        // Simulate SIGKILL leaving seed_wt + branch + metadata behind.
+        std::mem::forget(seed_wt);
+
+        // Reconstruct reaps dead worktree and checks out origin/<pr_branch> cleanly.
+        let resumed_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "resume-run".to_string(),
+            pid: live_pid,
+        })
+        .with_pid_liveness_check(move |pid| pid == live_pid);
+
+        let resumed_wt = resumed_mgr
+            .reconstruct_remote_pr_worktree(&pr_branch)
+            .unwrap();
+        assert!(!seed_path.exists());
+        assert_eq!(resumed_wt.branch(), Some(pr_branch.as_str()));
+        assert_eq!(resumed_wt.reaped_worktrees().len(), 1);
+        assert_eq!(
+            resumed_wt.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        assert!(resumed_wt.path().join("pr.txt").exists());
+
+        // Now simulate missing-directory orphan (even if PID is live, directory vanished!).
+        let vanished_path = resumed_wt.path().to_path_buf();
+        std::mem::forget(resumed_wt);
+        std::fs::remove_dir_all(&vanished_path).unwrap();
+        git(&clone, &["worktree", "prune"]);
+
+        let resumed_again = resumed_mgr
+            .reconstruct_remote_pr_worktree(&pr_branch)
+            .unwrap();
+        assert_eq!(resumed_again.reaped_worktrees().len(), 1);
+        assert_eq!(
+            resumed_again.reaped_worktrees()[0].reason,
+            WorktreeReapReason::MissingDirectory
+        );
+        resumed_again.cleanup().unwrap();
+    }
+
+    #[test]
+    fn unmanaged_human_worktree_is_never_reaped() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        // Human manually creates a worktree without any Fabrica metadata.
+        let branch = issue_branch_name(97, "Human worktree");
+        let human_wt = wt_root.path().join("human-wt");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &human_wt.display().to_string(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(human_wt.join("notes.txt"), "human wip\n").unwrap();
+
+        let agent_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-run".to_string(),
+            pid: std::process::id(),
+        })
+        // Even if PID liveness returned false for everything, unmanaged worktrees have no metadata.
+        .with_pid_liveness_check(|_| false);
+
+        let err = agent_mgr
+            .create_feature_worktree(97, "Human worktree")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WorktreeError::AlreadyExists(ref conflict) if conflict.owner.is_none()
+        ));
+        assert!(human_wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(human_wt.join("notes.txt")).unwrap(),
+            "human wip\n"
+        );
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &human_wt.display().to_string(),
+            ],
+        );
+        git(&clone, &["branch", "-D", &branch]);
     }
 
     #[test]

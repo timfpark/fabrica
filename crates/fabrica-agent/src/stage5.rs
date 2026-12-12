@@ -101,7 +101,15 @@ impl IssueAgentRunner {
 
         // Reconstruct local feature worktree directly from the remote PR branch (resilient to restarts).
         let mut worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
-            Ok(wt) => wt,
+            Ok(wt) => {
+                let recon_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+                self.emit_reaped_worktrees(
+                    &recon_corr,
+                    "reconstruct_remote_pr_worktree",
+                    wt.reaped_worktrees(),
+                );
+                wt
+            }
             Err(err) => {
                 return self
                     .escalate_pr_to_human(
@@ -1229,7 +1237,19 @@ impl IssueAgentRunner {
                             Some(wt) => wt,
                             None => match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)
                             {
-                                Ok(wt) => wt,
+                                Ok(wt) => {
+                                    let recon_corr = self.pr_corr(
+                                        Some(issue.number),
+                                        pr_number,
+                                        Some(Stage::ConflictResolution),
+                                    );
+                                    self.emit_reaped_worktrees(
+                                        &recon_corr,
+                                        "reconstruct_remote_pr_worktree",
+                                        wt.reaped_worktrees(),
+                                    );
+                                    wt
+                                }
                                 Err(err) => {
                                     return self
                                         .escalate_pr_to_human(

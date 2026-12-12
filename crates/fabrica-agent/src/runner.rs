@@ -186,6 +186,7 @@ pub struct IssueAgentRunner {
     pub(crate) ports: RunnerPorts,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
+    startup_reap_done: bool,
 }
 
 impl IssueAgentRunner {
@@ -196,6 +197,7 @@ impl IssueAgentRunner {
             ports,
             heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
+            startup_reap_done: false,
         }
     }
 
@@ -303,6 +305,7 @@ impl IssueAgentRunner {
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
+        self.ensure_startup_worktree_reap();
         let result = self.run_once_inner().await;
         match &result {
             Ok(CycleOutcome::Shutdown) => self.set_heartbeat_state(RunnerState::Draining),
@@ -313,6 +316,61 @@ impl IssueAgentRunner {
             }
         }
         result
+    }
+
+    fn ensure_startup_worktree_reap(&mut self) {
+        if self.startup_reap_done {
+            return;
+        }
+        self.startup_reap_done = true;
+        let corr = self.base_corr();
+        match self.ports.git.reap_stale_worktrees() {
+            Ok(reaped) => self.emit_reaped_worktrees(&corr, "startup", &reaped),
+            Err(err) => {
+                let mut fields = Map::new();
+                fields.insert("error".to_string(), json!(self.redact(&err.to_string())));
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Warn,
+                    "worktree.startup_reap_failed",
+                    &corr,
+                    self.ports.runtime.now_utc(),
+                    fields,
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn emit_reaped_worktrees(
+        &self,
+        corr: &CorrelationContext,
+        trigger: &str,
+        reaped: &[fabrica_core::worktree::ReapedWorktree],
+    ) {
+        for entry in reaped {
+            let mut fields = Map::new();
+            fields.insert("trigger".to_string(), json!(trigger));
+            fields.insert(
+                "worktree_path".to_string(),
+                json!(entry.worktree_path.display().to_string()),
+            );
+            if let Some(branch) = &entry.branch {
+                fields.insert("branch".to_string(), json!(branch));
+            }
+            fields.insert("owner_agent".to_string(), json!(entry.owner_agent));
+            fields.insert("owner_pid".to_string(), json!(entry.owner_pid));
+            fields.insert("owner_run_id".to_string(), json!(entry.owner_run_id));
+            if let Some(issue_number) = entry.issue_number {
+                fields.insert("reaped_issue_number".to_string(), json!(issue_number));
+            }
+            fields.insert("reason".to_string(), json!(entry.reason.as_str()));
+            self.ports.telemetry.emit(LogRecord::new(
+                LogLevel::Info,
+                events::WORKTREE_REAPED,
+                corr,
+                self.ports.runtime.now_utc(),
+                fields,
+            ));
+        }
     }
 
     fn set_heartbeat_state(&self, state: RunnerState) {
@@ -1380,7 +1438,14 @@ impl IssueAgentRunner {
             .git
             .create_feature_worktree(issue.number, &issue.title)
         {
-            Ok(wt) => wt,
+            Ok(wt) => {
+                self.emit_reaped_worktrees(
+                    &stage3_corr,
+                    "create_feature_worktree",
+                    wt.reaped_worktrees(),
+                );
+                wt
+            }
             Err(err) => {
                 return self
                     .escalate_to_human(
@@ -3367,6 +3432,7 @@ mod tests {
         path: PathBuf,
         base_sha: String,
         branch: Option<String>,
+        reaped: Vec<fabrica_core::worktree::ReapedWorktree>,
         live_counter: Arc<AtomicUsize>,
         cleaned: AtomicBool,
     }
@@ -3383,9 +3449,15 @@ mod tests {
                 path,
                 base_sha,
                 branch,
+                reaped: Vec::new(),
                 live_counter,
                 cleaned: AtomicBool::new(false),
             }
+        }
+
+        fn with_reaped(mut self, reaped: Vec<fabrica_core::worktree::ReapedWorktree>) -> Self {
+            self.reaped = reaped;
+            self
         }
     }
 
@@ -3407,6 +3479,9 @@ mod tests {
         fn branch(&self) -> Option<&str> {
             self.branch.as_deref()
         }
+        fn reaped_worktrees(&self) -> &[fabrica_core::worktree::ReapedWorktree] {
+            &self.reaped
+        }
         fn cleanup(self: Box<Self>) -> Result<(), AgentPortError> {
             drop(self);
             Ok(())
@@ -3424,6 +3499,9 @@ mod tests {
         merge_results: Mutex<VecDeque<MergeOriginMainResult>>,
         merge_aborted_count: AtomicUsize,
         reconstructed_worktree_count: AtomicUsize,
+        startup_reap_calls: AtomicUsize,
+        startup_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
+        feature_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
     }
 
     impl FakeGitWorkspace {
@@ -3443,6 +3521,9 @@ mod tests {
                 merge_results: Mutex::new(VecDeque::new()),
                 merge_aborted_count: AtomicUsize::new(0),
                 reconstructed_worktree_count: AtomicUsize::new(0),
+                startup_reap_calls: AtomicUsize::new(0),
+                startup_reaped: Mutex::new(Vec::new()),
+                feature_reaped: Mutex::new(Vec::new()),
             })
         }
 
@@ -3490,6 +3571,13 @@ mod tests {
             }
         }
 
+        fn reap_stale_worktrees(
+            &self,
+        ) -> Result<Vec<fabrica_core::worktree::ReapedWorktree>, AgentPortError> {
+            self.startup_reap_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(std::mem::take(&mut *self.startup_reaped.lock().unwrap()))
+        }
+
         fn create_detached_readiness_worktree(
             &self,
             label: &str,
@@ -3522,12 +3610,16 @@ mod tests {
             title_or_slug: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
             let branch = fabrica_core::worktree::issue_branch_name(issue_number, title_or_slug);
-            Ok(Box::new(FakeWorktreeLease::new(
-                PathBuf::from(format!("/tmp/fake-wt/issue-{issue_number}")),
-                "a".repeat(40),
-                Some(branch),
-                self.live_worktrees.clone(),
-            )))
+            let reaped = std::mem::take(&mut *self.feature_reaped.lock().unwrap());
+            Ok(Box::new(
+                FakeWorktreeLease::new(
+                    PathBuf::from(format!("/tmp/fake-wt/issue-{issue_number}")),
+                    "a".repeat(40),
+                    Some(branch),
+                    self.live_worktrees.clone(),
+                )
+                .with_reaped(reaped),
+            ))
         }
 
         fn reconstruct_remote_pr_worktree(
@@ -4971,6 +5063,133 @@ mod tests {
                 vec![BacklogMutation::escalate_needs_human(11, "agent-alpha")]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reaps_stale_worktrees_once_on_startup_and_emits_worktree_reaped_telemetry() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(90, base_issue(90, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([90]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![BacklogMutationStatus::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }],
+        );
+        let git = FakeGitWorkspace::new();
+        git.startup_reaped
+            .lock()
+            .unwrap()
+            .push(fabrica_core::worktree::ReapedWorktree {
+                worktree_path: PathBuf::from("/tmp/fabrica-worktrees/agent-alpha/issue-88-dead"),
+                branch: Some("issue/88-crashed".to_string()),
+                owner_agent: "agent-alpha".to_string(),
+                owner_pid: 42_001,
+                owner_run_id: "crashed-run-1".to_string(),
+                issue_number: Some(88),
+                reason: fabrica_core::worktree::WorktreeReapReason::DeadPid,
+            });
+        git.feature_reaped
+            .lock()
+            .unwrap()
+            .push(fabrica_core::worktree::ReapedWorktree {
+                worktree_path: PathBuf::from("/tmp/fabrica-worktrees/agent-beta/issue-90-dead"),
+                branch: Some("issue/90-issue-90".to_string()),
+                owner_agent: "agent-beta".to_string(),
+                owner_pid: 42_002,
+                owner_run_id: "crashed-beta-1".to_string(),
+                issue_number: Some(90),
+                reason: fabrica_core::worktree::WorktreeReapReason::DeadPid,
+            });
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Done".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: Some("feat(git): reap stale worktrees".to_string()),
+                        pr_title: Some("feat(git): reap stale worktrees".to_string()),
+                        pr_summary_bullets: vec!["Reap dead worktrees".to_string()],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.checks.local_command = None;
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            backlog,
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 90,
+                ..
+            }
+        ));
+        // A second poll cycle must NOT re-run startup reaping.
+        github.0.lock().unwrap().issues.clear();
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(git.startup_reap_calls.load(Ordering::SeqCst), 1);
+
+        let reaped_events: Vec<_> = telemetry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.event == events::WORKTREE_REAPED)
+            .cloned()
+            .collect();
+        assert_eq!(reaped_events.len(), 2);
+        assert_eq!(reaped_events[0].fields["trigger"], "startup");
+        assert_eq!(reaped_events[0].fields["owner_agent"], "agent-alpha");
+        assert_eq!(reaped_events[0].fields["reason"], "dead_pid");
+        assert_eq!(
+            reaped_events[1].fields["trigger"],
+            "create_feature_worktree"
+        );
+        assert_eq!(reaped_events[1].fields["owner_agent"], "agent-beta");
+        assert_eq!(reaped_events[1].issue_number, Some(90));
     }
 
     #[tokio::test]

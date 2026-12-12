@@ -917,6 +917,9 @@ pub trait WorktreeLease: Send + Sync {
     fn path(&self) -> &Path;
     fn base_sha(&self) -> &str;
     fn branch(&self) -> Option<&str>;
+    fn reaped_worktrees(&self) -> &[crate::worktree::ReapedWorktree] {
+        &[]
+    }
     fn cleanup(self: Box<Self>) -> Result<(), AgentPortError>;
 }
 
@@ -1191,6 +1194,12 @@ pub trait GitWorkspacePort: Send + Sync {
     ) -> Result<ScopedGuideSources, AgentPortError>;
 
     fn read_origin_main_file(&self, relative_path: &str) -> Option<String>;
+
+    /// Prunes dead/orphaned Fabrica-owned worktrees belonging to the current agent identity
+    /// (plus `git worktree prune`). Called once on runner startup.
+    fn reap_stale_worktrees(&self) -> Result<Vec<crate::worktree::ReapedWorktree>, AgentPortError> {
+        Ok(Vec::new())
+    }
 
     fn create_detached_readiness_worktree(
         &self,
