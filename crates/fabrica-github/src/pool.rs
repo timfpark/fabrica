@@ -10,7 +10,7 @@ use fabrica_core::pool::{
     SPANISH_ROSTER, app_installation_url, build_agent_app_manifest, build_provision_plan,
     build_read_only_app_manifest, format_provision_dry_run, manifest_creation_action_url,
     pool_json_path, render_manifest_error_html, render_manifest_start_html, sanitize_slug_segment,
-    validate_repo_slug,
+    validate_github_api_base_url, validate_repo_slug,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use rand::RngCore;
@@ -231,6 +231,7 @@ pub async fn check_pool_status_with_base_url(
     repo: &str,
     redactor: &SecretRedactor,
 ) -> Result<PoolStatusReport, PoolServiceError> {
+    validate_github_api_base_url(api_base_url)?;
     validate_repo_slug(repo)?;
     let pool = load_pool_file(pool_dir, repo)?;
 
@@ -292,6 +293,7 @@ pub async fn mint_pool_token_with_base_url(
     name: &str,
     redactor: &SecretRedactor,
 ) -> Result<SecretString, PoolServiceError> {
+    validate_github_api_base_url(api_base_url)?;
     validate_repo_slug(repo)?;
     let pool = load_pool_file(pool_dir, repo)?;
     let file_path = pool_json_path(pool_dir).display().to_string();
@@ -1136,6 +1138,7 @@ where
     W: std::io::Write,
     F: FnMut(&str),
 {
+    validate_github_api_base_url(&opts.api_base_url)?;
     let mut pool = load_pool_file(&opts.pool_dir, &opts.repo)?;
     let plan = build_provision_plan(
         &ProvisionPlanRequest {

@@ -213,6 +213,9 @@ pub enum PoolError {
 
     #[error("{0}")]
     ConflictingFlags(String),
+
+    #[error("invalid GitHub API base URL: {0}")]
+    InvalidGitHubApiBaseUrl(String),
 }
 
 /// A resolved agent target from either the built-in Spanish roster or a custom `--name`.
@@ -421,6 +424,63 @@ pub fn validate_repo_slug(repo: &str) -> Result<(&str, &str), PoolError> {
         return Err(PoolError::InvalidRepo(repo.to_string()));
     }
     Ok((owner, name))
+}
+
+/// Validates a GitHub API base URL (for example from `FABRICA_GITHUB_API_BASE_URL`).
+///
+/// Permits `https://` URLs (GitHub.com and GitHub Enterprise Server) and plaintext
+/// `http://` URLs only when the host is strictly loopback (`127.0.0.1`, `[::1]`, or
+/// `localhost`). Rejects malformed URLs, non-HTTP(S) schemes, embedded credentials,
+/// query strings, and fragments.
+pub fn validate_github_api_base_url(raw: &str) -> Result<String, PoolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PoolError::InvalidGitHubApiBaseUrl(
+            "URL must not be empty".to_string(),
+        ));
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|err| PoolError::InvalidGitHubApiBaseUrl(format!("malformed URL ({err})")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PoolError::InvalidGitHubApiBaseUrl(
+            "URL must not contain embedded credentials".to_string(),
+        ));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(PoolError::InvalidGitHubApiBaseUrl(
+            "URL must not contain a query string or fragment".to_string(),
+        ));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(PoolError::InvalidGitHubApiBaseUrl(
+            "URL must include a host".to_string(),
+        ));
+    };
+
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" => {
+            let is_loopback = match host {
+                url::Host::Ipv4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
+                url::Host::Ipv6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+            };
+            if is_loopback {
+                Ok(trimmed.to_string())
+            } else {
+                Err(PoolError::InvalidGitHubApiBaseUrl(
+                    "plaintext http:// is only allowed for loopback hosts (127.0.0.1, [::1], or localhost); use https://".to_string(),
+                ))
+            }
+        }
+        scheme => Err(PoolError::InvalidGitHubApiBaseUrl(format!(
+            "unsupported scheme '{scheme}' (expected https:// or loopback http://)"
+        ))),
+    }
 }
 
 /// Parses `<owner>/<repo>` from a Git remote URL (`https://`, `http://`, `ssh://`, or `git@host:owner/repo.git`).
@@ -1554,5 +1614,64 @@ mod tests {
             |_| false,
         );
         assert!(matches!(conflict, Err(PoolError::ConflictingFlags(_))));
+    }
+
+    #[test]
+    fn validates_github_api_base_url_scheme_loopback_and_credentials() {
+        for valid in [
+            "https://api.github.com",
+            "https://github.enterprise.example/api/v3",
+            "https://127.0.0.1:8443/api/v3",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST:3000/api/v3",
+            "  https://api.github.com  ",
+        ] {
+            let normalized = validate_github_api_base_url(valid)
+                .unwrap_or_else(|e| panic!("expected '{valid}' to be valid, got: {e}"));
+            assert_eq!(normalized, valid.trim());
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://api.github.com",
+            "http://example.com:8080",
+            "http://127.0.0.2:8080",
+            "http://0.0.0.0:8080",
+            "http://localhost.evil.com:8080",
+            "ftp://api.github.com",
+            "file:///etc/passwd",
+            "https://api.github.com?foo=bar",
+            "https://api.github.com#frag",
+        ] {
+            let err = validate_github_api_base_url(invalid)
+                .expect_err(&format!("expected '{invalid}' to be rejected"));
+            assert!(
+                matches!(err, PoolError::InvalidGitHubApiBaseUrl(_)),
+                "unexpected error variant for '{invalid}': {err}"
+            );
+        }
+
+        for cred_url in [
+            "https://alice:supersecret@api.github.com",
+            "https://alice@api.github.com",
+            "https://:supersecret@api.github.com",
+            "http://alice:supersecret@127.0.0.1:8080",
+        ] {
+            let err = validate_github_api_base_url(cred_url)
+                .expect_err(&format!("expected '{cred_url}' to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("embedded credentials"),
+                "expected embedded credentials message for '{cred_url}', got: {msg}"
+            );
+            assert!(
+                !msg.contains("supersecret") && !msg.contains("alice"),
+                "error message must not echo embedded credentials: {msg}"
+            );
+        }
     }
 }
