@@ -3435,3 +3435,83 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
 
     server_handle.abort();
 }
+
+#[test]
+fn cli_help_hides_database_url_env_value() {
+    let secret_pw = "super-secret-help-pg-pw-9481";
+    let dsn = format!("postgres://admin:{secret_pw}@db.example.internal:5432/telemetry");
+
+    let output = Command::new(bin_path())
+        .arg("--help")
+        .env("FABRICA_TELEMETRY_DATABASE_URL", &dsn)
+        .output()
+        .expect("run fabrica-telemetry-api --help");
+
+    assert!(
+        output.status.success(),
+        "--help should succeed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("FABRICA_TELEMETRY_DATABASE_URL"),
+        "expected env var name in --help output"
+    );
+    assert!(
+        !stdout.contains(secret_pw) && !stderr.contains(secret_pw),
+        "database URL password leaked in --help output"
+    );
+    assert!(
+        !stdout.contains("db.example.internal") && !stderr.contains("db.example.internal"),
+        "database URL env value leaked in --help output"
+    );
+}
+
+#[test]
+fn startup_errors_never_leak_database_url_credentials() {
+    let cases = [
+        (
+            "unsupported scheme",
+            "mysql://admin:secret-mysql-pw-1122@db.example.internal:3306/telemetry",
+            "secret-mysql-pw-1122",
+        ),
+        (
+            "malformed postgres port",
+            "postgres://admin:secret-pg-badport-3344@db.example.internal:notaport/telemetry",
+            "secret-pg-badport-3344",
+        ),
+        (
+            "unreachable postgres host",
+            "postgresql://admin:secret-pg-conn-5566@127.0.0.1:1/telemetry",
+            "secret-pg-conn-5566",
+        ),
+        (
+            "malformed scheme with credentials before delimiter",
+            "user:secret-before-delim-7788@db.example.internal/db?next=http://other",
+            "secret-before-delim-7788",
+        ),
+    ];
+
+    for (label, dsn, secret) in cases {
+        let output = Command::new(bin_path())
+            .env_remove("FABRICA_TELEMETRY_BIND")
+            .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+            .env_remove("FABRICA_TELEMETRY_READ_TOKEN")
+            .env("FABRICA_TELEMETRY_DATABASE_URL", dsn)
+            .output()
+            .expect("run fabrica-telemetry-api");
+
+        assert!(
+            !output.status.success(),
+            "case '{label}' should fail startup"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "case '{label}' leaked password '{secret}' in stdout='{stdout}' stderr='{stderr}'"
+        );
+    }
+}
