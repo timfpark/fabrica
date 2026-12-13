@@ -1,3 +1,4 @@
+use crate::config::FabricaConfig;
 use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub const REQUIRED_COPILOT_FLAGS: &[&str] = &[
 ];
 
 pub const COPILOT_SANDBOX_FLAG: &str = "--sandbox";
+pub const COPILOT_REASONING_EFFORT_FLAG: &str = "--reasoning-effort";
+pub const COPILOT_CONTEXT_FLAG: &str = "--context";
 
 /// Allowed read-only GitHub App repository permissions per ADR 0003 & ADR 0005.
 pub const ALLOWED_READ_ONLY_APP_PERMISSIONS: &[&str] = &[
@@ -99,14 +102,38 @@ impl CopilotProbeResult {
     }
 }
 
+/// Optional `copilot --help` flags to verify based on resolved [`FabricaConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopilotProbeOptions {
+    pub sandbox: bool,
+    pub reasoning_effort: bool,
+    pub context_tier: bool,
+}
+
+impl CopilotProbeOptions {
+    pub fn from_config(config: &FabricaConfig) -> Self {
+        Self {
+            sandbox: config.copilot.sandbox,
+            reasoning_effort: config.reasoning_effort.has_any_configured(),
+            context_tier: config.context_tier.has_any_configured(),
+        }
+    }
+}
+
 /// Probes `copilot --help` output to confirm every required non-interactive flag is present.
-pub fn probe_copilot_help(help_output: &str, sandbox_enabled: bool) -> CopilotProbeResult {
+pub fn probe_copilot_help(help_output: &str, options: CopilotProbeOptions) -> CopilotProbeResult {
     let mut required: Vec<String> = REQUIRED_COPILOT_FLAGS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    if sandbox_enabled {
+    if options.sandbox {
         required.push(COPILOT_SANDBOX_FLAG.to_string());
+    }
+    if options.reasoning_effort {
+        required.push(COPILOT_REASONING_EFFORT_FLAG.to_string());
+    }
+    if options.context_tier {
+        required.push(COPILOT_CONTEXT_FLAG.to_string());
     }
 
     let missing_flags = required
@@ -410,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn probes_copilot_help_flags_with_and_without_sandbox() {
+    fn probes_copilot_help_flags_with_optional_sandbox_reasoning_and_context() {
         let help = "\
       --add-dir <directory>
       --allow-tool [<tools>...]
@@ -422,15 +449,67 @@ mod tests {
       --sync-session[=<on|off>]
       --usage-output-file <file>
 ";
-        let no_sandbox = probe_copilot_help(help, false);
-        assert!(no_sandbox.is_ok());
+        let baseline = probe_copilot_help(help, CopilotProbeOptions::default());
+        assert!(baseline.is_ok());
 
-        let with_sandbox = probe_copilot_help(help, true);
+        let with_sandbox = probe_copilot_help(
+            help,
+            CopilotProbeOptions {
+                sandbox: true,
+                ..Default::default()
+            },
+        );
         assert!(!with_sandbox.is_ok());
         assert_eq!(with_sandbox.missing_flags, vec!["--sandbox"]);
 
-        let help_with_sandbox = format!("{help}      --sandbox\n");
-        assert!(probe_copilot_help(&help_with_sandbox, true).is_ok());
+        let with_optional = probe_copilot_help(
+            help,
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: true,
+                context_tier: true,
+            },
+        );
+        assert!(!with_optional.is_ok());
+        assert_eq!(
+            with_optional.missing_flags,
+            vec!["--sandbox", "--reasoning-effort", "--context"]
+        );
+
+        let full_help = format!(
+            "{help}      --sandbox\n      --reasoning-effort <level>\n      --context <tier>\n"
+        );
+        assert!(
+            probe_copilot_help(
+                &full_help,
+                CopilotProbeOptions {
+                    sandbox: true,
+                    reasoning_effort: true,
+                    context_tier: true,
+                }
+            )
+            .is_ok()
+        );
+
+        let mut cfg = FabricaConfig::default();
+        assert_eq!(
+            CopilotProbeOptions::from_config(&cfg),
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: false,
+                context_tier: false,
+            }
+        );
+        cfg.reasoning_effort.review = Some(crate::config::ReasoningEffort::High);
+        cfg.context_tier.implementation = Some(crate::config::ContextTier::LongContext);
+        assert_eq!(
+            CopilotProbeOptions::from_config(&cfg),
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: true,
+                context_tier: true,
+            }
+        );
     }
 
     #[test]
