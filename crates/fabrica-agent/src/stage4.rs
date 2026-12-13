@@ -410,7 +410,6 @@ impl IssueAgentRunner {
         fields.insert("blocking_count".to_string(), json!(blocking_count));
         fields.insert("non_blocking_count".to_string(), json!(non_blocking_count));
         fields.insert("model".to_string(), json!(model));
-        fields.insert("head_sha".to_string(), json!(reviewed_head_sha));
         fields.insert("required_approvals".to_string(), json!(required_approvals));
         fields.insert("approvals_count".to_string(), json!(approvals_count));
         self.ports.telemetry.emit(LogRecord::new(

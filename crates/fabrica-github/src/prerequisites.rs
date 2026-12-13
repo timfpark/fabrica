@@ -285,7 +285,6 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             "backlog_issue".to_string(),
             json!(self.backlog_issue_number),
         );
-        fields.insert("issue_number".to_string(), json!(issue_number));
         fields.insert("prerequisite_ref".to_string(), json!(prerequisite_ref));
         fields.insert("reason_code".to_string(), json!(reason.as_str()));
         if let Some(path) = cycle_path {
@@ -490,36 +489,27 @@ mod tests {
         // 3 cyclic (#17, #18, #19) + 5 live anomalies (#12, #13, #14, #15, #16) = 8
         assert_eq!(anomaly_events.len(), 8);
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(19)
+            r.issue_number == Some(19)
                 && r.fields["reason_code"] == json!("cyclic_prerequisite")
                 && r.fields["cycle_path"] == json!([17, 18, 17])
         }));
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(12)
-                && r.fields["reason_code"] == json!("closed_not_planned")
+            r.issue_number == Some(12) && r.fields["reason_code"] == json!("closed_not_planned")
         }));
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(13)
-                && r.fields["reason_code"] == json!("closed_duplicate")
+            r.issue_number == Some(13) && r.fields["reason_code"] == json!("closed_duplicate")
         }));
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(14)
-                && r.fields["reason_code"] == json!("missing_issue")
+            r.issue_number == Some(14) && r.fields["reason_code"] == json!("missing_issue")
         }));
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(15)
-                && r.fields["reason_code"] == json!("missing_issue")
+            r.issue_number == Some(15) && r.fields["reason_code"] == json!("missing_issue")
         }));
         assert!(anomaly_events.iter().any(|r| {
-            r.fields["issue_number"] == json!(16)
-                && r.fields["reason_code"] == json!("not_an_issue")
+            r.issue_number == Some(16) && r.fields["reason_code"] == json!("not_an_issue")
         }));
         // Normal OPEN prerequisite (#11 -> #102) must NOT emit an anomaly event!
-        assert!(
-            !anomaly_events
-                .iter()
-                .any(|r| r.fields["issue_number"] == json!(11))
-        );
+        assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(11)));
     }
 
     struct GraphqlOnlyExecutor {

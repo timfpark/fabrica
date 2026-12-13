@@ -16,15 +16,17 @@ estimated_reading_time: 2
 
 ## Tool inventory
 
-| Tool                           | Purpose                                                                           | When to run                                                                       |
-|--------------------------------|-----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
-| [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   | When initializing ADR 0002 coordination labels and the central Backlog Issue      |
-| [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           | Only for legacy scripts; prefer `fabrica pool` directly                           |
-| [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease | Around every edit to the central Backlog Issue (supports `--gh-user <login>`)     |
-| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and executes it with forwarded arguments   | During local development (for example, `./tools/cli pool status` or `doctor`)     |
-| [run-agent](./run-agent)       | Runs a local agent, pulling `main` and rebuilding between phases on `main` update | During active local development prior to switching to versioned releases          |
-| [check](./check)               | Validates branch, Conventional Commits, Markdown, and Cargo fmt/build/clippy/test | Before committing changes or opening a pull request                               |
-| [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR  | When branch changes are ready to commit and submit for review                     |
+| Tool                           | Purpose                                                                            | When to run                                                                       |
+|--------------------------------|------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage    | When initializing ADR 0002 coordination labels and the central Backlog Issue      |
+| [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            | Only for legacy scripts; prefer `fabrica pool` directly                           |
+| [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  | Around every edit to the central Backlog Issue (supports `--gh-user <login>`)     |
+| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and executes it with forwarded arguments    | During local development (for example, `./tools/cli pool status` or `doctor`)     |
+| [run-agent](./run-agent)       | Runs a local agent, pulling `main` and rebuilding between phases on `main` update  | During active local development prior to switching to versioned releases          |
+| [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials | When running the local Observability Web UI and telemetry API alongside agents    |
+| [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` | When running or iterating on the Observability Web UI with HMR against local API  |
+| [check](./check)               | Validates branch, Conventional Commits, Markdown, and Cargo fmt/build/clippy/test  | Before committing changes or opening a pull request                               |
+| [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR   | When branch changes are ready to commit and submit for review                     |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
 

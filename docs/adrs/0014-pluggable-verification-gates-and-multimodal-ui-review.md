@@ -1,5 +1,5 @@
 ---
-title: "ADR 0012: CI Visual Capture and Read-Only Multimodal UI Review"
+title: "ADR 0014: CI Visual Capture and Read-Only Multimodal UI Review"
 description: Defines CI-only SHA-pinned visual screenshot capture, deterministic artifact and anti-weakening validation, and a thin read-only Stage 4 visual_review contract while deferring general checks.gates[] orchestration
 author: Tim Park
 ms.date: 2026-12-13
@@ -270,7 +270,7 @@ Add canonical stage key `visual_review` (`schema_version: 1`) using the same `<!
 * **`fabrica doctor` / startup validation:** When `review.visual.mode != off`, validate non-empty `artifact_name`, valid `watch_paths`/`ignore_paths` globs, ceiling bounds (`max_image_bytes <= 10 MiB`, `max_images_per_review <= 32`), and `copilot --attachment` flag support during preflight.
 * **Crate placement** (following `.github/instructions/rust.instructions.md`):
 
-| Crate            | Kind           | Responsibility for ADR 0012                                                                                              |
+| Crate            | Kind           | Responsibility for ADR 0014                                                                                              |
 |------------------|----------------|--------------------------------------------------------------------------------------------------------------------------|
 | `fabrica-core`   | Contract       | `VisualReviewConfig`, `VisualManifest` & `VisualReviewOutput` schemas, artifact + coverage validator, `visual_review.md` |
 | `fabrica-github` | Implementation | Read-only GitHub Actions artifact lookup & SHA-pinned download with zip-slip/zip-bomb size guards                        |

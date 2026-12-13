@@ -22,7 +22,7 @@ estimated_reading_time: 14
 
 ## Decision summary
 
-* Status: Accepted (2026-12-10); amended 2026-12-11 by [ADR 0006](./0006-github-app-agent-identities.md) (per-agent GitHub App identities and `fabrica pool` provisioning, with `tools/agent-pool` delegated on 2026-12-12); amended 2026-12-11 by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (adds `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`); amended 2026-12-11 by [ADR 0008](./0008-observability-web-ui-and-dashboard.md) (adds `ghcr.io/<owner>/fabrica-telemetry-api` container packaging); amended 2026-12-12 by [ADR 0009](./0009-webapp-implementation-architecture.md) (expands `.devcontainer/` Node.js LTS to also build and test `webapp/`); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees; amended 2026-12-12 to classify same-agent, same-PID, different-`run_id` worktree metadata as `dead_pid` during cattle reaping
+* Status: Accepted (2026-12-10); amended 2026-12-11 by [ADR 0006](./0006-github-app-agent-identities.md) (per-agent GitHub App identities and `fabrica pool` provisioning, with `tools/agent-pool` delegated on 2026-12-12); amended 2026-12-11 by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md) (adds `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`); amended 2026-12-11 by [ADR 0008](./0008-observability-web-ui-and-dashboard.md) (adds `ghcr.io/<owner>/fabrica-telemetry-api` container packaging); amended 2026-12-12 by [ADR 0009](./0009-webapp-implementation-architecture.md) (expands `.devcontainer/` Node.js LTS to also build and test `webapp/`); amended 2026-12-12 to codify worktree-as-cattle per-agent namespacing, untracked owner/PID metadata, and fail-safe PID-checked reaping of dead/orphaned Fabrica worktrees; amended 2026-12-12 to classify same-agent, same-PID, different-`run_id` worktree metadata as `dead_pid` during cattle reaping; amended 2026-12-13 by [ADR 0012](./0012-rust-workspace-crate-architecture-and-testing.md) (reconciles Section 3 monorepo crate layout and boundary rules with the 11-crate four-kind workspace); amended 2026-12-13 by [ADR 0013](./0013-runner-process-lifecycle-singleton-locking-and-supervision.md) (codifies same-host and cross-host `(repo, agent)` singleton leases, canonical exit codes, phase-boundary self-updating, and `tools/run-agent` local supervision)
 * Subsystems: `repo`, `agent`, `devcontainer`
 * Fabrica implements the deterministic outer Issue Agent runner in **Rust** inside a unified Cargo workspace (`Cargo.toml`, `rust-toolchain.toml`, `crates/fabrica-core`, `crates/fabrica-runner`), positioning shared domain, configuration, and telemetry schemas (`fabrica-core`) for compile-time reuse with the planned Rust telemetry API service (Issues #19 and #22) while giving the runner a single static binary, exhaustive state-machine typing, type-enforced secret redaction, and RAII cleanup of ephemeral credential directories.
 * Fabrica distributes two complementary runtime artifacts on every SemVer release: (1) cross-platform static `fabrica` CLI binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`) on GitHub Releases with SHA-256 checksums and build provenance attestations for local development, `fabrica init`, and `fabrica doctor`, and (2) multi-arch OCI container images (`ghcr.io/<owner>/fabrica-agent:<semver>`, `linux/amd64` and `linux/arm64`) bundling `git`, `gh`, `copilot`, and `/usr/local/bin/fabrica`. Adopting repositories keep a minimal declarative footprint on `main` (`.fabrica/config.yml`, optional `.fabrica/prompts/`, issue templates, and labels) and can layer project toolchains either `FROM fabrica-agent` or via `COPY --from=fabrica-agent /usr/local/bin/fabrica`.
@@ -128,37 +128,40 @@ runner:
 
 ### 3. Monorepo subsystem layout
 
-Per [ADR 0001](./0001-monorepo-structure.md), new subsystem directories are introduced alongside the ADRs and implementation issues that govern them. Starting in Issue #8, the monorepo adopts a standard Cargo workspace layout while keeping existing `docs/`, `tools/`, `.devcontainer/`, and `.github/` intact:
+Per [ADR 0001](./0001-monorepo-structure.md), new subsystem directories are introduced alongside the ADRs and implementation issues that govern them. The monorepo uses a unified 11-crate Cargo workspace governed by the four-kind crate architecture (`Kit`, `Contract`, `Implementation`, `Binary`) codified in [ADR 0012](./0012-rust-workspace-crate-architecture-and-testing.md), while keeping `webapp/`, `deploy/`, `docs/`, `tools/`, `.devcontainer/`, and `.github/` cleanly separated:
 
 ```text
 fabrica/
-├── Cargo.toml                      # Workspace root (resolver = "2", shared deps & clippy lints)
+├── Cargo.toml                      # Workspace root (resolver = "2", 11 members, shared deps & lints)
 ├── Cargo.lock                      # Committed lockfile for reproducible builds
 ├── rust-toolchain.toml             # Pinned stable Rust toolchain + rustfmt + clippy
 ├── crates/
-│   ├── fabrica-core/               # Shared library crate: config, backlog schema/parser/patcher,
-│   │                               #   prompt/output contracts, telemetry events, SecretString redactor
-│   ├── fabrica-runner/             # Outer runner binary (`fabrica`): CLI, gh/git/worktree wrappers,
-│   │                               #   lock client, Copilot CLI harness, Stages 1–7 state machine
-│   ├── fabrica-telemetry/          # Added by ADR 0007: telemetry ingestion, fleet liveness, baselines
-│   ├── fabrica-telemetry-sqlite/   # Added by ADR 0007: SQLite (WAL) TelemetryStore adapter
-│   ├── fabrica-telemetry-postgres/ # Added by ADR 0007: PostgreSQL 16+ TelemetryStore adapter
-│   └── fabrica-telemetry-api/      # Reserved future workspace member (governed by ADR 0007)
-├── deploy/                         # Added when container packaging lands:
-│   ├── Dockerfile                  #   Multi-stage build for ghcr.io/<owner>/fabrica-agent
-│   └── compose.example.yml         #   Reference multi-agent local pool template
-├── docs/                           # Architecture Decision Records and prior-art references
-├── tools/                          # Repo-local scripts (setup, check, pr)
+│   ├── fabrica-core/               # Contract (lib): pure, I/O-free config, backlog parser/patcher,
+│   │                               #   prompt/output contracts, telemetry events, redactor, port traits
+│   ├── fabrica-git/                # Implementation (lib): Git worktrees, cattle reaping, origin/main reads
+│   ├── fabrica-github/             # Implementation (lib): gh CLI wrapper, App token minting, backlog lock
+│   ├── fabrica-observability/      # Implementation (lib): redacting logger, metrics sinks, HTTP shipper, heartbeats
+│   ├── fabrica-copilot/            # Implementation (lib): non-interactive Copilot CLI harness & repair pass
+│   ├── fabrica-agent/              # Implementation (lib): deterministic Stages 1–7 Issue Agent state machine
+│   ├── fabrica-telemetry/          # Implementation (lib, ADR 0007): ingestion, fleet/baseline projectors, HTTP/SSE
+│   ├── fabrica-telemetry-sqlite/   # Implementation (lib, ADR 0007): SQLite (WAL) TelemetryStore adapter
+│   ├── fabrica-telemetry-postgres/ # Implementation (lib, ADR 0007): PostgreSQL 16+ TelemetryStore adapter
+│   ├── fabrica-runner/             # Binary (bin): `fabrica` CLI startup & composition root
+│   └── fabrica-telemetry-api/      # Binary (bin, ADR 0007): `fabrica-telemetry-api` startup & composition root
+├── webapp/                         # Observability Web UI SPA (React/TypeScript/Vite, ADR 0008 & ADR 0009)
+├── deploy/                         # Container packaging (`Dockerfile`, `compose.example.yml`, App manifest)
+├── docs/                           # Architecture Decision Records, CLI/dev/ops guides, prior-art references
+├── tools/                          # Repo-local scripts (`setup`, `backlog-lock`, `cli`, `run-agent`, `check`, `pr`)
 ├── .devcontainer/                  # Contributor and agent development container
-└── .github/                        # CI workflows, release workflows, issue templates
+└── .github/                        # CI workflows, release workflows, instructions, issue templates
 ```
 
-Boundary rules across the workspace:
+Boundary rules across the workspace (see [ADR 0012](./0012-rust-workspace-crate-architecture-and-testing.md) for the authoritative dependency matrix and testing boundaries):
 
-* `crates/fabrica-core` contains **pure, I/O-free** domain logic and serializable contracts (`.fabrica/config.yml` parsing/merging, Backlog Issue parser and surgical row patcher, prerequisite cycle detection, attempt-marker parser, stage output envelope validation, `SecretString` redactor, and `telemetry_schema_version: 1` NDJSON event structs). Because it has no subprocess or HTTP server dependencies, both `fabrica-runner` and the future `fabrica-telemetry-api` depend on it directly with fast unit tests and zero schema duplication.
-* `crates/fabrica-runner` owns all side effects: `git`, `gh`, and `copilot` subprocess execution, HTTP/TLS calls for GitHub App token minting and optional OTLP export, filesystem worktrees, signal handling, and the seven-stage state machine.
-* `crates/fabrica-telemetry-api` (alongside `crates/fabrica-telemetry`, `crates/fabrica-telemetry-sqlite`, and `crates/fabrica-telemetry-postgres`, added by [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)) is **not** scaffolded until its governing ADR is accepted, preserving [ADR 0001](./0001-monorepo-structure.md)'s rule that directories earn their place through their governing ADR.
-* `./tools/check` remains the single canonical local verification entrypoint (`checks.local_command: ./tools/check`). Once `Cargo.toml` lands in Issue #8, `./tools/check` runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` alongside Git branch, Conventional Commit, and Markdown checks; `.github/workflows/ci.yml` runs parallel Rust build/clippy/test jobs cached via `Swatinem/rust-cache`.
+* `crates/fabrica-core` (**Contract**, lib) contains **pure, I/O-free** domain logic, serializable contracts, and port traits (with optional compile-time `openapi` feature for `utoipa::ToSchema`). Because it has no subprocess, transport, database, or Tokio runtime dependencies, every `Implementation` and `Binary` crate depends on it directly with fast unit tests and zero schema duplication.
+* The eight **Implementation** library crates (`fabrica-git`, `fabrica-github`, `fabrica-observability`, `fabrica-copilot`, `fabrica-agent`, `fabrica-telemetry`, `fabrica-telemetry-sqlite`, `fabrica-telemetry-postgres`) own all concrete side effects, adapters, services, and storage queries. They depend only on `fabrica-core` (never on sibling implementations, including in `dev-dependencies`) and unit-test against contract doubles.
+* The two **Binary** crates (`fabrica-runner` and `fabrica-telemetry-api`) are thin startup and composition roots that wire concrete implementations into port traits and host cross-implementation integration and multi-backend `TelemetryStore` conformance tests under `tests/`.
+* `./tools/check` remains the single canonical local verification entrypoint (`checks.local_command: ./tools/check`), building `webapp/dist` and enforcing `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` alongside Git branch, Conventional Commit, Markdown, and webapp checks (falling back to `--no-default-features --locked` headless mode when `--skip-webapp` is passed and `webapp/dist/index.html` is absent); `.github/workflows/ci.yml` runs parallel headless Rust build/clippy/test jobs (including a live PostgreSQL 16 service container) and a separate `rust-embed-ui` job cached via `Swatinem/rust-cache`.
 
 ### 4. Devcontainer updates and registry proxy compatibility
 
