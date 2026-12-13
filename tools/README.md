@@ -169,7 +169,8 @@ GH_TOKEN="$(fabrica pool mint --name readonly)" gh api repos/:owner/:repo
 2. When `origin/main` has not moved, the agent stays running continuously with zero restart overhead.
 3. When `origin/main` advances, the agent finishes its current phase, exits with code `75`, and `tools/run-agent` acquires a local atomic update lock (`<git-common-dir>/fabrica-run-agent-update.lock`), fast-forward pulls `main` (skipping safely if the checkout is dirty or on a feature branch), builds and caches an immutable per-SHA release binary (`target/fabrica-agent-bins/fabrica-<sha>`), and restarts cleanly.
 4. Multiple concurrent local agents (for example Alejandro and Beatriz) can safely share the same checkout without `git pull` races or overwriting each other's running binaries.
-5. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
+5. Fails fast without retrying when `fabrica run` exits with code `78` (duplicate same-host `(repo, agent)` runner instance lock conflict).
+6. Forwards `SIGINT`/`SIGTERM` cleanly to the active `fabrica` child process for graceful shutdown.
 
 ### Run-agent prerequisites
 

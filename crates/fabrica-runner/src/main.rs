@@ -2,6 +2,7 @@ mod cli;
 mod config_loader;
 mod doctor;
 mod init;
+mod instance_lock;
 mod pool;
 
 use chrono::Utc;
@@ -317,6 +318,37 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     };
 
     let run_id = Uuid::new_v4().to_string();
+
+    // Acquire the same-host `(repo, agent)` advisory lock before touching worktrees, telemetry, or
+    // GitHub state so duplicate instances fail fast without colliding.
+    let _instance_lock = match instance_lock::acquire(instance_lock::InstanceLockMetadata {
+        pid: std::process::id(),
+        run_id: run_id.clone(),
+        repo: target_repo.clone(),
+        agent: actor_login.clone(),
+        repo_root: repo_root.clone(),
+        started_at: Utc::now(),
+    }) {
+        Ok(guard) => guard,
+        Err(err @ instance_lock::InstanceLockError::AlreadyRunning { .. }) => {
+            eprintln!(
+                "{}",
+                outcome
+                    .redactor
+                    .redact(&format!("fatal_config_error: {err}"))
+            );
+            return ExitCode::from(instance_lock::DUPLICATE_INSTANCE_EXIT_CODE);
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                outcome
+                    .redactor
+                    .redact(&format!("fatal_config_error: {err}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
     let worktree_root = args
