@@ -812,6 +812,7 @@ impl IssueAgentRunner {
             pr_diff: Some(pr_diff.to_string()),
             pr_diff_stat: Some(pr_diff_stat.to_string()),
             changed_files: changed_files.to_vec(),
+            base_branch: Some(self.ctx.default_branch.clone()),
             merge_commit_sha: Some(merge_commit_sha.to_string()),
             review_threads: review_entries,
             ..Default::default()

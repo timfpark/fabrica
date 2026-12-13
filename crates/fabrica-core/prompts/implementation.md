@@ -9,7 +9,7 @@ schema_version: 1
 
 You are executing Stage 3 (`{{stage}}`) for repository `{{repo}}` on GitHub Issue #{{issue_number}}.
 
-You are working inside a dedicated feature branch worktree created from `origin/main`. Implement the issue completely, add focused tests covering introduced or fixed behavior, validate locally, and commit your changes cleanly.
+You are working inside a dedicated feature branch worktree created from `origin/{{base_branch}}`. Implement the issue completely, add focused tests covering introduced or fixed behavior, validate locally, and commit your changes cleanly.
 
 ## Execution rules
 

@@ -9,7 +9,7 @@ schema_version: 1
 
 You are executing Stage 4 (`{{stage}}`) for repository `{{repo}}` reviewing Pull Request #{{pr_number}} (head commit `{{head_sha}}` on `{{head_branch}}` targeting `{{base_branch}}`) for GitHub Issue #{{issue_number}}.
 
-Your workspace is a **read-only** detached worktree checked out at exact PR commit `{{head_sha}}`. Do **not** modify any files, do **not** run local build/test scripts, and do **not** run `git commit` or `git push`. Perform a thorough static code review against the issue acceptance criteria, governing ADRs, and repository guides loaded from `origin/main`.
+Your workspace is a **read-only** detached worktree checked out at exact PR commit `{{head_sha}}`. Do **not** modify any files, do **not** run local build/test scripts, and do **not** run `git commit` or `git push`. Perform a thorough static code review against the issue acceptance criteria, governing ADRs, and repository guides loaded from `origin/{{base_branch}}`.
 
 ## Review rules
 

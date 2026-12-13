@@ -1291,6 +1291,7 @@ impl IssueAgentRunner {
             adr_index: adr_index.clone(),
             relevant_adrs: relevant_adrs.clone(),
             agents_guide: agents_guide.clone(),
+            base_branch: Some(self.ctx.default_branch.clone()),
             ..Default::default()
         };
 
@@ -2185,12 +2186,17 @@ impl IssueAgentRunner {
             .ports
             .git
             .read_origin_main_file("AGENTS.md")
-            .unwrap_or_else(|| "(no AGENTS.md on origin/main)".to_string());
+            .unwrap_or_else(|| format!("(no AGENTS.md on origin/{})", self.ctx.default_branch));
         let adr_index = self
             .ports
             .git
             .read_origin_main_file("docs/adrs/README.md")
-            .unwrap_or_else(|| "(no docs/adrs/README.md on origin/main)".to_string());
+            .unwrap_or_else(|| {
+                format!(
+                    "(no docs/adrs/README.md on origin/{})",
+                    self.ctx.default_branch
+                )
+            });
 
         let relevant_paths = select_relevant_adr_paths(&adr_index, subsystems);
         let mut relevant_adrs = Vec::new();

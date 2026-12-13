@@ -1,4 +1,4 @@
-use crate::config_loader::load_config;
+use crate::config_loader::{LoadedConfig, load_config};
 use fabrica_core::config::{CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning};
 use fabrica_core::diagnostics::{
     MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_default_personal_copilot_home,
@@ -6,7 +6,7 @@ use fabrica_core::diagnostics::{
     validate_read_only_token,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
-use fabrica_git::worktree::resolve_repo_root;
+use fabrica_git::worktree::{DEFAULT_BRANCH_NAME, resolve_local_default_branch, resolve_repo_root};
 use fabrica_github::app::{
     AgentAppTokenProvider, build_app_jwt, fetch_authenticated_app_info,
     verify_agent_app_installation, verify_read_only_app_installation,
@@ -75,6 +75,7 @@ pub struct DoctorReport {
     pub runner_version: String,
     pub config_source: Option<String>,
     pub target_repo: Option<String>,
+    pub default_branch: Option<String>,
     pub backlog_issue: Option<u64>,
     pub actor_login: Option<String>,
     pub model_diversity_warning: Option<ModelDiversityWarning>,
@@ -96,6 +97,9 @@ impl DoctorReport {
         }
         if let Some(repo) = &self.target_repo {
             let _ = writeln!(out, "  Repo:    {repo}");
+        }
+        if let Some(branch) = &self.default_branch {
+            let _ = writeln!(out, "  Branch:  {branch}");
         }
         if let Some(issue) = self.backlog_issue {
             let _ = writeln!(out, "  Backlog: #{issue}");
@@ -149,6 +153,10 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         Version::parse(&runner_version_str).unwrap_or_else(|_| Version::new(0, 1, 0));
 
     let repo_root = resolve_repo_root(&opts.repo_dir).ok();
+    let initial_default_branch = repo_root.as_deref().map_or_else(
+        || DEFAULT_BRANCH_NAME.to_string(),
+        resolve_local_default_branch,
+    );
     let mut checks = Vec::new();
     let mut loaded_config: Option<FabricaConfig> = None;
     let mut config_source: Option<String> = None;
@@ -158,6 +166,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
     match load_config(
         repo_root.as_deref(),
         opts.explicit_config.as_deref(),
+        Some(&initial_default_branch),
         opts.prefer_origin_main,
         opts.refresh_remote,
         &opts.cli_overrides,
@@ -167,63 +176,8 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
                 std::env::var(key).ok()
             });
             config_source = Some(loaded.source.to_string());
-            checks.push(CheckResult {
-                name: "config".to_string(),
-                status: CheckStatus::Pass,
-                detail: format!(
-                    "loaded version {} from {} (impl={}, review={})",
-                    loaded.config.version,
-                    loaded.source,
-                    loaded
-                        .config
-                        .resolved_model(fabrica_core::stage::Stage::Implementation),
-                    loaded
-                        .config
-                        .resolved_model(fabrica_core::stage::Stage::Review),
-                ),
-            });
-
-            // runner.min_version check
-            match loaded.config.check_runner_min_version(&runner_semver) {
-                Ok(()) => {
-                    let detail = match &loaded.config.runner.min_version {
-                        Some(min) => format!("runner {runner_semver} satisfies min_version {min}"),
-                        None => {
-                            format!("no runner.min_version floor set (running {runner_semver})")
-                        }
-                    };
-                    checks.push(CheckResult {
-                        name: "runner_min_version".to_string(),
-                        status: CheckStatus::Pass,
-                        detail,
-                    });
-                }
-                Err(e) => {
-                    checks.push(CheckResult {
-                        name: "runner_min_version".to_string(),
-                        status: CheckStatus::Fail,
-                        detail: e.to_string(),
-                    });
-                }
-            }
-
-            // Cross-model family diversity check (ADR 0002 Section 2)
-            if let Some(warn) = loaded.diversity_warning {
-                checks.push(CheckResult {
-                    name: "model_diversity".to_string(),
-                    status: CheckStatus::Warn,
-                    detail: warn.to_string(),
-                });
-                diversity_warning = Some(warn);
-            } else {
-                checks.push(CheckResult {
-                    name: "model_diversity".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: "implementation and review resolve to distinct model families"
-                        .to_string(),
-                });
-            }
-
+            diversity_warning.clone_from(&loaded.diversity_warning);
+            checks.extend(build_config_checks(&loaded, &runner_semver));
             loaded_config = Some(loaded.config);
         }
         Err(e) => {
@@ -405,6 +359,49 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         .await,
     );
 
+    // Resolve GitHub's authoritative default branch when online; if it differs from the local
+    // bootstrap branch (e.g. `origin/HEAD` was unset on a non-`main` repo), reload config from it.
+    let mut resolved_default_branch: Option<String> =
+        repo_root.as_deref().map(resolve_local_default_branch);
+    if let Some(repo) = resolved_repo.as_deref()
+        && actor_login.is_some()
+        && let Ok(gh_branch) = gh_client.get_repo_default_branch(repo).await
+        && !gh_branch.trim().is_empty()
+    {
+        let gh_branch = gh_branch.trim().to_string();
+        if opts.prefer_origin_main
+            && opts.explicit_config.is_none()
+            && gh_branch != initial_default_branch
+            && let Ok(reloaded) = load_config(
+                repo_root.as_deref(),
+                None,
+                Some(&gh_branch),
+                opts.prefer_origin_main,
+                opts.refresh_remote,
+                &opts.cli_overrides,
+            )
+        {
+            redactor.register_from_env(
+                &reloaded.config.observability.extra_secret_env_vars,
+                |key| std::env::var(key).ok(),
+            );
+            config_source = Some(reloaded.source.to_string());
+            diversity_warning.clone_from(&reloaded.diversity_warning);
+            let refreshed_checks = build_config_checks(&reloaded, &runner_semver);
+            checks.retain(|c| {
+                !matches!(
+                    c.name.as_str(),
+                    "config" | "runner_min_version" | "model_diversity"
+                )
+            });
+            for (idx, check) in refreshed_checks.into_iter().enumerate() {
+                checks.insert(idx, check);
+            }
+            loaded_config = Some(reloaded.config);
+        }
+        resolved_default_branch = Some(gh_branch);
+    }
+
     // 7. Central Backlog Issue discovery (fatal on 0 or >1 open matches when backlog.issue unset)
     let mut backlog_issue: Option<u64> = None;
     if let (Some(repo), Some(cfg)) = (resolved_repo.as_deref(), loaded_config.as_ref()) {
@@ -455,6 +452,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         runner_version: runner_version_str,
         config_source,
         target_repo: resolved_repo,
+        default_branch: resolved_default_branch,
         backlog_issue,
         actor_login,
         model_diversity_warning: diversity_warning,
@@ -466,6 +464,62 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         config: loaded_config,
         redactor,
     }
+}
+
+fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
+    let mut out = Vec::with_capacity(3);
+    out.push(CheckResult {
+        name: "config".to_string(),
+        status: CheckStatus::Pass,
+        detail: format!(
+            "loaded version {} from {} (impl={}, review={})",
+            loaded.config.version,
+            loaded.source,
+            loaded
+                .config
+                .resolved_model(fabrica_core::stage::Stage::Implementation),
+            loaded
+                .config
+                .resolved_model(fabrica_core::stage::Stage::Review),
+        ),
+    });
+
+    match loaded.config.check_runner_min_version(runner_semver) {
+        Ok(()) => {
+            let detail = match &loaded.config.runner.min_version {
+                Some(min) => format!("runner {runner_semver} satisfies min_version {min}"),
+                None => format!("no runner.min_version floor set (running {runner_semver})"),
+            };
+            out.push(CheckResult {
+                name: "runner_min_version".to_string(),
+                status: CheckStatus::Pass,
+                detail,
+            });
+        }
+        Err(e) => {
+            out.push(CheckResult {
+                name: "runner_min_version".to_string(),
+                status: CheckStatus::Fail,
+                detail: e.to_string(),
+            });
+        }
+    }
+
+    if let Some(warn) = &loaded.diversity_warning {
+        out.push(CheckResult {
+            name: "model_diversity".to_string(),
+            status: CheckStatus::Warn,
+            detail: warn.to_string(),
+        });
+    } else {
+        out.push(CheckResult {
+            name: "model_diversity".to_string(),
+            status: CheckStatus::Pass,
+            detail: "implementation and review resolve to distinct model families".to_string(),
+        });
+    }
+
+    out
 }
 
 async fn check_cli_version(

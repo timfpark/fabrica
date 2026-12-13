@@ -14,6 +14,23 @@ use uuid::Uuid;
 const HOLDER_METADATA_FILE: &str = "fabrica-holder";
 const OWNER_METADATA_DIR: &str = "fabrica-worktrees";
 
+/// Default Git branch name used when no repository default branch is specified or discoverable.
+pub const DEFAULT_BRANCH_NAME: &str = "main";
+
+pub(crate) fn normalize_default_branch(default_branch: Option<&str>) -> &str {
+    default_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or(DEFAULT_BRANCH_NAME)
+}
+
+pub(crate) fn origin_branch_ref(default_branch: &str) -> String {
+    format!(
+        "refs/remotes/origin/{}",
+        normalize_default_branch(Some(default_branch))
+    )
+}
+
 type PidLivenessFn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
 /// Checks whether `pid` currently corresponds to a live OS process without using `unsafe`.
@@ -125,21 +142,46 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     Ok(run_git_raw(repo_dir, args)?.trim().to_string())
 }
 
+/// Resolves the repository's default branch from local `refs/remotes/origin/HEAD`
+/// (e.g. `refs/remotes/origin/master` -> `"master"`), falling back to `"main"`.
+pub fn resolve_local_default_branch(repo_root: &Path) -> String {
+    if let Ok(symref) = run_git(
+        repo_root,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) && let Some(branch) = symref.strip_prefix("refs/remotes/origin/")
+        && !branch.trim().is_empty()
+    {
+        return branch.trim().to_string();
+    }
+    DEFAULT_BRANCH_NAME.to_string()
+}
+
+/// Refreshes `origin/<default_branch>` cleanly and returns its commit SHA.
+pub fn refresh_origin_branch(
+    repo_root: &Path,
+    default_branch: &str,
+) -> Result<String, WorktreeError> {
+    let branch = normalize_default_branch(Some(default_branch));
+    let remote_ref = origin_branch_ref(branch);
+    run_git(repo_root, &["fetch", "origin", branch, "--prune"])?;
+    run_git(repo_root, &["rev-parse", &remote_ref])
+}
+
 /// Refreshes `origin/main` cleanly and returns its commit SHA.
 pub fn refresh_origin_main(repo_root: &Path) -> Result<String, WorktreeError> {
-    run_git(repo_root, &["fetch", "origin", "main", "--prune"])?;
-    run_git(repo_root, &["rev-parse", "refs/remotes/origin/main"])
+    refresh_origin_branch(repo_root, DEFAULT_BRANCH_NAME)
 }
 
 /// Ensures a PR commit SHA is present in the local repository object database by fetching
-/// from `origin` (branch ref, `pull/<n>/head`, or direct SHA) after refreshing `origin/main`.
-pub fn fetch_pr_commit(
+/// from `origin` (branch ref, `pull/<n>/head`, or direct SHA) after refreshing `origin/<default_branch>`.
+pub fn fetch_pr_commit_for_branch(
     repo_root: &Path,
+    default_branch: &str,
     pr_number: u64,
     head_sha: &str,
     head_ref: &str,
 ) -> Result<(), WorktreeError> {
-    let _ = refresh_origin_main(repo_root)?;
+    let _ = refresh_origin_branch(repo_root, default_branch)?;
     let commit_spec = format!("{head_sha}^{{commit}}");
     if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
         return Ok(());
@@ -161,6 +203,23 @@ pub fn fetch_pr_commit(
 
     let _ = run_git(repo_root, &["fetch", "origin", head_sha]);
     run_git(repo_root, &["cat-file", "-e", &commit_spec]).map(|_| ())
+}
+
+/// Ensures a PR commit SHA is present in the local repository object database by fetching
+/// from `origin` (branch ref, `pull/<n>/head`, or direct SHA) after refreshing `origin/main`.
+pub fn fetch_pr_commit(
+    repo_root: &Path,
+    pr_number: u64,
+    head_sha: &str,
+    head_ref: &str,
+) -> Result<(), WorktreeError> {
+    fetch_pr_commit_for_branch(
+        repo_root,
+        DEFAULT_BRANCH_NAME,
+        pr_number,
+        head_sha,
+        head_ref,
+    )
 }
 
 /// Computes the unified diff, diff stat, and changed file list for `base_branch...head_sha`.
@@ -188,36 +247,44 @@ pub fn compute_pr_diff(
     })
 }
 
-/// Returns `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
-pub fn is_origin_main_ancestor(workdir: &Path) -> Result<bool, WorktreeError> {
-    let _ = refresh_origin_main(workdir)?;
+/// Returns `true` when `refs/remotes/origin/<default_branch>` is an ancestor of `HEAD` in `workdir`.
+pub fn is_origin_branch_ancestor(
+    workdir: &Path,
+    default_branch: &str,
+) -> Result<bool, WorktreeError> {
+    let _ = refresh_origin_branch(workdir, default_branch)?;
+    let remote_ref = origin_branch_ref(default_branch);
     let status = Command::new("git")
         .arg("-C")
         .arg(workdir)
-        .args([
-            "merge-base",
-            "--is-ancestor",
-            "refs/remotes/origin/main",
-            "HEAD",
-        ])
+        .args(["merge-base", "--is-ancestor", &remote_ref, "HEAD"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .status()?;
     Ok(status.success())
 }
 
-/// Refreshes `origin/main` and merges it into `HEAD` in `workdir`.
+/// Returns `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
+pub fn is_origin_main_ancestor(workdir: &Path) -> Result<bool, WorktreeError> {
+    is_origin_branch_ancestor(workdir, DEFAULT_BRANCH_NAME)
+}
+
+/// Refreshes `origin/<default_branch>` and merges it into `HEAD` in `workdir`.
 ///
 /// If merge conflicts occur, leaves the worktree in the conflicted state so Stage 5c
 /// (`conflict_resolution`) can inspect and resolve them, returning the unmerged file list.
-pub fn merge_origin_main(workdir: &Path) -> Result<MergeOriginMainResult, WorktreeError> {
-    if is_origin_main_ancestor(workdir)? {
+pub fn merge_origin_branch(
+    workdir: &Path,
+    default_branch: &str,
+) -> Result<MergeOriginMainResult, WorktreeError> {
+    if is_origin_branch_ancestor(workdir, default_branch)? {
         return Ok(MergeOriginMainResult::AlreadyUpToDate);
     }
 
+    let remote_ref = origin_branch_ref(default_branch);
     let output = Command::new("git")
         .arg("-C")
         .arg(workdir)
-        .args(["merge", "--no-edit", "refs/remotes/origin/main"])
+        .args(["merge", "--no-edit", &remote_ref])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
 
@@ -239,13 +306,14 @@ pub fn merge_origin_main(workdir: &Path) -> Result<MergeOriginMainResult, Worktr
     }
 
     Err(WorktreeError::GitCommand {
-        args: vec![
-            "merge".to_string(),
-            "--no-edit".to_string(),
-            "refs/remotes/origin/main".to_string(),
-        ],
+        args: vec!["merge".to_string(), "--no-edit".to_string(), remote_ref],
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
     })
+}
+
+/// Refreshes `origin/main` and merges it into `HEAD` in `workdir`.
+pub fn merge_origin_main(workdir: &Path) -> Result<MergeOriginMainResult, WorktreeError> {
+    merge_origin_branch(workdir, DEFAULT_BRANCH_NAME)
 }
 
 /// Aborts an in-progress merge in `workdir` (benign no-op if no merge is in progress).
@@ -254,13 +322,22 @@ pub fn abort_merge(workdir: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+/// Reads a tracked file directly from `origin/<default_branch>` without touching the working tree.
+pub fn read_file_from_origin_branch(
+    repo_root: &Path,
+    default_branch: &str,
+    relative_path: &str,
+) -> Result<String, WorktreeError> {
+    let spec = format!("{}:{relative_path}", origin_branch_ref(default_branch));
+    run_git(repo_root, &["show", &spec])
+}
+
 /// Reads a tracked file directly from `origin/main` without touching the working tree.
 pub fn read_file_from_origin_main(
     repo_root: &Path,
     relative_path: &str,
 ) -> Result<String, WorktreeError> {
-    let spec = format!("refs/remotes/origin/main:{relative_path}");
-    run_git(repo_root, &["show", &spec])
+    read_file_from_origin_branch(repo_root, DEFAULT_BRANCH_NAME, relative_path)
 }
 
 /// Resolves the Git repository root (`--show-toplevel`) from `dir`.
@@ -494,6 +571,7 @@ impl Drop for WorktreeGuard {
 pub struct WorktreeManager {
     repo_root: PathBuf,
     base_dir: PathBuf,
+    default_branch: String,
     holder: Option<WorktreeHolder>,
     pid_liveness: PidLivenessFn,
 }
@@ -503,6 +581,7 @@ impl std::fmt::Debug for WorktreeManager {
         f.debug_struct("WorktreeManager")
             .field("repo_root", &self.repo_root)
             .field("base_dir", &self.base_dir)
+            .field("default_branch", &self.default_branch)
             .field("holder", &self.holder)
             .finish_non_exhaustive()
     }
@@ -523,9 +602,23 @@ impl WorktreeManager {
         Ok(Self {
             repo_root,
             base_dir,
+            default_branch: DEFAULT_BRANCH_NAME.to_string(),
             holder: None,
             pid_liveness: Arc::new(is_pid_alive),
         })
+    }
+
+    /// Configures the remote default branch name (defaults to `"main"` when unspecified or blank).
+    #[must_use]
+    pub fn with_default_branch(mut self, default_branch: impl Into<String>) -> Self {
+        let raw = default_branch.into();
+        self.default_branch = normalize_default_branch(Some(&raw)).to_string();
+        self
+    }
+
+    /// Returns the configured remote default branch name.
+    pub fn default_branch(&self) -> &str {
+        &self.default_branch
     }
 
     /// Attaches holder metadata (`agent_login`, `run_id`, `pid`) written into `<git-common-dir>/fabrica-worktrees/`
@@ -572,12 +665,12 @@ impl WorktreeManager {
         Ok(reaped)
     }
 
-    /// Creates a detached read-only worktree at `origin/main` (Stages 2 & 7).
+    /// Creates a detached read-only worktree at `origin/<default_branch>` (Stages 2 & 7).
     pub fn create_detached_at_origin_main(
         &self,
         label: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let origin_main_sha = refresh_origin_main(&self.repo_root)?;
+        let origin_main_sha = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
         self.create_detached_at_commit(&origin_main_sha, label)
     }
 
@@ -611,11 +704,17 @@ impl WorktreeManager {
         head_sha: &str,
         head_ref: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        fetch_pr_commit(&self.repo_root, pr_number, head_sha, head_ref)?;
+        fetch_pr_commit_for_branch(
+            &self.repo_root,
+            &self.default_branch,
+            pr_number,
+            head_sha,
+            head_ref,
+        )?;
         self.create_detached_at_commit(head_sha, &format!("review-pr-{pr_number}"))
     }
 
-    /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/main`
+    /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/<default_branch>`
     /// and records the exact `base_sha`.
     ///
     /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target branch
@@ -626,7 +725,7 @@ impl WorktreeManager {
         issue_number: u64,
         title_or_slug: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let base_sha = refresh_origin_main(&self.repo_root)?;
+        let base_sha = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
         let branch = issue_branch_name(issue_number, title_or_slug);
         let dir = self.unique_worktree_dir(&format!("issue-{issue_number}"));
 
@@ -661,7 +760,7 @@ impl WorktreeManager {
         &self,
         remote_branch: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let _ = refresh_origin_main(&self.repo_root)?;
+        let _ = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
         let refspec = format!("refs/heads/{remote_branch}:refs/remotes/origin/{remote_branch}");
         run_git(&self.repo_root, &["fetch", "origin", &refspec])?;
 
@@ -696,7 +795,8 @@ impl WorktreeManager {
         );
         let issue_number = parse_issue_number_from_branch(remote_branch);
         guard.metadata_path = self.write_owner_metadata(&dir, Some(remote_branch), issue_number)?;
-        guard.base_sha = run_git(&dir, &["merge-base", "refs/remotes/origin/main", "HEAD"])
+        let default_remote_ref = origin_branch_ref(&self.default_branch);
+        guard.base_sha = run_git(&dir, &["merge-base", &default_remote_ref, "HEAD"])
             .or_else(|_| run_git(&dir, &["rev-parse", "HEAD"]))?;
         Ok(guard)
     }
@@ -2074,5 +2174,92 @@ mod tests {
         ));
         assert!(alpha_path.exists());
         alpha_wt.cleanup().unwrap();
+    }
+
+    #[test]
+    fn non_main_default_branch_worktree_lifecycle_and_merge() {
+        let root = tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let seed = root.path().join("seed");
+        let clone = root.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=master"]);
+        git(&seed, &["init", "--initial-branch=master"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "bot@example.invalid"]);
+        std::fs::write(seed.join("README.md"), "master repo\n").unwrap();
+        git(&seed, &["add", "README.md"]);
+        git(&seed, &["commit", "-m", "chore: seed master"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "master"]);
+
+        git(
+            root.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+        git(&clone, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&clone, &["config", "user.email", "bot@example.invalid"]);
+
+        // 1. resolve_local_default_branch detects `master` via origin/HEAD, and falls back to `main` when unset.
+        assert_eq!(resolve_local_default_branch(&clone), "master");
+        git(&clone, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(resolve_local_default_branch(&clone), "main");
+
+        let wt_root = tempdir().unwrap();
+        let mgr = WorktreeManager::new(&clone, wt_root.path().join("agent"), &[])
+            .unwrap()
+            .with_default_branch("master");
+
+        // 2. Detached readiness worktree and feature worktree work without any `main` branch.
+        let detached = mgr.create_detached_at_origin_main("stage2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(detached.path().join("README.md")).unwrap(),
+            "master repo\n"
+        );
+        detached.cleanup().unwrap();
+
+        let feat = mgr
+            .create_feature_worktree(108, "non-main-worktree")
+            .unwrap();
+        let pr_branch = feat.branch().unwrap().to_string();
+        std::fs::write(feat.path().join("feature.txt"), "feature\n").unwrap();
+        git(feat.path(), &["add", "feature.txt"]);
+        git(feat.path(), &["commit", "-m", "feat: add feature"]);
+        git(feat.path(), &["push", "-u", "origin", &pr_branch]);
+        let pr_sha = git(feat.path(), &["rev-parse", "HEAD"]);
+        feat.cleanup().unwrap();
+
+        // 3. Detached review worktree fetches the PR commit cleanly on a master repo.
+        let review_wt = mgr
+            .create_detached_review_worktree(42, &pr_sha, &pr_branch)
+            .unwrap();
+        assert_eq!(git(review_wt.path(), &["rev-parse", "HEAD"]), pr_sha);
+        review_wt.cleanup().unwrap();
+
+        // 4. Advance origin/master, reconstruct PR worktree, verify ancestor check + merge_origin_branch.
+        std::fs::write(seed.join("upstream.txt"), "master advance\n").unwrap();
+        git(&seed, &["add", "upstream.txt"]);
+        git(&seed, &["commit", "-m", "chore: advance master"]);
+        git(&seed, &["push", "origin", "master"]);
+
+        let recon = mgr.reconstruct_remote_pr_worktree(&pr_branch).unwrap();
+        assert!(!is_origin_branch_ancestor(recon.path(), "master").unwrap());
+        let merge_res = merge_origin_branch(recon.path(), "master").unwrap();
+        assert!(matches!(
+            merge_res,
+            MergeOriginMainResult::MergedCleanly { .. }
+        ));
+        assert!(is_origin_branch_ancestor(recon.path(), "master").unwrap());
+        assert!(recon.path().join("upstream.txt").exists());
+        recon.cleanup().unwrap();
     }
 }

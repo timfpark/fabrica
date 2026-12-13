@@ -9,7 +9,7 @@ schema_version: 1
 
 You are executing Stage 7 (`{{stage}}`) for repository `{{repo}}` following the merge of Pull Request #{{pr_number}} (merge commit `{{merge_commit_sha}}`) for GitHub Issue #{{issue_number}}.
 
-Your workspace is a **read-only** detached worktree at post-merge `origin/main`. Do **not** edit files, commit, or create GitHub issues directly.
+Your workspace is a **read-only** detached worktree at post-merge `origin/{{base_branch}}`. Do **not** edit files, commit, or create GitHub issues directly.
 
 Review the merged diff and review discussion to propose between `0` and `5` high-signal follow-up items for human triage (`needs-triage`).
 
