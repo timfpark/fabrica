@@ -591,4 +591,171 @@ describe("AgentDetailPage (/agents/{agent})", () => {
     expect(await screen.findByText(xssPayload)).toBeInTheDocument();
     expect(container.querySelector("img")).toBeNull();
   });
+
+  it("re-enables cursor pagination when a snapshot reload supersedes an in-flight load-more request", async () => {
+    let resolveStaleLoadMore: ((response: Response) => void) | null = null;
+
+    const initialAllRepoPage = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(202, {
+          event: "all.repo.initial",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-all-repo-2",
+    });
+
+    const staleAllRepoPage2 = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(201, {
+          event: "stale.page.event",
+          repo: "octo/demo",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    const fabricaSnapshot = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(302, {
+          event: "fabrica.snapshot.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-fabrica-2",
+    });
+
+    const fabricaPage2 = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(301, {
+          event: "fabrica.older.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ agents: initialAllRepoPage.fleet_states }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const repo = parsed.searchParams.get("repo");
+        const cursor = parsed.searchParams.get("cursor");
+
+        if (repo === null && cursor === "cursor-all-repo-2") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleLoadMore = resolve;
+          });
+        }
+        if (repo === "timfpark/fabrica" && cursor === null) {
+          return Promise.resolve(
+            new Response(JSON.stringify(fabricaSnapshot), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (repo === "timfpark/fabrica" && cursor === "cursor-fabrica-2") {
+          return Promise.resolve(
+            new Response(JSON.stringify(fabricaPage2), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(initialAllRepoPage), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("all.repo.initial")).toBeInTheDocument();
+
+    // Start load-more; its fetch remains pending.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(
+      screen.getByRole("button", { name: "Loading older events…" }),
+    ).toBeDisabled();
+
+    // Trigger a snapshot reload via RepoBadge while load-more is still in flight.
+    const fabricaStrip = screen.getByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    fireEvent.click(
+      within(fabricaStrip).getByRole("button", {
+        name: "timfpark/fabrica",
+      }),
+    );
+
+    expect(
+      await screen.findByText("fabrica.snapshot.event"),
+    ).toBeInTheDocument();
+
+    // The load-more button must be re-enabled by the fresh snapshot.
+    const loadMoreButton = screen.getByRole("button", {
+      name: "Load older events",
+    });
+    expect(loadMoreButton).toBeEnabled();
+
+    // Resolving the stale load-more must not append stale events or break the button.
+    expect(resolveStaleLoadMore).not.toBeNull();
+    await act(async () => {
+      resolveStaleLoadMore!(
+        new Response(JSON.stringify(staleAllRepoPage2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("stale.page.event")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeEnabled();
+
+    // Subsequent cursor pagination on the new snapshot works normally.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(await screen.findByText("fabrica.older.event")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+  });
 });

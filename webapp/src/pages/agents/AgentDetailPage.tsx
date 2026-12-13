@@ -157,6 +157,7 @@ export function AgentDetailPage() {
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const loadMoreSeqRef = useRef<number>(0);
 
   const applySnapshot = useCallback(
     (requestSeq: number, result: AgentActivityFetchResult): void => {
@@ -171,6 +172,7 @@ export function AgentDetailPage() {
         setRecentIssues(result.data.recent_issues);
         setEvents(result.data.recent_events);
         setNextCursor(result.data.next_cursor ?? null);
+        setIsLoadingMore(false);
         setLoadMoreError(null);
       }
       setErrorMessage(result.errorMessage);
@@ -251,6 +253,8 @@ export function AgentDetailPage() {
       return;
     }
     const requestSeq = requestSeqRef.current;
+    const loadMoreSeq = loadMoreSeqRef.current + 1;
+    loadMoreSeqRef.current = loadMoreSeq;
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
@@ -261,7 +265,13 @@ export function AgentDetailPage() {
       timeBounds.to,
       nextCursor,
     ).then((result) => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
+      if (!activeRef.current) {
+        return;
+      }
+      if (requestSeqRef.current !== requestSeq) {
+        if (loadMoreSeqRef.current === loadMoreSeq) {
+          setIsLoadingMore(false);
+        }
         return;
       }
       if (result.data !== null) {
@@ -275,7 +285,9 @@ export function AgentDetailPage() {
           result.errorMessage ?? "Unable to load older agent events",
         );
       }
-      setIsLoadingMore(false);
+      if (loadMoreSeqRef.current === loadMoreSeq) {
+        setIsLoadingMore(false);
+      }
     });
   }, [
     agent,
