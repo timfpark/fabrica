@@ -1240,7 +1240,7 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
 
     // 2. All-repo roster filtered to the last 24h (excludes old-review)
     let from_24h = (now - ChronoDuration::hours(24)).to_rfc3339();
-    let roster: AgentsSummaryResponse = client
+    let all_repo_roster: AgentsSummaryResponse = client
         .get(format!("{base_url}/v1/agents"))
         .query(&[("from", from_24h.as_str())])
         .bearer_auth("agents-read")
@@ -1251,8 +1251,8 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
         .await
         .expect("roster json");
 
-    assert_eq!(roster.agents.len(), 2);
-    let a = &roster.agents[0];
+    assert_eq!(all_repo_roster.agents.len(), 2);
+    let a = &all_repo_roster.agents[0];
     assert_eq!(a.agent, alejandro);
     assert_eq!(a.overall_status, FleetAgentStatus::Active);
     assert_eq!(a.repos, vec!["octo/repo-a", "octo/repo-b"]);

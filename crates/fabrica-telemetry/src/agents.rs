@@ -316,7 +316,9 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     if existing.issue_trace_id.trim().is_empty()
                         && !participant.issue_trace_id.trim().is_empty()
                     {
-                        existing.issue_trace_id = participant.issue_trace_id.clone();
+                        existing
+                            .issue_trace_id
+                            .clone_from(&participant.issue_trace_id);
                     }
                 })
                 .or_insert_with(|| {
@@ -423,13 +425,16 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                 .as_ref()
                 .map(|lc| lc.issue_trace_id.clone())
                 .unwrap_or(acc.issue_trace_id);
-            let status = lifecycle.as_ref().map(|lc| lc.status).unwrap_or_else(|| {
-                if direct_merged_issues.contains(&(issue_repo.clone(), issue_number)) {
-                    IssueLifecycleStatus::Merged
-                } else {
-                    IssueLifecycleStatus::InProgress
-                }
-            });
+            let status = lifecycle.as_ref().map_or_else(
+                || {
+                    if direct_merged_issues.contains(&(issue_repo.clone(), issue_number)) {
+                        IssueLifecycleStatus::Merged
+                    } else {
+                        IssueLifecycleStatus::InProgress
+                    }
+                },
+                |lc| lc.status,
+            );
             let pr_number = lifecycle.as_ref().and_then(|lc| lc.pr_number).or_else(|| {
                 fallback_pr_numbers
                     .get(&(issue_repo.clone(), issue_number))
@@ -572,29 +577,33 @@ mod tests {
     use fabrica_core::telemetry_api::IngestEventsRequest;
     use serde_json::{Map, json};
 
-    fn make_event(
-        event_id: &str,
-        repo: &str,
-        agent: &str,
-        event: &str,
+    struct TestEvent<'a> {
+        event_id: &'a str,
+        repo: &'a str,
+        agent: &'a str,
+        event: &'a str,
         stage: Option<Stage>,
         issue_number: Option<u64>,
         pr_number: Option<u64>,
         ts: DateTime<Utc>,
         fields: Map<String, Value>,
-    ) -> LogRecord {
+    }
+
+    fn make_event(spec: TestEvent<'_>) -> LogRecord {
         let corr = CorrelationContext {
-            agent: agent.to_string(),
-            repo: repo.to_string(),
+            agent: spec.agent.to_string(),
+            repo: spec.repo.to_string(),
             run_id: "run-1".to_string(),
-            stage: stage.map(StageId::from),
-            issue_number,
-            issue_trace_id: issue_number.map(|n| compute_issue_trace_id(repo, n)),
-            pr_number,
+            stage: spec.stage.map(StageId::from),
+            issue_number: spec.issue_number,
+            issue_trace_id: spec
+                .issue_number
+                .map(|n| compute_issue_trace_id(spec.repo, n)),
+            pr_number: spec.pr_number,
             ..Default::default()
         };
-        let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, fields);
-        rec.event_id = event_id.to_string();
+        let mut rec = LogRecord::new(LogLevel::Info, spec.event, &corr, spec.ts, spec.fields);
+        rec.event_id = spec.event_id.to_string();
         rec
     }
 
@@ -696,78 +705,78 @@ mod tests {
 
         // Activity for Alejandro across repo-a (issue #10 authored + merged directly) and
         // repo-b (issue #20 authored + human-merged via lifecycle, issue #21 reviewed).
-        let claim_10 = make_event(
-            "ev-claim-10",
-            "octo/repo-a",
-            "octo-agent-alejandro[bot]",
-            events::WORK_CLAIMED,
-            Some(Stage::Implementation),
-            Some(10),
-            None,
-            now - ChronoDuration::minutes(20),
-            Map::new(),
-        );
+        let claim_10 = make_event(TestEvent {
+            event_id: "ev-claim-10",
+            repo: "octo/repo-a",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::WORK_CLAIMED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(10),
+            pr_number: None,
+            ts: now - ChronoDuration::minutes(20),
+            fields: Map::new(),
+        });
         let mut copilot_fields = Map::new();
         copilot_fields.insert("ai_credits".to_string(), json!(2.5));
         copilot_fields.insert("input_tokens".to_string(), json!(1000));
         copilot_fields.insert("output_tokens".to_string(), json!(400));
         copilot_fields.insert(event_fields::DURATION_MS.to_string(), json!(12_000));
-        let copilot_10 = make_event(
-            "ev-copilot-10",
-            "octo/repo-a",
-            "octo-agent-alejandro[bot]",
-            events::COPILOT_COMPLETED,
-            Some(Stage::Implementation),
-            Some(10),
-            Some(100),
-            now - ChronoDuration::minutes(15),
-            copilot_fields,
-        );
-        let merged_10 = make_event(
-            "ev-merged-10",
-            "octo/repo-a",
-            "octo-agent-alejandro[bot]",
-            events::PR_MERGED,
-            None,
-            Some(10),
-            Some(100),
-            now - ChronoDuration::minutes(10),
-            Map::new(),
-        );
+        let copilot_10 = make_event(TestEvent {
+            event_id: "ev-copilot-10",
+            repo: "octo/repo-a",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::COPILOT_COMPLETED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(10),
+            pr_number: Some(100),
+            ts: now - ChronoDuration::minutes(15),
+            fields: copilot_fields,
+        });
+        let merged_10 = make_event(TestEvent {
+            event_id: "ev-merged-10",
+            repo: "octo/repo-a",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::PR_MERGED,
+            stage: None,
+            issue_number: Some(10),
+            pr_number: Some(100),
+            ts: now - ChronoDuration::minutes(10),
+            fields: Map::new(),
+        });
 
-        let claim_20 = make_event(
-            "ev-claim-20",
-            "octo/repo-b",
-            "octo-agent-alejandro[bot]",
-            events::WORK_CLAIMED,
-            Some(Stage::Implementation),
-            Some(20),
-            None,
-            now - ChronoDuration::minutes(12),
-            Map::new(),
-        );
-        let review_21 = make_event(
-            "ev-review-21",
-            "octo/repo-b",
-            "octo-agent-alejandro[bot]",
-            events::REVIEW_SUBMITTED,
-            Some(Stage::Review),
-            Some(21),
-            Some(210),
-            now - ChronoDuration::minutes(5),
-            Map::new(),
-        );
-        let escalation_20 = make_event(
-            "ev-esc-20",
-            "octo/repo-b",
-            "octo-agent-alejandro[bot]",
-            events::ESCALATION_TRIGGERED,
-            Some(Stage::Feedback),
-            Some(20),
-            Some(200),
-            now - ChronoDuration::minutes(4),
-            Map::new(),
-        );
+        let claim_20 = make_event(TestEvent {
+            event_id: "ev-claim-20",
+            repo: "octo/repo-b",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::WORK_CLAIMED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(20),
+            pr_number: None,
+            ts: now - ChronoDuration::minutes(12),
+            fields: Map::new(),
+        });
+        let review_21 = make_event(TestEvent {
+            event_id: "ev-review-21",
+            repo: "octo/repo-b",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::REVIEW_SUBMITTED,
+            stage: Some(Stage::Review),
+            issue_number: Some(21),
+            pr_number: Some(210),
+            ts: now - ChronoDuration::minutes(5),
+            fields: Map::new(),
+        });
+        let escalation_20 = make_event(TestEvent {
+            event_id: "ev-esc-20",
+            repo: "octo/repo-b",
+            agent: "octo-agent-alejandro[bot]",
+            event: events::ESCALATION_TRIGGERED,
+            stage: Some(Stage::Feedback),
+            issue_number: Some(20),
+            pr_number: Some(200),
+            ts: now - ChronoDuration::minutes(4),
+            fields: Map::new(),
+        });
 
         ingestion
             .ingest_events(IngestEventsRequest {
@@ -880,87 +889,87 @@ mod tests {
             now - ChronoDuration::seconds(5),
         );
 
-        let claim_1 = make_event(
-            "ev-1",
-            "octo/repo-a",
+        let claim_1 = make_event(TestEvent {
+            event_id: "ev-1",
+            repo: "octo/repo-a",
             agent,
-            events::WORK_CLAIMED,
-            Some(Stage::Implementation),
-            Some(1),
-            None,
-            now - ChronoDuration::minutes(30),
-            Map::new(),
-        );
-        let review_1 = make_event(
-            "ev-2",
-            "octo/repo-a",
+            event: events::WORK_CLAIMED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(1),
+            pr_number: None,
+            ts: now - ChronoDuration::minutes(30),
+            fields: Map::new(),
+        });
+        let review_1 = make_event(TestEvent {
+            event_id: "ev-2",
+            repo: "octo/repo-a",
             agent,
-            events::REVIEW_SUBMITTED,
-            Some(Stage::Review),
-            Some(1),
-            Some(11),
-            now - ChronoDuration::minutes(25),
-            Map::new(),
-        );
+            event: events::REVIEW_SUBMITTED,
+            stage: Some(Stage::Review),
+            issue_number: Some(1),
+            pr_number: Some(11),
+            ts: now - ChronoDuration::minutes(25),
+            fields: Map::new(),
+        });
         let mut copilot_fields = Map::new();
         copilot_fields.insert("ai_credits".to_string(), json!(3.0));
         copilot_fields.insert("input_tokens".to_string(), json!(2000));
         copilot_fields.insert("output_tokens".to_string(), json!(800));
         copilot_fields.insert(event_fields::DURATION_MS.to_string(), json!(10_000));
-        let copilot_1 = make_event(
-            "ev-3",
-            "octo/repo-a",
+        let copilot_1 = make_event(TestEvent {
+            event_id: "ev-3",
+            repo: "octo/repo-a",
             agent,
-            events::COPILOT_COMPLETED,
-            Some(Stage::Implementation),
-            Some(1),
-            Some(11),
-            now - ChronoDuration::minutes(20),
-            copilot_fields,
-        );
+            event: events::COPILOT_COMPLETED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(1),
+            pr_number: Some(11),
+            ts: now - ChronoDuration::minutes(20),
+            fields: copilot_fields,
+        });
 
         // Runner gate command counts toward active_execution_ms; copilot_tool does NOT.
         let mut gate_fields = Map::new();
         gate_fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
         gate_fields.insert(event_fields::DURATION_MS.to_string(), json!(5_000));
-        let cmd_gate = make_event(
-            "ev-4",
-            "octo/repo-a",
+        let cmd_gate = make_event(TestEvent {
+            event_id: "ev-4",
+            repo: "octo/repo-a",
             agent,
-            events::COMMAND_COMPLETED,
-            Some(Stage::Implementation),
-            Some(1),
-            Some(11),
-            now - ChronoDuration::minutes(19),
-            gate_fields,
-        );
+            event: events::COMMAND_COMPLETED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(1),
+            pr_number: Some(11),
+            ts: now - ChronoDuration::minutes(19),
+            fields: gate_fields,
+        });
 
         let mut tool_fields = Map::new();
         tool_fields.insert(event_fields::SOURCE.to_string(), json!("copilot_tool"));
         tool_fields.insert(event_fields::DURATION_MS.to_string(), json!(7_000));
-        let cmd_tool = make_event(
-            "ev-5",
-            "octo/repo-a",
+        let cmd_tool = make_event(TestEvent {
+            event_id: "ev-5",
+            repo: "octo/repo-a",
             agent,
-            events::COMMAND_COMPLETED,
-            Some(Stage::Implementation),
-            Some(1),
-            Some(11),
-            now - ChronoDuration::minutes(18),
-            tool_fields,
-        );
+            event: events::COMMAND_COMPLETED,
+            stage: Some(Stage::Implementation),
+            issue_number: Some(1),
+            pr_number: Some(11),
+            ts: now - ChronoDuration::minutes(18),
+            fields: tool_fields,
+        });
 
-        let review_b = make_event(
-            "ev-6",
-            "octo/repo-b",
+        let review_b = make_event(TestEvent {
+            event_id: "ev-6",
+            repo: "octo/repo-b",
             agent,
-            events::REVIEW_SUBMITTED,
-            Some(Stage::Review),
-            Some(2),
-            Some(22),
-            now - ChronoDuration::minutes(10),
-            Map::new(),
-        );
+            event: events::REVIEW_SUBMITTED,
+            stage: Some(Stage::Review),
+            issue_number: Some(2),
+            pr_number: Some(22),
+            ts: now - ChronoDuration::minutes(10),
+            fields: Map::new(),
+        });
 
         ingestion
             .ingest_events(IngestEventsRequest {
