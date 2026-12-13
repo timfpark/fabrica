@@ -8,6 +8,11 @@ type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
 type LocksHealthResponse = components["schemas"]["LocksHealthResponse"];
+type ReviewsEffectivenessResponse =
+  components["schemas"]["ReviewsEffectivenessResponse"];
+type CommandBaselinesResponse =
+  components["schemas"]["CommandBaselinesResponse"];
+type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 type DurationDistribution = components["schemas"]["DurationDistribution"];
 
 function makeDist(
@@ -127,14 +132,164 @@ function makeLocksHealth(
   };
 }
 
+function makeReviewsEffectiveness(
+  overrides: Partial<ReviewsEffectivenessResponse> = {},
+): ReviewsEffectivenessResponse {
+  return {
+    groups: [
+      {
+        author_model: "claude-sonnet-4.6",
+        reviewer_model: "gpt-5.4",
+        review_count: 14,
+        blocking_findings: 6,
+        non_blocking_findings: 4,
+        fixed_count: 7,
+        disputed_count: 2,
+        deferred_count: 1,
+        first_pass_approval_rate: 0.714,
+        mean_rework_rounds: 0.36,
+        review_queue_wait_ms: makeDist(420_000, {
+          count: 14,
+          p50_ms: 360_000,
+          p90_ms: 900_000,
+          p95_ms: 1_200_000,
+        }),
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeCommandBaselines(
+  overrides: Partial<CommandBaselinesResponse> = {},
+): CommandBaselinesResponse {
+  return {
+    groups: [
+      {
+        repo: "timfpark/fabrica",
+        command_fingerprint: "cmd:cargo-test",
+        cache_state: "warm",
+        host_profile_hash: "host:abc123def456",
+        branch_context: "pr",
+        distribution: makeDist(45_000, {
+          count: 10,
+          p50_ms: 42_000,
+          p90_ms: 68_000,
+        }),
+        recent_samples: [
+          {
+            ts: "2026-12-12T12:00:00Z",
+            duration_ms: 44_000,
+            exit_code: 0,
+            head_sha: "aaaa111",
+          },
+          {
+            ts: "2026-12-12T11:00:00Z",
+            duration_ms: 40_000,
+            exit_code: 0,
+            head_sha: "bbbb222",
+          },
+        ],
+      },
+      {
+        repo: "timfpark/fabrica",
+        command_fingerprint: "cmd:cargo-test",
+        cache_state: "warm",
+        host_profile_hash: "host:abc123def456",
+        branch_context: "main",
+        distribution: makeDist(40_000, {
+          count: 6,
+          p50_ms: 38_000,
+          p90_ms: 55_000,
+        }),
+        recent_samples: [
+          {
+            ts: "2026-12-12T12:30:00Z",
+            duration_ms: 38_000,
+            exit_code: 0,
+            merge_commit_sha: "cccc333",
+          },
+          {
+            ts: "2026-12-12T10:30:00Z",
+            duration_ms: 39_500,
+            exit_code: 0,
+            merge_commit_sha: "dddd444",
+          },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeCiBaselines(
+  overrides: Partial<CiBaselinesResponse> = {},
+): CiBaselinesResponse {
+  return {
+    groups: [
+      {
+        repo: "timfpark/fabrica",
+        check_name: "rust-test",
+        runner_label: "ubuntu-latest",
+        branch_context: "pr",
+        distribution: makeDist(120_000, {
+          count: 15,
+          p50_ms: 110_000,
+          p90_ms: 180_000,
+        }),
+        recent_samples: [
+          {
+            ts: "2026-12-12T12:15:00Z",
+            duration_ms: 115_000,
+            conclusion: "success",
+            head_sha: "eee555",
+          },
+          {
+            ts: "2026-12-12T11:15:00Z",
+            duration_ms: 105_000,
+            conclusion: "failure",
+            head_sha: "fff666",
+          },
+        ],
+      },
+      {
+        repo: "timfpark/fabrica",
+        check_name: "rust-test",
+        runner_label: "ubuntu-latest",
+        branch_context: "main",
+        distribution: makeDist(130_000, {
+          count: 8,
+          p50_ms: 125_000,
+          p90_ms: 190_000,
+        }),
+        recent_samples: [
+          {
+            ts: "2026-12-12T12:45:00Z",
+            duration_ms: 125_000,
+            conclusion: "success",
+            merge_commit_sha: "ggg777",
+          },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
 interface FetchStubOptions {
   readonly kpis?: KpisSummaryResponse | number | Error;
   readonly locks?: LocksHealthResponse | number | Error;
+  readonly reviews?: ReviewsEffectivenessResponse | number | Error;
+  readonly commandBaselines?: CommandBaselinesResponse | number | Error;
+  readonly ciBaselines?: CiBaselinesResponse | number | Error;
 }
 
 function stubKpisFetch(options: FetchStubOptions = {}) {
   const kpis = options.kpis ?? makeKpisSummary();
   const locks = options.locks ?? makeLocksHealth();
+  const reviews = options.reviews ?? makeReviewsEffectiveness();
+  const commandBaselines = options.commandBaselines ?? makeCommandBaselines();
+  const ciBaselines = options.ciBaselines ?? makeCiBaselines();
   const recordedUrls: string[] = [];
 
   const spy = vi
@@ -190,6 +345,53 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
         }
         return Promise.resolve(
           new Response(JSON.stringify(locks), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/reviews/effectiveness")) {
+        if (reviews instanceof Error) {
+          return Promise.reject(reviews);
+        }
+        if (typeof reviews === "number") {
+          return Promise.resolve(new Response("{}", { status: reviews }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(reviews), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/baselines/commands")) {
+        if (commandBaselines instanceof Error) {
+          return Promise.reject(commandBaselines);
+        }
+        if (typeof commandBaselines === "number") {
+          return Promise.resolve(
+            new Response("{}", { status: commandBaselines }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(commandBaselines), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/baselines/ci")) {
+        if (ciBaselines instanceof Error) {
+          return Promise.reject(ciBaselines);
+        }
+        if (typeof ciBaselines === "number") {
+          return Promise.resolve(new Response("{}", { status: ciBaselines }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(ciBaselines), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
@@ -363,5 +565,174 @@ describe("KpisPage (/kpis)", () => {
     await waitFor(() => {
       expect(spy.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
     });
+  });
+
+  it("renders Review Effectiveness calibration and Rolling Command & CI Baselines with SVG sparklines", async () => {
+    const { recordedUrls } = stubKpisFetch();
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    // Review Effectiveness table grouped by (author_model, reviewer_model).
+    expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(screen.getByText("reviewed by gpt-5.4")).toBeInTheDocument();
+    expect(screen.getByText("6B / 4NB")).toBeInTheDocument();
+    expect(screen.getByText("70.0%")).toBeInTheDocument();
+    expect(screen.getByText("20.0%")).toBeInTheDocument();
+    expect(screen.getByText("10.0%")).toBeInTheDocument();
+    expect(screen.getByText("71.4%")).toBeInTheDocument();
+    expect(screen.getByText("0.36")).toBeInTheDocument();
+    expect(screen.getByText("6m 00s / 15m 00s")).toBeInTheDocument();
+
+    // Rolling Command Baselines paired pre-merge PR vs post-merge main.
+    expect(screen.getByText("cmd:cargo-test")).toBeInTheDocument();
+    expect(screen.getByText("host:abc123def456")).toBeInTheDocument();
+    expect(screen.getByText("warm")).toBeInTheDocument();
+    expect(screen.getByText("42.0s / 1m 08s")).toBeInTheDocument();
+    expect(screen.getByText("38.0s / 55.0s")).toBeInTheDocument();
+    expect(screen.getByText("-4.0s")).toBeInTheDocument();
+
+    // Rolling CI Baselines paired pre-merge PR vs post-merge main.
+    expect(screen.getByText("rust-test")).toBeInTheDocument();
+    expect(screen.getByText("ubuntu-latest")).toBeInTheDocument();
+    expect(screen.getByText("1m 50s / 3m 00s")).toBeInTheDocument();
+    expect(screen.getByText("2m 05s / 3m 10s")).toBeInTheDocument();
+    expect(screen.getByText("+15.0s")).toBeInTheDocument();
+
+    // Chronologically ordered SVG sparklines are rendered for PR and main series.
+    expect(
+      screen.getByRole("img", {
+        name: /cmd:cargo-test \(warm, host:abc123def456\) pre-merge PR trend: 2 samples chronologically from 40\.0s to 44\.0s/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", {
+        name: /rust-test \(ubuntu-latest\) post-merge main trend: 1 sample at 2m 05s/,
+      }),
+    ).toBeInTheDocument();
+
+    // All-repo slice omits repo & agent query params on all three new endpoints.
+    for (const endpoint of [
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ]) {
+      const url = recordedUrls.find((item) => item.includes(endpoint));
+      expect(url).toBeDefined();
+      expect(url).not.toContain("repo=");
+      expect(url).not.toContain("agent=");
+    }
+
+    // Strict CSP invariant: zero inline styles anywhere on the page.
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("slices Review Effectiveness and Command/CI Baselines by repo and agent", async () => {
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?repo=timfpark/fabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d",
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(await screen.findByText("cmd:cargo-test")).toBeInTheDocument();
+    expect(await screen.findByText("rust-test")).toBeInTheDocument();
+
+    for (const endpoint of [
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ]) {
+      const url = recordedUrls.find((item) => item.includes(endpoint));
+      expect(url).toContain("repo=timfpark%2Ffabrica");
+      expect(url).toContain("agent=octo-agent-alejandro%5Bbot%5D");
+    }
+  });
+
+  it("isolates Review Effectiveness and Baselines empty/error states from core KPI failures", async () => {
+    stubKpisFetch({
+      kpis: 500,
+      locks: 500,
+      reviews: makeReviewsEffectiveness(),
+      commandBaselines: 503,
+      ciBaselines: { groups: [] },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    // Core KPI failure does not block Review Effectiveness or Baselines panels.
+    expect(
+      await screen.findByText("Unable to load engineering KPIs"),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load command baselines"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/HTTP 503/)).toBeInTheDocument();
+    expect(
+      await screen.findByText("No CI baselines recorded"),
+    ).toBeInTheDocument();
+  });
+
+  it("renders untrusted model, command, host profile, and CI check names safely without raw HTML injection", async () => {
+    const xss = '<img src=x onerror="alert(1)"><script>bad()</script>';
+    stubKpisFetch({
+      reviews: makeReviewsEffectiveness({
+        groups: [
+          {
+            ...makeReviewsEffectiveness().groups[0]!,
+            author_model: xss,
+            reviewer_model: `${xss}-rev`,
+          },
+        ],
+      }),
+      commandBaselines: makeCommandBaselines({
+        groups: [
+          {
+            ...makeCommandBaselines().groups[0]!,
+            command_fingerprint: `${xss}-cmd`,
+            host_profile_hash: `${xss}-host`,
+          },
+        ],
+      }),
+      ciBaselines: makeCiBaselines({
+        groups: [
+          {
+            ...makeCiBaselines().groups[0]!,
+            check_name: `${xss}-ci`,
+            runner_label: `${xss}-runner`,
+          },
+        ],
+      }),
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/kpis?repo=timfpark/fabrica"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(xss)).toBeInTheDocument();
+    expect(screen.getByText(`${xss}-cmd`)).toBeInTheDocument();
+    expect(screen.getByText(`${xss}-host`)).toBeInTheDocument();
+    expect(screen.getByText(`${xss}-ci`)).toBeInTheDocument();
+    expect(screen.getByText(`${xss}-runner`)).toBeInTheDocument();
+
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+    expect(container.querySelectorAll("img")).toHaveLength(0);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 });
