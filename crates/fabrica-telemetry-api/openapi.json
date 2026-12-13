@@ -10,6 +10,216 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/v1/agents": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Lists the cross-repo or single-repo agent roster grouped by unique agent identity.",
+        "operationId": "list_agents_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive lower bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive upper bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-12T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Agent roster grouped by unique agent identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsSummaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/agents/{agent}/activity": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Returns per-agent cross-repo (or single-repo) fleet liveness, per-repo and aggregate metrics,\nparticipated issues, and cursor-paginated recent runner events.",
+        "operationId": "get_agent_activity_handler",
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "path",
+            "description": "RFC 3986 percent-encoded agent login (for example `octo-agent-alejandro%5Bbot%5D`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive lower bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive upper bound timestamp (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-12T23:59:59Z"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of recent runner events returned per page (default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 50
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque pagination cursor returned as `next_cursor` by a previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-agent cross-repo activity drill-down",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentActivityResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path or query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/fleet/agents": {
       "get": {
         "tags": [
@@ -598,6 +808,235 @@
   },
   "components": {
     "schemas": {
+      "AgentActivityResponse": {
+        "type": "object",
+        "description": "Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "agent",
+          "overall_status",
+          "fleet_states",
+          "repos",
+          "totals",
+          "recent_issues",
+          "recent_events"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "fleet_states": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetAgentView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overall_status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "recent_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoredTelemetryEvent"
+            }
+          },
+          "recent_issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentIssueWorkItem"
+            }
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentRepoActivitySummary"
+            }
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AgentActivityTotals"
+          }
+        }
+      },
+      "AgentActivityTotals": {
+        "type": "object",
+        "description": "Aggregate activity totals across matched repositories in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "active_execution_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "active_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AgentIssueRole": {
+        "type": "string",
+        "description": "Role an agent played on a tracked issue/PR (`issue_participants` table).",
+        "enum": [
+          "author",
+          "reviewer"
+        ]
+      },
+      "AgentIssueWorkItem": {
+        "type": "object",
+        "description": "Cross-repo participated issue/PR row in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "repo",
+          "issue_number",
+          "issue_trace_id",
+          "roles",
+          "status",
+          "updated_at"
+        ],
+        "properties": {
+          "issue_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentIssueRole"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/IssueLifecycleStatus"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AgentRepoActivitySummary": {
+        "type": "object",
+        "description": "Per-repository activity breakdown for a single agent in `GET /v1/agents/{agent}/activity`.",
+        "required": [
+          "repo",
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "active_execution_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "active_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "AgentRoleFilter": {
         "type": "string",
         "description": "Query filter for `/v1/issues?agent=<actor>&role=...`.",
@@ -606,6 +1045,83 @@
           "author",
           "reviewer"
         ]
+      },
+      "AgentRosterSummary": {
+        "type": "object",
+        "description": "Per-agent roster row returned by `GET /v1/agents` (grouped across one or all repositories).",
+        "required": [
+          "agent",
+          "overall_status",
+          "repos",
+          "active_issue_count",
+          "authored_issues",
+          "merged_prs",
+          "reviews_submitted",
+          "escalations",
+          "total_ai_credits",
+          "last_seen_at"
+        ],
+        "properties": {
+          "active_issue_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "agent": {
+            "type": "string"
+          },
+          "authored_issues": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "overall_status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviews_submitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "AgentsSummaryResponse": {
+        "type": "object",
+        "required": [
+          "agents"
+        ],
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentRosterSummary"
+            }
+          }
+        }
       },
       "ApiErrorResponse": {
         "type": "object",
@@ -1580,6 +2096,10 @@
     {
       "name": "fleet",
       "description": "Live agent fleet liveness views"
+    },
+    {
+      "name": "agents",
+      "description": "Cross-repo and single-repo agent roster and activity drill-down"
     },
     {
       "name": "issues",
