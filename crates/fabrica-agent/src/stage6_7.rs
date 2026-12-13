@@ -454,9 +454,6 @@ impl IssueAgentRunner {
 
         let mut merged_fields = Map::new();
         merged_fields.insert("strategy".to_string(), json!(self.config.merge.strategy));
-        merged_fields.insert("base_sha".to_string(), json!(base_sha));
-        merged_fields.insert("head_sha".to_string(), json!(head_sha));
-        merged_fields.insert("merge_commit_sha".to_string(), json!(merge_commit_sha));
         merged_fields.insert(
             "branch_deleted".to_string(),
             json!(merge_result.branch_deleted),

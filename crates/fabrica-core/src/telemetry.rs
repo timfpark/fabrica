@@ -563,6 +563,18 @@ pub struct LogRecord {
     pub fields: Map<String, Value>,
 }
 
+const ALWAYS_RESERVED_LOG_RECORD_KEYS: &[&str] = &[
+    "telemetry_schema_version",
+    "event_id",
+    "ts",
+    "level",
+    "event",
+    "agent",
+    "repo",
+    "run_id",
+    "workflow",
+];
+
 impl LogRecord {
     pub fn new(
         level: LogLevel,
@@ -577,7 +589,7 @@ impl LogRecord {
                 .map(|n| compute_issue_trace_id(&ctx.repo, n))
         });
 
-        Self {
+        let mut record = Self {
             telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
             event_id: Uuid::new_v4().to_string(),
             ts,
@@ -596,12 +608,67 @@ impl LogRecord {
             merge_commit_sha: ctx.merge_commit_sha.clone(),
             copilot_session_id: ctx.copilot_session_id.clone(),
             fields,
+        };
+        record.strip_colliding_fields();
+        record
+    }
+
+    /// Removes keys from `fields` that would collide with top-level `LogRecord` JSON keys
+    /// serialized alongside `#[serde(flatten)]`.
+    pub fn strip_colliding_fields(&mut self) {
+        for key in ALWAYS_RESERVED_LOG_RECORD_KEYS {
+            self.fields.remove(*key);
         }
+        if self.stage.is_some() {
+            self.fields.remove("stage");
+        }
+        if self.issue_number.is_some() {
+            self.fields.remove("issue_number");
+        }
+        if self.issue_trace_id.is_some() {
+            self.fields.remove("issue_trace_id");
+        }
+        if self.pr_number.is_some() {
+            self.fields.remove("pr_number");
+        }
+        if self.base_sha.is_some() {
+            self.fields.remove("base_sha");
+        }
+        if self.head_sha.is_some() {
+            self.fields.remove("head_sha");
+        }
+        if self.merge_commit_sha.is_some() {
+            self.fields.remove("merge_commit_sha");
+        }
+        if self.copilot_session_id.is_some() {
+            self.fields.remove("copilot_session_id");
+        }
+    }
+
+    fn has_colliding_fields(&self) -> bool {
+        ALWAYS_RESERVED_LOG_RECORD_KEYS
+            .iter()
+            .any(|key| self.fields.contains_key(*key))
+            || (self.stage.is_some() && self.fields.contains_key("stage"))
+            || (self.issue_number.is_some() && self.fields.contains_key("issue_number"))
+            || (self.issue_trace_id.is_some() && self.fields.contains_key("issue_trace_id"))
+            || (self.pr_number.is_some() && self.fields.contains_key("pr_number"))
+            || (self.base_sha.is_some() && self.fields.contains_key("base_sha"))
+            || (self.head_sha.is_some() && self.fields.contains_key("head_sha"))
+            || (self.merge_commit_sha.is_some() && self.fields.contains_key("merge_commit_sha"))
+            || (self.copilot_session_id.is_some() && self.fields.contains_key("copilot_session_id"))
     }
 
     /// Serializes this record as a single redacted NDJSON line.
     pub fn to_redacted_ndjson(&self, redactor: &SecretRedactor) -> String {
-        let raw = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        let raw = if self.has_colliding_fields() {
+            let mut sanitized = self.clone();
+            sanitized.strip_colliding_fields();
+            serde_json::to_string(&sanitized)
+        } else {
+            serde_json::to_string(self)
+        }
+        .unwrap_or_else(|_| "{}".to_string());
         redactor.redact(&raw)
     }
 
@@ -875,7 +942,7 @@ fn redact_json_value(value: &Value, redactor: &SecretRedactor) -> Value {
 /// Returns a cloned [`LogRecord`] with all string fields and nested JSON values scrubbed
 /// through [`SecretRedactor`], preserving valid structured JSON for HTTP batch shipping.
 pub fn redact_log_record(record: &LogRecord, redactor: &SecretRedactor) -> LogRecord {
-    LogRecord {
+    let mut redacted = LogRecord {
         telemetry_schema_version: record.telemetry_schema_version,
         event_id: record.event_id.clone(),
         ts: record.ts,
@@ -904,7 +971,9 @@ pub fn redact_log_record(record: &LogRecord, redactor: &SecretRedactor) -> LogRe
             .iter()
             .map(|(k, v)| (redactor.redact(k), redact_json_value(v, redactor)))
             .collect(),
-    }
+    };
+    redacted.strip_colliding_fields();
+    redacted
 }
 
 /// Returns a cloned [`MetricRecord`] with all string names and label keys/values scrubbed
@@ -1222,5 +1291,150 @@ mod tests {
         assert_eq!(parsed2.input_tokens, Some(200));
         assert_eq!(parsed2.output_tokens, Some(80));
         assert_eq!(parsed2.ai_credits, Some(2.25));
+    }
+
+    #[test]
+    fn log_record_new_strips_colliding_reserved_keys_and_round_trips() {
+        use crate::telemetry_api::IngestEventsRequest;
+        use serde_json::json;
+
+        let ctx = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-dup-1".to_string(),
+            workflow: Some(WorkflowId::feature_delivery()),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(233),
+            issue_trace_id: None,
+            pr_number: Some(42),
+            base_sha: Some("1111111111111111111111111111111111111111".to_string()),
+            head_sha: Some("2222222222222222222222222222222222222222".to_string()),
+            merge_commit_sha: Some("3333333333333333333333333333333333333333".to_string()),
+            copilot_session_id: Some("sess-123".to_string()),
+        };
+
+        let mut fields = Map::new();
+        // Always-serialized reserved keys
+        fields.insert("telemetry_schema_version".to_string(), json!(999));
+        fields.insert("event_id".to_string(), json!("fake-id"));
+        fields.insert("ts".to_string(), json!("2020-01-01T00:00:00Z"));
+        fields.insert("level".to_string(), json!("error"));
+        fields.insert("event".to_string(), json!("other.event"));
+        fields.insert("agent".to_string(), json!("wrong-agent"));
+        fields.insert("repo".to_string(), json!("wrong/repo"));
+        fields.insert("run_id".to_string(), json!("wrong-run"));
+        fields.insert("workflow".to_string(), json!("other-workflow"));
+        // Optional reserved keys (all Some on ctx)
+        fields.insert("stage".to_string(), json!("implementation"));
+        fields.insert("issue_number".to_string(), json!(999));
+        fields.insert("issue_trace_id".to_string(), json!("deadbeef"));
+        fields.insert("pr_number".to_string(), json!(999));
+        fields.insert("base_sha".to_string(), json!("dup-base"));
+        fields.insert("head_sha".to_string(), json!("dup-head"));
+        fields.insert("merge_commit_sha".to_string(), json!("dup-merge"));
+        fields.insert("copilot_session_id".to_string(), json!("dup-sess"));
+        // Non-colliding payload key must be preserved
+        fields.insert("verdict".to_string(), json!("approve"));
+
+        let record = LogRecord::new(
+            LogLevel::Info,
+            events::REVIEW_SUBMITTED,
+            &ctx,
+            Utc::now(),
+            fields,
+        );
+        assert_eq!(record.fields.len(), 1);
+        assert_eq!(record.fields.get("verdict"), Some(&json!("approve")));
+
+        let raw = serde_json::to_string(&record).expect("serialize LogRecord");
+        let parsed: LogRecord =
+            serde_json::from_str(&raw).expect("LogRecord must round-trip without duplicate keys");
+        assert_eq!(parsed, record);
+
+        let batch = IngestEventsRequest {
+            events: vec![record],
+        };
+        let batch_json = serde_json::to_string(&batch).expect("serialize IngestEventsRequest");
+        let parsed_batch: IngestEventsRequest =
+            serde_json::from_str(&batch_json).expect("IngestEventsRequest must deserialize");
+        assert_eq!(parsed_batch.events.len(), 1);
+    }
+
+    #[test]
+    fn log_record_preserves_optional_field_in_map_when_top_level_is_none() {
+        use serde_json::json;
+
+        let ctx = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-none-1".to_string(),
+            ..Default::default()
+        };
+        let mut fields = Map::new();
+        fields.insert("issue_number".to_string(), json!(77));
+        fields.insert("agent".to_string(), json!("should-be-stripped"));
+
+        let record = LogRecord::new(
+            LogLevel::Info,
+            events::BACKLOG_UPDATED,
+            &ctx,
+            Utc::now(),
+            fields,
+        );
+        assert!(!record.fields.contains_key("agent"));
+        assert_eq!(record.fields.get("issue_number"), Some(&json!(77)));
+
+        let raw = serde_json::to_string(&record).expect("serialize");
+        let parsed: LogRecord =
+            serde_json::from_str(&raw).expect("round-trip without duplicate keys");
+        assert_eq!(parsed.issue_number, Some(77));
+    }
+
+    #[test]
+    fn redact_log_record_and_ndjson_enforce_duplicate_free_invariant() {
+        use crate::telemetry_api::IngestEventsRequest;
+        use serde_json::json;
+
+        let mut raw_fields = Map::new();
+        raw_fields.insert("head_sha".to_string(), json!("dup-head"));
+        raw_fields.insert("event".to_string(), json!("dup-event"));
+        raw_fields.insert("detail".to_string(), json!("ok"));
+
+        // Direct struct literal bypassing LogRecord::new
+        let dirty = LogRecord {
+            telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+            event_id: Uuid::new_v4().to_string(),
+            ts: Utc::now(),
+            level: LogLevel::Info,
+            event: events::REVIEW_SUBMITTED.to_string(),
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-dirty".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(233),
+            issue_trace_id: None,
+            pr_number: Some(50),
+            base_sha: None,
+            head_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            merge_commit_sha: None,
+            copilot_session_id: None,
+            fields: raw_fields,
+        };
+
+        let redactor = SecretRedactor::new();
+        let cleaned = redact_log_record(&dirty, &redactor);
+        assert!(!cleaned.fields.contains_key("head_sha"));
+        assert!(!cleaned.fields.contains_key("event"));
+        assert_eq!(cleaned.fields.get("detail"), Some(&json!("ok")));
+
+        let batch = IngestEventsRequest {
+            events: vec![cleaned],
+        };
+        let batch_json = serde_json::to_string(&batch).unwrap();
+        let _: IngestEventsRequest = serde_json::from_str(&batch_json).unwrap();
+
+        let ndjson = dirty.to_redacted_ndjson(&redactor);
+        let _: LogRecord = serde_json::from_str(&ndjson).unwrap();
     }
 }

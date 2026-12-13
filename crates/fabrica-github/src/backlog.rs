@@ -887,7 +887,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             json!(self.backlog_issue_number),
         );
         fields.insert("action".to_string(), json!(mutation.action_name()));
-        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
         fields.insert("verify_retries".to_string(), json!(verify_retries));
         self.telemetry.emit(LogRecord::new(
             LogLevel::Info,
@@ -910,7 +909,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             json!(self.backlog_issue_number),
         );
         fields.insert("action".to_string(), json!(mutation.action_name()));
-        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
         fields.insert("attempt".to_string(), json!(attempt));
         if !reapplied_unblocked_issues.is_empty() {
             fields.insert(
@@ -934,7 +932,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             json!(self.backlog_issue_number),
         );
         fields.insert("action".to_string(), json!(mutation.action_name()));
-        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
         fields.insert("reason_code".to_string(), json!(reason_code));
         self.telemetry.emit(LogRecord::new(
             LogLevel::Warn,
@@ -958,7 +955,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             json!(self.backlog_issue_number),
         );
         fields.insert("action".to_string(), json!(mutation.action_name()));
-        fields.insert("issue_number".to_string(), json!(issue_number));
         fields.insert("expected_owner".to_string(), json!(expected_owner));
         fields.insert("current_owner".to_string(), json!(current_owner));
         self.telemetry.emit(LogRecord::new(
@@ -977,7 +973,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             json!(self.backlog_issue_number),
         );
         fields.insert("action".to_string(), json!(mutation.action_name()));
-        fields.insert("issue_number".to_string(), json!(mutation.issue_number()));
         fields.insert("retries_attempted".to_string(), json!(retries_attempted));
         self.telemetry.emit(LogRecord::new(
             LogLevel::Error,
@@ -1295,6 +1290,15 @@ mod tests {
         }));
         assert!(events.iter().any(|e| e.event == events::BACKLOG_UPDATED));
         assert!(events.iter().any(|e| e.event == events::LOCK_RELEASED));
+        let ingest_json =
+            serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
+                events: events.clone(),
+            })
+            .expect("serialize backlog.updated batch");
+        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+            &ingest_json,
+        )
+        .expect("backlog.updated telemetry batch must deserialize cleanly as IngestEventsRequest");
     }
 
     #[tokio::test]
@@ -2536,9 +2540,9 @@ mod tests {
 
         assert_eq!(not_owned_events[0].level, LogLevel::Warn);
         assert_eq!(not_owned_events[0].issue_number, Some(45));
+        assert!(!not_owned_events[0].fields.contains_key("issue_number"));
         assert_eq!(not_owned_events[0].fields["backlog_issue"], json!(1));
         assert_eq!(not_owned_events[0].fields["action"], json!("release"));
-        assert_eq!(not_owned_events[0].fields["issue_number"], json!(45));
         assert_eq!(
             not_owned_events[0].fields["expected_owner"],
             json!("agent-alejandro[bot]")
@@ -2550,9 +2554,9 @@ mod tests {
 
         assert_eq!(not_owned_events[1].level, LogLevel::Warn);
         assert_eq!(not_owned_events[1].issue_number, Some(46));
+        assert!(!not_owned_events[1].fields.contains_key("issue_number"));
         assert_eq!(not_owned_events[1].fields["backlog_issue"], json!(1));
         assert_eq!(not_owned_events[1].fields["action"], json!("outcome"));
-        assert_eq!(not_owned_events[1].fields["issue_number"], json!(46));
         assert_eq!(
             not_owned_events[1].fields["expected_owner"],
             json!("agent-alejandro[bot]")
