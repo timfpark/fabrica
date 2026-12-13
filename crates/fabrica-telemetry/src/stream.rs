@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use utoipa::ToSchema;
 
@@ -266,11 +266,16 @@ pub(crate) fn spawn_sse_stream(
     last_event_id: ParsedLastEventId,
     replay_window: usize,
     heartbeat_interval: Duration,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> MpscSseStream {
     let mut broadcast_rx = hub.subscribe();
     let (tx, rx) = mpsc::channel(SUBSCRIBER_MPSC_CAPACITY);
 
     tokio::spawn(async move {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return;
+        }
+
         let mut replay_cutoff_seq: Option<i64> = None;
         let mut last_emitted_seq: Option<i64> = None;
 
@@ -278,21 +283,23 @@ pub(crate) fn spawn_sse_stream(
             ParsedLastEventId::None => {}
             ParsedLastEventId::Invalid => {
                 let frame = build_resync_event("invalid_last_event_id", None, replay_window, None);
-                if tx.send(Ok(frame)).await.is_err() {
+                if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                     return;
                 }
             }
             ParsedLastEventId::Valid(after_seq) => {
                 let fetch_limit = replay_window.saturating_add(1);
-                match store
-                    .list_events_after_seq(
+                let replay_result = tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown) => return,
+                    res = store.list_events_after_seq(
                         filter.repo.as_deref(),
                         filter.agent.as_deref(),
                         after_seq,
                         fetch_limit,
-                    )
-                    .await
-                {
+                    ) => res,
+                };
+                match replay_result {
                     Ok(replayed) if replayed.len() > replay_window => {
                         let latest_seen = replayed.last().map_or(after_seq, |e| e.seq);
                         replay_cutoff_seq = Some(latest_seen);
@@ -303,7 +310,7 @@ pub(crate) fn spawn_sse_stream(
                             replay_window,
                             Some(latest_seen),
                         );
-                        if tx.send(Ok(frame)).await.is_err() {
+                        if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                             return;
                         }
                     }
@@ -315,7 +322,7 @@ pub(crate) fn spawn_sse_stream(
                             }
                             if filter.topics.events {
                                 let frame = build_telemetry_event(&stored, max_seq);
-                                if tx.send(Ok(frame)).await.is_err() {
+                                if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                                     return;
                                 }
                             }
@@ -332,7 +339,7 @@ pub(crate) fn spawn_sse_stream(
                             replay_window,
                             Some(after_seq),
                         );
-                        if tx.send(Ok(frame)).await.is_err() {
+                        if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                             return;
                         }
                     }
@@ -346,10 +353,12 @@ pub(crate) fn spawn_sse_stream(
 
         loop {
             tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
                 () = tx.closed() => break,
                 _ = heartbeat.tick() => {
                     let frame = build_heartbeat_event(Utc::now(), last_emitted_seq);
-                    if tx.send(Ok(frame)).await.is_err() {
+                    if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                         break;
                     }
                 }
@@ -362,7 +371,7 @@ pub(crate) fn spawn_sse_stream(
                                 replay_cutoff_seq,
                                 &mut last_emitted_seq,
                             )
-                                && tx.send(Ok(frame)).await.is_err()
+                                && !send_frame_or_shutdown(&tx, frame, &mut shutdown).await
                             {
                                 break;
                             }
@@ -374,7 +383,7 @@ pub(crate) fn spawn_sse_stream(
                                 replay_window,
                                 last_emitted_seq,
                             );
-                            if tx.send(Ok(frame)).await.is_err() {
+                            if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                                 break;
                             }
                         }
@@ -386,6 +395,33 @@ pub(crate) fn spawn_sse_stream(
     });
 
     MpscSseStream { rx }
+}
+
+async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = shutdown.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn send_frame_or_shutdown(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    frame: Event,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown) => false,
+        res = tx.send(Ok(frame)) => res.is_ok(),
+    }
 }
 
 fn handle_notification(
@@ -1207,5 +1243,71 @@ mod tests {
         let body = to_bytes(bad_topics.into_body(), usize::MAX).await.unwrap();
         let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err.error, "invalid_query");
+    }
+
+    #[tokio::test]
+    async fn sse_stream_closes_promptly_when_shutdown_signaled() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::InMemoryTelemetryStore;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                event_hub: Some(hub.clone()),
+                stream_heartbeat_interval: Duration::from_secs(60),
+                shutdown: Some(shutdown_rx),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hub.subscriber_count(), 1);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        shutdown_tx.send(true).unwrap();
+
+        let next = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("SSE stream should close promptly on shutdown");
+        assert!(next.is_none(), "expected clean EOF on shutdown");
+
+        // A new stream opened after shutdown was already signaled should also close immediately.
+        let post_shutdown_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_shutdown_resp.status(), StatusCode::OK);
+        let mut post_reader = SseFrameReader::new(post_shutdown_resp.into_body());
+        let post_next = tokio::time::timeout(Duration::from_secs(2), post_reader.next_frame())
+            .await
+            .expect("post-shutdown SSE stream should close immediately");
+        assert!(post_next.is_none(), "expected immediate EOF after shutdown");
     }
 }

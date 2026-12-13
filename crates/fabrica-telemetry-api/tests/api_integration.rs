@@ -952,6 +952,160 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
 }
 
 #[tokio::test]
+async fn graceful_shutdown_closes_active_sse_stream_and_exits_promptly() {
+    struct IdleGitHubClient;
+    impl GitHubTimelineClient for IdleGitHubClient {
+        fn fetch_issue_timeline<'a>(
+            &'a self,
+            _repo: &'a str,
+            _issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+
+        fn fetch_issue_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            _issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+
+        fn fetch_pr_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            _pr_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
+        {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+
+        fn list_recently_updated_issues<'a>(
+            &'a self,
+            _repo: &'a str,
+            _since: DateTime<Utc>,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+    }
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+    let hub = TelemetryEventHub::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let reconciler = Arc::new(
+        GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::new(IdleGitHubClient),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        )
+        .with_event_hub(hub.clone()),
+    );
+    let reconciler_handle = tokio::spawn({
+        let reconciler = Arc::clone(&reconciler);
+        let rx = shutdown_rx.clone();
+        async move {
+            reconciler.run_until_shutdown(rx).await;
+        }
+    });
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        reconciler,
+        fabrica_core::secret::SecretRedactor::new(),
+        TelemetryServerConfig {
+            event_hub: Some(hub.clone()),
+            stream_heartbeat_interval: Duration::from_secs(60),
+            shutdown: Some(shutdown_rx.clone()),
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let mut rx = shutdown_rx;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    // Connect an SSE client and verify it is actively receiving live events.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/v1/stream/events?topics=events"))
+        .send()
+        .await
+        .expect("connect SSE");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let mut reader = ReqwestSseReader::new(resp);
+
+    let ingest_resp = client
+        .post(format!("http://{addr}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![sample_heartbeat(
+                "shutdown-ev-1",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-shutdown",
+                Utc::now(),
+            )],
+        })
+        .send()
+        .await
+        .expect("ingest event");
+    assert_eq!(ingest_resp.status(), reqwest::StatusCode::OK);
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+        .await
+        .expect("live frame timeout")
+        .expect("live frame");
+    assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+
+    // Signal graceful shutdown while the SSE client is still connected.
+    shutdown_tx.send(true).expect("send shutdown signal");
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+        .await
+        .expect("SSE client should observe EOF promptly on shutdown");
+    assert!(eof.is_none(), "expected SSE stream EOF after shutdown");
+
+    let serve_result = tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("axum::serve should exit promptly on graceful shutdown")
+        .expect("server task should not panic");
+    serve_result.expect("axum::serve should return Ok(())");
+
+    tokio::time::timeout(Duration::from_secs(2), reconciler_handle)
+        .await
+        .expect("reconciler task should exit promptly on shutdown")
+        .expect("reconciler task should not panic");
+}
+
+#[tokio::test]
 async fn end_to_end_agents_roster_and_activity_over_sqlite() {
     let store: Arc<dyn TelemetryStore> =
         Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));

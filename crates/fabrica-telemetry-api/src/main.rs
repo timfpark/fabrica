@@ -310,6 +310,7 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
             stream_replay_window: args.stream_replay_window,
             stream_heartbeat_interval,
             event_hub: Some(event_hub),
+            shutdown: Some(shutdown_rx.clone()),
         },
     );
 
