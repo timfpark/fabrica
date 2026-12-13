@@ -117,6 +117,7 @@ checks:
       watch_paths:
         - webapp/src/**
       ignore_paths:
+        - webapp/**/*.md
         - webapp/**/*.test.ts
         - webapp/**/*.test.tsx
       artifact_gate_ids:
@@ -216,7 +217,7 @@ Two storage backends are supported so adopting repositories can start with zero 
 | `telemetry_api`     | Author runner or CI uploads verified bundle to Fabrica Telemetry API (`POST /v1/artifacts`) | Peer runner fetches SHA-pinned bundle via `GET /v1/artifacts/{repo}/{sha}/{gate}` | Reuses existing `FABRICA_TELEMETRY_INGEST_TOKEN` / read auth (ADR 0007/0008)   |
 
 * In `ci_only` mode, local `pre_push` gates (when `execution: local_and_ci`) still validate pass/fail and render metrics into PR `## Validation`, while CI is the authoritative source of binary visual artifacts for Stage 4 multimodal review.
-* GitHub Actions artifact naming follows a deterministic canonical key: `fabrica-gate-<gate_id>-<head_sha_40>` (containing `gate-result.v1.json`, `visual-manifest.v1.json`, and referenced files).
+* GitHub Actions artifact naming follows a deterministic canonical key: `fabrica-gate-<gate_id>-<head_sha_40>` (containing `gate-result.v1.json`, `visual-manifest.v1.json`, and referenced files). When CI `fabrica verify-gates` skips a producer gate (for example, `reason: exempt_paths` or `prior_gate_failed`), it still emits `gate-result.v1.json` with `verdict: skipped` and the skip `reason` so downstream consumers can distinguish intentional skips from missing uploads.
 
 #### Deterministic artifact validation and redaction
 
@@ -253,9 +254,10 @@ Stage 4 peer reviewers **never** install dependencies, compile code, start previ
 
 1. **Producer (CI workflow or author `pre_push` gate):** Builds the PR in an isolated environment, renders the UI against deterministic fixtures, captures `screenshot_before`, `screenshot_after`, and `visual_diff` images plus structured accessibility/metrics checks, and publishes the SHA-pinned artifact bundle.
 2. **Consumer (Stage 4 peer reviewer host):** Runs `kind: visual_review` (`phase: pre_review`) completely read-only. Before launching Copilot CLI, the outer runner:
-   * Evaluates `watch_paths` / `ignore_paths` against `effective_base_sha..head_sha`; if exempt, marks the gate `skipped` and pays zero multimodal model cost.
-   * Downloads and validates the SHA-pinned artifact bundle for each referenced `artifact_gate_ids` entry into a read-only mode-`0500` directory outside the detached PR worktree (`<ephemeral_dir>/visual-artifacts/`).
-   * If a required `enforce` `visual_review` gate's artifacts are missing, corrupt, or bound to a different `head_sha`, the runner fails closed: it does **not** approve silently. If CI is still in progress it returns to polling; if CI succeeded without producing the expected artifact, it records a Stage 4 `review_failure` (`reason: missing_visual_artifacts`) bounded by `limits.max_review_failures` and escalates to `needs-human` once exhausted.
+   * Evaluates `visual_review`'s own `watch_paths` / `ignore_paths` against `effective_base_sha..head_sha`; if exempt, marks the gate `verdict: skipped` (`reason: exempt_paths`) and pays zero multimodal model cost.
+   * Evaluates producer path eligibility across `artifact_gate_ids`: for each referenced producer gate, checks that producer's configured `watch_paths` / `ignore_paths` against `effective_base_sha..head_sha` (effectively intersecting `visual_review` eligibility with at least one path-matched producer). Exempt producers are not required to produce artifacts; if **every** referenced producer in `artifact_gate_ids` is path-exempt, marks `visual_review` `verdict: skipped` (`reason: producer_skipped`) with zero multimodal model cost.
+   * Downloads and validates the SHA-pinned artifact bundle for each remaining path-matched producer in `artifact_gate_ids` into a read-only mode-`0500` directory outside the detached PR worktree (`<ephemeral_dir>/visual-artifacts/`). If a producer's verified `gate-result.v1.json` reports `verdict: skipped` (for example, `reason: exempt_paths` or `prior_gate_failed`), treats that producer as skipped; if **every** path-matched producer reports `verdict: skipped`, marks `visual_review` `verdict: skipped` (`reason: producer_skipped`).
+   * For any path-matched producer that did not report `verdict: skipped`, fails closed if an `enforce` `visual_review` gate's expected artifacts are missing, corrupt, or bound to a different `head_sha`: it does **not** approve silently. If CI is still in progress it returns to polling; if CI succeeded without producing the expected artifact, it records a Stage 4 `review_failure` (`reason: missing_visual_artifacts`) bounded by `limits.max_review_failures` and escalates to `needs-human` once exhausted.
 
 #### Copilot CLI invocation and visual prompt-injection defense
 
@@ -359,7 +361,7 @@ fabrica verify-gates [--phase pre_push|pre_review] [--gate <id>...] [--base <ref
 ```
 
 * `fabrica verify-tests` ([ADR 0010](./0010-deterministic-test-validity-and-suite-integrity.md)) remains a first-class convenience subcommand targeting the built-in `test_validity` gate.
-* **`fabrica doctor` validation:** When `checks.gates[]` contains enabled gates (`mode != off`), `fabrica doctor` verifies: (1) unique valid gate IDs and no conflicting `checks.test_validity` + `kind: test_validity` declaration, (2) valid `kind`/`phase` pairings (`command`/`test_validity` only in `pre_push`; `visual_review` only in `pre_review`), (3) argv-only non-shell executables resolving on `PATH` for local-executing `command` gates, (4) loopback-only `preview_server.ready_url`, (5) allowlisted non-secret `env` keys, (6) valid `watch_paths`/`ignore_paths` globs, (7) every `visual_review.artifact_gate_ids` references a declared gate ID, and (8) `checks.artifacts.storage: telemetry_api` has `observability.telemetry_api_url` configured.
+* **`fabrica doctor` and config validation:** When `checks.gates[]` contains enabled gates (`mode != off`), config validation (`fabrica doctor` and runner startup) verifies: (1) unique valid gate IDs and no conflicting `checks.test_validity` + `kind: test_validity` declaration, (2) valid `kind`/`phase` pairings (`command`/`test_validity` only in `pre_push`; `visual_review` only in `pre_review`), (3) argv-only non-shell executables resolving on `PATH` for local-executing `command` gates (`fabrica doctor` runtime check), (4) loopback-only `preview_server.ready_url`, (5) allowlisted non-secret `env` keys, (6) valid `watch_paths`/`ignore_paths` globs, (7) every enabled `visual_review` gate declares a non-empty `artifact_gate_ids` list whose entries each reference a declared `kind: command` gate with `mode != off`, and rejects any referenced producer configured with `execution: local_only` when `checks.artifacts.storage` is `ci_only` (since CI never runs `local_only` gates to produce Stage 4 artifacts), and (8) `checks.artifacts.storage: telemetry_api` has `observability.telemetry_api_url` configured.
 
 #### Crate placement
 
