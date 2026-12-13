@@ -21,6 +21,8 @@ import {
   sumEscalations,
 } from "./kpiHelpers";
 import type { KpisSummaryResponse, LocksHealthResponse } from "./kpiHelpers";
+import { CiBaselinesPanel, CommandBaselinesPanel } from "./BaselinesPanels";
+import { ReviewEffectivenessPanel } from "./ReviewEffectivenessPanel";
 import styles from "./KpisPage.module.css";
 
 interface KpisSnapshotResult {
@@ -670,6 +672,10 @@ export function KpisPage() {
           </div>
         </>
       )}
+
+      <ReviewEffectivenessPanel />
+      <CommandBaselinesPanel />
+      <CiBaselinesPanel />
     </div>
   );
 }
