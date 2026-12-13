@@ -842,9 +842,22 @@ pub struct TimelineDecompositionInput {
     pub github_events: Vec<StoredGitHubTimelineEvent>,
 }
 
-/// Deterministic wall-clock decomposition of an issue's lifecycle.
-/// When `lead_time_ms` is `Some(lt)`, the 7 phase buckets are non-overlapping and sum to `lt`,
-/// and the 5 post-claim buckets sum to `cycle_time_ms` when `cycle_time_ms` is `Some(ct)`.
+/// Deterministic wall-clock decomposition of an issue's lifecycle (ADR 0007 Section 5).
+///
+/// All 7 wall-clock phase buckets are strictly clamped to `[issue_created_at, terminal_at]`
+/// (or `[issue_created_at, as_of]` for still-open issues), are mutually non-overlapping, and
+/// satisfy the additive invariant `sum(7 buckets) == lead_time_ms` when `lead_time_ms` is
+/// `Some(lt)` (without distorting `lead_time_ms` or `cycle_time_ms`).
+///
+/// `cycle_time_ms` remains anchored at the earliest `work.claimed` event (`None` when absent).
+/// Accordingly, `sum(5 post-claim buckets) == cycle_time_ms` holds only when no pre-claim
+/// `human_wait` (`needs-human` / `needs-clarification`) or Tier 2 `peer_review_queue_wait`
+/// interval occurs before `first_claimed_at`; any pre-claim portion of those intervals is
+/// subtracted from `pre_claim_backlog_wait_ms` so the 7-bucket `lead_time_ms` sum always holds.
+///
+/// Post-merge Stage 7 (`followup`) execution after `terminal_at` is excluded from the 7
+/// wall-clock buckets and captured orthogonally in `post_merge_agent_execution_ms` (and
+/// `copilot_llm_ms`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelinePhaseBreakdown {
     pub lead_time_ms: Option<u64>,
@@ -858,6 +871,11 @@ pub struct TimelinePhaseBreakdown {
     pub unattributed_gap_ms: u64,
     pub copilot_llm_ms: u64,
     pub local_checks_ms: u64,
+    /// Orthogonal non-overlapping Stage 7 (`followup`) agent execution (`copilot.completed` and
+    /// `runner_gate` intervals) occurring after `terminal_at`, excluded from the 7 wall-clock
+    /// phase buckets so `sum(7 buckets) == lead_time_ms` holds.
+    #[serde(default)]
+    pub post_merge_agent_execution_ms: u64,
     pub rework_ms: u64,
     pub rework_rounds: u32,
     pub spans: Vec<PhaseSpan>,
@@ -948,8 +966,22 @@ fn ms_to_dt(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
+fn is_pr_review_claim(ev: &LogRecord) -> bool {
+    let target_is_pr = ev
+        .fields
+        .get("target_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("pr"));
+    let stage_is_review =
+        ev.stage.as_ref().and_then(StageId::as_known_stage) == Some(Stage::Review);
+    target_is_pr || stage_is_review
+}
+
 /// Decomposes sorted runner events and GitHub timeline milestones for an `issue_trace_id`
-/// into non-overlapping wall-clock phase buckets plus orthogonal rework attribution.
+/// into non-overlapping wall-clock phase buckets strictly clamped to
+/// `[issue_created_at, terminal_at]` (or `[issue_created_at, as_of]` while open) per
+/// ADR 0007 Section 5—preserving `sum(7 buckets) == lead_time_ms`—plus orthogonal rework
+/// and post-merge Stage 7 (`followup`) execution attribution.
 pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelinePhaseBreakdown {
     let mut breakdown = TimelinePhaseBreakdown::default();
 
@@ -968,11 +1000,11 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         .find(|e| e.event == events::WORK_CLAIMED)
         .map(|e| e.ts.timestamp_millis().max(created_ms));
 
-    if let Some(end_at) = terminal_at {
-        let end_ms = end_at.timestamp_millis().max(created_ms);
-        breakdown.lead_time_ms = Some((end_ms - created_ms).cast_unsigned());
+    let terminal_ms = terminal_at.map(|dt| dt.timestamp_millis().max(created_ms));
+    if let Some(term_ms) = terminal_ms {
+        breakdown.lead_time_ms = Some((term_ms - created_ms).cast_unsigned());
         if let Some(claim_ms) = first_claimed_ms {
-            breakdown.cycle_time_ms = Some((end_ms.max(claim_ms) - claim_ms).cast_unsigned());
+            breakdown.cycle_time_ms = Some((term_ms.max(claim_ms) - claim_ms).cast_unsigned());
         }
     }
 
@@ -1012,27 +1044,14 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         });
     }
 
-    // 2. Pre-claim backlog wait
-    if let Some(iv) = Interval::new(triage_end_ms, pre_claim_limit_ms) {
-        breakdown.pre_claim_backlog_wait_ms = iv.duration_ms();
-        breakdown.spans.push(PhaseSpan {
-            bucket: PhaseBucket::PreClaimBacklogWait,
-            start_at: ms_to_dt(iv.start_ms),
-            end_at: ms_to_dt(iv.end_ms),
-            duration_ms: iv.duration_ms(),
-        });
-    }
+    let pre_claim_backlog_window = Interval::new(triage_end_ms, pre_claim_limit_ms);
+    let post_claim_window = Interval::new(pre_claim_limit_ms, end_ms);
 
-    // If never claimed yet, all time before `end_ms` is accounted for in pre-claim buckets.
-    let Some(cycle_start_ms) = first_claimed_ms else {
-        return breakdown;
-    };
-    if end_ms <= cycle_start_ms {
-        return breakdown;
-    }
-
-    // 3. Collect raw post-claim intervals
+    // 2. Collect raw wall-clock intervals across `[triage_end_ms, end_ms]` (human wait & Tier 2
+    //    review queue wait) and `[cycle_start_ms, end_ms]` (active execution & remote CI wait),
+    //    plus orthogonal post-merge Stage 7 (`followup`) execution after `terminal_at`.
     let mut raw_active = Vec::new();
+    let mut raw_post_merge_active = Vec::new();
     let mut raw_ci = Vec::new();
     let mut raw_review_queue = Vec::new();
     let mut raw_human = Vec::new();
@@ -1051,10 +1070,16 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 {
                     let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
                     let start = ev_ms.saturating_sub(dur_i64);
-                    if let Some(iv) =
-                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    if let Some(window) = post_claim_window
+                        && let Some(iv) = Interval::new(start, ev_ms)
+                            .and_then(|i| i.clamp(window.start_ms, window.end_ms))
                     {
                         raw_active.push(iv);
+                    }
+                    if let Some(term_ms) = terminal_ms
+                        && let Some(iv) = Interval::new(start.max(term_ms), ev_ms)
+                    {
+                        raw_post_merge_active.push(iv);
                     }
                     let llm_ms = ev
                         .fields
@@ -1105,10 +1130,16 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     if source == "runner_gate" {
                         let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
                         let start = ev_ms.saturating_sub(dur_i64);
-                        if let Some(iv) = Interval::new(start, ev_ms)
-                            .and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                        if let Some(window) = post_claim_window
+                            && let Some(iv) = Interval::new(start, ev_ms)
+                                .and_then(|i| i.clamp(window.start_ms, window.end_ms))
                         {
                             raw_active.push(iv);
+                        }
+                        if let Some(term_ms) = terminal_ms
+                            && let Some(iv) = Interval::new(start.max(term_ms), ev_ms)
+                        {
+                            raw_post_merge_active.push(iv);
                         }
                     }
                 }
@@ -1122,17 +1153,19 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     .or_else(|| ev.fields.get("ci_wait_ms"))
                     .or_else(|| ev.fields.get(event_fields::DURATION_MS))
                     .and_then(serde_json::Value::as_u64);
-                if let Some(wait_ms) = wait {
+                if let Some(wait_ms) = wait
+                    && let Some(window) = post_claim_window
+                {
                     let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
                     let start = ev_ms.saturating_sub(wait_i64);
-                    if let Some(iv) =
-                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    if let Some(iv) = Interval::new(start, ev_ms)
+                        .and_then(|i| i.clamp(window.start_ms, window.end_ms))
                     {
                         raw_ci.push(iv);
                     }
                 }
             }
-            events::WORK_CLAIMED => {
+            events::WORK_CLAIMED if is_pr_review_claim(ev) => {
                 if let Some(wait_ms) = ev
                     .fields
                     .get(event_fields::QUEUE_WAIT_MS)
@@ -1141,7 +1174,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
                     let start = ev_ms.saturating_sub(wait_i64);
                     if let Some(iv) =
-                        Interval::new(start, ev_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                        Interval::new(start, ev_ms).and_then(|i| i.clamp(triage_end_ms, end_ms))
                     {
                         raw_review_queue.push(iv);
                     }
@@ -1152,7 +1185,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     .merged_at
                     .map_or(end_ms, |dt| dt.timestamp_millis().min(end_ms));
                 if let Some(iv) =
-                    Interval::new(ev_ms, merge_end).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                    Interval::new(ev_ms, merge_end).and_then(|i| i.clamp(triage_end_ms, end_ms))
                 {
                     raw_human.push(iv);
                 }
@@ -1186,6 +1219,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     }
 
     // Human-wait label intervals from GitHub timeline (`needs-clarification`, `needs-human`)
+    // preserved across `[triage_end_ms, end_ms]` even before `first_claimed_ms` or when unclaimed.
     let mut open_human_labels: BTreeMap<String, i64> = BTreeMap::new();
     for ev in &github_events {
         let Some(label) = ev.label_name.as_deref() else {
@@ -1201,49 +1235,52 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
             && let Some(start_ms) = open_human_labels.remove(&lower)
             && let Some(iv) =
-                Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+                Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(triage_end_ms, end_ms))
         {
             raw_human.push(iv);
         }
     }
     for start_ms in open_human_labels.into_values() {
         if let Some(iv) =
-            Interval::new(start_ms, end_ms).and_then(|i| i.clamp(cycle_start_ms, end_ms))
+            Interval::new(start_ms, end_ms).and_then(|i| i.clamp(triage_end_ms, end_ms))
         {
             raw_human.push(iv);
         }
     }
 
-    // 4. Merge & enforce non-overlapping precedence:
-    //    active_agent_execution > human_wait > remote_ci_wait > peer_review_queue_wait > unattributed_gap
+    // 3. Merge & enforce non-overlapping precedence across `[triage_end_ms, end_ms]`:
+    //    active_agent_execution > human_wait > peer_review_queue_wait > remote_ci_wait
+    //    > (pre_claim_backlog_wait | unattributed_gap)
     let active = merge_intervals(raw_active);
     let human = subtract_intervals(&merge_intervals(raw_human), &active);
 
     let mut claimed = merge_intervals([active.as_slice(), human.as_slice()].concat());
-    let ci = subtract_intervals(&merge_intervals(raw_ci), &claimed);
-
-    claimed = merge_intervals([claimed.as_slice(), ci.as_slice()].concat());
     let review_queue = subtract_intervals(&merge_intervals(raw_review_queue), &claimed);
 
     claimed = merge_intervals([claimed.as_slice(), review_queue.as_slice()].concat());
-    let full_cycle = vec![Interval {
-        start_ms: cycle_start_ms,
-        end_ms,
-    }];
-    let unattributed = subtract_intervals(&full_cycle, &claimed);
+    let ci = subtract_intervals(&merge_intervals(raw_ci), &claimed);
 
+    claimed = merge_intervals([claimed.as_slice(), ci.as_slice()].concat());
+    let pre_claim_backlog =
+        pre_claim_backlog_window.map_or_default(|w| subtract_intervals(&[w], &claimed));
+    let unattributed = post_claim_window.map_or_default(|w| subtract_intervals(&[w], &claimed));
+
+    breakdown.pre_claim_backlog_wait_ms = sum_intervals_ms(&pre_claim_backlog);
     breakdown.active_agent_execution_ms = sum_intervals_ms(&active);
     breakdown.human_wait_ms = sum_intervals_ms(&human);
-    breakdown.remote_ci_wait_ms = sum_intervals_ms(&ci);
     breakdown.peer_review_queue_wait_ms = sum_intervals_ms(&review_queue);
+    breakdown.remote_ci_wait_ms = sum_intervals_ms(&ci);
     breakdown.unattributed_gap_ms = sum_intervals_ms(&unattributed);
+    breakdown.post_merge_agent_execution_ms =
+        sum_intervals_ms(&merge_intervals(raw_post_merge_active));
 
     let mut all_spans = breakdown.spans;
     for (bucket, list) in [
+        (PhaseBucket::PreClaimBacklogWait, &pre_claim_backlog),
         (PhaseBucket::ActiveAgentExecution, &active),
         (PhaseBucket::HumanWait, &human),
-        (PhaseBucket::RemoteCiWait, &ci),
         (PhaseBucket::PeerReviewQueueWait, &review_queue),
+        (PhaseBucket::RemoteCiWait, &ci),
         (PhaseBucket::UnattributedGap, &unattributed),
     ] {
         for iv in list {
@@ -1940,6 +1977,428 @@ mod tests {
         assert_eq!(result.rework_ms, 240_000);
         // 600_000 - (40_000 + 50_000 + 10_000) = 500_000 from impl + 240_000 from feedback
         assert_eq!(result.copilot_llm_ms, 740_000);
+        assert_eq!(result.post_merge_agent_execution_ms, 0);
+    }
+
+    fn gh_label_event(
+        id: &str,
+        issue_number: u64,
+        event_type: &str,
+        label_name: &str,
+        occurred_at: DateTime<Utc>,
+    ) -> StoredGitHubTimelineEvent {
+        StoredGitHubTimelineEvent {
+            repo: "octo/demo".to_string(),
+            entity_type: "issue".to_string(),
+            entity_number: issue_number,
+            github_event_id: id.to_string(),
+            event_type: event_type.to_string(),
+            actor: Some("maintainer".to_string()),
+            label_name: Some(label_name.to_string()),
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at,
+        }
+    }
+
+    fn sum_seven_buckets(b: &TimelinePhaseBreakdown) -> u64 {
+        b.pre_claim_triage_wait_ms
+            + b.pre_claim_backlog_wait_ms
+            + b.active_agent_execution_ms
+            + b.remote_ci_wait_ms
+            + b.peer_review_queue_wait_ms
+            + b.human_wait_ms
+            + b.unattributed_gap_ms
+    }
+
+    #[test]
+    fn timeline_decomposition_preserves_human_wait_without_work_claimed() {
+        let created = dt("2026-12-11T08:00:00Z");
+        let triage_done = dt("2026-12-11T08:10:00Z"); // 10m = 600_000 ms
+        let closed = dt("2026-12-11T17:00:00Z"); // 9h = 32_400_000 ms
+
+        let github_events = vec![
+            gh_label_event("ev-triage", 66, "unlabeled", "needs-triage", triage_done),
+            gh_label_event(
+                "ev-nh-on",
+                66,
+                "labeled",
+                "needs-human",
+                dt("2026-12-11T08:40:00Z"),
+            ),
+            gh_label_event(
+                "ev-nh-off",
+                66,
+                "unlabeled",
+                "needs-human",
+                dt("2026-12-11T15:40:00Z"),
+            ),
+            gh_label_event(
+                "ev-nc-on",
+                66,
+                "labeled",
+                "needs-clarification",
+                dt("2026-12-11T16:00:00Z"),
+            ),
+        ];
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: Some(closed),
+            as_of: None,
+            runner_events: Vec::new(),
+            github_events,
+        });
+
+        assert_eq!(result.lead_time_ms, Some(32_400_000));
+        assert_eq!(result.cycle_time_ms, None);
+        assert_eq!(result.pre_claim_triage_wait_ms, 600_000);
+        // 7h (needs-human) + 1h (open needs-clarification until closed) = 8h
+        assert_eq!(result.human_wait_ms, 28_800_000);
+        // 30m (08:10..08:40) + 20m (15:40..16:00) = 50m
+        assert_eq!(result.pre_claim_backlog_wait_ms, 3_000_000);
+        assert_eq!(result.active_agent_execution_ms, 0);
+        assert_eq!(result.remote_ci_wait_ms, 0);
+        assert_eq!(result.peer_review_queue_wait_ms, 0);
+        assert_eq!(result.unattributed_gap_ms, 0);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        let span_sum: u64 = result.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(Some(span_sum), result.lead_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_preserves_pre_claim_human_wait_before_first_claim() {
+        let created = dt("2026-12-11T08:00:00Z");
+        let triage_done = dt("2026-12-11T08:05:00Z"); // 5m = 300_000 ms
+        let first_claim = dt("2026-12-11T09:45:00Z");
+        let merged = dt("2026-12-11T10:45:00Z"); // lead = 2h45m = 9_900_000 ms; cycle = 1h = 3_600_000 ms
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-128".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(128),
+            ..Default::default()
+        };
+
+        let runner_events = vec![LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            &corr,
+            first_claim,
+            Map::new(),
+        )];
+
+        // needs-human straddles first_claim: 08:15..09:45 (pre-claim 90m) + 09:45..10:15 (post-claim 30m)
+        let github_events = vec![
+            gh_label_event("ev-triage", 128, "unlabeled", "needs-triage", triage_done),
+            gh_label_event(
+                "ev-nh-on",
+                128,
+                "labeled",
+                "needs-human",
+                dt("2026-12-11T08:15:00Z"),
+            ),
+            gh_label_event(
+                "ev-nh-off",
+                128,
+                "unlabeled",
+                "needs-human",
+                dt("2026-12-11T10:15:00Z"),
+            ),
+        ];
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events,
+            github_events,
+        });
+
+        assert_eq!(result.lead_time_ms, Some(9_900_000));
+        assert_eq!(result.cycle_time_ms, Some(3_600_000));
+        assert_eq!(result.pre_claim_triage_wait_ms, 300_000);
+        // Only 08:05..08:15 (10m) remains after subtracting pre-claim human wait (08:15..09:45)
+        assert_eq!(result.pre_claim_backlog_wait_ms, 600_000);
+        assert_eq!(result.human_wait_ms, 7_200_000); // full 2h preserved
+        assert_eq!(result.unattributed_gap_ms, 1_800_000); // 10:15..10:45 (30m)
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        let span_sum: u64 = result.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(Some(span_sum), result.lead_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_preserves_tier2_review_queue_wait_and_ignores_tier3_claim_queue_wait()
+    {
+        let created = dt("2026-12-11T10:00:00Z");
+        let triage_done = dt("2026-12-11T10:05:00Z"); // 5m = 300_000 ms
+        let merged = dt("2026-12-11T10:45:00Z"); // 45m = 2_700_000 ms
+
+        // Case 1: First captured work.claimed is a Tier 2 PR review claim with queue_wait_ms.
+        let review_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-179".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(179),
+            pr_number: Some(180),
+            ..Default::default()
+        };
+        let mut tier2_fields = Map::new();
+        tier2_fields.insert("tier".to_string(), json!(2));
+        tier2_fields.insert("target_type".to_string(), json!("pr"));
+        tier2_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(180_000u64));
+
+        let tier2_result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: Some(triage_done),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &review_corr,
+                dt("2026-12-11T10:33:00Z"),
+                tier2_fields,
+            )],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(tier2_result.lead_time_ms, Some(2_700_000));
+        assert_eq!(tier2_result.cycle_time_ms, Some(720_000)); // 10:33..10:45 (12m)
+        assert_eq!(tier2_result.pre_claim_triage_wait_ms, 300_000);
+        // 10:30..10:33 (3m) preserved and subtracted from 10:05..10:33 (28m -> 25m)
+        assert_eq!(tier2_result.peer_review_queue_wait_ms, 180_000);
+        assert_eq!(tier2_result.pre_claim_backlog_wait_ms, 1_500_000);
+        assert_eq!(tier2_result.unattributed_gap_ms, 720_000);
+        assert_eq!(
+            Some(sum_seven_buckets(&tier2_result)),
+            tier2_result.lead_time_ms
+        );
+        let tier2_span_sum: u64 = tier2_result.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(Some(tier2_span_sum), tier2_result.lead_time_ms);
+
+        // Case 2: Tier 3 issue claims with queue_wait_ms must NOT be misattributed to peer_review_queue_wait_ms.
+        let issue_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-181".to_string(),
+            stage: Some(StageId::from(Stage::Readiness)),
+            issue_number: Some(181),
+            ..Default::default()
+        };
+        let mut tier3_initial_fields = Map::new();
+        tier3_initial_fields.insert("tier".to_string(), json!(3));
+        tier3_initial_fields.insert("target_type".to_string(), json!("issue"));
+        tier3_initial_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(600_000u64));
+
+        let mut tier3_reclaim_fields = Map::new();
+        tier3_reclaim_fields.insert("tier".to_string(), json!(3));
+        tier3_reclaim_fields.insert("target_type".to_string(), json!("issue"));
+        tier3_reclaim_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(300_000u64));
+
+        let tier3_result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: Some(triage_done),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &issue_corr,
+                    dt("2026-12-11T10:15:00Z"),
+                    tier3_initial_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &issue_corr,
+                    dt("2026-12-11T10:25:00Z"),
+                    tier3_reclaim_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(tier3_result.peer_review_queue_wait_ms, 0);
+        assert_eq!(tier3_result.pre_claim_backlog_wait_ms, 600_000);
+        assert_eq!(
+            Some(sum_seven_buckets(&tier3_result)),
+            tier3_result.lead_time_ms
+        );
+    }
+
+    #[test]
+    fn timeline_decomposition_prioritizes_peer_review_queue_wait_over_remote_ci_wait() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:30:00Z");
+
+        let author_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-220-a".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(220),
+            pr_number: Some(236),
+            ..Default::default()
+        };
+        let reviewer_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-220-r".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(220),
+            pr_number: Some(236),
+            ..Default::default()
+        };
+
+        // CI wait spans 10:10:00..10:15:00 (300_000 ms, including Stage 5 polling slack).
+        let mut ci_fields = Map::new();
+        ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(300_000u64));
+
+        // Subsequent Tier 2 review claim at 10:15:30 with 90_000 ms queue_wait (10:14:00..10:15:30),
+        // overlapping CI wait across 10:14:00..10:15:00.
+        let mut review_claim_fields = Map::new();
+        review_claim_fields.insert("tier".to_string(), json!(2));
+        review_claim_fields.insert("target_type".to_string(), json!("pr"));
+        review_claim_fields.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(90_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &author_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &author_corr,
+                    dt("2026-12-11T10:15:00Z"),
+                    ci_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &reviewer_corr,
+                    dt("2026-12-11T10:15:30Z"),
+                    review_claim_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.peer_review_queue_wait_ms, 90_000);
+        // 10:10:00..10:14:00 = 240_000 ms after ceding 10:14:00..10:15:00 to peer_review_queue_wait
+        assert_eq!(result.remote_ci_wait_ms, 240_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        let post_claim_sum = result.active_agent_execution_ms
+            + result.remote_ci_wait_ms
+            + result.peer_review_queue_wait_ms
+            + result.human_wait_ms
+            + result.unattributed_gap_ms;
+        assert_eq!(Some(post_claim_sum), result.cycle_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_tracks_post_merge_stage7_execution_orthogonally() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:10:00Z");
+        let merged = dt("2026-12-11T10:30:00Z"); // lead = 30m = 1_800_000 ms; cycle = 20m = 1_200_000 ms
+
+        let impl_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-220".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(220),
+            pr_number: Some(236),
+            ..Default::default()
+        };
+        let followup_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Followup)),
+            ..impl_corr.clone()
+        };
+
+        let mut impl_fields = Map::new();
+        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(300_000u64));
+        impl_fields.insert(event_fields::LOCAL_CHECK_MS.to_string(), json!(60_000u64));
+
+        // Post-merge Stage 7 copilot.completed: 10:30:05..10:32:00 (115_000 ms)
+        let mut stage7_copilot_fields = Map::new();
+        stage7_copilot_fields.insert(event_fields::DURATION_MS.to_string(), json!(115_000u64));
+        stage7_copilot_fields.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(115_000u64));
+
+        // Overlapping post-merge runner_gate: 10:31:50..10:32:10 (20_000 ms) -> union = 125_000 ms
+        let mut stage7_gate_fields = Map::new();
+        stage7_gate_fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        stage7_gate_fields.insert(event_fields::DURATION_MS.to_string(), json!(20_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &impl_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-11T10:20:00Z"),
+                    impl_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &followup_corr,
+                    dt("2026-12-11T10:32:00Z"),
+                    stage7_copilot_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &followup_corr,
+                    dt("2026-12-11T10:32:10Z"),
+                    stage7_gate_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.lead_time_ms, Some(1_800_000));
+        assert_eq!(result.cycle_time_ms, Some(1_200_000));
+        assert_eq!(result.active_agent_execution_ms, 300_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        assert!(result.spans.iter().all(|s| s.end_at <= merged));
+        assert_eq!(result.post_merge_agent_execution_ms, 125_000);
+        // 240_000 (pre-merge impl) + 115_000 (post-merge Stage 7)
+        assert_eq!(result.copilot_llm_ms, 355_000);
     }
 
     #[test]
