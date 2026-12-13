@@ -589,6 +589,7 @@ export function IssueDetailPage() {
 
           <PhaseTimelineSlot
             phaseSpans={activePhaseSpans}
+            entries={activeEntries}
             summary={activeSummary}
           />
 

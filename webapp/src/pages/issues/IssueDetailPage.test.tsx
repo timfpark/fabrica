@@ -532,6 +532,20 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
                 status: "awaiting_review",
                 pr_number: 210,
               }),
+              phase_spans: [
+                {
+                  bucket: "active_agent_execution",
+                  start_at: "2026-12-12T08:15:00Z",
+                  end_at: "2026-12-12T08:45:00Z",
+                  duration_ms: 1_800_000,
+                },
+                {
+                  bucket: "peer_review_queue_wait",
+                  start_at: "2026-12-12T08:45:00Z",
+                  end_at: "2026-12-12T09:00:00Z",
+                  duration_ms: 900_000,
+                },
+              ],
               entries: [
                 {
                   ts: "2026-12-12T08:20:00Z",
@@ -549,6 +563,15 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
                   agent_or_actor: "octo-agent-alejandro[bot]",
                   pr_number: 210,
                   details: { pr: 210 },
+                },
+                {
+                  ts: "2026-12-12T08:50:00Z",
+                  source: "runner",
+                  event: "review.claimed",
+                  stage: "review",
+                  agent_or_actor: "octo-agent-beatriz[bot]",
+                  pr_number: 210,
+                  details: {},
                 },
               ],
             });
@@ -603,6 +626,21 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(await screen.findByText("pr.opened")).toBeInTheDocument();
     expect(screen.getByText("Awaiting Review")).toBeInTheDocument();
     expect(requestedUrls).toHaveLength(2);
+
+    // Gantt timeline and companion table refresh cleanly with the new span and agent handoff.
+    expect(screen.getByTestId("gantt-bar-1")).toBeInTheDocument();
+    expect(screen.getByTestId("phase-gantt-handoffs")).toHaveTextContent(
+      "octo-agent-alejandro[bot] → octo-agent-beatriz[bot]",
+    );
+    const ganttInspector = screen.getByTestId("phase-gantt-inspector");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Inspect span #2: Peer review queue wait",
+      }),
+    );
+    expect(ganttInspector).toHaveTextContent(
+      "Span #2 · Peer review queue wait",
+    );
   });
 
   it("renders untrusted timeline strings safely as text nodes with zero inline styles", async () => {
