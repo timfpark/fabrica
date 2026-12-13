@@ -1,0 +1,342 @@
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { components } from "../../api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+} from "../../api/stream";
+import { App } from "../../App";
+
+type HealthResponse = components["schemas"]["HealthResponse"];
+type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
+type AgentsSummaryResponse = components["schemas"]["AgentsSummaryResponse"];
+type AgentRosterSummary = components["schemas"]["AgentRosterSummary"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    queueMicrotask(() => {
+      if (!this.closed) {
+        this.emitOpen();
+      }
+    });
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    const set = this.listeners.get("open");
+    if (set === undefined) {
+      return;
+    }
+    const event = new Event("open");
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
+
+function makeFreshHealth(): HealthResponse {
+  const recentIso = new Date(Date.now() - 20_000).toISOString();
+  return {
+    status: "ok",
+    storage_backend: "sqlite",
+    schema_version: 1,
+    repo_sync: [
+      { repo: "timfpark/fabrica", last_synced_at: recentIso },
+      { repo: "octo/demo", last_synced_at: recentIso },
+    ],
+  };
+}
+
+function makeRosterEntry(
+  overrides: Partial<AgentRosterSummary> = {},
+): AgentRosterSummary {
+  return {
+    agent: "octo-agent-alejandro[bot]",
+    overall_status: "active",
+    repos: ["timfpark/fabrica", "octo/demo"],
+    active_issue_count: 2,
+    authored_issues: 5,
+    merged_prs: 4,
+    reviews_submitted: 7,
+    escalations: 1,
+    total_ai_credits: 12.5,
+    last_seen_at: new Date(Date.now() - 10_000).toISOString(),
+    ...overrides,
+  };
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location-probe">
+      {`${location.pathname}${location.search}`}
+    </output>
+  );
+}
+
+describe("AgentsPage (/agents)", () => {
+  beforeEach(() => {
+    StubEventSource.instances = [];
+    vi.stubGlobal("EventSource", StubEventSource);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("renders grouped cross-repo roster with rolled-up status order, metrics, and percent-encoded [bot] links", async () => {
+    const requestedUrls: string[] = [];
+    const rosterPayload: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-carmen[bot]",
+          overall_status: "offline",
+          repos: ["octo/demo"],
+          active_issue_count: 0,
+          authored_issues: 1,
+          merged_prs: 1,
+          reviews_submitted: 2,
+          escalations: 0,
+          total_ai_credits: 2.25,
+        }),
+        makeRosterEntry({
+          agent: "octo-agent-beatriz[bot]",
+          overall_status: "stale",
+          repos: ["timfpark/fabrica"],
+          active_issue_count: 1,
+          authored_issues: 3,
+          merged_prs: 2,
+          reviews_submitted: 5,
+          escalations: 2,
+          total_ai_credits: 8.75,
+        }),
+        makeRosterEntry({
+          agent: "octo-agent-alejandro[bot]",
+          overall_status: "active",
+          repos: ["timfpark/fabrica", "octo/demo"],
+          active_issue_count: 2,
+          authored_issues: 6,
+          merged_prs: 5,
+          reviews_submitted: 9,
+          escalations: 0,
+          total_ai_credits: 14.5,
+        }),
+      ],
+    };
+
+    const emptyFleet: FleetAgentsResponse = { agents: [] };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requestedUrls.push(url);
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(emptyFleet), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(rosterPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/agents?window=7d"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    const alejandroLink = await screen.findByRole("link", {
+      name: "octo-agent-alejandro[bot]",
+    });
+    expect(alejandroLink).toHaveAttribute(
+      "href",
+      "/agents/octo-agent-alejandro%5Bbot%5D?window=7d",
+    );
+
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("agents-summary-stale")).toHaveTextContent("1");
+    expect(screen.getByTestId("agents-summary-offline")).toHaveTextContent("1");
+
+    const table = screen.getByRole("table");
+    const rows = within(table).getAllByRole("row");
+    // Header + 3 data rows sorted by active > stale > idle > unmonitored > offline
+    expect(rows).toHaveLength(4);
+    expect(rows[1]).toHaveTextContent("octo-agent-alejandro[bot]");
+    expect(rows[1]).toHaveTextContent("14.50");
+    expect(rows[2]).toHaveTextContent("octo-agent-beatriz[bot]");
+    expect(rows[2]).toHaveTextContent("8.75");
+    expect(rows[3]).toHaveTextContent("octo-agent-carmen[bot]");
+    expect(rows[3]).toHaveTextContent("2.25");
+
+    const agentsCall = requestedUrls.find(
+      (u) => u.includes("/v1/agents") && !u.includes("/activity"),
+    );
+    expect(agentsCall).toBeDefined();
+    const parsed = new URL(agentsCall!);
+    expect(parsed.searchParams.get("from")).toBeTruthy();
+    expect(parsed.searchParams.get("to")).toBeTruthy();
+    expect(parsed.searchParams.get("repo")).toBeNull();
+
+    // Clicking a repo badge narrows the URL scope to that repository.
+    const demoButtons = within(rows[1]!).getAllByRole("button", {
+      name: "octo/demo",
+    });
+    fireEvent.click(demoButtons[0]!);
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/agents?window=7d&repo=octo%2Fdemo",
+    );
+
+    // Zero inline styles (CSP style-src 'self').
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("forwards ?repo= filter to GET /v1/agents and retries cleanly after HTTP failure", async () => {
+    let attempts = 0;
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requestedUrls.push(url);
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: "internal", message: "db busy" }),
+              { status: 500, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              agents: [
+                makeRosterEntry({
+                  agent: "octo-agent-diego[bot]",
+                  repos: ["octo/demo"],
+                }),
+              ],
+            } satisfies AgentsSummaryResponse),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents?repo=octo/demo"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText(/Unable to load agent roster \(HTTP 500\)/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(
+      await screen.findByRole("link", { name: "octo-agent-diego[bot]" }),
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      const scopedCall = requestedUrls.find(
+        (u) => u.includes("/v1/agents") && u.includes("repo=octo%2Fdemo"),
+      );
+      expect(scopedCall).toBeDefined();
+    });
+  });
+});

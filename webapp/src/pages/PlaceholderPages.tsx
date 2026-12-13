@@ -6,7 +6,7 @@ import {
   RepoBadge,
   StateNotice,
 } from "../components";
-import { buildAgentPath, buildTabHref } from "../lib/routes";
+import { buildTabHref } from "../lib/routes";
 import { useShell } from "../shell/ShellContext";
 import styles from "./PlaceholderPages.module.css";
 
@@ -65,85 +65,6 @@ function ViewPlaceholder({
             {
               label: "Data source",
               value: endpointHint,
-              mono: true,
-            },
-          ]}
-        />
-      </Panel>
-    </div>
-  );
-}
-
-export function AgentsPage() {
-  const { searchParams, telemetry } = useShell();
-
-  return (
-    <div className={styles["page"]}>
-      <ViewPlaceholder
-        heading="Agents"
-        description="Cross-repository agent roster, liveness roll-ups, and throughput."
-        endpointHint="GET /v1/agents"
-      />
-      {telemetry.availableAgents.length > 0 ? (
-        <Panel
-          title="Observed agents"
-          subtitle="Select an agent identity to open its percent-encoded drill-down route"
-        >
-          <div className={styles["linkList"]}>
-            {telemetry.availableAgents.map((agent) => (
-              <Link
-                key={agent}
-                to={buildAgentPath(agent, searchParams)}
-                className={styles["inlineLink"]}
-              >
-                {agent}
-              </Link>
-            ))}
-          </div>
-        </Panel>
-      ) : null}
-    </div>
-  );
-}
-
-export function AgentDetailPage() {
-  const { agent = "" } = useParams();
-  const { filters, searchParams } = useShell();
-
-  return (
-    <div className={styles["page"]}>
-      <header className={styles["header"]}>
-        <div>
-          <h1 className={styles["title"]}>{agent || "Agent detail"}</h1>
-          <p className={styles["description"]}>
-            Cross-repository live status, metrics, and work history for this
-            agent identity.
-          </p>
-        </div>
-        <Link
-          to={buildTabHref("/agents", searchParams)}
-          className={styles["inlineLink"]}
-        >
-          Back to Agents
-        </Link>
-      </header>
-
-      <Panel title="Agent route context">
-        <KeyValueList
-          items={[
-            { label: "Agent identity", value: agent || "Unknown", mono: true },
-            {
-              label: "Repository scope",
-              value:
-                filters.repo !== null ? (
-                  <RepoBadge repo={filters.repo} />
-                ) : (
-                  "All repositories"
-                ),
-            },
-            {
-              label: "Data source",
-              value: `GET /v1/agents/${encodeURIComponent(agent)}/activity`,
               mono: true,
             },
           ]}

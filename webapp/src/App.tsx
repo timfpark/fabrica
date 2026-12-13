@@ -1,8 +1,8 @@
 import { Route, Routes } from "react-router";
+import { AgentDetailPage } from "./pages/agents/AgentDetailPage";
+import { AgentsPage } from "./pages/agents/AgentsPage";
 import { FleetPage } from "./pages/fleet/FleetPage";
 import {
-  AgentDetailPage,
-  AgentsPage,
   BacklogPage,
   IssueDetailPage,
   IssuesPage,
