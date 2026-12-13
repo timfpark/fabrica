@@ -75,7 +75,7 @@ review:
 ```
 
 * **Environment overrides:** `FABRICA_MODEL_VISUAL_REVIEW` and `FABRICA_REASONING_EFFORT_VISUAL_REVIEW` follow the existing precedence rules (`CLI flags > env > .fabrica/config.yml > defaults`).
-* **Path filtering:** When `watch_paths` is non-empty, `visual_review` skips with zero multimodal model cost (`reason: exempt_paths`) if zero files in `effective_base_sha..head_sha` match `watch_paths` (or if every changed file matches `ignore_paths`).
+* **Path filtering:** A PR is exempt—and `visual_review` skips with zero multimodal model cost (`reason: exempt_paths`)—when the set of changed files in `effective_base_sha..head_sha` that match `watch_paths` (or all changed files when `watch_paths` is empty) and do not match `ignore_paths` is empty.
 * **Graduated rollout:** Repositories SHOULD enable `review.visual.mode: advisory` first and promote to `enforce` only after measuring false-positive rates on real UI PRs.
 * **No premature `checks.gates[]` or `checks.test_validity` alias:** [ADR 0010](./0010-deterministic-test-validity-and-suite-integrity.md)'s `checks.test_validity` schema stays untouched; if a generalized `checks.gates[]` envelope is added later, it can amend ADR 0010 directly once native Check Runs (#224) and additional runner-integrated gate kinds justify it.
 
@@ -176,7 +176,7 @@ The CI job uploads a single GitHub Actions artifact named `<artifact_name>-<head
 
 * Allowed `artifacts[].kind` values: `screenshot_before`, `screenshot_after`, `visual_diff`.
 * `artifacts[].relative_path` MUST be a normalized relative path containing no `..`, leading `/`, drive prefixes, or symlinks escaping the artifact root.
-* **Intentional skip signaling:** When a CI workflow skips capture on a PR (for example, because its own path filter determined no UI files changed), it MAY upload a minimal `visual-manifest.v1.json` with `"verdict": "skipped"` and `"reason": "exempt_paths"` (and `"artifacts": []`) so Stage 4 cleanly distinguishes intentional CI skips from missing uploads.
+* **Mandatory manifest upload and intentional skip signaling:** Whenever the CI visual capture workflow runs on a PR, it MUST upload `<artifact_name>-<head_sha_40>` containing `visual-manifest.v1.json` with `"verdict": "captured"` or `"verdict": "skipped"`. When its own path filter skips capture (for example, because no UI files changed), it MUST upload a minimal `visual-manifest.v1.json` with `"verdict": "skipped"`, `"reason": "exempt_paths"`, and `"artifacts": []` so Stage 4 cleanly distinguishes intentional CI skips from missing uploads.
 
 #### CI browser sandboxing and network egress
 
@@ -204,7 +204,7 @@ Before attaching any downloaded file to Copilot CLI, `fabrica-core` extracts int
 
 Before launching Copilot CLI for `visual_review`, the Stage 4 peer runner:
 
-1. Evaluates `review.visual.watch_paths` / `ignore_paths` against `effective_base_sha..head_sha`. If exempt, emits `visual_review.skipped` (`reason: exempt_paths`) with zero multimodal model cost.
+1. Evaluates `review.visual.watch_paths` / `ignore_paths` against `effective_base_sha..head_sha` by computing the set of changed files that match `watch_paths` (or all changed files when `watch_paths` is empty) and do not match `ignore_paths`. If that set is empty (exempt), emits `visual_review.skipped` (`reason: exempt_paths`) with zero multimodal model cost.
 2. Waits for CI to finish on `headRefOid` (returning to polling if CI is still in progress).
 3. Fetches and validates `<artifact_name>-<head_sha_40>`. If the verified manifest reports `"verdict": "skipped"`, emits `visual_review.skipped` (`reason: producer_skipped`) and proceeds with text code review.
 4. **Never retries what reviewer retries cannot fix:** If CI completed green on `headRefOid` for a non-exempt PR, Stage 4 MUST **not** record a `review_failure` or loop through `limits.max_review_failures` (3), because peer reviewer retries cannot create a missing CI artifact:
@@ -322,6 +322,6 @@ Add canonical stage key `visual_review` (`schema_version: 1`) using the same `<!
 
 The following implementation work should proceed in order (filed with `needs-triage` after this ADR merges):
 
-1. **Prerequisite — Webapp Playwright E2E harness (#124) and CI visual capture artifact:** Land #124 first for standalone E2E value. Then extend its CI browser job—checking out `github.event.pull_request.head.sha`, blocking non-loopback requests via `page.route`, running `effective_base_sha`'s own capture suite from the `effective_base_sha` checkout when recording `base_coverage` and `head_sha`'s capture suite when recording `head_coverage` against the same deterministic fixtures—to always upload `<artifact_name>-<head_sha_40>` containing `visual-manifest.v1.json` and route × viewport × theme screenshots.
+1. **Prerequisite — Webapp Playwright E2E harness (#124) and CI visual capture artifact:** Land #124 first for standalone E2E value. Then extend its CI browser job—checking out `github.event.pull_request.head.sha`, blocking non-loopback requests via `page.route`, running `effective_base_sha`'s own capture suite from the `effective_base_sha` checkout when recording `base_coverage` and `head_sha`'s capture suite when recording `head_coverage` against the same deterministic fixtures—to always upload `<artifact_name>-<head_sha_40>` containing `visual-manifest.v1.json` (`"verdict": "captured" | "skipped"`) and, when captured, route × viewport × theme screenshots.
 2. **Thin Stage 4 `visual_review` implementation (`fabrica-core`, `fabrica-github`, `fabrica-agent`, `fabrica-runner`):** Implement `review.visual` config (`off | advisory | enforce`, `artifact_name`, path filters, limits) and `models.visual_review`, PR-body `## Validation` persistence and cross-host parsing for `intentional_capture_removals` (aligned with #221 if a marker is used), deterministic artifact + anti-weakening coverage validation, read-only SHA-pinned GitHub Actions artifact download, `visual_review.md` prompt with linked issue injection and `--attachment` image delivery, atomic Stage 4 review merge, and fail-fast / route-to-author missing-artifact handling. Ship in `advisory` mode first and promote to `enforce` only after measuring false positives on real UI PRs.
 3. **Deferred — General `checks.gates[]` and centralized artifact storage:** Revisit `checks.gates[]`, `kind: command`, `fabrica verify-gates`, local `preview_server`, `telemetry_api` artifact storage, and mobile emulators only after native Check Runs (#224) and marker trust (#221) settle and a third runner-integrated gate kind exists.
