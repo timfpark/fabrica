@@ -16,7 +16,6 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use rand::RngCore;
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -875,6 +874,64 @@ fn ensure_pool_dir_secure(pool_dir: &Path) -> Result<(), PoolServiceError> {
     Ok(())
 }
 
+fn write_file_atomically(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> Result<PathBuf, PoolServiceError> {
+    write_file_atomically_with(dir, file_name, unix_mode, |file| file.write_all(bytes))
+}
+
+fn write_file_atomically_with<F>(
+    dir: &Path,
+    file_name: &str,
+    unix_mode: u32,
+    writer: F,
+) -> Result<PathBuf, PoolServiceError>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
+    let target_path = dir.join(file_name);
+    let io_err = |e: std::io::Error| PoolServiceError::Io {
+        path: target_path.display().to_string(),
+        message: e.to_string(),
+    };
+
+    let prefix = format!(".{file_name}.");
+    let mut temp_file = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(io_err)?;
+
+    writer(temp_file.as_file_mut()).map_err(io_err)?;
+    temp_file.as_file().sync_all().map_err(io_err)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp_file
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(unix_mode))
+            .map_err(io_err)?;
+    }
+
+    temp_file
+        .persist(&target_path)
+        .map_err(|e| io_err(e.error))?;
+
+    #[cfg(unix)]
+    if let Ok(dir_handle) = std::fs::File::open(dir) {
+        let _ = dir_handle.sync_all();
+    }
+
+    Ok(target_path)
+}
+
 /// Persists a GitHub App private key to `<pool_dir>/<slug_key>.pem` with Unix mode `0400`.
 pub fn write_private_key_file(
     pool_dir: &Path,
@@ -882,55 +939,8 @@ pub fn write_private_key_file(
     pem: &SecretString,
 ) -> Result<PathBuf, PoolServiceError> {
     ensure_pool_dir_secure(pool_dir)?;
-    let key_path = pool_dir.join(format!("{slug_key}.pem"));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if key_path.exists() {
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).map_err(
-                |e| PoolServiceError::Io {
-                    path: key_path.display().to_string(),
-                    message: e.to_string(),
-                },
-            )?;
-        }
-    }
-
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
-    }
-
-    let mut file = open_opts
-        .open(&key_path)
-        .map_err(|e| PoolServiceError::Io {
-            path: key_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-    file.write_all(pem.expose().as_bytes())
-        .and_then(|()| file.flush())
-        .map_err(|e| PoolServiceError::Io {
-            path: key_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).map_err(
-            |e| PoolServiceError::Io {
-                path: key_path.display().to_string(),
-                message: e.to_string(),
-            },
-        )?;
-    }
-
-    Ok(key_path)
+    let file_name = format!("{slug_key}.pem");
+    write_file_atomically(pool_dir, &file_name, pem.expose().as_bytes(), 0o400)
 }
 
 /// Persists `pool.json` inside `pool_dir` with Unix mode `0600`, preserving `tools/agent-pool`
@@ -945,40 +955,7 @@ pub fn save_pool_file(pool_dir: &Path, pool: &PoolFile) -> Result<PathBuf, PoolS
         })?;
     rendered.push('\n');
 
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
-    }
-
-    let mut file = open_opts
-        .open(&file_path)
-        .map_err(|e| PoolServiceError::Io {
-            path: file_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-    file.write_all(rendered.as_bytes())
-        .and_then(|()| file.flush())
-        .map_err(|e| PoolServiceError::Io {
-            path: file_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| PoolServiceError::Io {
-                path: file_path.display().to_string(),
-                message: e.to_string(),
-            },
-        )?;
-    }
-
-    Ok(file_path)
+    write_file_atomically(pool_dir, "pool.json", rendered.as_bytes(), 0o600)
 }
 
 fn launch_system_browser(url: &str) {
@@ -2092,5 +2069,129 @@ mod tests {
         assert!(text.contains("Read-only (shared)"));
         assert!(text.contains("Agent write permissions:"));
         assert!(text.contains("Read-only App permissions:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_pool_file_overwrites_atomically_via_rename() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool_dir = tmp.path().join("pool");
+
+        let mut initial = PoolFile::empty("acme/demo");
+        initial.repo = "acme/initial".to_string();
+        let first_path = save_pool_file(&pool_dir, &initial).unwrap();
+        let first_ino = std::fs::metadata(&first_path).unwrap().ino();
+
+        let mut updated = PoolFile::empty("acme/updated");
+        updated.repo = "acme/updated".to_string();
+        let second_path = save_pool_file(&pool_dir, &updated).unwrap();
+        assert_eq!(first_path, second_path);
+
+        let second_meta = std::fs::metadata(&second_path).unwrap();
+        assert_ne!(
+            first_ino,
+            second_meta.ino(),
+            "expected pool.json overwrite to replace inode via rename rather than truncate in place"
+        );
+        assert_eq!(second_meta.permissions().mode() & 0o777, 0o600);
+
+        let raw = std::fs::read_to_string(&second_path).unwrap();
+        assert!(
+            raw.ends_with('\n'),
+            "pool.json must preserve trailing newline"
+        );
+        let reloaded = load_pool_file(&pool_dir, "acme/fallback").unwrap();
+        assert_eq!(reloaded.repo, "acme/updated");
+
+        let mut entries: Vec<String> = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["pool.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_key_file_overwrites_readonly_key_atomically_via_rename() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool_dir = tmp.path().join("pool");
+
+        let first_pem = SecretString::new(
+            "-----BEGIN RSA PRIVATE KEY-----\nFIRST\n-----END RSA PRIVATE KEY-----\n",
+        );
+        let first_path = write_private_key_file(&pool_dir, "alejandro", &first_pem).unwrap();
+        let first_meta = std::fs::metadata(&first_path).unwrap();
+        assert_eq!(first_meta.permissions().mode() & 0o777, 0o400);
+        let first_ino = first_meta.ino();
+
+        let second_pem = SecretString::new(
+            "-----BEGIN RSA PRIVATE KEY-----\nSECOND\n-----END RSA PRIVATE KEY-----\n",
+        );
+        let second_path = write_private_key_file(&pool_dir, "alejandro", &second_pem).unwrap();
+        assert_eq!(first_path, second_path);
+
+        let second_meta = std::fs::metadata(&second_path).unwrap();
+        assert_ne!(
+            first_ino,
+            second_meta.ino(),
+            "expected .pem overwrite to replace inode via rename rather than truncate in place"
+        );
+        assert_eq!(second_meta.permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            std::fs::read_to_string(&second_path).unwrap(),
+            second_pem.expose()
+        );
+
+        let mut entries: Vec<String> = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["alejandro.pem"]);
+    }
+
+    #[test]
+    fn write_file_atomically_preserves_original_and_cleans_temp_on_partial_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool_dir = tmp.path().join("pool");
+        ensure_pool_dir_secure(&pool_dir).unwrap();
+
+        let original_bytes = b"{\"version\":1,\"repo\":\"acme/original\"}\n";
+        let target = write_file_atomically(&pool_dir, "pool.json", original_bytes, 0o600).unwrap();
+
+        #[cfg(unix)]
+        let original_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&target).unwrap().ino()
+        };
+
+        let err = write_file_atomically_with(&pool_dir, "pool.json", 0o600, |file| {
+            file.write_all(b"{\"version\":1,\"repo\":\"acme/corrupt")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "simulated ENOSPC",
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(err, PoolServiceError::Io { .. }));
+
+        assert_eq!(std::fs::read(&target).unwrap(), original_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&target).unwrap().ino(), original_ino);
+        }
+
+        let mut entries: Vec<String> = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["pool.json"]);
     }
 }
