@@ -4,7 +4,8 @@ use crate::cli::{
 };
 use fabrica_core::pool::{
     build_roster_output, default_pool_dir, format_pool_env, format_pool_status_text,
-    format_roster_table, validate_github_api_base_url, validate_repo_slug,
+    format_roster_table, resolve_pool_telemetry_env, validate_github_api_base_url,
+    validate_repo_slug,
 };
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree;
@@ -156,7 +157,7 @@ async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
 }
 
 async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
-    let redactor = build_redactor();
+    let mut redactor = build_redactor();
     let repo = match resolve_target_repo(args.repo.as_deref()) {
         Ok(repo) => repo,
         Err(err) => {
@@ -171,6 +172,15 @@ async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Ok(pool) = load_pool_file(&pool_dir, &repo)
+        && let Some(token) = pool
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.ingest_token.as_deref())
+    {
+        redactor.register_str(token);
+    }
 
     let api_base_url = match resolve_github_api_base_url() {
         Ok(url) => url,
@@ -241,17 +251,22 @@ async fn handle_mint(args: &PoolMintArgs) -> ExitCode {
 }
 
 fn handle_env(args: &PoolEnvArgs) -> ExitCode {
+    let mut redactor = build_redactor();
+    if let Some(cli_token) = args.telemetry_ingest_token.as_deref() {
+        redactor.register_str(cli_token);
+    }
+
     let repo = match resolve_target_repo(args.repo.as_deref()) {
         Ok(repo) => repo,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.redact(&err));
             return ExitCode::FAILURE;
         }
     };
     let pool_dir = match resolve_pool_dir(&repo, args.per_repo, args.pool_dir.as_deref()) {
         Ok(dir) => dir,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.redact(&err));
             return ExitCode::FAILURE;
         }
     };
@@ -259,7 +274,32 @@ fn handle_env(args: &PoolEnvArgs) -> ExitCode {
     let pool = match load_pool_file(&pool_dir, &repo) {
         Ok(pool) => pool,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.redact(&err.to_string()));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(pool_token) = pool
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.ingest_token.as_deref())
+    {
+        redactor.register_str(pool_token);
+    }
+
+    let env_api_url = std::env::var("FABRICA_TELEMETRY_API_URL").ok();
+    let env_ingest_token = std::env::var("FABRICA_TELEMETRY_INGEST_TOKEN").ok();
+    let telemetry = match resolve_pool_telemetry_env(
+        args.telemetry_api_url.as_deref(),
+        args.telemetry_ingest_token.as_deref(),
+        env_api_url.as_deref(),
+        env_ingest_token.as_deref(),
+        pool.telemetry.as_ref(),
+        args.no_telemetry,
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err.to_string()));
             return ExitCode::FAILURE;
         }
     };
@@ -275,13 +315,14 @@ fn handle_env(args: &PoolEnvArgs) -> ExitCode {
         args.name.as_deref(),
         args.format.into(),
         read_only_available,
+        telemetry.as_ref(),
     ) {
         Ok(rendered) => {
             print!("{rendered}");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redactor.redact(&err.to_string()));
             ExitCode::FAILURE
         }
     }

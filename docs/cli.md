@@ -132,7 +132,15 @@ By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/p
 | `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
 | `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                         |
 | `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                             |
-| `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent and shared read-only App credentials   | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                    |
+| `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                 |
+
+`fabrica pool env` omits `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` by default so pools stay stateless unless telemetry shipping is explicitly configured. When configured, each value resolves independently in precedence order:
+
+1. Explicit `fabrica pool env` flags (`--telemetry-api-url`, `--telemetry-ingest-token`; prefer environment variables or mode-`0600` `pool.json` over CLI flags for tokens to avoid shell history exposure)
+2. Operator environment variables (`FABRICA_TELEMETRY_API_URL`, `FABRICA_TELEMETRY_INGEST_TOKEN`)
+3. Optional `"telemetry": { "api_url": "...", "ingest_token": "..." }` section in the local mode-`0600` `pool.json`
+
+Pass `--no-telemetry` to suppress telemetry variables even when present in `pool.json` or the operator environment. In `--format shell`, all values are POSIX single-quoted; `fabrica pool status` reports only the URL and whether an ingest token is configured (never printing the raw token).
 
 ```bash
 # Preview and provision 4 agents plus the shared read-only context App
@@ -149,6 +157,11 @@ fabrica pool status
 eval "$(fabrica pool env --name alejandro)"
 fabrica pool env --format dotenv > deploy/.env
 GH_TOKEN="$(fabrica pool mint --name alejandro)" gh api repos/:owner/:repo
+
+# Wire local fabrica-telemetry-api shipping into a single agent or Compose .env
+FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080 \
+  FABRICA_TELEMETRY_INGEST_TOKEN="$FABRICA_TELEMETRY_INGEST_TOKEN" \
+  fabrica pool env --name alejandro
 ```
 
 ### `fabrica version`

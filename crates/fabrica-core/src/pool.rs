@@ -216,6 +216,12 @@ pub enum PoolError {
 
     #[error("invalid GitHub API base URL: {0}")]
     InvalidGitHubApiBaseUrl(String),
+
+    #[error("invalid telemetry API URL: {0}")]
+    InvalidTelemetryApiUrl(String),
+
+    #[error("invalid telemetry ingest token: {0}")]
+    InvalidTelemetryIngestToken(String),
 }
 
 /// A resolved agent target from either the built-in Spanish roster or a custom `--name`.
@@ -246,6 +252,101 @@ pub struct RosterOutput {
     pub agents: Vec<RosterAgentPreview>,
 }
 
+/// Optional local telemetry API shipping configuration stored in `pool.json` (mode `0600`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PoolTelemetryConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_token: Option<String>,
+}
+
+impl PoolTelemetryConfig {
+    /// Returns `true` when neither `api_url` nor `ingest_token` has a non-empty value.
+    pub fn is_empty(&self) -> bool {
+        self.api_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && self
+                .ingest_token
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+
+    /// Converts this configuration into a redacted [`PoolTelemetryStatus`] summary,
+    /// returning `None` when no telemetry settings are configured.
+    pub fn to_status(&self) -> Option<PoolTelemetryStatus> {
+        let api_url = self
+            .api_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        let ingest_token_configured = self
+            .ingest_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+
+        if api_url.is_none() && !ingest_token_configured {
+            return None;
+        }
+
+        Some(PoolTelemetryStatus {
+            api_url,
+            ingest_token_configured,
+        })
+    }
+}
+
+impl std::fmt::Debug for PoolTelemetryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolTelemetryConfig")
+            .field("api_url", &self.api_url)
+            .field(
+                "ingest_token",
+                &self.ingest_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Redacted summary of optional local telemetry shipping configuration in `fabrica pool status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolTelemetryStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    pub ingest_token_configured: bool,
+}
+
+/// Resolved optional telemetry shipping environment values for `fabrica pool env`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct PoolTelemetryEnv {
+    pub api_url: Option<String>,
+    pub ingest_token: Option<String>,
+}
+
+impl PoolTelemetryEnv {
+    /// Returns `true` when neither `api_url` nor `ingest_token` is set.
+    pub fn is_empty(&self) -> bool {
+        self.api_url.is_none() && self.ingest_token.is_none()
+    }
+}
+
+impl std::fmt::Debug for PoolTelemetryEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolTelemetryEnv")
+            .field("api_url", &self.api_url)
+            .field(
+                "ingest_token",
+                &self.ingest_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// Backward-compatible `pool.json` file schema matching `tools/agent-pool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolFile {
@@ -257,6 +358,8 @@ pub struct PoolFile {
     pub read_only_app: Option<PoolAppRecord>,
     #[serde(default)]
     pub agents: BTreeMap<String, PoolAppRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<PoolTelemetryConfig>,
 }
 
 impl PoolFile {
@@ -266,6 +369,7 @@ impl PoolFile {
             repo: repo.into(),
             read_only_app: None,
             agents: BTreeMap::new(),
+            telemetry: None,
         }
     }
 }
@@ -352,6 +456,8 @@ pub struct PoolStatusReport {
     pub ok: bool,
     pub read_only_app: Option<PoolAppStatus>,
     pub agents: Vec<PoolAppStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<PoolTelemetryStatus>,
 }
 
 /// Output format for `fabrica pool env`.
@@ -1083,7 +1189,127 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
             "  [INFO] Read-only context App: not configured (run 'fabrica pool provision --readonly-only' to enable live read-only gh inside Copilot stages)\n",
         );
     }
+    if let Some(telemetry) = &report.telemetry {
+        let url_label = telemetry.api_url.as_deref().unwrap_or("<unset>");
+        let token_label = if telemetry.ingest_token_configured {
+            "configured"
+        } else {
+            "not configured"
+        };
+        let _ = writeln!(
+            out,
+            "  [INFO] Telemetry API: {url_label} (ingest token: {token_label})"
+        );
+    }
     out
+}
+
+/// Validates a `FABRICA_TELEMETRY_API_URL` value (`http://` or `https://` with host,
+/// no embedded credentials, query string, or fragment).
+pub fn validate_telemetry_api_url(raw: &str) -> Result<String, PoolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PoolError::InvalidTelemetryApiUrl(
+            "URL must not be empty".to_string(),
+        ));
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|err| PoolError::InvalidTelemetryApiUrl(format!("malformed URL ({err})")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(PoolError::InvalidTelemetryApiUrl(format!(
+            "unsupported scheme '{}' (expected http:// or https://)",
+            parsed.scheme()
+        )));
+    }
+
+    if parsed.host_str().is_none() {
+        return Err(PoolError::InvalidTelemetryApiUrl(
+            "URL must include a host".to_string(),
+        ));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PoolError::InvalidTelemetryApiUrl(
+            "URL must not contain embedded credentials".to_string(),
+        ));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(PoolError::InvalidTelemetryApiUrl(
+            "URL must not contain a query string or fragment".to_string(),
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Validates a `FABRICA_TELEMETRY_INGEST_TOKEN` value (non-empty and free of ASCII control characters).
+pub fn validate_telemetry_ingest_token(raw: &str) -> Result<String, PoolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PoolError::InvalidTelemetryIngestToken(
+            "token must not be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_ascii_control()) {
+        return Err(PoolError::InvalidTelemetryIngestToken(
+            "token must not contain control characters or newlines".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn first_non_empty_trimmed(candidates: [Option<&str>; 3]) -> Option<&str> {
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+}
+
+/// Resolves optional telemetry shipping settings for `fabrica pool env` with precedence:
+/// CLI flags > operator environment (`FABRICA_TELEMETRY_*`) > `pool.json` `telemetry` section.
+///
+/// Returns `Ok(None)` when `no_telemetry` is true or when no telemetry setting is configured.
+pub fn resolve_pool_telemetry_env(
+    cli_api_url: Option<&str>,
+    cli_ingest_token: Option<&str>,
+    env_api_url: Option<&str>,
+    env_ingest_token: Option<&str>,
+    pool_telemetry: Option<&PoolTelemetryConfig>,
+    no_telemetry: bool,
+) -> Result<Option<PoolTelemetryEnv>, PoolError> {
+    if no_telemetry {
+        return Ok(None);
+    }
+
+    let raw_api_url = first_non_empty_trimmed([
+        cli_api_url,
+        env_api_url,
+        pool_telemetry.and_then(|t| t.api_url.as_deref()),
+    ]);
+    let raw_ingest_token = first_non_empty_trimmed([
+        cli_ingest_token,
+        env_ingest_token,
+        pool_telemetry.and_then(|t| t.ingest_token.as_deref()),
+    ]);
+
+    let api_url = raw_api_url.map(validate_telemetry_api_url).transpose()?;
+    let ingest_token = raw_ingest_token
+        .map(validate_telemetry_ingest_token)
+        .transpose()?;
+
+    let resolved = PoolTelemetryEnv {
+        api_url,
+        ingest_token,
+    };
+    if resolved.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(resolved))
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1124,6 +1350,7 @@ pub fn format_pool_env(
     name: Option<&str>,
     format: PoolEnvFormat,
     read_only_available: bool,
+    telemetry: Option<&PoolTelemetryEnv>,
 ) -> Result<String, PoolError> {
     validate_repo_slug(repo)?;
     let ro = if read_only_available {
@@ -1131,6 +1358,19 @@ pub fn format_pool_env(
     } else {
         None
     };
+
+    let telemetry_api_url = telemetry
+        .and_then(|t| t.api_url.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(validate_telemetry_api_url)
+        .transpose()?;
+    let telemetry_ingest_token = telemetry
+        .and_then(|t| t.ingest_token.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(validate_telemetry_ingest_token)
+        .transpose()?;
 
     let mut out = String::new();
 
@@ -1155,6 +1395,12 @@ pub fn format_pool_env(
                         "FABRICA_GITHUB_READ_APP_KEY_FILE={}",
                         ro_record.key_file
                     );
+                }
+                if let Some(url) = &telemetry_api_url {
+                    let _ = writeln!(out, "FABRICA_TELEMETRY_API_URL={url}");
+                }
+                if let Some(token) = &telemetry_ingest_token {
+                    let _ = writeln!(out, "FABRICA_TELEMETRY_INGEST_TOKEN={token}");
                 }
             }
             PoolEnvFormat::Shell => {
@@ -1181,6 +1427,16 @@ pub fn format_pool_env(
                         shell_quote(&ro_record.key_file)
                     );
                 }
+                if let Some(url) = &telemetry_api_url {
+                    let _ = writeln!(out, "export FABRICA_TELEMETRY_API_URL={}", shell_quote(url));
+                }
+                if let Some(token) = &telemetry_ingest_token {
+                    let _ = writeln!(
+                        out,
+                        "export FABRICA_TELEMETRY_INGEST_TOKEN={}",
+                        shell_quote(token)
+                    );
+                }
                 out.push_str("unset GH_TOKEN\n");
             }
         }
@@ -1198,6 +1454,12 @@ pub fn format_pool_env(
                 let _ = writeln!(out, "FABRICA_GITHUB_READ_APP_ID={}", ro_record.app_id);
                 let _ = writeln!(out, "FABRICA_RO_APP_KEY_PATH={}", ro_record.key_file);
             }
+            if let Some(url) = &telemetry_api_url {
+                let _ = writeln!(out, "FABRICA_TELEMETRY_API_URL={url}");
+            }
+            if let Some(token) = &telemetry_ingest_token {
+                let _ = writeln!(out, "FABRICA_TELEMETRY_INGEST_TOKEN={token}");
+            }
             for record in pool.agents.values() {
                 let upper = env_var_segment(&record.slug_key);
                 let _ = writeln!(out, "FABRICA_{upper}_APP_ID={}", record.app_id);
@@ -1205,17 +1467,29 @@ pub fn format_pool_env(
             }
         }
         PoolEnvFormat::Shell => {
-            let ro_prefix = ro.map_or_else(String::new, |ro_record| {
-                format!(
+            let mut prefix = String::new();
+            if let Some(ro_record) = ro {
+                let _ = write!(
+                    prefix,
                     "FABRICA_GITHUB_READ_APP_ID={} FABRICA_GITHUB_READ_APP_KEY_FILE={} ",
                     shell_quote(&ro_record.app_id),
                     shell_quote(&ro_record.key_file)
-                )
-            });
+                );
+            }
+            if let Some(url) = &telemetry_api_url {
+                let _ = write!(prefix, "FABRICA_TELEMETRY_API_URL={} ", shell_quote(url));
+            }
+            if let Some(token) = &telemetry_ingest_token {
+                let _ = write!(
+                    prefix,
+                    "FABRICA_TELEMETRY_INGEST_TOKEN={} ",
+                    shell_quote(token)
+                );
+            }
             for record in pool.agents.values() {
                 let _ = writeln!(
                     out,
-                    "{ro_prefix}FABRICA_AGENT_APP_ID={} FABRICA_AGENT_APP_KEY_FILE={} fabrica doctor",
+                    "{prefix}FABRICA_AGENT_APP_ID={} FABRICA_AGENT_APP_KEY_FILE={} fabrica doctor",
                     shell_quote(&record.app_id),
                     shell_quote(&record.key_file)
                 );
@@ -1455,6 +1729,7 @@ mod tests {
             Some("Alejandro"),
             PoolEnvFormat::Shell,
             true,
+            None,
         )
         .unwrap();
         assert!(single_shell.contains("export FABRICA_REPO='acme/demo'\n"));
@@ -1464,6 +1739,7 @@ mod tests {
         assert!(
             single_shell.contains("export FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'\n")
         );
+        assert!(!single_shell.contains("FABRICA_TELEMETRY_"));
         assert!(single_shell.ends_with("unset GH_TOKEN\n"));
 
         let single_dotenv = format_pool_env(
@@ -1472,6 +1748,7 @@ mod tests {
             Some("alejandro"),
             PoolEnvFormat::Dotenv,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1480,20 +1757,197 @@ mod tests {
         );
 
         let full_dotenv =
-            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Dotenv, true).unwrap();
+            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Dotenv, true, None).unwrap();
         assert!(full_dotenv.contains("FABRICA_REPO=acme/demo\n"));
         assert!(full_dotenv.contains("FABRICA_GITHUB_READ_APP_ID=10001\n"));
         assert!(full_dotenv.contains("FABRICA_RO_APP_KEY_PATH=/keys/readonly.pem\n"));
+        assert!(!full_dotenv.contains("FABRICA_TELEMETRY_"));
         assert!(full_dotenv.contains("FABRICA_ALEJANDRO_APP_ID=20001\n"));
         assert!(full_dotenv.contains("FABRICA_ALEJANDRO_APP_KEY_PATH=/keys/alejandro.pem\n"));
 
         let full_shell =
-            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Shell, true).unwrap();
+            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Shell, true, None).unwrap();
         assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_ID='10001'"));
         assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'"));
+        assert!(!full_shell.contains("FABRICA_TELEMETRY_"));
         assert!(full_shell.contains("FABRICA_AGENT_APP_ID='20001'"));
         assert!(full_shell.contains("FABRICA_AGENT_APP_KEY_FILE='/keys/alejandro.pem'"));
         assert!(full_shell.contains("fabrica doctor\n"));
+    }
+
+    #[test]
+    fn telemetry_validation_resolution_redaction_and_env_formatting() {
+        assert_eq!(
+            validate_telemetry_api_url(" http://127.0.0.1:8080 ").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_telemetry_api_url("https://telemetry.internal.example").unwrap(),
+            "https://telemetry.internal.example"
+        );
+        assert!(validate_telemetry_api_url("ftp://127.0.0.1:8080").is_err());
+        assert!(validate_telemetry_api_url("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(validate_telemetry_api_url("http://127.0.0.1:8080?x=1").is_err());
+        assert!(validate_telemetry_api_url("http://127.0.0.1:8080#frag").is_err());
+
+        assert_eq!(
+            validate_telemetry_ingest_token(" tok-123 ").unwrap(),
+            "tok-123"
+        );
+        assert!(validate_telemetry_ingest_token("   ").is_err());
+        assert!(validate_telemetry_ingest_token("tok\ninjected").is_err());
+
+        let pool_cfg = PoolTelemetryConfig {
+            api_url: Some("http://127.0.0.1:8080".to_string()),
+            ingest_token: Some("pool-secret-token".to_string()),
+        };
+        assert!(!format!("{pool_cfg:?}").contains("pool-secret-token"));
+        assert!(format!("{pool_cfg:?}").contains("[REDACTED]"));
+
+        let status = pool_cfg.to_status().expect("status present");
+        assert_eq!(status.api_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(status.ingest_token_configured);
+
+        let resolved_pool =
+            resolve_pool_telemetry_env(None, None, None, None, Some(&pool_cfg), false)
+                .unwrap()
+                .expect("telemetry resolved from pool");
+        assert_eq!(
+            resolved_pool.api_url.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            resolved_pool.ingest_token.as_deref(),
+            Some("pool-secret-token")
+        );
+        assert!(!format!("{resolved_pool:?}").contains("pool-secret-token"));
+
+        let resolved_env_override = resolve_pool_telemetry_env(
+            None,
+            None,
+            Some("http://127.0.0.1:9090"),
+            Some("env-token"),
+            Some(&pool_cfg),
+            false,
+        )
+        .unwrap()
+        .expect("telemetry resolved from env");
+        assert_eq!(
+            resolved_env_override.api_url.as_deref(),
+            Some("http://127.0.0.1:9090")
+        );
+        assert_eq!(
+            resolved_env_override.ingest_token.as_deref(),
+            Some("env-token")
+        );
+
+        let resolved_cli_override = resolve_pool_telemetry_env(
+            Some("https://telemetry.example.com"),
+            Some("cli-token"),
+            Some("http://127.0.0.1:9090"),
+            Some("env-token"),
+            Some(&pool_cfg),
+            false,
+        )
+        .unwrap()
+        .expect("telemetry resolved from cli");
+        assert_eq!(
+            resolved_cli_override.api_url.as_deref(),
+            Some("https://telemetry.example.com")
+        );
+        assert_eq!(
+            resolved_cli_override.ingest_token.as_deref(),
+            Some("cli-token")
+        );
+
+        assert_eq!(
+            resolve_pool_telemetry_env(
+                Some("https://telemetry.example.com"),
+                Some("cli-token"),
+                Some("http://127.0.0.1:9090"),
+                Some("env-token"),
+                Some(&pool_cfg),
+                true,
+            )
+            .unwrap(),
+            None
+        );
+
+        let mut pool = PoolFile::empty("acme/demo");
+        pool.agents.insert(
+            "alejandro".to_string(),
+            PoolAppRecord {
+                letter: Some("A".to_string()),
+                display_name: "Alejandro".to_string(),
+                slug_key: "alejandro".to_string(),
+                gender: Some("M".to_string()),
+                app_id: "20001".to_string(),
+                app_slug: "acme-agent-alejandro".to_string(),
+                app_name: "acme-agent-alejandro".to_string(),
+                bot_login: "acme-agent-alejandro[bot]".to_string(),
+                key_file: "/keys/alejandro.pem".to_string(),
+                html_url: String::new(),
+                created_at: String::new(),
+            },
+        );
+        let telemetry = PoolTelemetryEnv {
+            api_url: Some("http://127.0.0.1:8080".to_string()),
+            ingest_token: Some("tok'with$meta".to_string()),
+        };
+
+        let single_shell = format_pool_env(
+            &pool,
+            "acme/demo",
+            Some("alejandro"),
+            PoolEnvFormat::Shell,
+            false,
+            Some(&telemetry),
+        )
+        .unwrap();
+        assert!(
+            single_shell.contains("export FABRICA_TELEMETRY_API_URL='http://127.0.0.1:8080'\n")
+        );
+        assert!(
+            single_shell.contains("export FABRICA_TELEMETRY_INGEST_TOKEN='tok'\\''with$meta'\n")
+        );
+        assert!(single_shell.ends_with("unset GH_TOKEN\n"));
+
+        let single_dotenv = format_pool_env(
+            &pool,
+            "acme/demo",
+            Some("alejandro"),
+            PoolEnvFormat::Dotenv,
+            false,
+            Some(&telemetry),
+        )
+        .unwrap();
+        assert!(single_dotenv.contains("FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080\n"));
+        assert!(single_dotenv.contains("FABRICA_TELEMETRY_INGEST_TOKEN=tok'with$meta\n"));
+
+        let full_dotenv = format_pool_env(
+            &pool,
+            "acme/demo",
+            None,
+            PoolEnvFormat::Dotenv,
+            false,
+            Some(&telemetry),
+        )
+        .unwrap();
+        assert!(full_dotenv.contains("FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080\n"));
+        assert!(full_dotenv.contains("FABRICA_TELEMETRY_INGEST_TOKEN=tok'with$meta\n"));
+
+        let full_shell = format_pool_env(
+            &pool,
+            "acme/demo",
+            None,
+            PoolEnvFormat::Shell,
+            false,
+            Some(&telemetry),
+        )
+        .unwrap();
+        assert!(full_shell.contains(
+            "FABRICA_TELEMETRY_API_URL='http://127.0.0.1:8080' FABRICA_TELEMETRY_INGEST_TOKEN='tok'\\''with$meta' FABRICA_AGENT_APP_ID='20001'"
+        ));
     }
 
     #[test]

@@ -800,3 +800,489 @@ fn pool_status_and_mint_reject_invalid_github_api_base_url_before_signing_jwt() 
         );
     }
 }
+
+#[test]
+fn pool_env_omits_telemetry_by_default_and_emits_from_pool_json_env_and_flags() {
+    let dir = tempdir().unwrap();
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "dummy").unwrap();
+    std::fs::write(&ro_key, "dummy").unwrap();
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    // 1. Default stateless behavior: omits FABRICA_TELEMETRY_* in both shell and dotenv.
+    for format in ["shell", "dotenv"] {
+        let single = fabrica_bin()
+            .args([
+                "pool",
+                "env",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+                "--name",
+                "alejandro",
+                "--format",
+                format,
+            ])
+            .env_remove("FABRICA_TELEMETRY_API_URL")
+            .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+            .output()
+            .expect("run fabrica pool env default");
+        assert!(single.status.success());
+        let stdout = String::from_utf8_lossy(&single.stdout);
+        assert!(
+            !stdout.contains("FABRICA_TELEMETRY_"),
+            "default {format} single-agent output should omit telemetry vars: {stdout}"
+        );
+
+        let full = fabrica_bin()
+            .args([
+                "pool",
+                "env",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+                "--format",
+                format,
+            ])
+            .env_remove("FABRICA_TELEMETRY_API_URL")
+            .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+            .output()
+            .expect("run fabrica pool env full default");
+        assert!(full.status.success());
+        let full_stdout = String::from_utf8_lossy(&full.stdout);
+        assert!(
+            !full_stdout.contains("FABRICA_TELEMETRY_"),
+            "default {format} full-pool output should omit telemetry vars: {full_stdout}"
+        );
+    }
+
+    // 2. Local pool.json telemetry configuration emits both vars in shell and dotenv.
+    let pool_with_telemetry = serde_json::json!({
+        "version": 1,
+        "repo": "acme/demo",
+        "read_only_app": {
+            "display_name": "Read-only",
+            "slug_key": "readonly",
+            "app_id": "10001",
+            "app_slug": "acme-agent-readonly",
+            "app_name": "acme-agent-readonly",
+            "bot_login": "acme-agent-readonly[bot]",
+            "key_file": ro_key.display().to_string(),
+            "html_url": "https://github.com/apps/acme-agent-readonly",
+            "created_at": "2026-12-11T00:00:00.000Z"
+        },
+        "agents": {
+            "alejandro": {
+                "letter": "A",
+                "display_name": "Alejandro",
+                "slug_key": "alejandro",
+                "gender": "M",
+                "app_id": "20001",
+                "app_slug": "acme-agent-alejandro",
+                "app_name": "acme-agent-alejandro",
+                "bot_login": "acme-agent-alejandro[bot]",
+                "key_file": alejandro_key.display().to_string(),
+                "html_url": "https://github.com/apps/acme-agent-alejandro",
+                "created_at": "2026-12-11T00:00:00.000Z"
+            }
+        },
+        "telemetry": {
+            "api_url": "http://127.0.0.1:8080",
+            "ingest_token": "pool-json-token-123"
+        }
+    });
+    std::fs::write(
+        dir.path().join("pool.json"),
+        serde_json::to_string_pretty(&pool_with_telemetry).unwrap(),
+    )
+    .unwrap();
+
+    let shell_from_pool = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "shell",
+        ])
+        .env_remove("FABRICA_TELEMETRY_API_URL")
+        .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+        .output()
+        .expect("run fabrica pool env shell from pool.json");
+    assert!(shell_from_pool.status.success());
+    let shell_stdout = String::from_utf8_lossy(&shell_from_pool.stdout);
+    assert!(shell_stdout.contains("export FABRICA_TELEMETRY_API_URL='http://127.0.0.1:8080'\n"));
+    assert!(shell_stdout.contains("export FABRICA_TELEMETRY_INGEST_TOKEN='pool-json-token-123'\n"));
+    assert!(shell_stdout.ends_with("unset GH_TOKEN\n"));
+
+    let dotenv_from_pool = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--format",
+            "dotenv",
+        ])
+        .env_remove("FABRICA_TELEMETRY_API_URL")
+        .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+        .output()
+        .expect("run fabrica pool env dotenv from pool.json");
+    assert!(dotenv_from_pool.status.success());
+    let dotenv_stdout = String::from_utf8_lossy(&dotenv_from_pool.stdout);
+    assert!(dotenv_stdout.contains("FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080\n"));
+    assert!(dotenv_stdout.contains("FABRICA_TELEMETRY_INGEST_TOKEN=pool-json-token-123\n"));
+
+    // 3. Operator env overrides pool.json; CLI flags override operator env.
+    let env_override = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "dotenv",
+        ])
+        .env("FABRICA_TELEMETRY_API_URL", "http://127.0.0.1:9090")
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", "env-token-456")
+        .output()
+        .expect("run fabrica pool env with env override");
+    assert!(env_override.status.success());
+    let env_stdout = String::from_utf8_lossy(&env_override.stdout);
+    assert!(env_stdout.contains("FABRICA_TELEMETRY_API_URL=http://127.0.0.1:9090\n"));
+    assert!(env_stdout.contains("FABRICA_TELEMETRY_INGEST_TOKEN=env-token-456\n"));
+
+    let cli_override = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "dotenv",
+            "--telemetry-api-url",
+            "https://telemetry.internal.example",
+            "--telemetry-ingest-token",
+            "cli-token-789",
+        ])
+        .env("FABRICA_TELEMETRY_API_URL", "http://127.0.0.1:9090")
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", "env-token-456")
+        .output()
+        .expect("run fabrica pool env with cli override");
+    assert!(cli_override.status.success());
+    let cli_stdout = String::from_utf8_lossy(&cli_override.stdout);
+    assert!(cli_stdout.contains("FABRICA_TELEMETRY_API_URL=https://telemetry.internal.example\n"));
+    assert!(cli_stdout.contains("FABRICA_TELEMETRY_INGEST_TOKEN=cli-token-789\n"));
+
+    // 4. --no-telemetry suppresses emission even when pool.json and operator env are configured.
+    let suppressed = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "shell",
+            "--no-telemetry",
+        ])
+        .env("FABRICA_TELEMETRY_API_URL", "http://127.0.0.1:9090")
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", "env-token-456")
+        .output()
+        .expect("run fabrica pool env --no-telemetry");
+    assert!(suppressed.status.success());
+    let suppressed_stdout = String::from_utf8_lossy(&suppressed.stdout);
+    assert!(!suppressed_stdout.contains("FABRICA_TELEMETRY_"));
+}
+
+#[test]
+fn pool_env_shell_round_trips_telemetry_token_metacharacters_without_execution() {
+    let dir = tempdir().unwrap();
+    let sentinel = dir.path().join("injected-telemetry.sentinel");
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "dummy").unwrap();
+    std::fs::write(&ro_key, "dummy").unwrap();
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    let tricky_token = "tok 'quote' \"dq\" \\bs $VAR $(touch injected-telemetry.sentinel) `touch injected-telemetry.sentinel`";
+
+    // Single-agent shell eval round-trip
+    let single_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "shell",
+        ])
+        .env("FABRICA_TELEMETRY_API_URL", "http://127.0.0.1:8080")
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", tricky_token)
+        .output()
+        .expect("run fabrica pool env shell with metacharacter token");
+    assert!(
+        single_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let single_exports = String::from_utf8(single_out.stdout).unwrap();
+
+    let single_capture = dir.path().join("telemetry_single_capture");
+    std::fs::create_dir(&single_capture).unwrap();
+    let sh_single = Command::new("sh")
+        .current_dir(dir.path())
+        .arg("-c")
+        .arg(
+            r#"
+set -eu
+eval "$EXPORTS"
+printf '%s' "$FABRICA_TELEMETRY_API_URL" > "$OUT_DIR/api_url"
+printf '%s' "$FABRICA_TELEMETRY_INGEST_TOKEN" > "$OUT_DIR/ingest_token"
+"#,
+        )
+        .env("EXPORTS", &single_exports)
+        .env("OUT_DIR", &single_capture)
+        .env("VAR", "EXPANDED")
+        .output()
+        .expect("run sh eval for telemetry single-agent exports");
+    assert!(
+        sh_single.status.success(),
+        "sh eval failed: {}",
+        String::from_utf8_lossy(&sh_single.stderr)
+    );
+    assert!(
+        !sentinel.exists(),
+        "telemetry token eval executed injected command"
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("api_url")).unwrap(),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("ingest_token")).unwrap(),
+        tricky_token
+    );
+
+    // Full-pool shell eval round-trip
+    let full_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--format",
+            "shell",
+        ])
+        .env("FABRICA_TELEMETRY_API_URL", "http://127.0.0.1:8080")
+        .env("FABRICA_TELEMETRY_INGEST_TOKEN", tricky_token)
+        .output()
+        .expect("run fabrica pool env full shell with metacharacter token");
+    assert!(full_out.status.success());
+    let full_exports = String::from_utf8(full_out.stdout).unwrap();
+
+    let full_capture = dir.path().join("telemetry_full_capture");
+    std::fs::create_dir(&full_capture).unwrap();
+    let sh_full = Command::new("sh")
+        .current_dir(dir.path())
+        .arg("-c")
+        .arg(
+            r#"
+set -eu
+fabrica() {
+    printf '%s' "$FABRICA_TELEMETRY_API_URL" > "$OUT_DIR/api_url"
+    printf '%s' "$FABRICA_TELEMETRY_INGEST_TOKEN" > "$OUT_DIR/ingest_token"
+}
+eval "$EXPORTS"
+"#,
+        )
+        .env("EXPORTS", &full_exports)
+        .env("OUT_DIR", &full_capture)
+        .env("VAR", "EXPANDED")
+        .output()
+        .expect("run sh eval for telemetry full-pool exports");
+    assert!(sh_full.status.success());
+    assert!(
+        !sentinel.exists(),
+        "full-pool telemetry token eval executed injected command"
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("api_url")).unwrap(),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("ingest_token")).unwrap(),
+        tricky_token
+    );
+}
+
+#[test]
+fn pool_status_and_env_errors_never_leak_telemetry_ingest_token() {
+    let dir = tempdir().unwrap();
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    generate_test_rsa_pem(&alejandro_key);
+    generate_test_rsa_pem(&ro_key);
+
+    let secret_token = "super-secret-telemetry-ingest-token-98765";
+    let pool_json = serde_json::json!({
+        "version": 1,
+        "repo": "acme/demo",
+        "read_only_app": {
+            "display_name": "Read-only",
+            "slug_key": "readonly",
+            "app_id": "10001",
+            "app_slug": "acme-agent-readonly",
+            "app_name": "acme-agent-readonly",
+            "bot_login": "acme-agent-readonly[bot]",
+            "key_file": ro_key.display().to_string(),
+            "html_url": "https://github.com/apps/acme-agent-readonly",
+            "created_at": "2026-12-11T00:00:00.000Z"
+        },
+        "agents": {
+            "alejandro": {
+                "letter": "A",
+                "display_name": "Alejandro",
+                "slug_key": "alejandro",
+                "gender": "M",
+                "app_id": "20001",
+                "app_slug": "acme-agent-alejandro",
+                "app_name": "acme-agent-alejandro",
+                "bot_login": "acme-agent-alejandro[bot]",
+                "key_file": alejandro_key.display().to_string(),
+                "html_url": "https://github.com/apps/acme-agent-alejandro",
+                "created_at": "2026-12-11T00:00:00.000Z"
+            }
+        },
+        "telemetry": {
+            "api_url": "http://127.0.0.1:8080",
+            "ingest_token": secret_token
+        }
+    });
+    std::fs::write(
+        dir.path().join("pool.json"),
+        serde_json::to_string_pretty(&pool_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `pool status --json` and text output report telemetry status without leaking the token.
+    let mock_responses = || {
+        vec![
+            (
+                "GET /app ",
+                200,
+                r#"{"id":20001,"slug":"acme-agent-alejandro","name":"acme-agent-alejandro"}"#,
+            ),
+            (
+                "GET /repos/acme/demo/installation ",
+                200,
+                r#"{"id":901,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write"}}"#,
+            ),
+            (
+                "GET /app ",
+                200,
+                r#"{"id":10001,"slug":"acme-agent-readonly","name":"acme-agent-readonly"}"#,
+            ),
+            (
+                "GET /repos/acme/demo/installation ",
+                200,
+                r#"{"id":902,"permissions":{"metadata":"read","contents":"read","issues":"read","pull_requests":"read","actions":"read","checks":"read"}}"#,
+            ),
+        ]
+    };
+
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let status_json_out = fabrica_bin()
+        .args([
+            "pool",
+            "status",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--json",
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool status --json");
+    server.join().unwrap();
+    assert!(status_json_out.status.success());
+    let json_stdout = String::from_utf8_lossy(&status_json_out.stdout);
+    let json_stderr = String::from_utf8_lossy(&status_json_out.stderr);
+    assert!(!json_stdout.contains(secret_token));
+    assert!(!json_stderr.contains(secret_token));
+    let parsed: Value = serde_json::from_str(&json_stdout).unwrap();
+    assert_eq!(parsed["telemetry"]["api_url"], "http://127.0.0.1:8080");
+    assert_eq!(parsed["telemetry"]["ingest_token_configured"], true);
+
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let status_text_out = fabrica_bin()
+        .args([
+            "pool",
+            "status",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+        ])
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .expect("run fabrica pool status text");
+    server.join().unwrap();
+    assert!(status_text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&status_text_out.stdout);
+    let text_stderr = String::from_utf8_lossy(&status_text_out.stderr);
+    assert!(!text_stdout.contains(secret_token));
+    assert!(!text_stderr.contains(secret_token));
+    assert!(
+        text_stdout.contains("Telemetry API: http://127.0.0.1:8080 (ingest token: configured)")
+    );
+
+    // 2. `pool env` redacts the ingest token if an error message would otherwise echo it.
+    let bad_env = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            secret_token,
+        ])
+        .output()
+        .expect("run fabrica pool env with unknown agent matching secret");
+    assert!(!bad_env.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_env.stderr);
+    assert!(
+        !bad_stderr.contains(secret_token),
+        "pool env stderr must redact ingest token: {bad_stderr}"
+    );
+}

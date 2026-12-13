@@ -115,13 +115,84 @@ To enable live read-only `gh` CLI queries inside Copilot stages without exposing
   * When a container runtime does not permit nested `copilot --sandbox`, set `FABRICA_COPILOT_SANDBOX=false` explicitly and rely on the container's non-root filesystem, capability drop, and egress network isolation per [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md).
 * **Graceful shutdown:** Configure `stop_grace_period: 30s`. On `SIGTERM`/`SIGINT`, `fabrica run` stops polling, terminates active `copilot` process groups cleanly, releases `refs/fabrica/locks/backlog` if held, and exits. Restarted containers resume cleanly from GitHub state in Stage 1 Tier 1.
 
-## 6. Stage 6 human merge gate and human recovery
+## 6. Local observability and `fabrica-telemetry-api` shipping
+
+By default, Issue Agents run completely stateless with `observability.telemetry_api_url: null` and require no telemetry service. When you want live fleet liveness, persisted events/metrics, and queryable timelines locally ([ADR 0007](./adrs/0007-telemetry-database-state-ledger-and-outbox.md)), run `fabrica-telemetry-api` backed by SQLite and wire `FABRICA_TELEMETRY_API_URL` + `FABRICA_TELEMETRY_INGEST_TOKEN` into your pool via `fabrica pool env`.
+
+### Start `fabrica-telemetry-api` with local SQLite
+
+1. Generate a high-entropy bearer token in your shell (never commit tokens into `.fabrica/config.yml` or tracked files):
+
+   ```bash
+   export FABRICA_TELEMETRY_INGEST_TOKEN="$(openssl rand -hex 32)"
+   export FABRICA_TELEMETRY_API_URL="http://127.0.0.1:8080"
+   ```
+
+2. Build and start `fabrica-telemetry-api` bound to loopback with SQLite (WAL mode) and automatic forward-only migrations:
+
+   ```bash
+   cargo run --release --package fabrica-telemetry-api -- \
+     --bind 127.0.0.1:8080 \
+     --database-url "${XDG_DATA_HOME:-$HOME/.local/share}/fabrica/telemetry.db"
+   ```
+
+   `fabrica-telemetry-api` reads `FABRICA_TELEMETRY_INGEST_TOKEN` from the environment (or `--ingest-token`) and enforces bearer authentication on `/v1/ingest/*` and read routes (optionally split via `FABRICA_TELEMETRY_READ_TOKEN`). To enable background GitHub timeline reconciliation for multi-agent issue timelines, also export `FABRICA_GITHUB_READ_APP_ID` and `FABRICA_GITHUB_READ_APP_KEY_FILE` (or `FABRICA_GITHUB_READ_TOKEN`).
+
+### Wire telemetry shipping through `fabrica pool env`
+
+`fabrica pool env` resolves `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` from CLI flags, operator environment variables, or an optional `"telemetry"` block in your local mode-`0600` `~/.config/fabrica/pools/shared/pool.json`:
+
+```json
+{
+  "telemetry": {
+    "api_url": "http://127.0.0.1:8080",
+    "ingest_token": "<generated-token>"
+  }
+}
+```
+
+Keep `pool.json` outside Git with mode `0600` (`chmod 600 ~/.config/fabrica/pools/shared/pool.json`). `fabrica pool status` prints only the configured URL and `ingest token: configured` (never the raw token).
+
+* **Local single-agent shell or `./tools/run-agent`:**
+
+  ```bash
+  eval "$(fabrica pool env --name alejandro)"
+  fabrica run --log-format pretty
+
+  # Or via the self-updating local supervisor (automatically calls fabrica pool env):
+  ./tools/run-agent --agent alejandro --log-format pretty
+  ```
+
+* **Multi-agent Docker Compose (`deploy/.env`):**
+
+  ```bash
+  fabrica pool env --format dotenv > deploy/.env
+  chmod 600 deploy/.env
+  ```
+
+  To temporarily disable telemetry shipping without editing `pool.json`, pass `--no-telemetry` to `fabrica pool env`. For containerized observability deployments using Docker Compose `--profile observability` and reverse-proxy dashboard authentication, see [ADR 0008](./adrs/0008-observability-web-ui-and-dashboard.md).
+
+### Verify ingestion and live fleet status with `curl`
+
+Confirm the server is healthy (`GET /v1/health` is unauthenticated) and verify active/idle agent heartbeats on `GET /v1/fleet/agents`:
+
+```bash
+curl -sf http://127.0.0.1:8080/v1/health | jq .
+
+curl -sf \
+  -H "Authorization: Bearer ${FABRICA_TELEMETRY_INGEST_TOKEN}" \
+  "http://127.0.0.1:8080/v1/fleet/agents" | jq .
+```
+
+Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
+
+## 7. Stage 6 human merge gate and human recovery
 
 * **Reserved-path human merge gate:** Stage 6 evaluates changed files against `merge.require_human_paths` (default `.fabrica/**` and `.github/workflows/**`) and checks both PR and linked issue for the `require-human-merge` label. When triggered, the runner stops before merge, posts a merge-readiness summary listing matched paths and verification results, applies `needs-human` on both PR and issue, assigns the resolved human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the local worktree.
 * **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
 * **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
 
-## 7. Two-agent bootstrap verification
+## 8. Two-agent bootstrap verification
 
 ### Automated full Stages 1–7 verification suite
 
