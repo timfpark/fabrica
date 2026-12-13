@@ -74,16 +74,6 @@ function ViewPlaceholder({
   );
 }
 
-export function KpisPage() {
-  return (
-    <ViewPlaceholder
-      heading="Engineering KPIs & Baselines"
-      description="Throughput, Lead/Cycle Time phase breakdown, review effectiveness, and command/CI baselines."
-      endpointHint="GET /v1/kpis/summary"
-    />
-  );
-}
-
 export function IssuesPage() {
   return (
     <ViewPlaceholder

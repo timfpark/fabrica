@@ -69,3 +69,42 @@ export function formatElapsedDuration(elapsedMs: number): string {
   const remainingHours = hours % 24;
   return `${days}d ${String(remainingHours).padStart(2, "0")}h`;
 }
+
+export function formatDurationMs(
+  durationMs: number | null | undefined,
+): string {
+  if (
+    durationMs === null ||
+    durationMs === undefined ||
+    !Number.isFinite(durationMs) ||
+    durationMs < 0
+  ) {
+    return "—";
+  }
+
+  if (durationMs === 0) {
+    return "0ms";
+  }
+
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+
+  const totalSeconds = durationMs / 1000;
+  if (totalSeconds < 60) {
+    return `${totalSeconds.toFixed(1)}s`;
+  }
+
+  return formatElapsedDuration(durationMs);
+}
+
+export function formatPercent(
+  ratio: number | null | undefined,
+  decimals: number = 1,
+): string {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) {
+    return "—";
+  }
+  const clamped = Math.max(0, ratio);
+  return `${(clamped * 100).toFixed(decimals)}%`;
+}

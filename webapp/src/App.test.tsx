@@ -232,6 +232,71 @@ function stubTelemetryFetch(
         );
       }
 
+      if (url.includes("/v1/kpis/summary")) {
+        const emptyDist: components["schemas"]["DurationDistribution"] = {
+          count: 0,
+          mean_ms: null,
+          p50_ms: null,
+          p90_ms: null,
+          p95_ms: null,
+        };
+        const kpisPayload: components["schemas"]["KpisSummaryResponse"] = {
+          merged_prs: 0,
+          human_merged_prs: 0,
+          active_conwip: 0,
+          lead_time_ms: emptyDist,
+          cycle_time_ms: emptyDist,
+          phase_breakdown: {
+            pre_claim_triage_wait_ms: emptyDist,
+            pre_claim_backlog_wait_ms: emptyDist,
+            active_agent_execution_ms: emptyDist,
+            remote_ci_wait_ms: emptyDist,
+            peer_review_queue_wait_ms: emptyDist,
+            human_wait_ms: emptyDist,
+            unattributed_gap_ms: emptyDist,
+            rework_ms: emptyDist,
+          },
+          escalations_by_reason: {},
+          total_ai_credits: 0,
+          credits_per_merge: null,
+          tokens_per_merge: null,
+          backlog_row_malformed_count: 0,
+          backlog_prerequisite_anomaly_count: 0,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(kpisPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/locks/health")) {
+        const emptyDist: components["schemas"]["DurationDistribution"] = {
+          count: 0,
+          mean_ms: null,
+          p50_ms: null,
+          p90_ms: null,
+          p95_ms: null,
+        };
+        const locksPayload: components["schemas"]["LocksHealthResponse"] = {
+          acquisitions: 0,
+          contention_events: 0,
+          contention_rate: 0,
+          stale_locks_deleted: 0,
+          acquire_exhausted_count: 0,
+          conflict_retries: 0,
+          lock_wait_ms: emptyDist,
+          lock_hold_ms: emptyDist,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(locksPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
       return Promise.resolve(new Response("{}", { status: 404 }));
     });
 }
