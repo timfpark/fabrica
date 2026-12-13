@@ -1,258 +1,15 @@
-use fabrica_core::telemetry::{HostProfile, LogRecord, event_fields, events, sha256_hex};
 use fabrica_core::telemetry_api::{
-    CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, compute_ci_baselines, compute_command_baselines,
+    CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord, TEST_VALIDITY_SOURCE,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, compute_ci_baselines,
+    compute_command_baselines,
 };
-use serde_json::Value;
+pub use fabrica_core::telemetry_api::{
+    compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
+};
 use std::sync::Arc;
 
 /// Default maximum number of recent samples returned per baseline group.
 pub const DEFAULT_MAX_RECENT_SAMPLES: usize = 20;
-
-/// Computes a deterministic `host:<16-hex>` comparability key for a [`HostProfile`].
-pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
-    let canonical = format!(
-        "{}|{}|{}|{}",
-        profile.os.trim().to_ascii_lowercase(),
-        profile.arch.trim().to_ascii_lowercase(),
-        profile.cpu_count,
-        profile.containerized
-    );
-    let digest = sha256_hex(canonical.as_bytes());
-    format!("host:{}", &digest[..16])
-}
-
-/// Projects a [`LogRecord`] (`command.completed`, `ci.check.completed`, or `ci.run.completed`)
-/// into a normalized [`ExecutionBaselineRecord`] for rolling baseline storage and queries.
-///
-/// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
-/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is
-/// absent) rather than individual check execution time.
-pub fn project_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    if record.repo.trim().is_empty() || record.event_id.trim().is_empty() {
-        return None;
-    }
-
-    match record.event.as_str() {
-        events::COMMAND_COMPLETED => project_command_completed(record),
-        events::CI_CHECK_COMPLETED => project_ci_check_completed(record),
-        events::CI_RUN_COMPLETED => project_ci_run_completed(record),
-        _ => None,
-    }
-}
-
-/// Projects a slice of [`LogRecord`] events into normalized [`ExecutionBaselineRecord`] rows.
-pub fn project_execution_baselines(records: &[LogRecord]) -> Vec<ExecutionBaselineRecord> {
-    records
-        .iter()
-        .filter_map(project_execution_baseline)
-        .collect()
-}
-
-fn project_command_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    let duration_ms = record
-        .fields
-        .get(event_fields::DURATION_MS)
-        .and_then(Value::as_u64)?;
-
-    let source = record
-        .fields
-        .get(event_fields::SOURCE)
-        .and_then(Value::as_str)
-        .unwrap_or("command")
-        .to_string();
-
-    let category = record
-        .fields
-        .get("category")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let command_fingerprint = record
-        .fields
-        .get("command_fingerprint")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let cache_state = record
-        .fields
-        .get("cache_state")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let host_profile_hash = record
-        .fields
-        .get("host_profile_hash")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| {
-            record
-                .fields
-                .get("host_profile")
-                .and_then(|v| serde_json::from_value::<HostProfile>(v.clone()).ok())
-                .map(|p| compute_host_profile_hash(&p))
-        });
-
-    let branch_context = record
-        .fields
-        .get("branch_context")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| {
-            if record.merge_commit_sha.is_some() {
-                Some("main".to_string())
-            } else if record.pr_number.is_some() {
-                Some("pr".to_string())
-            } else {
-                None
-            }
-        });
-
-    let exit_code = record
-        .fields
-        .get("exit_code")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok());
-
-    let conclusion = record
-        .fields
-        .get("conclusion")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| {
-            record
-                .fields
-                .get("passed")
-                .and_then(Value::as_bool)
-                .map(|passed| if passed { "passed" } else { "failed" }.to_string())
-        });
-
-    Some(ExecutionBaselineRecord {
-        event_id: record.event_id.clone(),
-        repo: record.repo.clone(),
-        source,
-        category,
-        command_fingerprint,
-        check_name: None,
-        cache_state,
-        host_profile_hash,
-        runner_label: None,
-        branch_context,
-        base_sha: record.base_sha.clone(),
-        head_sha: record.head_sha.clone(),
-        merge_commit_sha: record.merge_commit_sha.clone(),
-        duration_ms,
-        exit_code,
-        conclusion,
-        ts: record.ts,
-    })
-}
-
-fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    let duration_ms = record
-        .fields
-        .get(event_fields::DURATION_MS)
-        .and_then(Value::as_u64)?;
-
-    let check_name = record
-        .fields
-        .get("check_name")
-        .and_then(Value::as_str)
-        .map(String::from)?;
-
-    let runner_label = record
-        .fields
-        .get("runner_label")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let branch_context = record
-        .fields
-        .get("branch_context")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let conclusion = record
-        .fields
-        .get("conclusion")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    Some(ExecutionBaselineRecord {
-        event_id: record.event_id.clone(),
-        repo: record.repo.clone(),
-        source: "ci_check".to_string(),
-        category: Some("ci".to_string()),
-        command_fingerprint: None,
-        check_name: Some(check_name),
-        cache_state: None,
-        host_profile_hash: None,
-        runner_label,
-        branch_context,
-        base_sha: record.base_sha.clone(),
-        head_sha: record.head_sha.clone(),
-        merge_commit_sha: record.merge_commit_sha.clone(),
-        duration_ms,
-        exit_code: None,
-        conclusion,
-        ts: record.ts,
-    })
-}
-
-fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    let duration_ms = record
-        .fields
-        .get(event_fields::WAIT_MS)
-        .or_else(|| record.fields.get(event_fields::DURATION_MS))
-        .and_then(Value::as_u64)?;
-
-    let check_name = record
-        .fields
-        .get("check_name")
-        .or_else(|| record.fields.get("workflow_name"))
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| Some("ci_run".to_string()));
-
-    let runner_label = record
-        .fields
-        .get("runner_label")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let branch_context = record
-        .fields
-        .get("branch_context")
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    let conclusion = record
-        .fields
-        .get("outcome")
-        .or_else(|| record.fields.get("conclusion"))
-        .and_then(Value::as_str)
-        .map(String::from);
-
-    Some(ExecutionBaselineRecord {
-        event_id: record.event_id.clone(),
-        repo: record.repo.clone(),
-        source: "ci_run".to_string(),
-        category: Some("ci".to_string()),
-        command_fingerprint: None,
-        check_name,
-        cache_state: None,
-        host_profile_hash: None,
-        runner_label,
-        branch_context,
-        base_sha: record.base_sha.clone(),
-        head_sha: record.head_sha.clone(),
-        merge_commit_sha: record.merge_commit_sha.clone(),
-        duration_ms,
-        exit_code: None,
-        conclusion,
-        ts: record.ts,
-    })
-}
 
 /// Optional dimension filters for rolling command baseline queries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -302,6 +59,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         let raw = self.store.query_execution_baselines(None, range).await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
+            .filter(|rec| rec.source != TEST_VALIDITY_SOURCE)
             .filter(|rec| rec.command_fingerprint.is_some())
             .filter(|rec| {
                 filter
@@ -362,6 +120,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
             .await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
+            .filter(|rec| rec.source != TEST_VALIDITY_SOURCE)
             .filter(|rec| rec.source == source)
             .filter(|rec| rec.check_name.is_some())
             .filter(|rec| {
@@ -398,7 +157,9 @@ mod tests {
         InMemoryTelemetryStore, dt, sample_ci_check_event, sample_ci_run_event,
         sample_command_event,
     };
+    use fabrica_core::telemetry::{HostProfile, event_fields};
     use fabrica_core::telemetry_api::IngestEventsRequest;
+    use serde_json::json;
 
     #[test]
     fn host_profile_hash_is_deterministic_and_distinguishes_environments() {
@@ -770,5 +531,98 @@ mod tests {
                 .unwrap_err(),
             TelemetryStoreError::Validation(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn excludes_test_validity_events_on_ingest_and_defensively_on_query() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store.clone());
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+
+        let gate_ev = sample_command_event(
+            "cmd-gate",
+            "octo/demo",
+            "cmd:cargo-test",
+            "warm",
+            &host,
+            "pr",
+            2_500,
+            0,
+            dt("2026-12-11T10:00:00Z"),
+        );
+
+        let mut tv_ev = sample_command_event(
+            "cmd-tv-ingested",
+            "octo/demo",
+            "cmd:cargo-test",
+            "warm",
+            &host,
+            "pr",
+            9_999,
+            0,
+            dt("2026-12-11T10:01:00Z"),
+        );
+        tv_ev
+            .fields
+            .insert(event_fields::SOURCE.to_string(), json!("test_validity"));
+
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![gate_ev, tv_ev],
+            })
+            .await
+            .unwrap();
+
+        // Ingested test_validity event must never be persisted to execution_baselines.
+        let stored_rows = store
+            .query_execution_baselines(None, &TimeRangeQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(stored_rows.len(), 1);
+        assert_eq!(stored_rows[0].event_id, "cmd-gate");
+
+        // Even if a pre-existing/legacy test_validity row exists in storage, query_command_baselines excludes it.
+        let legacy_tv = ExecutionBaselineRecord {
+            event_id: "cmd-tv-legacy".to_string(),
+            repo: "octo/demo".to_string(),
+            source: TEST_VALIDITY_SOURCE.to_string(),
+            category: Some("test".to_string()),
+            command_fingerprint: Some("cmd:cargo-test".to_string()),
+            check_name: None,
+            cache_state: Some("warm".to_string()),
+            host_profile_hash: Some(compute_host_profile_hash(&host)),
+            runner_label: None,
+            branch_context: Some("pr".to_string()),
+            base_sha: None,
+            head_sha: Some("abc123".to_string()),
+            merge_commit_sha: None,
+            duration_ms: 88_000,
+            exit_code: Some(0),
+            conclusion: Some("passed".to_string()),
+            ts: dt("2026-12-11T10:02:00Z"),
+        };
+        store
+            .insert_execution_baselines(&[legacy_tv])
+            .await
+            .unwrap();
+
+        let cmd_resp = baselines
+            .query_command_baselines(
+                &TimeRangeQuery::default(),
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.groups.len(), 1);
+        assert_eq!(cmd_resp.groups[0].distribution.count, 1);
+        assert_eq!(cmd_resp.groups[0].distribution.p50_ms, Some(2_500.0));
     }
 }

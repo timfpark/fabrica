@@ -5,7 +5,9 @@ use crate::convert::{
     str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow, u64_to_i64,
 };
 use crate::migrations::{current_schema_version, run_migrations};
-use crate::projections::{project_execution_baseline, project_fleet_state, upsert_participant_tx};
+use crate::projections::{
+    insert_baseline_tx, project_execution_baseline, project_fleet_state, upsert_participant_tx,
+};
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
@@ -1567,45 +1569,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "execution baseline event_id must not be empty".to_string(),
                         ));
                     }
-                    let duration_i64 = u64_to_i64(rec.duration_ms, "duration_ms")?;
-                    let inserted = tx
-                        .execute(
-                            "INSERT INTO execution_baselines (
-                                event_id, repo, agent, source, category, command_fingerprint, check_name,
-                                cache_state, host_profile_hash, runner_label, branch_context,
-                                base_sha, head_sha, merge_commit_sha, duration_ms, exit_code, conclusion, ts
-                            ) VALUES (
-                                ?1, ?2, '', ?3, ?4, ?5, ?6,
-                                ?7, ?8, ?9, ?10,
-                                ?11, ?12, ?13, ?14, ?15, ?16, ?17
-                            )
-                            ON CONFLICT(event_id) DO NOTHING",
-                            params![
-                                rec.event_id,
-                                rec.repo,
-                                rec.source,
-                                rec.category,
-                                rec.command_fingerprint,
-                                rec.check_name,
-                                rec.cache_state,
-                                rec.host_profile_hash,
-                                rec.runner_label,
-                                rec.branch_context,
-                                rec.base_sha,
-                                rec.head_sha,
-                                rec.merge_commit_sha,
-                                duration_i64,
-                                rec.exit_code,
-                                rec.conclusion,
-                                format_ts(rec.ts),
-                            ],
-                        )
-                        .map_err(|err| {
-                            TelemetryStoreError::Query(format!(
-                                "failed inserting execution_baselines row: {err}"
-                            ))
-                        })?;
-                    inserted_total += inserted;
+                    inserted_total += insert_baseline_tx(&tx, "", rec)?;
                 }
 
                 tx.commit().map_err(|err| {
