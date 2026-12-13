@@ -4,7 +4,7 @@ use crate::cli::{
 };
 use fabrica_core::pool::{
     build_roster_output, default_pool_dir, format_pool_env, format_pool_status_text,
-    format_roster_table, validate_repo_slug,
+    format_roster_table, validate_github_api_base_url, validate_repo_slug,
 };
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree;
@@ -57,12 +57,12 @@ fn resolve_pool_dir(
     default_pool_dir(repo, per_repo, xdg.as_deref(), home.as_deref()).map_err(|e| e.to_string())
 }
 
-fn resolve_github_api_base_url() -> String {
-    std::env::var("FABRICA_GITHUB_API_BASE_URL")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_string())
+fn resolve_github_api_base_url() -> Result<String, String> {
+    match std::env::var("FABRICA_GITHUB_API_BASE_URL") {
+        Ok(raw) if !raw.trim().is_empty() => validate_github_api_base_url(&raw)
+            .map_err(|err| format!("FABRICA_GITHUB_API_BASE_URL is invalid: {err}")),
+        _ => Ok(DEFAULT_GITHUB_API_BASE_URL.to_string()),
+    }
 }
 
 fn build_redactor() -> SecretRedactor {
@@ -124,6 +124,14 @@ async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
         }
     };
 
+    let api_base_url = match resolve_github_api_base_url() {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
+
     let mut opts = ProvisionOptions::new(repo, pool_dir);
     opts.org.clone_from(&args.org);
     opts.per_repo = args.per_repo;
@@ -135,7 +143,7 @@ async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
     opts.dry_run = args.dry_run;
     opts.open_browser = args.open_browser && !args.no_browser;
     opts.skip_install_wait = args.skip_install_wait;
-    opts.api_base_url = resolve_github_api_base_url();
+    opts.api_base_url = api_base_url;
 
     let mut stdout = std::io::stdout();
     match provision_pool(&opts, &redactor, &mut stdout).await {
@@ -164,7 +172,13 @@ async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
         }
     };
 
-    let api_base_url = resolve_github_api_base_url();
+    let api_base_url = match resolve_github_api_base_url() {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
     let report =
         match check_pool_status_with_base_url(&api_base_url, &pool_dir, &repo, &redactor).await {
             Ok(report) => report,
@@ -205,7 +219,13 @@ async fn handle_mint(args: &PoolMintArgs) -> ExitCode {
         }
     };
 
-    let api_base_url = resolve_github_api_base_url();
+    let api_base_url = match resolve_github_api_base_url() {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
     match mint_pool_token_with_base_url(&api_base_url, &pool_dir, &repo, &args.name, &redactor)
         .await
     {

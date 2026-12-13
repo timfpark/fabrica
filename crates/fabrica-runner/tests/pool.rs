@@ -722,3 +722,81 @@ fn tools_agent_pool_delegates_to_fabrica_pool_with_deprecation_notice() {
     let help_stderr = String::from_utf8_lossy(&help_out.stderr);
     assert!(help_stderr.contains("deprecated"));
 }
+
+#[test]
+fn pool_status_and_mint_reject_invalid_github_api_base_url_before_signing_jwt() {
+    let dir = tempdir().unwrap();
+    // Deliberately write invalid PEM content so any attempt to sign a JWT would fail
+    // with a PEM/JWT error instead of the URL validation error.
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "not-a-valid-pem").unwrap();
+    std::fs::write(&ro_key, "not-a-valid-pem").unwrap();
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    let invalid_urls = [
+        ("http://api.github.com", "loopback"),
+        ("http://evil.example:8080", "loopback"),
+        ("https://user:secret-pass@api.github.com", "credentials"),
+        ("http://user:secret-pass@127.0.0.1:8080", "credentials"),
+        ("not-a-url", "malformed"),
+    ];
+
+    for (bad_url, expected_fragment) in invalid_urls {
+        let status_out = fabrica_bin()
+            .args([
+                "pool",
+                "status",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+            ])
+            .env("FABRICA_GITHUB_API_BASE_URL", bad_url)
+            .output()
+            .expect("run fabrica pool status with invalid FABRICA_GITHUB_API_BASE_URL");
+        assert!(
+            !status_out.status.success(),
+            "expected pool status to reject '{bad_url}'"
+        );
+        let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+        assert!(
+            status_stderr.contains("FABRICA_GITHUB_API_BASE_URL")
+                && status_stderr.contains(expected_fragment),
+            "unexpected status stderr for '{bad_url}': {status_stderr}"
+        );
+        assert!(
+            !status_stderr.contains("secret-pass"),
+            "status stderr must not leak embedded credentials: {status_stderr}"
+        );
+
+        let mint_out = fabrica_bin()
+            .args([
+                "pool",
+                "mint",
+                "--name",
+                "alejandro",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+            ])
+            .env("FABRICA_GITHUB_API_BASE_URL", bad_url)
+            .output()
+            .expect("run fabrica pool mint with invalid FABRICA_GITHUB_API_BASE_URL");
+        assert!(
+            !mint_out.status.success(),
+            "expected pool mint to reject '{bad_url}'"
+        );
+        let mint_stderr = String::from_utf8_lossy(&mint_out.stderr);
+        assert!(
+            mint_stderr.contains("FABRICA_GITHUB_API_BASE_URL")
+                && mint_stderr.contains(expected_fragment),
+            "unexpected mint stderr for '{bad_url}': {mint_stderr}"
+        );
+        assert!(
+            !mint_stderr.contains("secret-pass"),
+            "mint stderr must not leak embedded credentials: {mint_stderr}"
+        );
+    }
+}
