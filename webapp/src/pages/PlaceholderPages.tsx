@@ -74,16 +74,6 @@ function ViewPlaceholder({
   );
 }
 
-export function FleetPage() {
-  return (
-    <ViewPlaceholder
-      heading="Live Agent Fleet"
-      description="Real-time per-(repo, agent) liveness, active stages, and live event tail."
-      endpointHint="GET /v1/fleet/agents"
-    />
-  );
-}
-
 export function AgentsPage() {
   const { searchParams, telemetry } = useShell();
 
