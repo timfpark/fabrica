@@ -2,7 +2,7 @@
 title: fabrica-runner
 description: Binary crate providing the fabrica CLI entrypoint, configuration composition, and startup diagnostics
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ms.topic: reference
 keywords:
   - rust
@@ -17,10 +17,11 @@ estimated_reading_time: 1
 * **Crate kind:** Binary (binary only — exposes no library target)
 * **Workspace dependencies:** `fabrica-core`, `fabrica-git`, `fabrica-github`, `fabrica-observability`, `fabrica-copilot`, `fabrica-agent`
 
-`fabrica-runner` builds the `fabrica` executable and owns CLI argument parsing, environment/config composition, signal setup, and startup health diagnostics:
+`fabrica-runner` builds the `fabrica` executable and owns CLI argument parsing, environment/config composition, signal setup, and startup health diagnostics (see the canonical [Fabrica CLI Reference](../../docs/cli.md)):
 
 * `fabrica doctor`: Validates tool versions (`git`, `gh`, `copilot`), `copilot --help` flags, decoupled auth and `settings.json`, read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository, and central Backlog Issue discovery without exposing secrets.
 * `fabrica render-prompt`: Dry-run renders and validates stage prompt templates with `origin/main` `.fabrica/prompts/` overrides and Stage 4 `scoped_guides`.
-* `fabrica run`: Runs startup preflight checks, acquires a same-host `(repo, agent)` OS advisory instance lock (exiting with code `78` on duplicate-instance contention), validates worktree placement, wires `SIGTERM`/`SIGINT` shutdown, composes Git/GitHub/observability/Copilot/agent adapters, emits `runner.started`, and executes the deterministic Stages 1–7 Issue Agent loop (`--once` or continuous polling).
+* `fabrica run`: Runs startup preflight checks, acquires a same-host `(repo, agent)` OS advisory instance lock (exiting with code `78` on duplicate-instance contention), validates worktree placement, wires `SIGTERM`/`SIGINT` shutdown, composes Git/GitHub/observability (`TelemetryShipper` and `HeartbeatReporter` when `FABRICA_TELEMETRY_API_URL` is configured)/Copilot/agent adapters, supports `--exit-on-main-update` (exiting with code `75` at safe boundaries when `origin/main` advances), emits `runner.started`, and executes the deterministic Stages 1–7 Issue Agent loop (`--once` or continuous polling).
 * `fabrica init`: Idempotently provisions ADR 0002 labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and starter `.fabrica/config.yml` (supporting `--dry-run`, `--repo`, `--dir`, `--skip-github`, and `--json`).
+* `fabrica pool`: Manages per-agent GitHub App identity pools and the shared read-only context App (`roster`, `provision`, `status`, `mint`, `env`) per ADR 0006.
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.

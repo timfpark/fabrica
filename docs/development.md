@@ -2,7 +2,7 @@
 title: Fabrica Development Guide
 description: Contributor setup, Dev Container environment, Cargo workspace crate architecture, and validation workflow for developing Fabrica
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ms.topic: how-to
 keywords:
   - development
@@ -18,16 +18,16 @@ estimated_reading_time: 3
 | Path                                                                        | Purpose                                                                                                                                                                                                                                      |
 |-----------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | [Cargo.toml](../Cargo.toml)                                                 | Unified Rust Cargo workspace (`fabrica-core`, `fabrica-git`, `fabrica-github`, `fabrica-observability`, `fabrica-copilot`, `fabrica-agent`, `fabrica-telemetry`, `fabrica-telemetry-sqlite`, `fabrica-telemetry-postgres`, `fabrica-runner`) |
-| [crates/fabrica-core/](../crates/fabrica-core/)                             | **Contract** crate (lib): pure, I/O-free config loader, domain types, prompt templates/renderer, output schemas, attempt markers, redactor, telemetry, agent/Copilot contracts                                                               |
-| [crates/fabrica-git/](../crates/fabrica-git/)                               | **Implementation** crate (lib): Git worktree lifecycle utilities, `origin/main` config/prompt/guide reads, post-exit Git invariant verifier, RAII cleanup guards                                                                             |
-| [crates/fabrica-github/](../crates/fabrica-github/)                         | **Implementation** crate (lib): deterministic `gh` CLI wrapper (`ETag`/backoff/`Date`), read-only App token minting/revocation, issue routing, backlog coordinator                                                                           |
-| [crates/fabrica-observability/](../crates/fabrica-observability/)           | **Implementation** crate (lib): four-layer redacting NDJSON/pretty logger, host profiler, and pluggable metrics sinks (`none`, `jsonl`, `otlp`)                                                                                              |
+| [crates/fabrica-core/](../crates/fabrica-core/)                             | **Contract** crate (lib): pure, I/O-free config loader, domain types, prompt templates/renderer, output schemas, attempt markers, redactor, telemetry, pool, and agent/Copilot contracts                                                     |
+| [crates/fabrica-git/](../crates/fabrica-git/)                               | **Implementation** crate (lib): Git worktree lifecycle, per-agent namespacing and stale worktree reaping, `origin/main` reads, post-exit invariant verifier, RAII cleanup guards                                                             |
+| [crates/fabrica-github/](../crates/fabrica-github/)                         | **Implementation** crate (lib): deterministic `gh` CLI wrapper (`ETag`/backoff/`Date`), per-agent and read-only App token minting, `init`/`pool` services, issue routing, backlog coordinator                                                |
+| [crates/fabrica-observability/](../crates/fabrica-observability/)           | **Implementation** crate (lib): four-layer redacting NDJSON/pretty logger, host profiler, pluggable metrics sinks (`none`, `jsonl`, `otlp`), HTTP telemetry shipper, and live heartbeats                                                     |
 | [crates/fabrica-copilot/](../crates/fabrica-copilot/)                       | **Implementation** crate (lib): non-interactive Copilot CLI harness (`setsid`, timeouts, tool-thrashing, RAII ephemeral dirs, `GH_CONFIG_DIR`, repair pass, log retention)                                                                   |
-| [crates/fabrica-agent/](../crates/fabrica-agent/)                           | **Implementation** crate (lib): deterministic Stage 1–3 Issue Agent polling loop, CONWIP/claim orchestration, readiness/implementation/local-gate verification, escalation                                                                   |
+| [crates/fabrica-agent/](../crates/fabrica-agent/)                           | **Implementation** crate (lib): deterministic Stages 1–7 Issue Agent polling loop, CONWIP/claim, peer review, PR convergence, merge/reserved-path gate, follow-up & cleanup                                                                  |
 | [crates/fabrica-telemetry/](../crates/fabrica-telemetry/)                   | **Implementation** crate (lib): storage-agnostic idempotent telemetry ingestion pipeline, live fleet liveness projector, and rolling execution baseline projector                                                                            |
 | [crates/fabrica-telemetry-sqlite/](../crates/fabrica-telemetry-sqlite/)     | **Implementation** crate (lib): embedded SQLite (WAL) `TelemetryStore` adapter and forward-only Phase 1 schema migrations                                                                                                                    |
 | [crates/fabrica-telemetry-postgres/](../crates/fabrica-telemetry-postgres/) | **Implementation** crate (lib): PostgreSQL 16+ `TelemetryStore` adapter (`rustls`), embedded forward-only migrations, and commit-safe SSE `seq` watermark                                                                                    |
-| [crates/fabrica-runner/](../crates/fabrica-runner/)                         | **Binary** crate (bin): `fabrica` CLI (`run`, `init`, `doctor`, `render-prompt`, `version`), config composition, signal setup, and startup diagnostics                                                                                       |
+| [crates/fabrica-runner/](../crates/fabrica-runner/)                         | **Binary** crate (bin): `fabrica` CLI (`run`, `init`, `doctor`, `render-prompt`, `pool`, `version`), config composition, signal setup, and startup diagnostics (see [CLI Reference](./cli.md))                                               |
 | [docs/adrs/](../docs/adrs/README.md)                                        | Architecture Decision Records and decision index                                                                                                                                                                                             |
 | [tools/](../tools/README.md)                                                | Repository provisioning, validation, CLI wrapper, lock helper, and PR scripts                                                                                                                                                                |
 | [.github/workflows/](../.github/workflows/ci.yml)                           | GitHub Actions CI workflow validating pull requests and pushes to `main`                                                                                                                                                                     |
@@ -54,7 +54,7 @@ npm config get registry
 ./tools/cli doctor --log-format pretty
 ```
 
-`./tools/cli` builds and runs the workspace `fabrica` binary directly from source (`cargo run --bin fabrica -- ...`) without installing it globally.
+`./tools/cli` builds the workspace `fabrica` binary in Cargo release mode (`cargo build --release --package fabrica-runner --bin fabrica`) and `exec`s it directly with forwarded arguments without installing it globally.
 
 ## Validating and submitting changes
 
