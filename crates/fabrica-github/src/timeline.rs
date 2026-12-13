@@ -1,5 +1,6 @@
 use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
 use chrono::{DateTime, Duration, Utc};
+use fabrica_core::agent::pr_body_links_issue_authoritatively;
 use fabrica_core::diagnostics::validate_read_only_token;
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
@@ -510,10 +511,29 @@ impl From<ApiPrResponse> for GitHubPrSnapshot {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApiTimelineSourceRepo {
+    #[serde(default)]
+    full_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiTimelineSourceIssue {
     number: u64,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    repository: Option<ApiTimelineSourceRepo>,
+}
+
+impl ApiTimelineSourceIssue {
+    fn is_same_repo(&self, repo: &str) -> bool {
+        self.repository
+            .as_ref()
+            .and_then(|r| r.full_name.as_deref())
+            .is_none_or(|full| full.trim().eq_ignore_ascii_case(repo.trim()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,11 +591,28 @@ fn normalize_timeline_event(
 
     let actor = raw.actor.map(|a| a.login);
     let label_name = raw.label.map(|l| l.name);
-    let pr_number = raw
+    let source_pr = raw
         .source
         .and_then(|s| s.issue)
-        .filter(|i| i.pull_request.is_some())
-        .map(|i| i.number);
+        .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo));
+    let (event_type, pr_number) = if event_type.eq_ignore_ascii_case("connected") {
+        (event_type, source_pr.map(|i| i.number))
+    } else if event_type.eq_ignore_ascii_case("cross-referenced") {
+        let verified_pr = source_pr
+            .filter(|i| {
+                i.body.as_deref().is_some_and(|body| {
+                    pr_body_links_issue_authoritatively(body, repo, issue_number)
+                })
+            })
+            .map(|i| i.number);
+        if let Some(pr_num) = verified_pr {
+            ("connected".to_string(), Some(pr_num))
+        } else {
+            (event_type, None)
+        }
+    } else {
+        (event_type, None)
+    };
     let merge_commit_sha = raw.commit_id;
 
     let github_event_id = raw
@@ -821,7 +858,23 @@ mod tests {
                         "source": {
                             "issue": {
                                 "number": 77,
+                                "body": "Implement feature.\n\nCloses #45",
+                                "repository": { "full_name": "octo/demo" },
                                 "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/77" }
+                            }
+                        }
+                    },
+                    {
+                        "node_id": "CE_incidental_mention",
+                        "event": "cross-referenced",
+                        "actor": { "login": "agent-b[bot]" },
+                        "created_at": "2026-12-11T10:35:00Z",
+                        "source": {
+                            "issue": {
+                                "number": 223,
+                                "body": "Mentions #45 as related context.\n\nCloses #21",
+                                "repository": { "full_name": "octo/demo" },
+                                "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/223" }
                             }
                         }
                     }
@@ -871,14 +924,18 @@ mod tests {
         // Multi-page timeline omits page 1's ETag so subsequent polls do not miss
         // chronological events appended to later pages.
         assert_eq!(etag, None);
-        assert_eq!(value.len(), 3);
+        assert_eq!(value.len(), 4);
         assert_eq!(value[0].github_event_id, "2001");
         assert_eq!(value[0].event_type, "labeled");
         assert_eq!(value[0].label_name.as_deref(), Some("needs-triage"));
         assert_eq!(value[1].github_event_id, "2002");
         assert_eq!(value[1].event_type, "unlabeled");
         assert_eq!(value[2].github_event_id, "CE_pr_link");
+        assert_eq!(value[2].event_type, "connected");
         assert_eq!(value[2].pr_number, Some(77));
+        assert_eq!(value[3].github_event_id, "CE_incidental_mention");
+        assert_eq!(value[3].event_type, "cross-referenced");
+        assert_eq!(value[3].pr_number, None);
 
         // Explicit single-page ETag conditional request still short-circuits on 304.
         let second = client
@@ -1150,6 +1207,117 @@ mod tests {
         let err = client.fetch_issue_snapshot("octo/demo", 99, None).await;
         assert!(matches!(err, Err(GitHubTimelineClientError::Auth(_))));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn normalize_timeline_event_only_links_authoritative_same_repo_prs() {
+        let occurred_at = DateTime::parse_from_rfc3339("2026-12-11T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_raw = |event: &str,
+                        pr_num: u64,
+                        body: Option<&str>,
+                        source_repo: Option<&str>,
+                        is_pr: bool| ApiTimelineEvent {
+            id: Some(1),
+            node_id: None,
+            event: Some(event.to_string()),
+            actor: Some(ApiActor {
+                login: "agent-a[bot]".to_string(),
+            }),
+            label: None,
+            commit_id: None,
+            state_reason: None,
+            created_at: Some(occurred_at),
+            submitted_at: None,
+            committer: None,
+            source: Some(ApiTimelineSource {
+                issue: Some(ApiTimelineSourceIssue {
+                    number: pr_num,
+                    body: body.map(ToOwned::to_owned),
+                    pull_request: is_pr
+                        .then(|| serde_json::json!({"url": "https://api.github.com"})),
+                    repository: source_repo.map(|r| ApiTimelineSourceRepo {
+                        full_name: Some(r.to_string()),
+                    }),
+                }),
+            }),
+        };
+
+        // Native `connected` event links the PR even without a body.
+        let connected = normalize_timeline_event(
+            "octo/demo",
+            45,
+            make_raw("connected", 77, None, Some("octo/demo"), true),
+        )
+        .unwrap();
+        assert_eq!(connected.event_type, "connected");
+        assert_eq!(connected.pr_number, Some(77));
+
+        // `cross-referenced` with verified closing keyword promotes to `connected` with `pr_number`.
+        let verified_xref = normalize_timeline_event(
+            "octo/demo",
+            45,
+            make_raw(
+                "cross-referenced",
+                78,
+                Some("Summary\n\nFixes: octo/demo#45"),
+                Some("octo/demo"),
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!(verified_xref.event_type, "connected");
+        assert_eq!(verified_xref.pr_number, Some(78));
+
+        // Incidental `cross-referenced` mention does not link `pr_number`.
+        let incidental_xref = normalize_timeline_event(
+            "octo/demo",
+            157,
+            make_raw(
+                "cross-referenced",
+                223,
+                Some("Mentions #157 and #158.\n\nCloses #21"),
+                Some("octo/demo"),
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!(incidental_xref.event_type, "cross-referenced");
+        assert_eq!(incidental_xref.pr_number, None);
+
+        // Cross-repo PR `cross-referenced` does not link a foreign PR number into `octo/demo`.
+        let cross_repo_xref = normalize_timeline_event(
+            "octo/demo",
+            45,
+            make_raw(
+                "cross-referenced",
+                99,
+                Some("Closes octo/demo#45"),
+                Some("other/repo"),
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cross_repo_xref.event_type, "cross-referenced");
+        assert_eq!(cross_repo_xref.pr_number, None);
+
+        // Issue-to-issue `cross-referenced` (not a PR) does not link `pr_number`.
+        let issue_xref = normalize_timeline_event(
+            "octo/demo",
+            45,
+            make_raw(
+                "cross-referenced",
+                50,
+                Some("Closes #45"),
+                Some("octo/demo"),
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(issue_xref.event_type, "cross-referenced");
+        assert_eq!(issue_xref.pr_number, None);
     }
 
     #[tokio::test]
