@@ -1026,8 +1026,18 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
     out
 }
 
-fn json_quote(value: &str) -> String {
-    serde_json::to_string(value).expect("string serialization")
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn env_var_segment(slug_key: &str) -> String {
@@ -1088,27 +1098,27 @@ pub fn format_pool_env(
                 }
             }
             PoolEnvFormat::Shell => {
-                let _ = writeln!(out, "export FABRICA_REPO={}", json_quote(repo));
+                let _ = writeln!(out, "export FABRICA_REPO={}", shell_quote(repo));
                 let _ = writeln!(
                     out,
                     "export FABRICA_AGENT_APP_ID={}",
-                    json_quote(&record.app_id)
+                    shell_quote(&record.app_id)
                 );
                 let _ = writeln!(
                     out,
                     "export FABRICA_AGENT_APP_KEY_FILE={}",
-                    json_quote(&record.key_file)
+                    shell_quote(&record.key_file)
                 );
                 if let Some(ro_record) = ro {
                     let _ = writeln!(
                         out,
                         "export FABRICA_GITHUB_READ_APP_ID={}",
-                        json_quote(&ro_record.app_id)
+                        shell_quote(&ro_record.app_id)
                     );
                     let _ = writeln!(
                         out,
                         "export FABRICA_GITHUB_READ_APP_KEY_FILE={}",
-                        json_quote(&ro_record.key_file)
+                        shell_quote(&ro_record.key_file)
                     );
                 }
                 out.push_str("unset GH_TOKEN\n");
@@ -1138,16 +1148,16 @@ pub fn format_pool_env(
             let ro_prefix = ro.map_or_else(String::new, |ro_record| {
                 format!(
                     "FABRICA_GITHUB_READ_APP_ID={} FABRICA_GITHUB_READ_APP_KEY_FILE={} ",
-                    json_quote(&ro_record.app_id),
-                    json_quote(&ro_record.key_file)
+                    shell_quote(&ro_record.app_id),
+                    shell_quote(&ro_record.key_file)
                 )
             });
             for record in pool.agents.values() {
                 let _ = writeln!(
                     out,
                     "{ro_prefix}FABRICA_AGENT_APP_ID={} FABRICA_AGENT_APP_KEY_FILE={} fabrica doctor",
-                    json_quote(&record.app_id),
-                    json_quote(&record.key_file)
+                    shell_quote(&record.app_id),
+                    shell_quote(&record.key_file)
                 );
             }
         }
@@ -1387,15 +1397,12 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(single_shell.contains("export FABRICA_REPO=\"acme/demo\"\n"));
-        assert!(single_shell.contains("export FABRICA_AGENT_APP_ID=\"20001\"\n"));
+        assert!(single_shell.contains("export FABRICA_REPO='acme/demo'\n"));
+        assert!(single_shell.contains("export FABRICA_AGENT_APP_ID='20001'\n"));
+        assert!(single_shell.contains("export FABRICA_AGENT_APP_KEY_FILE='/keys/alejandro.pem'\n"));
+        assert!(single_shell.contains("export FABRICA_GITHUB_READ_APP_ID='10001'\n"));
         assert!(
-            single_shell.contains("export FABRICA_AGENT_APP_KEY_FILE=\"/keys/alejandro.pem\"\n")
-        );
-        assert!(single_shell.contains("export FABRICA_GITHUB_READ_APP_ID=\"10001\"\n"));
-        assert!(
-            single_shell
-                .contains("export FABRICA_GITHUB_READ_APP_KEY_FILE=\"/keys/readonly.pem\"\n")
+            single_shell.contains("export FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'\n")
         );
         assert!(single_shell.ends_with("unset GH_TOKEN\n"));
 
@@ -1422,9 +1429,23 @@ mod tests {
 
         let full_shell =
             format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Shell, true).unwrap();
-        assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_ID=\"10001\""));
-        assert!(full_shell.contains("FABRICA_AGENT_APP_ID=\"20001\""));
+        assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_ID='10001'"));
+        assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'"));
+        assert!(full_shell.contains("FABRICA_AGENT_APP_ID='20001'"));
+        assert!(full_shell.contains("FABRICA_AGENT_APP_KEY_FILE='/keys/alejandro.pem'"));
         assert!(full_shell.contains("fabrica doctor\n"));
+    }
+
+    #[test]
+    fn shell_quote_handles_metacharacters_single_quotes_and_empty_string() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("'"), "''\\'''");
+        assert_eq!(
+            shell_quote("a $VAR $(cmd) `cmd` \"q\" \\b\nline2"),
+            "'a $VAR $(cmd) `cmd` \"q\" \\b\nline2'"
+        );
     }
 
     #[test]
