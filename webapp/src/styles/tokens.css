@@ -57,6 +57,16 @@
   --color-danger-border: #fca5a5;
   --color-danger-text: #991b1b;
 
+  /* Semantic phase-wait chart tokens (7-bucket stacked bar) */
+  --color-chart-track: #edf0f4;
+  --color-phase-triage: #6366f1;
+  --color-phase-backlog: #8b5cf6;
+  --color-phase-execution: #10b981;
+  --color-phase-ci: #0ea5e9;
+  --color-phase-review: #f59e0b;
+  --color-phase-human: #ef4444;
+  --color-phase-gap: #94a3b8;
+
   /* Typography */
   --font-sans:
     system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
@@ -151,6 +161,16 @@
     --color-danger-bg: rgba(239, 68, 68, 0.12);
     --color-danger-border: rgba(248, 113, 113, 0.35);
     --color-danger-text: #fca5a5;
+
+    /* Semantic phase-wait chart tokens (dark mode) */
+    --color-chart-track: #1c2233;
+    --color-phase-triage: #818cf8;
+    --color-phase-backlog: #a78bfa;
+    --color-phase-execution: #34d399;
+    --color-phase-ci: #38bdf8;
+    --color-phase-review: #fbbf24;
+    --color-phase-human: #f87171;
+    --color-phase-gap: #64748b;
   }
 }
 
