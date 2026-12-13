@@ -1,22 +1,325 @@
-import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { components } from "./api/client";
 import { App } from "./App";
 
-describe("App shell", () => {
-  it("renders the placeholder observability shell", () => {
-    render(
+type HealthResponse = components["schemas"]["HealthResponse"];
+type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
+
+function makeFreshHealth(
+  overrides: Partial<HealthResponse> = {},
+): HealthResponse {
+  const recentIso = new Date(Date.now() - 30_000).toISOString();
+  return {
+    status: "ok",
+    storage_backend: "sqlite",
+    schema_version: 1,
+    repo_sync: [
+      { repo: "timfpark/fabrica", last_synced_at: recentIso },
+      { repo: "octo/demo", last_synced_at: recentIso },
+    ],
+    ...overrides,
+  };
+}
+
+function makeFleetAgents(
+  agents: FleetAgentsResponse["agents"] = [],
+): FleetAgentsResponse {
+  return { agents };
+}
+
+function makeAgentEntry(
+  overrides: Partial<FleetAgentsResponse["agents"][number]> = {},
+): FleetAgentsResponse["agents"][number] {
+  return {
+    repo: "timfpark/fabrica",
+    agent: "octo-agent-alejandro[bot]",
+    run_id: "run-1",
+    runner_version: "0.1.0",
+    status: "active",
+    active_issue_count: 1,
+    last_seen_at: new Date().toISOString(),
+    host_profile: {
+      os: "linux",
+      arch: "x86_64",
+      cpu_count: 4,
+      containerized: true,
+    },
+    ...overrides,
+  };
+}
+
+function stubTelemetryFetch(
+  healthPayload: HealthResponse | Error,
+  fleetPayload: FleetAgentsResponse = makeFleetAgents([makeAgentEntry()]),
+) {
+  return vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation((input: string | URL | Request) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        if (healthPayload instanceof Error) {
+          return Promise.reject(healthPayload);
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(healthPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(fleetPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location-probe">
+      {`${location.pathname}${location.search}`}
+    </output>
+  );
+}
+
+describe("Observability App shell", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders two-tier top chrome, active tab state, and zero inline styles", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    const { container } = render(
       <MemoryRouter initialEntries={["/"]}>
         <App />
       </MemoryRouter>,
     );
 
     expect(
-      screen.getByRole("heading", { name: "Fabrica Observability" }),
+      screen.getByRole("heading", { name: "Live Agent Fleet" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Fabrica" })).toHaveAttribute(
-      "href",
-      "/",
+    expect(screen.getByRole("link", { name: "Fleet" })).toHaveAttribute(
+      "aria-current",
+      "page",
     );
+    expect(screen.getByRole("link", { name: "Agents" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    expect(screen.getByRole("link", { name: "KPIs" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Issues" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Backlog" })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.queryByText(/Telemetry attention:/)).not.toBeInTheDocument();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("synchronizes repo, agent, preset, and custom RFC 3339 time-window filters with the URL", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("option", { name: "timfpark/fabrica" }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText("Repository"), {
+      target: { value: "timfpark/fabrica" },
+    });
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/?repo=timfpark%2Ffabrica",
+    );
+
+    fireEvent.change(screen.getByLabelText("Agent"), {
+      target: { value: "octo-agent-alejandro[bot]" },
+    });
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }));
+    fireEvent.change(screen.getByLabelText("From"), {
+      target: { value: "not-rfc3339" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/RFC 3339/);
+
+    fireEvent.change(screen.getByLabelText("From"), {
+      target: { value: "2026-12-10T00:00:00Z" },
+    });
+    fireEvent.change(screen.getByLabelText("To"), {
+      target: { value: "2026-12-12T00:00:00Z" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&from=2026-12-10T00%3A00%3A00Z&to=2026-12-12T00%3A00%3A00Z",
+    );
+  });
+
+  it("routes percent-encoded [bot] agent links and deep-linked issue pages safely", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/agents"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("link", { name: "Agents" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.queryByLabelText("Agent")).not.toBeInTheDocument();
+
+    const agentLink = await screen.findByRole("link", {
+      name: "octo-agent-alejandro[bot]",
+    });
+    expect(agentLink).toHaveAttribute(
+      "href",
+      "/agents/octo-agent-alejandro%5Bbot%5D",
+    );
+
+    fireEvent.click(agentLink);
+    expect(
+      screen.getByRole("heading", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Agents" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("renders issue detail with validated external GitHub link", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/issues/42?repo=timfpark/fabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Issue #42" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Issues" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    const githubLink = screen.getByRole("link", {
+      name: "timfpark/fabrica#42",
+    });
+    expect(githubLink).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/42",
+    );
+    expect(githubLink).toHaveAttribute("target", "_blank");
+    expect(githubLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+  });
+
+  it("shows the conditional staleness banner when reconciliation lags or agents are stale/offline", async () => {
+    const staleSyncIso = new Date(Date.now() - 20 * 60_000).toISOString();
+    stubTelemetryFetch(
+      makeFreshHealth({
+        repo_sync: [{ repo: "timfpark/fabrica", last_synced_at: staleSyncIso }],
+      }),
+      makeFleetAgents([
+        makeAgentEntry({ status: "stale" }),
+        makeAgentEntry({
+          agent: "octo-agent-beatriz[bot]",
+          status: "offline",
+        }),
+      ]),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent(/GitHub reconciliation lagging/);
+    expect(banner).toHaveTextContent(/timfpark\/fabrica/);
+    expect(banner).toHaveTextContent(/1 stale agent/);
+    expect(banner).toHaveTextContent(/1 offline agent/);
+  });
+
+  it("exposes the manual stream retry slot when degraded or polling", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+    const onRetry = vi.fn<() => void>();
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="polling" onRetryStream={onRetry} />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Engineering KPIs & Baselines" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Polling")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+  });
+
+  it("shows offline status and health alert when /v1/health fails", async () => {
+    stubTelemetryFetch(new Error("network down"));
+
+    render(
+      <MemoryRouter initialEntries={["/backlog"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Backlog & CONWIP" }),
+    ).toBeInTheDocument();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Unable to reach \/v1\/health/);
+    expect(screen.getByText("Offline")).toBeInTheDocument();
   });
 });

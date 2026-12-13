@@ -1,32 +1,41 @@
-import { Link, Route, Routes } from "react-router";
-import styles from "./App.module.css";
+import { Route, Routes } from "react-router";
+import {
+  AgentDetailPage,
+  AgentsPage,
+  BacklogPage,
+  FleetPage,
+  IssueDetailPage,
+  IssuesPage,
+  KpisPage,
+  NotFoundPage,
+} from "./pages/PlaceholderPages";
+import { AppShell } from "./shell/AppShell";
+import { ShellProvider } from "./shell/ShellContext";
+import type { StreamConnectionStatus } from "./shell/ShellContext";
 
-function PlaceholderView() {
-  return (
-    <section className={styles["card"]} aria-label="Observability status">
-      <h1 className={styles["title"]}>Fabrica Observability</h1>
-      <p className={styles["subtitle"]}>
-        Read-only telemetry dashboard workspace scaffold. Operator views are
-        implemented in follow-up milestones.
-      </p>
-    </section>
-  );
+export interface AppProps {
+  readonly streamStatus?: StreamConnectionStatus;
+  readonly onRetryStream?: () => void;
 }
 
-export function App() {
+export function App({ streamStatus, onRetryStream }: AppProps = {}) {
   return (
-    <div className={styles["shell"]}>
-      <header className={styles["header"]}>
-        <Link to="/" className={styles["brand"]}>
-          Fabrica
-        </Link>
-        <span className={styles["badge"]}>read-only</span>
-      </header>
-      <main className={styles["main"]}>
-        <Routes>
-          <Route path="*" element={<PlaceholderView />} />
-        </Routes>
-      </main>
-    </div>
+    <ShellProvider
+      {...(streamStatus !== undefined ? { streamStatus } : {})}
+      {...(onRetryStream !== undefined ? { onRetryStream } : {})}
+    >
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route index element={<FleetPage />} />
+          <Route path="agents" element={<AgentsPage />} />
+          <Route path="agents/:agent" element={<AgentDetailPage />} />
+          <Route path="kpis" element={<KpisPage />} />
+          <Route path="issues" element={<IssuesPage />} />
+          <Route path="issues/:issueNumber" element={<IssueDetailPage />} />
+          <Route path="backlog" element={<BacklogPage />} />
+          <Route path="*" element={<NotFoundPage />} />
+        </Route>
+      </Routes>
+    </ShellProvider>
   );
 }
