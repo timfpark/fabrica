@@ -358,4 +358,18 @@ pub struct PoolEnvArgs {
     /// Explicit directory storing `pool.json` and mode-0400 `*.pem` keys.
     #[arg(long)]
     pub pool_dir: Option<PathBuf>,
+
+    /// Optional `fabrica-telemetry-api` base URL override (`FABRICA_TELEMETRY_API_URL`).
+    #[arg(long, conflicts_with = "no_telemetry")]
+    pub telemetry_api_url: Option<String>,
+
+    /// Optional bearer token override for `FABRICA_TELEMETRY_INGEST_TOKEN` (prefer environment
+    /// variable or mode-0600 `pool.json` to avoid shell history exposure).
+    #[arg(long, conflicts_with = "no_telemetry")]
+    pub telemetry_ingest_token: Option<String>,
+
+    /// Suppress emitting `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN`
+    /// even when configured in `pool.json` or the operator environment.
+    #[arg(long)]
+    pub no_telemetry: bool,
 }

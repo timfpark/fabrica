@@ -6,11 +6,12 @@ use crate::app::{
 use chrono::Utc;
 use fabrica_core::pool::{
     DEFAULT_GITHUB_WEB_BASE_URL, GitHubAppManifest, PoolAppRecord, PoolAppStatus, PoolError,
-    PoolFile, PoolStatusReport, ProvisionPlan, ProvisionPlanRequest, READ_ONLY_APP_SLUG_KEY,
-    SPANISH_ROSTER, app_installation_url, build_agent_app_manifest, build_provision_plan,
-    build_read_only_app_manifest, format_provision_dry_run, manifest_creation_action_url,
-    pool_json_path, render_manifest_error_html, render_manifest_start_html, sanitize_slug_segment,
-    validate_github_api_base_url, validate_repo_slug,
+    PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionPlan, ProvisionPlanRequest,
+    READ_ONLY_APP_SLUG_KEY, SPANISH_ROSTER, app_installation_url, build_agent_app_manifest,
+    build_provision_plan, build_read_only_app_manifest, format_provision_dry_run,
+    manifest_creation_action_url, pool_json_path, render_manifest_error_html,
+    render_manifest_start_html, sanitize_slug_segment, validate_github_api_base_url,
+    validate_repo_slug,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use rand::RngCore;
@@ -235,6 +236,11 @@ pub async fn check_pool_status_with_base_url(
     validate_repo_slug(repo)?;
     let pool = load_pool_file(pool_dir, repo)?;
 
+    let telemetry = pool
+        .telemetry
+        .as_ref()
+        .and_then(PoolTelemetryConfig::to_status);
+
     if pool.agents.is_empty() && pool.read_only_app.is_none() {
         return Ok(PoolStatusReport {
             repo: repo.to_string(),
@@ -242,6 +248,7 @@ pub async fn check_pool_status_with_base_url(
             ok: false,
             read_only_app: None,
             agents: Vec::new(),
+            telemetry,
         });
     }
 
@@ -272,6 +279,7 @@ pub async fn check_pool_status_with_base_url(
         ok: all_ok,
         read_only_app,
         agents,
+        telemetry,
     })
 }
 
