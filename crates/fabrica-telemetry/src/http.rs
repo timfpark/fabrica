@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use utoipa::{IntoParams, ToSchema};
 
 /// Maximum HTTP request body size accepted by ingestion endpoints (8 MiB).
@@ -203,6 +204,10 @@ pub struct TelemetryServerConfig {
     pub stream_heartbeat_interval: Duration,
     /// Optional shared live notification hub (created automatically when `None`).
     pub event_hub: Option<TelemetryEventHub>,
+    /// Optional graceful-shutdown signal (`true` when shutdown is requested) used to close
+    /// active `GET /v1/stream/events` streams so `axum::serve(...).with_graceful_shutdown(...)`
+    /// can exit cleanly.
+    pub shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for TelemetryServerConfig {
@@ -214,6 +219,7 @@ impl std::fmt::Debug for TelemetryServerConfig {
             .field("stream_replay_window", &self.stream_replay_window)
             .field("stream_heartbeat_interval", &self.stream_heartbeat_interval)
             .field("event_hub", &self.event_hub)
+            .field("shutdown_present", &self.shutdown.is_some())
             .finish()
     }
 }
@@ -227,6 +233,7 @@ impl Default for TelemetryServerConfig {
             stream_replay_window: DEFAULT_REPLAY_WINDOW,
             stream_heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             event_hub: None,
+            shutdown: None,
         }
     }
 }
@@ -270,6 +277,7 @@ pub(crate) struct ApiStateInner {
     event_hub: TelemetryEventHub,
     stream_replay_window: usize,
     stream_heartbeat_interval: Duration,
+    shutdown: Option<watch::Receiver<bool>>,
     auth: ResolvedAuthPolicy,
     redactor: SecretRedactor,
     ui_enabled: bool,
@@ -530,6 +538,7 @@ pub fn build_telemetry_router(
         event_hub,
         stream_replay_window: config.stream_replay_window,
         stream_heartbeat_interval: config.stream_heartbeat_interval,
+        shutdown: config.shutdown,
         auth: config.auth,
         redactor,
         ui_enabled: config.ui_enabled,
@@ -941,6 +950,7 @@ pub(crate) async fn stream_events_handler(
         last_event_id,
         state.stream_replay_window,
         state.stream_heartbeat_interval,
+        state.shutdown.clone(),
     );
 
     let mut response = Sse::new(stream).into_response();
