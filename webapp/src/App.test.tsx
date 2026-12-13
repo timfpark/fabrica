@@ -1,11 +1,105 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "./api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+  SSE_EVENT_FLEET_UPDATED,
+} from "./api/stream";
 import { App } from "./App";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+  static autoOpen = true;
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    if (StubEventSource.autoOpen) {
+      queueMicrotask(() => {
+        if (!this.closed) {
+          this.emitOpen();
+        }
+      });
+    }
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    this.dispatch("open", new Event("open"));
+  }
+
+  emitError(nextReadyState: number = EVENT_SOURCE_CLOSED): void {
+    this.readyState = nextReadyState;
+    this.dispatch("error", new Event("error"));
+  }
+
+  emitNamedEvent(
+    type: string,
+    payload: unknown,
+    lastEventId: string = "",
+  ): void {
+    const event = new MessageEvent(type, {
+      data: JSON.stringify(payload),
+      lastEventId,
+    });
+    this.dispatch(type, event);
+  }
+
+  private dispatch(type: string, event: Event): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
 
 function makeFreshHealth(
   overrides: Partial<HealthResponse> = {},
@@ -99,7 +193,15 @@ function LocationProbe() {
 }
 
 describe("Observability App shell", () => {
+  beforeEach(() => {
+    StubEventSource.instances = [];
+    StubEventSource.autoOpen = true;
+    vi.stubGlobal("EventSource", StubEventSource);
+  });
+
   afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -128,8 +230,8 @@ describe("Observability App shell", () => {
 
     await waitFor(() => {
       expect(screen.getByText("sqlite")).toBeInTheDocument();
+      expect(screen.getByText("Live")).toBeInTheDocument();
     });
-    expect(screen.getByText("Live")).toBeInTheDocument();
     expect(screen.queryByText(/Telemetry attention:/)).not.toBeInTheDocument();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
@@ -321,5 +423,73 @@ describe("Observability App shell", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Unable to reach \/v1\/health/);
     expect(screen.getByText("Offline")).toBeInTheDocument();
+  });
+
+  it("wires live SSE status degradation, manual retry, and incremental fleet.updated frames into the shell header", async () => {
+    StubEventSource.autoOpen = false;
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+    expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+
+    act(() => {
+      StubEventSource.instances[0]!.emitOpen();
+    });
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+
+    // Incoming fleet.updated frame transitions agent to stale and surfaces the staleness banner.
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: makeAgentEntry({ status: "stale" }),
+      });
+    });
+    expect(await screen.findByText(/1 stale agent/)).toBeInTheDocument();
+
+    // Three consecutive transient errors degrade the header badge to Polling and expose Retry.
+    act(() => {
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+    });
+    expect(screen.getByText("Polling")).toBeInTheDocument();
+    expect(screen.getByTitle("Polling (SSE unavailable)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(2);
+    });
+
+    act(() => {
+      StubEventSource.instances[1]!.emitOpen();
+    });
+    expect(screen.getByText("Live")).toBeInTheDocument();
+  });
+
+  it("scopes the SSE URL to the route agent on /agents/:agent without query tokens", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+    const sseUrl = StubEventSource.instances[0]!.url;
+    expect(sseUrl).toContain("agent=octo-agent-alejandro%5Bbot%5D");
+    expect(sseUrl).not.toMatch(/token|auth|secret|bearer/i);
   });
 });

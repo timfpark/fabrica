@@ -8,15 +8,32 @@ import styles from "./TopNavBar.module.css";
 
 const STREAM_STATUS_META: Record<
   StreamConnectionStatus,
-  { readonly label: string; readonly className: string | undefined }
+  {
+    readonly label: string;
+    readonly title: string;
+    readonly className: string | undefined;
+  }
 > = {
-  live: { label: "Live", className: styles["statusLive"] },
+  live: {
+    label: "Live",
+    title: "Connected to live SSE stream",
+    className: styles["statusLive"],
+  },
   reconnecting: {
     label: "Reconnecting",
+    title: "Reconnecting to live SSE stream",
     className: styles["statusReconnecting"],
   },
-  polling: { label: "Polling", className: styles["statusPolling"] },
-  offline: { label: "Offline", className: styles["statusOffline"] },
+  polling: {
+    label: "Polling",
+    title: "Polling (SSE unavailable)",
+    className: styles["statusPolling"],
+  },
+  offline: {
+    label: "Offline",
+    title: "Telemetry API unreachable",
+    className: styles["statusOffline"],
+  },
 };
 
 export function TopNavBar() {
@@ -97,7 +114,9 @@ export function TopNavBar() {
             aria-label="Live stream and telemetry sync status"
           >
             <span className={styles["statusDot"]} aria-hidden="true" />
-            <span className={styles["statusLabel"]}>{streamMeta.label}</span>
+            <span className={styles["statusLabel"]} title={streamMeta.title}>
+              {streamMeta.label}
+            </span>
 
             {backendLabel !== null ? (
               <>
