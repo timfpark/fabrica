@@ -2,9 +2,9 @@ use crate::config_loader::{LoadedConfig, load_config};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::config::{CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning};
 use fabrica_core::diagnostics::{
-    MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_default_personal_copilot_home,
-    min_version, parse_copilot_sandbox_settings, parse_tool_version, probe_copilot_help,
-    validate_read_only_token,
+    CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION,
+    is_default_personal_copilot_home, min_version, parse_copilot_sandbox_settings,
+    parse_tool_version, probe_copilot_help, validate_read_only_token,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_git::worktree::{
@@ -248,7 +248,15 @@ where
         }
     }
 
-    let sandbox_enabled = loaded_config.as_ref().is_none_or(|cfg| cfg.copilot.sandbox);
+    let mut copilot_probe_options = loaded_config.as_ref().map_or(
+        CopilotProbeOptions {
+            sandbox: true,
+            reasoning_effort: opts.cli_overrides.reasoning_effort.is_some(),
+            context_tier: opts.cli_overrides.context_tier.is_some(),
+        },
+        CopilotProbeOptions::from_config,
+    );
+    let sandbox_enabled = copilot_probe_options.sandbox;
 
     // 2. Verify git, gh, and copilot versions
     checks.push(check_cli_version("git", &["--version"], min_version(MIN_GIT_VERSION)).await);
@@ -257,7 +265,7 @@ where
         .push(check_cli_version("copilot", &["--version"], min_version(MIN_COPILOT_VERSION)).await);
 
     // 3. Empirical `copilot --help` capability probe
-    checks.push(check_copilot_help_flags(sandbox_enabled).await);
+    checks.push(check_copilot_help_flags(copilot_probe_options).await);
 
     // 4. Target repository resolution (resolved early so Agent GitHub App installation can be verified)
     redactor = shared_redactor
@@ -469,6 +477,16 @@ where
             for (idx, check) in refreshed_checks.into_iter().enumerate() {
                 checks.insert(idx, check);
             }
+            let reloaded_probe_options = CopilotProbeOptions::from_config(&reloaded.config);
+            if reloaded_probe_options != copilot_probe_options {
+                copilot_probe_options = reloaded_probe_options;
+                let refreshed_flags_check = check_copilot_help_flags(copilot_probe_options).await;
+                if let Some(existing) = checks.iter_mut().find(|c| c.name == "copilot_flags") {
+                    *existing = refreshed_flags_check;
+                } else {
+                    checks.push(refreshed_flags_check);
+                }
+            }
             loaded_config = Some(reloaded.config);
         }
         resolved_default_branch = Some(gh_branch);
@@ -649,7 +667,7 @@ async fn check_cli_version(
     }
 }
 
-async fn check_copilot_help_flags(sandbox_enabled: bool) -> CheckResult {
+async fn check_copilot_help_flags(options: CopilotProbeOptions) -> CheckResult {
     let name = "copilot_flags".to_string();
     let output = match Command::new("copilot").arg("--help").output().await {
         Ok(o) => o,
@@ -670,14 +688,22 @@ async fn check_copilot_help_flags(sandbox_enabled: bool) -> CheckResult {
     }
 
     let help = String::from_utf8_lossy(&output.stdout);
-    let probe = probe_copilot_help(&help, sandbox_enabled);
+    evaluate_copilot_help_flags(&help, options)
+}
+
+fn evaluate_copilot_help_flags(help_output: &str, options: CopilotProbeOptions) -> CheckResult {
+    let name = "copilot_flags".to_string();
+    let probe = probe_copilot_help(help_output, options);
     if probe.is_ok() {
         CheckResult {
             name,
             status: CheckStatus::Pass,
             detail: format!(
-                "verified all {} required non-interactive flags (sandbox={sandbox_enabled})",
-                probe.required_flags.len()
+                "verified all {} required non-interactive flags (sandbox={}, reasoning_effort={}, context_tier={})",
+                probe.required_flags.len(),
+                options.sandbox,
+                options.reasoning_effort,
+                options.context_tier,
             ),
         }
     } else {
@@ -1288,5 +1314,56 @@ mod tests {
             "expected reloaded secret to be redacted by DoctorOutcome.redactor, got: {redacted}"
         );
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn evaluate_copilot_help_flags_checks_context_and_reasoning_only_when_configured() {
+        let base_help = "\
+      --add-dir <directory>
+      --allow-tool [<tools>...]
+      --deny-tool [<tools>...]
+      --disable-builtin-mcps
+      --no-custom-instructions
+      --output-format <format>
+      --sandbox
+      --secret-env-vars [<vars>...]
+      --sync-session[=<on|off>]
+      --usage-output-file <file>
+";
+        let default_check = evaluate_copilot_help_flags(
+            base_help,
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: false,
+                context_tier: false,
+            },
+        );
+        assert_eq!(default_check.status, CheckStatus::Pass);
+
+        let missing_check = evaluate_copilot_help_flags(
+            base_help,
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: true,
+                context_tier: true,
+            },
+        );
+        assert_eq!(missing_check.status, CheckStatus::Fail);
+        assert!(missing_check.detail.contains("--reasoning-effort"));
+        assert!(missing_check.detail.contains("--context"));
+
+        let full_help =
+            format!("{base_help}      --reasoning-effort <level>\n      --context <tier>\n");
+        let full_check = evaluate_copilot_help_flags(
+            &full_help,
+            CopilotProbeOptions {
+                sandbox: true,
+                reasoning_effort: true,
+                context_tier: true,
+            },
+        );
+        assert_eq!(full_check.status, CheckStatus::Pass);
+        assert!(full_check.detail.contains("context_tier=true"));
+        assert!(full_check.detail.contains("reasoning_effort=true"));
     }
 }

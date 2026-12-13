@@ -18,7 +18,7 @@ estimated_reading_time: 1
 
 `fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and telemetry services:
 
-* `config`: `.fabrica/config.yml` (`version: 1`) schema, strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
+* `config`: `.fabrica/config.yml` (`version: 1`) schema (including per-stage `models`, `reasoning_effort`, and `context_tier`), strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
 * `stage`: Exhaustive seven-stage lifecycle enum (`readiness` through `followup`) and workspace mode metadata.
 * `prompt`: Embedded seven-stage Markdown templates, single-pass `{{variable_name}}` interpolation, `<untrusted_*>` XML framing, deterministic UTF-8 byte budgets, `origin/main` override assembly, Stage 4 `scoped_guides`, and repair-pass prompt generation.
 * `output`: Sentinel and narrow trailing fenced-JSON extraction plus versioned (`schema_version: 1`) per-stage schema and semantic invariant validation.
@@ -34,7 +34,7 @@ estimated_reading_time: 1
 * `pool`: ADR 0006 Spanish A–Z agent roster, GitHub App manifest builders, `pool.json` schema, and `fabrica pool` env/dry-run formatting.
 * `secret`: `SecretString` (redacted `Debug`, zeroized on drop) and `SecretRedactor`.
 * `routing`: Deterministic ADR 0002 human-owner fallback resolver.
-* `diagnostics`: Tool version parsing, `copilot --help` capability probing, `settings.json` sandbox checks, read-only token/App permission validation, and Backlog Issue discovery rules.
+* `diagnostics`: Tool version parsing, `copilot --help` capability probing (including optional `--sandbox`, `--reasoning-effort`, and `--context` flags when configured), `settings.json` sandbox checks, read-only token/App permission validation, and Backlog Issue discovery rules.
 * `init`: ADR 0002 coordination label specs, Backlog Issue starter body, `fabrica init` report formatting, and embedded downstream starter repository templates loaded from `templates/` (`config.yml` and `issue-templates/`).
 * `http`: `gh api --include` response parsing (`ETag`, `Date`, `X-RateLimit-*`, `Retry-After`) and adaptive jittered backoff math.
 * `worktree`: Canonical `issue/<n>-<slug>` branch naming and ADR 0003 untrusted-folder path validation.

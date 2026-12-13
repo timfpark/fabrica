@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use fabrica_core::config::{CliOverrides, LogFormat, ReasoningEffort};
+use fabrica_core::config::{CliOverrides, ContextTier, LogFormat, ReasoningEffort};
 use fabrica_core::pool::PoolEnvFormat;
 use fabrica_core::stage::Stage;
 use std::path::PathBuf;
@@ -54,6 +54,10 @@ pub struct SharedOverrides {
     #[arg(long)]
     pub reasoning_effort: Option<ReasoningEffort>,
 
+    /// Override context window tier for all stages (`default|long_context`).
+    #[arg(long)]
+    pub context_tier: Option<ContextTier>,
+
     /// Override per-session Copilot credit ceiling (--max-ai-credits).
     #[arg(long)]
     pub max_ai_credits: Option<f64>,
@@ -73,6 +77,7 @@ impl SharedOverrides {
             repo: self.repo.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort,
+            context_tier: self.context_tier,
             max_ai_credits: self.max_ai_credits,
             max_credits_per_issue: self.max_credits_per_issue,
             log_format: self.log_format,
@@ -372,4 +377,49 @@ pub struct PoolEnvArgs {
     /// even when configured in `pool.json` or the operator environment.
     #[arg(long)]
     pub no_telemetry: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_context_tier_shared_override_across_subcommands() {
+        let cli = Cli::try_parse_from(["fabrica", "run", "--context-tier", "long_context"])
+            .expect("run --context-tier parses");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(run.overrides.context_tier, Some(ContextTier::LongContext));
+        assert_eq!(
+            run.overrides.to_cli_overrides().context_tier,
+            Some(ContextTier::LongContext)
+        );
+
+        let cli = Cli::try_parse_from(["fabrica", "doctor", "--context-tier", "default"])
+            .expect("doctor --context-tier parses");
+        let Command::Doctor(doc) = cli.command else {
+            panic!("expected Doctor command");
+        };
+        assert_eq!(doc.overrides.context_tier, Some(ContextTier::Default));
+
+        let cli = Cli::try_parse_from([
+            "fabrica",
+            "render-prompt",
+            "--stage",
+            "review",
+            "--context-tier",
+            "long_context",
+        ])
+        .expect("render-prompt --context-tier parses");
+        let Command::RenderPrompt(rp) = cli.command else {
+            panic!("expected RenderPrompt command");
+        };
+        assert_eq!(rp.overrides.context_tier, Some(ContextTier::LongContext));
+
+        assert!(
+            Cli::try_parse_from(["fabrica", "doctor", "--context-tier", "invalid"]).is_err(),
+            "invalid context tier must fail CLI parsing"
+        );
+    }
 }
