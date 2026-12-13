@@ -2,7 +2,8 @@ use fabrica_core::config::{
     CliOverrides, ConfigError, EnvOverrides, FabricaConfig, ModelDiversityWarning,
 };
 use fabrica_git::worktree::{
-    read_file_from_origin_branch, refresh_origin_branch, resolve_local_default_branch,
+    GitTokenProvider, read_file_from_origin_branch, refresh_origin_branch_with_token,
+    resolve_local_default_branch,
 };
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,7 @@ pub fn load_config(
     prefer_origin_main: bool,
     refresh_remote: bool,
     cli: &CliOverrides,
+    git_token_provider: Option<&GitTokenProvider>,
 ) -> Result<LoadedConfig, ConfigLoadError> {
     let env = EnvOverrides::from_lookup(|key| std::env::var(key).ok())?;
 
@@ -69,7 +71,8 @@ pub fn load_config(
                 .filter(|b| !b.is_empty())
                 .map_or_else(|| resolve_local_default_branch(root), ToString::to_string);
             if refresh_remote {
-                let _ = refresh_origin_branch(root, &branch);
+                let token = git_token_provider.and_then(|provider| provider().ok().flatten());
+                let _ = refresh_origin_branch_with_token(root, &branch, token.as_ref());
             }
             if let Ok(content) =
                 read_file_from_origin_branch(root, &branch, DEFAULT_CONFIG_REL_PATH)
@@ -111,7 +114,10 @@ fn load_local_or_default(root: &Path) -> Result<(Option<String>, ConfigSource), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabrica_core::secret::SecretString;
     use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -175,6 +181,7 @@ mod tests {
             true,
             false,
             &CliOverrides::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -196,6 +203,7 @@ mod tests {
             true,
             false,
             &CliOverrides::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -203,5 +211,61 @@ mod tests {
             ConfigSource::OriginBranch("master".to_string())
         );
         assert_eq!(loaded_explicit.config.limits.max_review_rounds, 5);
+    }
+
+    #[test]
+    fn load_config_invokes_git_token_provider_only_when_refresh_remote_enabled() {
+        let tmp = tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(seed.join(".fabrica/config.yml"), "version: 1\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: initial config"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "main"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let provider: GitTokenProvider = Arc::new(move || {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(SecretString::new("ghs_config_refresh_token")))
+        });
+
+        let cli = CliOverrides::default();
+        let loaded_no_refresh =
+            load_config(Some(&clone), None, None, true, false, &cli, Some(&provider)).unwrap();
+        assert_eq!(
+            loaded_no_refresh.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let loaded_refresh =
+            load_config(Some(&clone), None, None, true, true, &cli, Some(&provider)).unwrap();
+        assert_eq!(
+            loaded_refresh.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

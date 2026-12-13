@@ -33,6 +33,10 @@ pub(crate) fn origin_branch_ref(default_branch: &str) -> String {
 
 type PidLivenessFn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
+/// Callback that resolves a live Git authentication token (for example, an auto-refreshed
+/// GitHub App installation token or `GH_TOKEN`) on demand for each remote Git operation.
+pub type GitTokenProvider = Arc<dyn Fn() -> Result<Option<SecretString>, String> + Send + Sync>;
+
 /// Checks whether `pid` currently corresponds to a live OS process without using `unsafe`.
 ///
 /// Fail-safe: returns `true` on indeterminate errors so a live worktree is never mistakenly reaped.
@@ -118,24 +122,93 @@ pub enum WorktreeError {
 
     #[error("{0}")]
     AlreadyExists(Box<WorktreeConflict>),
+
+    #[error("failed to resolve git authentication token: {0}")]
+    AuthToken(String),
 }
 
-fn run_git_raw(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+fn strip_copilot_env_vars<I>(cmd: &mut Command, env_keys: I)
+where
+    I: IntoIterator<Item = String>,
+{
+    for k in env_keys {
+        if k == "COPILOT_GITHUB_TOKEN" || k.starts_with("COPILOT_PROVIDER_") {
+            cmd.env_remove(&k);
+        }
+    }
+}
 
+pub(crate) fn scrubbed_git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_dir).env("GIT_TERMINAL_PROMPT", "0");
+    // Never leak Copilot credentials into Git subprocesses.
+    strip_copilot_env_vars(&mut cmd, std::env::vars().map(|(k, _)| k));
+    cmd
+}
+
+fn run_git_with_token_raw(
+    repo_dir: &Path,
+    args: &[&str],
+    gh_token: Option<&SecretString>,
+) -> Result<String, WorktreeError> {
+    let mut cmd = scrubbed_git_command(repo_dir);
+    cmd.args(args);
+
+    let mut redactor = SecretRedactor::new();
+    let mut _askpass_dir: Option<tempfile::TempDir> = None;
+
+    if let Some(token) = gh_token
+        && !token.is_empty()
+    {
+        redactor.register(token);
+        let dir = tempfile::Builder::new()
+            .prefix("fabrica-git-askpass-")
+            .tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let script_path = dir.path().join("askpass.sh");
+        let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' 'x-access-token' ;;\n  *) printf '%s\\n' \"$FABRICA_GIT_AUTH_TOKEN\" ;;\nesac\n";
+        std::fs::write(&script_path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        cmd.env("GIT_ASKPASS", &script_path)
+            .env("FABRICA_GIT_AUTH_TOKEN", token.expose())
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "");
+        _askpass_dir = Some(dir);
+    }
+
+    let output = cmd.output()?;
     if !output.status.success() {
+        let stderr = redactor.redact(String::from_utf8_lossy(&output.stderr).trim());
         return Err(WorktreeError::GitCommand {
             args: args.iter().map(|s| (*s).to_string()).collect(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            stderr,
         });
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_with_token(
+    repo_dir: &Path,
+    args: &[&str],
+    gh_token: Option<&SecretString>,
+) -> Result<String, WorktreeError> {
+    Ok(run_git_with_token_raw(repo_dir, args, gh_token)?
+        .trim()
+        .to_string())
+}
+
+fn run_git_raw(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    run_git_with_token_raw(repo_dir, args, None)
 }
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
@@ -161,15 +234,34 @@ pub fn refresh_origin_branch(
     repo_root: &Path,
     default_branch: &str,
 ) -> Result<String, WorktreeError> {
+    refresh_origin_branch_with_token(repo_root, default_branch, None)
+}
+
+/// Refreshes `origin/<default_branch>` cleanly using an optional HTTPS token via ephemeral
+/// `GIT_ASKPASS` and returns its commit SHA.
+pub fn refresh_origin_branch_with_token(
+    repo_root: &Path,
+    default_branch: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<String, WorktreeError> {
     let branch = normalize_default_branch(Some(default_branch));
     let remote_ref = origin_branch_ref(branch);
-    run_git(repo_root, &["fetch", "origin", branch, "--prune"])?;
+    run_git_with_token(repo_root, &["fetch", "origin", branch, "--prune"], gh_token)?;
     run_git(repo_root, &["rev-parse", &remote_ref])
 }
 
 /// Refreshes `origin/main` cleanly and returns its commit SHA.
 pub fn refresh_origin_main(repo_root: &Path) -> Result<String, WorktreeError> {
-    refresh_origin_branch(repo_root, DEFAULT_BRANCH_NAME)
+    refresh_origin_main_with_token(repo_root, None)
+}
+
+/// Refreshes `origin/main` cleanly using an optional HTTPS token via ephemeral `GIT_ASKPASS`
+/// and returns its commit SHA.
+pub fn refresh_origin_main_with_token(
+    repo_root: &Path,
+    gh_token: Option<&SecretString>,
+) -> Result<String, WorktreeError> {
+    refresh_origin_branch_with_token(repo_root, DEFAULT_BRANCH_NAME, gh_token)
 }
 
 /// Ensures a PR commit SHA is present in the local repository object database by fetching
@@ -181,7 +273,28 @@ pub fn fetch_pr_commit_for_branch(
     head_sha: &str,
     head_ref: &str,
 ) -> Result<(), WorktreeError> {
-    let _ = refresh_origin_branch(repo_root, default_branch)?;
+    fetch_pr_commit_for_branch_with_token(
+        repo_root,
+        default_branch,
+        pr_number,
+        head_sha,
+        head_ref,
+        None,
+    )
+}
+
+/// Ensures a PR commit SHA is present in the local repository object database by fetching
+/// from `origin` using an optional HTTPS token via ephemeral `GIT_ASKPASS` after refreshing
+/// `origin/<default_branch>`.
+pub fn fetch_pr_commit_for_branch_with_token(
+    repo_root: &Path,
+    default_branch: &str,
+    pr_number: u64,
+    head_sha: &str,
+    head_ref: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<(), WorktreeError> {
+    let _ = refresh_origin_branch_with_token(repo_root, default_branch, gh_token)?;
     let commit_spec = format!("{head_sha}^{{commit}}");
     if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
         return Ok(());
@@ -189,19 +302,19 @@ pub fn fetch_pr_commit_for_branch(
 
     if !head_ref.trim().is_empty() {
         let branch_refspec = format!("refs/heads/{head_ref}:refs/remotes/origin/{head_ref}");
-        let _ = run_git(repo_root, &["fetch", "origin", &branch_refspec]);
+        let _ = run_git_with_token(repo_root, &["fetch", "origin", &branch_refspec], gh_token);
         if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
             return Ok(());
         }
     }
 
     let pr_ref = format!("pull/{pr_number}/head");
-    let _ = run_git(repo_root, &["fetch", "origin", &pr_ref]);
+    let _ = run_git_with_token(repo_root, &["fetch", "origin", &pr_ref], gh_token);
     if run_git(repo_root, &["cat-file", "-e", &commit_spec]).is_ok() {
         return Ok(());
     }
 
-    let _ = run_git(repo_root, &["fetch", "origin", head_sha]);
+    let _ = run_git_with_token(repo_root, &["fetch", "origin", head_sha], gh_token);
     run_git(repo_root, &["cat-file", "-e", &commit_spec]).map(|_| ())
 }
 
@@ -213,12 +326,26 @@ pub fn fetch_pr_commit(
     head_sha: &str,
     head_ref: &str,
 ) -> Result<(), WorktreeError> {
-    fetch_pr_commit_for_branch(
+    fetch_pr_commit_with_token(repo_root, pr_number, head_sha, head_ref, None)
+}
+
+/// Ensures a PR commit SHA is present in the local repository object database by fetching
+/// from `origin` using an optional HTTPS token via ephemeral `GIT_ASKPASS` after refreshing
+/// `origin/main`.
+pub fn fetch_pr_commit_with_token(
+    repo_root: &Path,
+    pr_number: u64,
+    head_sha: &str,
+    head_ref: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<(), WorktreeError> {
+    fetch_pr_commit_for_branch_with_token(
         repo_root,
         DEFAULT_BRANCH_NAME,
         pr_number,
         head_sha,
         head_ref,
+        gh_token,
     )
 }
 
@@ -252,20 +379,36 @@ pub fn is_origin_branch_ancestor(
     workdir: &Path,
     default_branch: &str,
 ) -> Result<bool, WorktreeError> {
-    let _ = refresh_origin_branch(workdir, default_branch)?;
+    is_origin_branch_ancestor_with_token(workdir, default_branch, None)
+}
+
+/// Refreshes `origin/<default_branch>` using an optional HTTPS token via ephemeral `GIT_ASKPASS`
+/// and returns `true` when `refs/remotes/origin/<default_branch>` is an ancestor of `HEAD` in `workdir`.
+pub fn is_origin_branch_ancestor_with_token(
+    workdir: &Path,
+    default_branch: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<bool, WorktreeError> {
+    let _ = refresh_origin_branch_with_token(workdir, default_branch, gh_token)?;
     let remote_ref = origin_branch_ref(default_branch);
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
+    let status = scrubbed_git_command(workdir)
         .args(["merge-base", "--is-ancestor", &remote_ref, "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .status()?;
     Ok(status.success())
 }
 
 /// Returns `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
 pub fn is_origin_main_ancestor(workdir: &Path) -> Result<bool, WorktreeError> {
-    is_origin_branch_ancestor(workdir, DEFAULT_BRANCH_NAME)
+    is_origin_main_ancestor_with_token(workdir, None)
+}
+
+/// Refreshes `origin/main` using an optional HTTPS token via ephemeral `GIT_ASKPASS` and returns
+/// `true` when `refs/remotes/origin/main` is an ancestor of `HEAD` in `workdir`.
+pub fn is_origin_main_ancestor_with_token(
+    workdir: &Path,
+    gh_token: Option<&SecretString>,
+) -> Result<bool, WorktreeError> {
+    is_origin_branch_ancestor_with_token(workdir, DEFAULT_BRANCH_NAME, gh_token)
 }
 
 /// Refreshes `origin/<default_branch>` and merges it into `HEAD` in `workdir`.
@@ -276,16 +419,23 @@ pub fn merge_origin_branch(
     workdir: &Path,
     default_branch: &str,
 ) -> Result<MergeOriginMainResult, WorktreeError> {
-    if is_origin_branch_ancestor(workdir, default_branch)? {
+    merge_origin_branch_with_token(workdir, default_branch, None)
+}
+
+/// Refreshes `origin/<default_branch>` using an optional HTTPS token via ephemeral `GIT_ASKPASS`
+/// and merges it into `HEAD` in `workdir`.
+pub fn merge_origin_branch_with_token(
+    workdir: &Path,
+    default_branch: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<MergeOriginMainResult, WorktreeError> {
+    if is_origin_branch_ancestor_with_token(workdir, default_branch, gh_token)? {
         return Ok(MergeOriginMainResult::AlreadyUpToDate);
     }
 
     let remote_ref = origin_branch_ref(default_branch);
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
+    let output = scrubbed_git_command(workdir)
         .args(["merge", "--no-edit", &remote_ref])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
 
     if output.status.success() {
@@ -313,7 +463,16 @@ pub fn merge_origin_branch(
 
 /// Refreshes `origin/main` and merges it into `HEAD` in `workdir`.
 pub fn merge_origin_main(workdir: &Path) -> Result<MergeOriginMainResult, WorktreeError> {
-    merge_origin_branch(workdir, DEFAULT_BRANCH_NAME)
+    merge_origin_main_with_token(workdir, None)
+}
+
+/// Refreshes `origin/main` using an optional HTTPS token via ephemeral `GIT_ASKPASS` and merges
+/// it into `HEAD` in `workdir`.
+pub fn merge_origin_main_with_token(
+    workdir: &Path,
+    gh_token: Option<&SecretString>,
+) -> Result<MergeOriginMainResult, WorktreeError> {
+    merge_origin_branch_with_token(workdir, DEFAULT_BRANCH_NAME, gh_token)
 }
 
 /// Aborts an in-progress merge in `workdir` (benign no-op if no merge is in progress).
@@ -369,65 +528,7 @@ pub fn push_branch_with_token(
     gh_token: Option<&SecretString>,
 ) -> Result<(), WorktreeError> {
     let refspec = format!("HEAD:refs/heads/{branch}");
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(workdir)
-        .args(["push", "-u", "origin", &refspec])
-        .env("GIT_TERMINAL_PROMPT", "0");
-
-    // Never leak Copilot credentials into Git subprocesses.
-    for (k, _) in std::env::vars() {
-        if k == "COPILOT_GITHUB_TOKEN" || k.starts_with("COPILOT_PROVIDER_") {
-            cmd.env_remove(&k);
-        }
-    }
-
-    let mut redactor = SecretRedactor::new();
-    let mut _askpass_dir: Option<tempfile::TempDir> = None;
-
-    if let Some(token) = gh_token
-        && !token.is_empty()
-    {
-        redactor.register(token);
-        let dir = tempfile::Builder::new()
-            .prefix("fabrica-git-askpass-")
-            .tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
-        let script_path = dir.path().join("askpass.sh");
-        let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' 'x-access-token' ;;\n  *) printf '%s\\n' \"$FABRICA_GIT_PUSH_TOKEN\" ;;\nesac\n";
-        std::fs::write(&script_path, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        cmd.env("GIT_ASKPASS", &script_path)
-            .env("FABRICA_GIT_PUSH_TOKEN", token.expose())
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "credential.helper")
-            .env("GIT_CONFIG_VALUE_0", "");
-        _askpass_dir = Some(dir);
-    }
-
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let stderr = redactor.redact(String::from_utf8_lossy(&output.stderr).trim());
-        return Err(WorktreeError::GitCommand {
-            args: vec![
-                "push".to_string(),
-                "-u".to_string(),
-                "origin".to_string(),
-                refspec,
-            ],
-            stderr,
-        });
-    }
-
-    Ok(())
+    run_git_with_token(workdir, &["push", "-u", "origin", &refspec], gh_token).map(|_| ())
 }
 
 /// RAII guard for a Git worktree (detached or feature branch).
@@ -574,6 +675,7 @@ pub struct WorktreeManager {
     default_branch: String,
     holder: Option<WorktreeHolder>,
     pid_liveness: PidLivenessFn,
+    token_provider: Option<GitTokenProvider>,
 }
 
 impl std::fmt::Debug for WorktreeManager {
@@ -605,6 +707,7 @@ impl WorktreeManager {
             default_branch: DEFAULT_BRANCH_NAME.to_string(),
             holder: None,
             pid_liveness: Arc::new(is_pid_alive),
+            token_provider: None,
         })
     }
 
@@ -619,6 +722,25 @@ impl WorktreeManager {
     /// Returns the configured remote default branch name.
     pub fn default_branch(&self) -> &str {
         &self.default_branch
+    }
+
+    /// Attaches a live Git authentication token provider resolved dynamically before each remote
+    /// fetch operation (for example, `AgentAppTokenProvider` or `GH_TOKEN`).
+    #[must_use]
+    pub fn with_token_provider(mut self, provider: GitTokenProvider) -> Self {
+        self.token_provider = Some(provider);
+        self
+    }
+
+    pub(crate) fn token_provider(&self) -> Option<&GitTokenProvider> {
+        self.token_provider.as_ref()
+    }
+
+    fn resolve_token(&self) -> Result<Option<SecretString>, WorktreeError> {
+        match &self.token_provider {
+            Some(provider) => provider().map_err(WorktreeError::AuthToken),
+            None => Ok(None),
+        }
     }
 
     /// Attaches holder metadata (`agent_login`, `run_id`, `pid`) written into `<git-common-dir>/fabrica-worktrees/`
@@ -670,7 +792,12 @@ impl WorktreeManager {
         &self,
         label: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let origin_main_sha = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
+        let token = self.resolve_token()?;
+        let origin_main_sha = refresh_origin_branch_with_token(
+            &self.repo_root,
+            &self.default_branch,
+            token.as_ref(),
+        )?;
         self.create_detached_at_commit(&origin_main_sha, label)
     }
 
@@ -704,12 +831,14 @@ impl WorktreeManager {
         head_sha: &str,
         head_ref: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        fetch_pr_commit_for_branch(
+        let token = self.resolve_token()?;
+        fetch_pr_commit_for_branch_with_token(
             &self.repo_root,
             &self.default_branch,
             pr_number,
             head_sha,
             head_ref,
+            token.as_ref(),
         )?;
         self.create_detached_at_commit(head_sha, &format!("review-pr-{pr_number}"))
     }
@@ -725,7 +854,12 @@ impl WorktreeManager {
         issue_number: u64,
         title_or_slug: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let base_sha = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
+        let token = self.resolve_token()?;
+        let base_sha = refresh_origin_branch_with_token(
+            &self.repo_root,
+            &self.default_branch,
+            token.as_ref(),
+        )?;
         let branch = issue_branch_name(issue_number, title_or_slug);
         let dir = self.unique_worktree_dir(&format!("issue-{issue_number}"));
 
@@ -760,9 +894,18 @@ impl WorktreeManager {
         &self,
         remote_branch: &str,
     ) -> Result<WorktreeGuard, WorktreeError> {
-        let _ = refresh_origin_branch(&self.repo_root, &self.default_branch)?;
+        let token = self.resolve_token()?;
+        let _ = refresh_origin_branch_with_token(
+            &self.repo_root,
+            &self.default_branch,
+            token.as_ref(),
+        )?;
         let refspec = format!("refs/heads/{remote_branch}:refs/remotes/origin/{remote_branch}");
-        run_git(&self.repo_root, &["fetch", "origin", &refspec])?;
+        run_git_with_token(
+            &self.repo_root,
+            &["fetch", "origin", &refspec],
+            token.as_ref(),
+        )?;
 
         let remote_ref = format!("refs/remotes/origin/{remote_branch}");
         let dir = self.unique_worktree_dir("pr-resume");
@@ -1170,7 +1313,7 @@ fn resolve_owner_metadata_dir(repo_root: &Path) -> Result<PathBuf, WorktreeError
     Ok(resolve_git_common_dir(repo_root)?.join(OWNER_METADATA_DIR))
 }
 
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equivalent(a: &Path, b: &Path) -> bool {
     canonicalize_best_effort(a) == canonicalize_best_effort(b)
 }
 
@@ -1182,11 +1325,8 @@ fn read_worktree_holder(worktree_path: &Path) -> Option<WorktreeHolder> {
 
 fn local_branch_exists(repo_root: &Path, branch: &str) -> bool {
     let ref_name = format!("refs/heads/{branch}");
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    scrubbed_git_command(repo_root)
         .args(["show-ref", "--verify", "--quiet", &ref_name])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -2261,5 +2401,207 @@ mod tests {
         assert!(is_origin_branch_ancestor(recon.path(), "master").unwrap());
         assert!(recon.path().join("upstream.txt").exists());
         recon.cleanup().unwrap();
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn http_fetch_authenticates_via_askpass_and_redacts_token_on_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let secret = "ghs_synthetic_fetch_token_9876543210";
+        let expected_auth = format!(
+            "Basic {}",
+            base64_encode(format!("x-access-token:{secret}").as_bytes())
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_auth);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let auth_header = req.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                });
+                if let Some(auth) = auth_header {
+                    captured_clone.lock().unwrap().push(auth);
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"GitHub\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let repo_tmp = tempdir().unwrap();
+        git(repo_tmp.path(), &["init", "--initial-branch=main"]);
+        // Embed the secret in the remote URL so git's failure stderr echoes it, verifying redaction.
+        let remote_url = format!("http://{addr}/owner/{secret}.git");
+        git(repo_tmp.path(), &["remote", "add", "origin", &remote_url]);
+
+        let token = SecretString::new(secret);
+        let err = refresh_origin_main_with_token(repo_tmp.path(), Some(&token)).unwrap_err();
+        server.join().unwrap();
+
+        let seen = captured_auth.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            &[expected_auth],
+            "git fetch must authenticate via ephemeral GIT_ASKPASS with x-access-token:<token>"
+        );
+        match err {
+            WorktreeError::GitCommand { stderr, .. } => {
+                assert!(
+                    !stderr.contains(secret),
+                    "WorktreeError::GitCommand stderr leaked raw token: {stderr}"
+                );
+                assert!(
+                    stderr.contains("[REDACTED]"),
+                    "expected redacted token marker in stderr: {stderr}"
+                );
+            }
+            other => panic!("expected WorktreeError::GitCommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_copilot_env_vars_removes_copilot_tokens_and_preserves_other_vars() {
+        let mut cmd = Command::new("git");
+        strip_copilot_env_vars(
+            &mut cmd,
+            vec![
+                "COPILOT_GITHUB_TOKEN".to_string(),
+                "COPILOT_PROVIDER_BASE_URL".to_string(),
+                "COPILOT_PROVIDER_API_KEY".to_string(),
+                "PATH".to_string(),
+            ],
+        );
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert!(envs.contains(&("COPILOT_GITHUB_TOKEN".to_string(), None)));
+        assert!(envs.contains(&("COPILOT_PROVIDER_BASE_URL".to_string(), None)));
+        assert!(envs.contains(&("COPILOT_PROVIDER_API_KEY".to_string(), None)));
+        assert!(!envs.iter().any(|(k, _)| k == "PATH"));
+    }
+
+    #[test]
+    fn worktree_manager_resolves_token_dynamically_per_fetch_and_falls_back_without_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        // Prepare a remote PR branch to exercise review + reconstruct fetches.
+        let seed_mgr = WorktreeManager::new(&clone, wt_root.path().join("seed-wt"), &[]).unwrap();
+        let seed_wt = seed_mgr
+            .create_feature_worktree(107, "askpass fetch test")
+            .unwrap();
+        let pr_branch = seed_wt.branch().unwrap().to_string();
+        std::fs::write(seed_wt.path().join("change.txt"), "hello\n").unwrap();
+        git(
+            seed_wt.path(),
+            &["config", "user.name", "Synthetic Test Bot"],
+        );
+        git(
+            seed_wt.path(),
+            &["config", "user.email", "test-bot@example.invalid"],
+        );
+        git(seed_wt.path(), &["add", "change.txt"]);
+        git(seed_wt.path(), &["commit", "-m", "feat: synthetic change"]);
+        let pr_sha = git(seed_wt.path(), &["rev-parse", "HEAD"]);
+        git(seed_wt.path(), &["push", "-u", "origin", &pr_branch]);
+        seed_wt.cleanup().unwrap();
+
+        // 1. Without a token provider (local bare remote fallback), fetches succeed cleanly.
+        let no_token_mgr =
+            WorktreeManager::new(&clone, wt_root.path().join("no-token-wt"), &[]).unwrap();
+        let wt_no_tok = no_token_mgr
+            .create_detached_at_origin_main("fallback")
+            .unwrap();
+        wt_no_tok.cleanup().unwrap();
+
+        // 2. With a dynamic token provider, every remote-fetching operation resolves a fresh token.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let provider: GitTokenProvider = Arc::new(move || {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Some(SecretString::new(format!("ghs_dynamic_token_{n}"))))
+        });
+
+        let mgr = WorktreeManager::new(&clone, wt_root.path().join("auth-wt"), &[])
+            .unwrap()
+            .with_token_provider(provider);
+
+        let detached = mgr.create_detached_at_origin_main("stage2").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        detached.cleanup().unwrap();
+
+        let review = mgr
+            .create_detached_review_worktree(107, &pr_sha, &pr_branch)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        review.cleanup().unwrap();
+
+        let feature = mgr.create_feature_worktree(108, "next feature").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        feature.cleanup().unwrap();
+
+        let resumed = mgr.reconstruct_remote_pr_worktree(&pr_branch).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        resumed.cleanup().unwrap();
     }
 }

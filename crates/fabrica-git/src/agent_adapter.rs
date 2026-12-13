@@ -1,9 +1,9 @@
 use crate::origin_main::OriginMainPromptLoader;
 use crate::worktree::{
-    WorktreeGuard, WorktreeManager, abort_merge, compute_pr_diff, current_head_sha,
-    is_origin_branch_ancestor, merge_origin_branch, normalize_default_branch,
-    push_branch_with_token, read_file_from_origin_branch, refresh_origin_branch,
-    resolve_local_default_branch,
+    GitTokenProvider, WorktreeGuard, WorktreeManager, abort_merge, compute_pr_diff,
+    current_head_sha, is_origin_branch_ancestor_with_token, merge_origin_branch_with_token,
+    normalize_default_branch, paths_equivalent, push_branch_with_token,
+    read_file_from_origin_branch, refresh_origin_branch_with_token, resolve_local_default_branch,
 };
 use fabrica_core::agent::{AgentPortError, GitWorkspacePort, WorktreeLease};
 use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
@@ -51,6 +51,7 @@ pub struct GitWorkspaceAdapter {
     update_default_branch: Option<String>,
     worktree_manager: WorktreeManager,
     prompt_loader: OriginMainPromptLoader,
+    token_provider: Option<GitTokenProvider>,
 }
 
 impl GitWorkspaceAdapter {
@@ -58,6 +59,7 @@ impl GitWorkspaceAdapter {
         let root = repo_root.into();
         let default_branch = worktree_manager.default_branch().to_string();
         let prompt_loader = OriginMainPromptLoader::new(&root).with_default_branch(&default_branch);
+        let token_provider = worktree_manager.token_provider().cloned();
         Self {
             repo_root: root,
             default_branch,
@@ -65,6 +67,7 @@ impl GitWorkspaceAdapter {
             update_default_branch: None,
             worktree_manager,
             prompt_loader,
+            token_provider,
         }
     }
 
@@ -94,11 +97,33 @@ impl GitWorkspaceAdapter {
         self.update_default_branch = Some(normalize_default_branch(Some(&raw)).to_string());
         self
     }
+
+    /// Attaches a live Git authentication token provider resolved dynamically before each remote
+    /// fetch against `repo_root` (propagated to the underlying [`WorktreeManager`]).
+    ///
+    /// Fetches against an independent `update_repo_root` (`update_repo_root != repo_root`) remain
+    /// isolated and do not receive this token.
+    #[must_use]
+    pub fn with_token_provider(mut self, provider: GitTokenProvider) -> Self {
+        self.worktree_manager = self.worktree_manager.with_token_provider(provider.clone());
+        self.token_provider = Some(provider);
+        self
+    }
+
+    fn resolve_token(&self) -> Result<Option<SecretString>, AgentPortError> {
+        match &self.token_provider {
+            Some(provider) => provider().map_err(|msg| {
+                AgentPortError::Git(format!("failed to resolve git authentication token: {msg}"))
+            }),
+            None => Ok(None),
+        }
+    }
 }
 
 impl GitWorkspacePort for GitWorkspaceAdapter {
     fn refresh_origin_main_config(&self) -> Result<Option<String>, AgentPortError> {
-        refresh_origin_branch(&self.repo_root, &self.default_branch)
+        let token = self.resolve_token()?;
+        refresh_origin_branch_with_token(&self.repo_root, &self.default_branch, token.as_ref())
             .map_err(|e| AgentPortError::Git(e.to_string()))?;
         Ok(
             read_file_from_origin_branch(&self.repo_root, &self.default_branch, CONFIG_REL_PATH)
@@ -107,17 +132,30 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
     }
 
     fn fetch_origin_main_sha(&self) -> Result<Option<String>, AgentPortError> {
-        let (dir, branch) = match &self.update_repo_root {
-            Some(update_dir) => {
+        let (dir, branch, token) = match self.update_repo_root.as_deref() {
+            Some(update_dir) if !paths_equivalent(update_dir, &self.repo_root) => {
+                // Keep `--update-repo-dir` fetches isolated: never send the target repository's
+                // installation token to a distinct update repository's remote.
                 let branch = self
                     .update_default_branch
                     .clone()
                     .unwrap_or_else(|| resolve_local_default_branch(update_dir));
-                (update_dir.as_path(), branch)
+                (update_dir, branch, None)
             }
-            None => (self.repo_root.as_path(), self.default_branch.clone()),
+            Some(update_dir) => {
+                let branch = self
+                    .update_default_branch
+                    .clone()
+                    .unwrap_or_else(|| self.default_branch.clone());
+                (update_dir, branch, self.resolve_token()?)
+            }
+            None => (
+                self.repo_root.as_path(),
+                self.default_branch.clone(),
+                self.resolve_token()?,
+            ),
         };
-        refresh_origin_branch(dir, &branch)
+        refresh_origin_branch_with_token(dir, &branch, token.as_ref())
             .map(Some)
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
@@ -213,12 +251,14 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
     }
 
     fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError> {
-        is_origin_branch_ancestor(workdir, &self.default_branch)
+        let token = self.resolve_token()?;
+        is_origin_branch_ancestor_with_token(workdir, &self.default_branch, token.as_ref())
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
     fn merge_origin_main(&self, workdir: &Path) -> Result<MergeOriginMainResult, AgentPortError> {
-        merge_origin_branch(workdir, &self.default_branch)
+        let token = self.resolve_token()?;
+        merge_origin_branch_with_token(workdir, &self.default_branch, token.as_ref())
             .map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
@@ -241,6 +281,8 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -273,6 +315,8 @@ mod tests {
         git(&seed, &["init", &format!("--initial-branch={branch}")]);
         git(&seed, &["config", "user.name", "Synthetic Bot"]);
         git(&seed, &["config", "user.email", "bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(seed.join(".fabrica/config.yml"), "version: 1\n").unwrap();
         std::fs::write(seed.join("README.md"), format!("branch={branch}\n")).unwrap();
         git(&seed, &["add", "."]);
         git(&seed, &["commit", "-m", "chore: seed"]);
@@ -329,5 +373,48 @@ mod tests {
             adapter.merge_origin_main(lease.path()).unwrap(),
             MergeOriginMainResult::AlreadyUpToDate
         ));
+    }
+
+    #[test]
+    fn update_repo_root_isolation_skips_target_token_when_repos_differ() {
+        let tmp = tempdir().unwrap();
+        let (_target_origin, target_clone) = init_repo_with_branch(tmp.path(), "target", "main");
+        let (_update_origin, update_clone) = init_repo_with_branch(tmp.path(), "update", "main");
+        let wt_root = tempdir().unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let provider: GitTokenProvider = Arc::new(move || {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Some(SecretString::new(format!("ghs_target_token_{n}"))))
+        });
+
+        let wt_mgr =
+            WorktreeManager::new(&target_clone, wt_root.path().join("wt-isolated"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&target_clone, wt_mgr)
+            .with_update_repo_root(&update_clone)
+            .with_token_provider(provider.clone());
+
+        // Distinct update_repo_root must NOT resolve or pass the target repository's token.
+        let update_sha = adapter.fetch_origin_main_sha().unwrap();
+        assert!(update_sha.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Target repo fetches still resolve fresh tokens dynamically.
+        let cfg = adapter.refresh_origin_main_config().unwrap();
+        assert!(cfg.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(adapter.is_origin_main_ancestor(&target_clone).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // When update_repo_root is unset or equals repo_root, fetch_origin_main_sha uses the token.
+        let wt_mgr_same =
+            WorktreeManager::new(&target_clone, wt_root.path().join("wt-same"), &[]).unwrap();
+        let same_adapter = GitWorkspaceAdapter::new(&target_clone, wt_mgr_same)
+            .with_update_repo_root(&target_clone)
+            .with_token_provider(provider);
+        assert!(same_adapter.fetch_origin_main_sha().unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }
