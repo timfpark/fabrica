@@ -1,4 +1,4 @@
-use crate::app::AgentAppTokenProvider;
+use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, IssueAssignmentEvent, MergePullRequestResult,
@@ -26,8 +26,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
+use url::Url;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+/// Default safety cap on the number of REST or GraphQL pages followed per paginated read.
+pub const DEFAULT_MAX_PAGINATION_PAGES: usize = 50;
 
 /// Maximum number of issue/PR aliases requested in a single GraphQL batch query.
 pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
@@ -132,6 +136,8 @@ pub struct GhApiResponse {
     pub status_code: u16,
     pub body: String,
     pub etag: Option<String>,
+    /// Raw HTTP `Link` response header when returned by GitHub REST endpoints.
+    pub link: Option<String>,
     /// Server-side `Date` response header exposed for ADR 0004 server-clock lock expiry.
     pub server_date: Option<DateTime<Utc>>,
     pub rate_limit: RateLimitInfo,
@@ -160,6 +166,9 @@ pub enum GhError {
 
     #[error("GitHub API returned HTTP {status_code}: {message}")]
     ApiStatus { status_code: u16, message: String },
+
+    #[error("GitHub API pagination error: {0}")]
+    Pagination(String),
 
     #[error("{0}")]
     BacklogDiscovery(#[from] BacklogDiscoveryError),
@@ -344,6 +353,8 @@ struct CollaboratorPermissionResponse {
 struct GraphqlReviewThreadsResponse {
     #[serde(default)]
     data: Option<GraphqlRepoData>,
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,7 +376,17 @@ struct GraphqlReviewThreadsNode {
 }
 
 #[derive(Debug, Deserialize)]
+struct GraphqlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GraphqlReviewThreadNodes {
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<GraphqlPageInfo>,
     #[serde(default)]
     nodes: Vec<GraphqlReviewThread>,
 }
@@ -592,6 +613,8 @@ pub struct GhClient<E: GhExecutor = SystemGhExecutor> {
     auth: GhAuth,
     redactor: SecretRedactor,
     etag_cache: Arc<Mutex<HashMap<String, CachedEntry>>>,
+    api_base_url: String,
+    max_pagination_pages: usize,
     sleep_enabled: bool,
 }
 
@@ -619,6 +642,8 @@ impl<E: GhExecutor> GhClient<E> {
             auth: GhAuth::StaticToken(gh_token),
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
         }
     }
@@ -633,8 +658,25 @@ impl<E: GhExecutor> GhClient<E> {
             auth: GhAuth::AgentApp(provider),
             redactor,
             etag_cache: Arc::new(Mutex::new(HashMap::new())),
+            api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            max_pagination_pages: DEFAULT_MAX_PAGINATION_PAGES,
             sleep_enabled: true,
         }
+    }
+
+    /// Overrides the expected GitHub REST API base URL used to validate same-host `Link`
+    /// pagination headers (defaults to `https://api.github.com`).
+    #[must_use]
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into();
+        self
+    }
+
+    /// Overrides the deterministic safety cap on pages followed per paginated read (minimum `1`).
+    #[must_use]
+    pub fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
+        self.max_pagination_pages = max_pages.max(1);
+        self
     }
 
     /// Resolves the active `GH_TOKEN` (minting/refreshing when backed by an Agent GitHub App).
@@ -692,6 +734,18 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
+    fn etag_cache_key(method: &str, endpoint: &str) -> String {
+        format!("{}:{endpoint}", method.to_ascii_uppercase())
+    }
+
+    fn evict_etag_cache(&self, method: &str, endpoint: &str) {
+        let key = Self::etag_cache_key(method, endpoint);
+        self.etag_cache
+            .lock()
+            .expect("etag cache mutex poisoned")
+            .remove(&key);
+    }
+
     /// Executes a `gh api --include` request, returning non-2xx responses whose status code is
     /// listed in `allowed_statuses` instead of converting them into `GhError::ApiStatus`.
     pub async fn api_request_allowing_statuses(
@@ -703,7 +757,7 @@ impl<E: GhExecutor> GhClient<E> {
         allowed_statuses: &[u16],
     ) -> Result<GhApiResponse, GhError> {
         let is_get = method.eq_ignore_ascii_case("GET");
-        let cache_key = format!("{method}:{endpoint}");
+        let cache_key = Self::etag_cache_key(method, endpoint);
 
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             let mut args = vec![
@@ -795,10 +849,19 @@ impl<E: GhExecutor> GhClient<E> {
             if parsed.status_code == 304
                 && let Some(entry) = cached
             {
+                let link = parsed.headers.get("link").cloned();
+                let has_next_link = link.as_deref().is_some_and(link_header_has_next_rel);
+                if has_next_link {
+                    self.etag_cache
+                        .lock()
+                        .expect("etag cache mutex poisoned")
+                        .remove(&cache_key);
+                }
                 return Ok(GhApiResponse {
                     status_code: 304,
                     body: entry.body,
                     etag: parsed.etag.or(Some(entry.etag)),
+                    link,
                     server_date: parsed.server_date,
                     rate_limit: parsed.rate_limit,
                     from_cache: true,
@@ -812,21 +875,24 @@ impl<E: GhExecutor> GhClient<E> {
                 });
             }
 
-            if is_get
-                && use_etag_cache
-                && parsed.status_code < 400
-                && let Some(etag) = &parsed.etag
-            {
-                self.etag_cache
-                    .lock()
-                    .expect("etag cache mutex poisoned")
-                    .insert(
+            let link = parsed.headers.get("link").cloned();
+            let has_next_link = link.as_deref().is_some_and(link_header_has_next_rel);
+
+            if is_get && use_etag_cache && parsed.status_code < 400 {
+                let mut cache = self.etag_cache.lock().expect("etag cache mutex poisoned");
+                if has_next_link {
+                    // Never cache page 1 of a multi-page collection: a subsequent 304 on page 1
+                    // would hide items appended to later pages and drop the `Link` header.
+                    cache.remove(&cache_key);
+                } else if let Some(etag) = &parsed.etag {
+                    cache.insert(
                         cache_key.clone(),
                         CachedEntry {
                             etag: etag.clone(),
                             body: parsed.body.clone(),
                         },
                     );
+                }
             }
 
             // Proactive adaptive pacing when remaining quota drops low.
@@ -845,6 +911,7 @@ impl<E: GhExecutor> GhClient<E> {
                 status_code: parsed.status_code,
                 body: parsed.body,
                 etag: parsed.etag,
+                link,
                 server_date: parsed.server_date,
                 rate_limit: parsed.rate_limit,
                 from_cache: false,
@@ -855,6 +922,105 @@ impl<E: GhExecutor> GhClient<E> {
             status_code: 429,
             message: "GitHub API rate-limit retry budget exhausted".to_string(),
         })
+    }
+
+    /// Executes a paginated REST `GET` request following validated same-host `Link` `rel="next"`
+    /// headers up to `self.max_pagination_pages`, extracting items from each page via
+    /// `extract_page`.
+    ///
+    /// Conditional `ETag` caching (`use_etag_cache`) applies only to strictly partial single-page
+    /// responses (`page_items.len() < per_page`); full-page (`>= per_page`) and multi-page reads
+    /// evict page 1's cache entry and fetch subsequent pages uncached so newly appended items on
+    /// later pages are never masked by a page-1 `304 Not Modified`.
+    async fn get_paginated<P, T>(
+        &self,
+        initial_endpoint: &str,
+        use_etag_cache: bool,
+        mut extract_page: impl FnMut(P) -> Vec<T>,
+    ) -> Result<(Vec<T>, GhApiResponse), GhError>
+    where
+        P: serde::de::DeserializeOwned,
+    {
+        let mut items = Vec::new();
+        let mut current_endpoint = initial_endpoint.to_string();
+        let mut visited_endpoints = HashSet::new();
+        visited_endpoints.insert(current_endpoint.clone());
+        let per_page = requested_per_page(initial_endpoint);
+
+        for page_index in 0..self.max_pagination_pages {
+            let page_use_etag = use_etag_cache && page_index == 0;
+            let mut resp = self
+                .api_request("GET", &current_endpoint, None, page_use_etag)
+                .await?;
+            let parsed_page: P = serde_json::from_str(&resp.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+            let mut page_items = extract_page(parsed_page);
+
+            let mut next_endpoint = match resp.link.as_deref() {
+                Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
+                    .map_err(|e| GhError::Pagination(self.redact(&e)))?,
+                None => None,
+            };
+
+            if page_index == 0 && use_etag_cache && page_items.len() >= per_page {
+                // A full first page (>= per_page items) can spill newly appended items onto
+                // page 2 without changing page 1's body/ETag. Evict its cache entry, and if
+                // this response came from a 304 without a `rel="next"` Link header, re-fetch
+                // page 1 uncached so any newly created page 2 is discovered immediately.
+                self.evict_etag_cache("GET", &current_endpoint);
+                if resp.from_cache && next_endpoint.is_none() {
+                    resp = self
+                        .api_request("GET", &current_endpoint, None, false)
+                        .await?;
+                    let fresh_page: P = serde_json::from_str(&resp.body)
+                        .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+                    page_items = extract_page(fresh_page);
+                    next_endpoint = match resp.link.as_deref() {
+                        Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
+                            .map_err(|e| GhError::Pagination(self.redact(&e)))?,
+                        None => None,
+                    };
+                }
+            }
+
+            items.extend(page_items);
+
+            let Some(next) = next_endpoint else {
+                return Ok((items, resp));
+            };
+
+            if !visited_endpoints.insert(next.clone()) {
+                return Err(GhError::Pagination(self.redact(&format!(
+                    "pagination loop detected: repeated next endpoint '{next}'"
+                ))));
+            }
+
+            if page_index + 1 >= self.max_pagination_pages {
+                return Err(GhError::Pagination(self.redact(&format!(
+                    "pagination safety limit of {} pages exceeded for '{initial_endpoint}'",
+                    self.max_pagination_pages
+                ))));
+            }
+
+            current_endpoint = next;
+        }
+
+        Err(GhError::Pagination(self.redact(&format!(
+            "pagination safety limit of {} pages exceeded for '{initial_endpoint}'",
+            self.max_pagination_pages
+        ))))
+    }
+
+    async fn get_paginated_list<T>(
+        &self,
+        initial_endpoint: &str,
+        use_etag_cache: bool,
+    ) -> Result<(Vec<T>, GhApiResponse), GhError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        self.get_paginated::<Vec<T>, T>(initial_endpoint, use_etag_cache, |page| page)
+            .await
     }
 
     async fn sleep(&self, delay: Duration) {
@@ -904,7 +1070,8 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(repo)
     }
 
-    /// Lists open issues (excluding pull requests) matching `label` using conditional `ETag` polling.
+    /// Lists open issues (excluding pull requests) matching `label` using conditional `ETag`
+    /// polling on single-page responses and following all `Link` `rel="next"` pages.
     pub async fn list_open_issues_by_label(
         &self,
         repo: &str,
@@ -913,9 +1080,7 @@ impl<E: GhExecutor> GhClient<E> {
         let encoded_label: String = url_encode_query_component(label);
         let endpoint =
             format!("/repos/{repo}/issues?state=open&labels={encoded_label}&per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let items: Vec<GhIssue> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (items, resp) = self.get_paginated_list::<GhIssue>(&endpoint, true).await?;
         let issues_only = items
             .into_iter()
             .filter(|item| item.pull_request.is_none())
@@ -1245,15 +1410,17 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
+    /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
+    /// timeline growth past page 1 is never masked by a page-1 `304 Not Modified`.
     pub async fn get_issue_unlabel_events(
         &self,
         repo: &str,
         issue_number: u64,
     ) -> Result<Vec<TimelineUnlabelEvent>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let raw_events: Vec<RawTimelineEvent> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (raw_events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
 
         let events = raw_events
             .into_iter()
@@ -1283,10 +1450,10 @@ impl<E: GhExecutor> GhClient<E> {
         head_sha: &str,
     ) -> Result<Vec<GhCheckRun>, GhError> {
         let endpoint = format!("/repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let envelope: CheckRunsEnvelope = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-        Ok(envelope.check_runs)
+        let (check_runs, _) = self
+            .get_paginated::<CheckRunsEnvelope, GhCheckRun>(&endpoint, true, |env| env.check_runs)
+            .await?;
+        Ok(check_runs)
     }
 
     pub async fn add_labels(
@@ -1348,7 +1515,8 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
-    /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional `ETag` polling.
+    /// Lists open issues (excluding pull requests) assigned to `assignee` using conditional
+    /// `ETag` polling on single-page responses and following all `Link` `rel="next"` pages.
     pub async fn list_assigned_open_issues(
         &self,
         repo: &str,
@@ -1356,9 +1524,7 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<(Vec<GhIssue>, GhApiResponse), GhError> {
         let encoded = url_encode_query_component(assignee);
         let endpoint = format!("/repos/{repo}/issues?state=open&assignee={encoded}&per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let items: Vec<GhIssue> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (items, resp) = self.get_paginated_list::<GhIssue>(&endpoint, true).await?;
         let issues_only = items
             .into_iter()
             .filter(|item| item.pull_request.is_none())
@@ -1366,39 +1532,41 @@ impl<E: GhExecutor> GhClient<E> {
         Ok((issues_only, resp))
     }
 
-    /// Lists open pull requests in `repo` using conditional `ETag` polling.
+    /// Lists open pull requests in `repo` using conditional `ETag` polling on single-page
+    /// responses and following all `Link` `rel="next"` pages.
     pub async fn list_open_pull_requests(
         &self,
         repo: &str,
     ) -> Result<(Vec<GhPullRequest>, GhApiResponse), GhError> {
         let endpoint = format!("/repos/{repo}/pulls?state=open&per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let prs: Vec<GhPullRequest> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-        Ok((prs, resp))
+        self.get_paginated_list::<GhPullRequest>(&endpoint, true)
+            .await
     }
 
-    /// Fetches issue conversation comments in chronological order.
+    /// Fetches all issue conversation comments in chronological order across all pages.
     pub async fn get_issue_comments(
         &self,
         repo: &str,
         issue_number: u64,
     ) -> Result<Vec<GhIssueComment>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/comments?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, false).await?;
-        serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
+        let (comments, _) = self
+            .get_paginated_list::<GhIssueComment>(&endpoint, false)
+            .await?;
+        Ok(comments)
     }
 
-    /// Fetches live uncached `assigned` / `unassigned` timeline events for ADR 0002 claim verification.
+    /// Fetches live uncached `assigned` / `unassigned` timeline events across all pages for
+    /// ADR 0002 claim verification.
     pub async fn get_issue_assignment_events(
         &self,
         repo: &str,
         issue_number: u64,
     ) -> Result<Vec<IssueAssignmentEvent>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, false).await?;
-        let raw_events: Vec<RawTimelineEvent> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (raw_events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
 
         let events = raw_events
             .into_iter()
@@ -1468,16 +1636,16 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(())
     }
 
-    /// Lists pull request reviews uncached via `GET /repos/{owner}/{repo}/pulls/{pr}/reviews`.
+    /// Lists all pull request reviews uncached via `GET /repos/{owner}/{repo}/pulls/{pr}/reviews`.
     pub async fn get_pr_reviews(
         &self,
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<PrReview>, GhError> {
         let endpoint = format!("/repos/{repo}/pulls/{pr_number}/reviews?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, false).await?;
-        let raw: Vec<RawPrReview> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (raw, _) = self
+            .get_paginated_list::<RawPrReview>(&endpoint, false)
+            .await?;
         Ok(raw
             .into_iter()
             .map(|r| PrReview {
@@ -1542,7 +1710,8 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(ReviewSubmissionOutcome::Submitted)
     }
 
-    /// Lists pull request review threads (with resolution state and comments) via GraphQL.
+    /// Lists all pull request review threads (with resolution state and comments) via GraphQL
+    /// cursor pagination (`pageInfo { hasNextPage endCursor }`).
     pub async fn get_pr_review_threads(
         &self,
         repo: &str,
@@ -1552,10 +1721,14 @@ impl<E: GhExecutor> GhClient<E> {
             .split_once('/')
             .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
         let query = "
-query($owner: String!, $name: String!, $number: Int!) {
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           id
           isResolved
@@ -1578,64 +1751,132 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 ";
-        let payload = serde_json::json!({
-            "query": query,
-            "variables": {
-                "owner": owner,
-                "name": name,
-                "number": pr_number,
+        let mut all_threads = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+
+        for page_index in 0..self.max_pagination_pages {
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                    "number": pr_number,
+                    "after": cursor,
+                }
+            });
+
+            let resp = self
+                .api_request("POST", "/graphql", Some(&payload), false)
+                .await?;
+            let parsed: GraphqlReviewThreadsResponse = serde_json::from_str(&resp.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+            if !parsed.errors.is_empty() {
+                let is_forbidden = parsed
+                    .errors
+                    .iter()
+                    .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+                let messages: Vec<&str> = parsed
+                    .errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let combined = if messages.is_empty() {
+                    "GraphQL reviewThreads query returned errors".to_string()
+                } else {
+                    messages.join("; ")
+                };
+                return Err(GhError::ApiStatus {
+                    status_code: if is_forbidden { 403 } else { 422 },
+                    message: self.redact(&combined),
+                });
             }
-        });
 
-        let resp = self
-            .api_request("POST", "/graphql", Some(&payload), false)
-            .await?;
-        let parsed: GraphqlReviewThreadsResponse = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+            let Some(review_threads) = parsed
+                .data
+                .and_then(|d| d.repository)
+                .and_then(|r| r.pull_request)
+                .and_then(|pr| pr.review_threads)
+            else {
+                return Ok(all_threads);
+            };
 
-        let nodes = parsed
-            .data
-            .and_then(|d| d.repository)
-            .and_then(|r| r.pull_request)
-            .and_then(|pr| pr.review_threads)
-            .map_or_else(Vec::new, |rt| rt.nodes);
+            all_threads.extend(review_threads.nodes.into_iter().map(|t| {
+                PrReviewThread {
+                    id: t.id,
+                    is_resolved: t.is_resolved,
+                    is_outdated: t.is_outdated,
+                    path: t.path,
+                    line: t.line,
+                    comments: t
+                        .comments
+                        .map_or_else(Vec::new, |c| c.nodes)
+                        .into_iter()
+                        .map(|c| PrReviewThreadComment {
+                            id: c.id,
+                            database_id: c.database_id,
+                            author: c.author.map_or_else(
+                                || "unknown".to_string(),
+                                |a| {
+                                    if a.typename.as_deref() == Some("Bot")
+                                        && !a.login.to_ascii_lowercase().ends_with("[bot]")
+                                    {
+                                        format!("{}[bot]", a.login)
+                                    } else {
+                                        a.login
+                                    }
+                                },
+                            ),
+                            author_association: parse_author_association(
+                                c.author_association.as_deref(),
+                            ),
+                            body: c.body,
+                            created_at: c.created_at,
+                        })
+                        .collect(),
+                }
+            }));
 
-        Ok(nodes
-            .into_iter()
-            .map(|t| PrReviewThread {
-                id: t.id,
-                is_resolved: t.is_resolved,
-                is_outdated: t.is_outdated,
-                path: t.path,
-                line: t.line,
-                comments: t
-                    .comments
-                    .map_or_else(Vec::new, |c| c.nodes)
-                    .into_iter()
-                    .map(|c| PrReviewThreadComment {
-                        id: c.id,
-                        database_id: c.database_id,
-                        author: c.author.map_or_else(
-                            || "unknown".to_string(),
-                            |a| {
-                                if a.typename.as_deref() == Some("Bot")
-                                    && !a.login.to_ascii_lowercase().ends_with("[bot]")
-                                {
-                                    format!("{}[bot]", a.login)
-                                } else {
-                                    a.login
-                                }
-                            },
-                        ),
-                        author_association: parse_author_association(
-                            c.author_association.as_deref(),
-                        ),
-                        body: c.body,
-                        created_at: c.created_at,
-                    })
-                    .collect(),
-            })
-            .collect())
+            let Some(page_info) = review_threads.page_info else {
+                return Ok(all_threads);
+            };
+            if !page_info.has_next_page {
+                return Ok(all_threads);
+            }
+
+            let next_cursor = page_info
+                .end_cursor
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    GhError::Pagination(
+                        "GraphQL reviewThreads returned hasNextPage=true without an endCursor"
+                            .to_string(),
+                    )
+                })?;
+
+            if !seen_cursors.insert(next_cursor.clone()) {
+                return Err(GhError::Pagination(self.redact(&format!(
+                    "GraphQL reviewThreads pagination loop detected: repeated cursor '{next_cursor}'"
+                ))));
+            }
+
+            if page_index + 1 >= self.max_pagination_pages {
+                return Err(GhError::Pagination(format!(
+                    "pagination safety limit of {} pages exceeded for GraphQL reviewThreads on '{repo}#{pr_number}'",
+                    self.max_pagination_pages
+                )));
+            }
+
+            cursor = Some(next_cursor);
+        }
+
+        Err(GhError::Pagination(format!(
+            "pagination safety limit of {} pages exceeded for GraphQL reviewThreads on '{repo}#{pr_number}'",
+            self.max_pagination_pages
+        )))
     }
 
     /// Posts a reply to a pull request review thread via GraphQL `addPullRequestReviewThreadReply`.
@@ -1730,17 +1971,17 @@ mutation($threadId: ID!) {
             .collect())
     }
 
-    /// Fetches `needs-human` `unlabeled` timeline events on a PR and verifies each actor's
-    /// repository write/maintain/admin permission per ADR 0003 Section 4.
+    /// Fetches all `needs-human` `unlabeled` timeline events on a PR across all pages and
+    /// verifies each actor's repository write/maintain/admin permission per ADR 0003 Section 4.
     pub async fn get_needs_human_unlabel_events(
         &self,
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<NeedsHumanUnlabelEvent>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{pr_number}/timeline?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, false).await?;
-        let raw_events: Vec<RawTimelineEvent> = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        let (raw_events, _) = self
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
+            .await?;
 
         let matching: Vec<(String, String, DateTime<Utc>)> = raw_events
             .into_iter()
@@ -1800,7 +2041,7 @@ mutation($threadId: ID!) {
         ))
     }
 
-    /// Fetches check runs for a commit SHA or branch ref as [`CheckRunInfo`] records.
+    /// Fetches all check runs for a commit SHA or branch ref as [`CheckRunInfo`] records.
     pub async fn get_check_runs_info(
         &self,
         repo: &str,
@@ -1808,11 +2049,10 @@ mutation($threadId: ID!) {
     ) -> Result<Vec<CheckRunInfo>, GhError> {
         let encoded = url_encode_query_component(git_ref);
         let endpoint = format!("/repos/{repo}/commits/{encoded}/check-runs?per_page=100");
-        let resp = self.api_request("GET", &endpoint, None, true).await?;
-        let envelope: CheckRunsEnvelope = serde_json::from_str(&resp.body)
-            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-        Ok(envelope
-            .check_runs
+        let (check_runs, _) = self
+            .get_paginated::<CheckRunsEnvelope, GhCheckRun>(&endpoint, true, |env| env.check_runs)
+            .await?;
+        Ok(check_runs
             .into_iter()
             .map(GhCheckRun::into_check_run_info)
             .collect())
@@ -1965,21 +2205,11 @@ mutation($threadId: ID!) {
         Ok(parsed.has_issues.unwrap_or(true))
     }
 
-    /// Lists label names defined on `repo` (paginating up to 10 pages of 100 labels).
+    /// Lists all label names defined on `repo` following `Link` `rel="next"` pagination.
     pub async fn list_labels(&self, repo: &str) -> Result<Vec<String>, GhError> {
-        let mut names = Vec::new();
-        for page in 1..=10u32 {
-            let endpoint = format!("/repos/{repo}/labels?per_page=100&page={page}");
-            let resp = self.api_request("GET", &endpoint, None, false).await?;
-            let batch: Vec<GhLabel> = serde_json::from_str(&resp.body)
-                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-            let count = batch.len();
-            names.extend(batch.into_iter().map(|l| l.name));
-            if count < 100 {
-                break;
-            }
-        }
-        Ok(names)
+        let endpoint = format!("/repos/{repo}/labels?per_page=100");
+        let (labels, _) = self.get_paginated_list::<GhLabel>(&endpoint, false).await?;
+        Ok(labels.into_iter().map(|l| l.name).collect())
     }
 
     /// Creates a repository label via `POST /repos/{owner}/{repo}/labels`.
@@ -2056,6 +2286,160 @@ query($owner: String!, $name: String!, $number: Int!) {
     }
 }
 
+fn split_link_header_entries(header: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '<' => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            '"' if !in_angle => in_quotes = true,
+            ',' if !in_angle => {
+                entries.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&header[start..]);
+    entries
+}
+
+fn link_entry_target_and_is_next(entry: &str) -> Option<(&str, bool)> {
+    let trimmed = entry.trim();
+    let rest = trimmed.strip_prefix('<')?;
+    let (target, params) = rest.split_once('>')?;
+    let mut is_next = false;
+    for param in params.split(';') {
+        let Some((name, val)) = param.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("rel") {
+            continue;
+        }
+        let val_trimmed = val.trim();
+        let unquoted = val_trimmed
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(val_trimmed);
+        if unquoted
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("next"))
+        {
+            is_next = true;
+            break;
+        }
+    }
+    Some((target.trim(), is_next))
+}
+
+fn link_header_has_next_rel(link_header: &str) -> bool {
+    split_link_header_entries(link_header)
+        .into_iter()
+        .filter_map(link_entry_target_and_is_next)
+        .any(|(_, is_next)| is_next)
+}
+
+fn requested_per_page(endpoint: &str) -> usize {
+    const DEFAULT_GITHUB_REST_PER_PAGE: usize = 30;
+    let Some((_, query)) = endpoint.split_once('?') else {
+        return DEFAULT_GITHUB_REST_PER_PAGE;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| *k == "per_page")
+        .filter_map(|(_, v)| v.parse::<usize>().ok())
+        .next_back()
+        .unwrap_or(DEFAULT_GITHUB_REST_PER_PAGE)
+}
+
+fn parse_next_link_endpoint(
+    link_header: &str,
+    api_base_url: &str,
+) -> Result<Option<String>, String> {
+    let next_target = split_link_header_entries(link_header)
+        .into_iter()
+        .filter_map(link_entry_target_and_is_next)
+        .find_map(|(target, is_next)| is_next.then_some(target));
+
+    let Some(raw_url) = next_target else {
+        return Ok(None);
+    };
+    if raw_url.is_empty() {
+        return Err("empty rel=\"next\" URL in Link header".to_string());
+    }
+
+    let base = Url::parse(api_base_url)
+        .map_err(|e| format!("invalid configured GitHub API base URL '{api_base_url}': {e}"))?;
+    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+        return Err(format!(
+            "configured GitHub API base URL '{api_base_url}' must be an http(s) URL with a host"
+        ));
+    }
+
+    if raw_url.starts_with("//") {
+        return Err(format!(
+            "rejected protocol-relative pagination Link URL '{raw_url}'"
+        ));
+    }
+
+    let candidate = if raw_url.starts_with('/') {
+        base.join(raw_url)
+            .map_err(|e| format!("invalid relative pagination Link URL '{raw_url}': {e}"))?
+    } else {
+        Url::parse(raw_url).map_err(|e| format!("invalid pagination Link URL '{raw_url}': {e}"))?
+    };
+
+    if candidate.scheme() != base.scheme()
+        || candidate.host_str() != base.host_str()
+        || candidate.port_or_known_default() != base.port_or_known_default()
+        || !candidate.username().is_empty()
+        || candidate.password().is_some()
+    {
+        return Err(format!(
+            "rejected cross-host or mismatched-origin pagination Link URL (expected origin '{}')",
+            base.origin().ascii_serialization()
+        ));
+    }
+
+    let base_prefix = base.path().trim_end_matches('/');
+    let rel_path = if base_prefix.is_empty() {
+        candidate.path()
+    } else if candidate.path() == base_prefix {
+        "/"
+    } else if candidate.path().starts_with(&format!("{base_prefix}/")) {
+        &candidate.path()[base_prefix.len()..]
+    } else {
+        return Err(format!(
+            "rejected pagination Link URL outside configured API base path '{base_prefix}'"
+        ));
+    };
+
+    let endpoint = match candidate.query() {
+        Some(query) => format!("{rel_path}?{query}"),
+        None => rel_path.to_string(),
+    };
+    Ok(Some(endpoint))
+}
+
 fn diff_side_str(side: DiffSide) -> &'static str {
     match side {
         DiffSide::Right => "RIGHT",
@@ -2103,6 +2487,7 @@ mod tests {
     struct MockCall {
         args: Vec<String>,
         env_removals: Vec<String>,
+        input_body: Option<String>,
     }
 
     struct MockGhExecutor {
@@ -2127,9 +2512,14 @@ mod tests {
             _env_overrides: &[(String, String)],
             env_removals: &[String],
         ) -> impl std::future::Future<Output = Result<GhCommandOutput, GhError>> + Send {
+            let input_body = args
+                .windows(2)
+                .find(|pair| pair[0] == "--input")
+                .and_then(|pair| std::fs::read_to_string(&pair[1]).ok());
             self.calls.lock().unwrap().push(MockCall {
                 args: args.to_vec(),
                 env_removals: env_removals.to_vec(),
+                input_body,
             });
             let next = self
                 .responses
@@ -2760,5 +3150,779 @@ X-RateLimit-Remaining: 4990\r\n\
             .await
             .unwrap_err();
         assert!(matches!(err, GhError::Json(_)));
+    }
+
+    fn http_200_with_headers(headers: &str, body: &str) -> GhCommandOutput {
+        GhCommandOutput {
+            status_code: 0,
+            stdout: format!(
+                "HTTP/2.0 200 OK\r\nDate: Sun, 13 Dec 2026 19:00:00 GMT\r\n{headers}\r\n{body}"
+            ),
+            stderr: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn needs_human_unlabel_on_page_2_resets_compute_pr_attempt_counts() {
+        use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
+
+        let page1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues/189/timeline?per_page=100&page=2>; rel=\"next\", <https://api.github.com/repos/example-org/example-repo/issues/189/timeline?per_page=100&page=2>; rel=\"last\"\r\n",
+            r#"[{"event":"unlabeled","label":{"name":"needs-human"},"actor":{"login":"maintainer-a","type":"User"},"created_at":"2026-12-13T16:32:29Z"}]"#,
+        );
+        let page2 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues/189/timeline?per_page=100&page=1>; rel=\"prev\"\r\n",
+            r#"[{"event":"unlabeled","label":{"name":"needs-human"},"actor":{"login":"maintainer-a","type":"User"},"created_at":"2026-12-13T18:45:15Z"}]"#,
+        );
+        let perm_resp = http_200_with_headers("", r#"{"permission":"admin"}"#);
+
+        let mock = MockGhExecutor::new(vec![page1, page2, perm_resp]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let unlabel_events = client
+            .get_needs_human_unlabel_events("example-org/example-repo", 189)
+            .await
+            .unwrap();
+        assert_eq!(unlabel_events.len(), 2);
+        assert!(unlabel_events[1].actor_has_write_permission);
+
+        let head_sha = "a".repeat(40);
+        let make_comment = |id: &str, count: u32, ts: &str| {
+            let marker = AttemptMarker {
+                v: 1,
+                attempt_type: AttemptType::Feedback,
+                count,
+                head: head_sha.clone(),
+                from: None,
+                agent: Some("agent-author".to_string()),
+                at: None,
+                credits: None,
+            }
+            .format_comment_line()
+            .unwrap();
+            PrConversationComment {
+                id: id.to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::None,
+                created_at: DateTime::parse_from_rfc3339(ts)
+                    .unwrap()
+                    .with_timezone(&Utc),
+                body: marker,
+            }
+        };
+
+        // Feedback attempts recorded between the page-1 unlabel (16:32:29Z) and page-2 unlabel
+        // (18:45:15Z) must be reset to 0 once page 2's reset event is observed.
+        let comments = vec![
+            make_comment("1", 1, "2026-12-13T17:00:00Z"),
+            make_comment("2", 2, "2026-12-13T17:30:00Z"),
+            make_comment("3", 3, "2026-12-13T18:00:00Z"),
+            make_comment("4", 4, "2026-12-13T18:30:00Z"),
+        ];
+
+        let counts =
+            compute_pr_attempt_counts("agent-author", &head_sha, &comments, &unlabel_events, &[]);
+        assert_eq!(
+            counts.reset_at,
+            Some(
+                DateTime::parse_from_rfc3339("2026-12-13T18:45:15Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(counts.feedback_attempts, 0);
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].args.contains(
+            &"/repos/example-org/example-repo/issues/189/timeline?per_page=100".to_string()
+        ));
+        assert!(calls[1].args.contains(
+            &"/repos/example-org/example-repo/issues/189/timeline?per_page=100&page=2".to_string()
+        ));
+        assert!(calls[2].args.contains(
+            &"/repos/example-org/example-repo/collaborators/maintainer-a/permission".to_string()
+        ));
+    }
+
+    #[tokio::test]
+    async fn timeline_unlabel_and_assignment_events_follow_link_pagination() {
+        let unlabel_p1 = http_200_with_headers(
+            "ETag: W/\"u1\"\r\nLink: <https://api.github.com/repositories/42/issues/77/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"human-1","type":"User"},"created_at":"2026-12-13T10:00:00Z"}]"#,
+        );
+        let unlabel_p2 = http_200_with_headers(
+            "",
+            r#"[{"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"human-2","type":"User"},"created_at":"2026-12-13T11:00:00Z"}]"#,
+        );
+        let assign_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues/77/timeline?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"event":"assigned","assignee":{"login":"agent-a","type":"User"},"created_at":"2026-12-13T10:05:00Z"}]"#,
+        );
+        let assign_p2 = http_200_with_headers(
+            "",
+            r#"[{"event":"unassigned","assignee":{"login":"agent-a","type":"User"},"created_at":"2026-12-13T10:15:00Z"},{"event":"assigned","assignee":{"login":"agent-b","type":"User"},"created_at":"2026-12-13T10:20:00Z"}]"#,
+        );
+
+        let mock = MockGhExecutor::new(vec![unlabel_p1, unlabel_p2, assign_p1, assign_p2]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let unlabels = client
+            .get_issue_unlabel_events("example-org/example-repo", 77)
+            .await
+            .unwrap();
+        assert_eq!(unlabels.len(), 2);
+        assert_eq!(unlabels[0].actor.login, "human-1");
+        assert_eq!(unlabels[1].actor.login, "human-2");
+
+        let assigns = client
+            .get_issue_assignment_events("example-org/example-repo", 77)
+            .await
+            .unwrap();
+        assert_eq!(assigns.len(), 3);
+        assert_eq!(assigns[0].event_type, AssignmentEventType::Assigned);
+        assert_eq!(assigns[1].event_type, AssignmentEventType::Unassigned);
+        assert_eq!(assigns[2].assignee, "agent-b");
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(
+            calls[1]
+                .args
+                .contains(&"/repositories/42/issues/77/timeline?per_page=100&page=2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn comments_reviews_and_open_work_discovery_endpoints_paginate_all_pages() {
+        let comments_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues/12/comments?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"id":1,"user":{"login":"agent-a"},"author_association":"MEMBER","body":"c1","created_at":"2026-12-13T10:00:00Z"}]"#,
+        );
+        let comments_p2 = http_200_with_headers(
+            "",
+            r#"[{"id":2,"user":{"login":"agent-b"},"author_association":"COLLABORATOR","body":"c2","created_at":"2026-12-13T10:01:00Z"}]"#,
+        );
+        let reviews_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/pulls/12/reviews?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"id":10,"user":{"login":"rev-1"},"state":"CHANGES_REQUESTED","body":"fix"}]"#,
+        );
+        let reviews_p2 = http_200_with_headers(
+            "",
+            r#"[{"id":11,"user":{"login":"rev-2"},"state":"APPROVED","body":"lgtm"}]"#,
+        );
+        let label_issues_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues?state=open&labels=bug&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":1,"title":"Issue 1","state":"open"},{"number":2,"title":"PR 2","state":"open","pull_request":{"url":"https://api.github.com/repos/example-org/example-repo/pulls/2"}}]"#,
+        );
+        let label_issues_p2 =
+            http_200_with_headers("", r#"[{"number":3,"title":"Issue 3","state":"open"}]"#);
+        let assigned_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/issues?state=open&assignee=agent-a&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":10,"title":"Assigned 10","state":"open"}]"#,
+        );
+        let assigned_p2 = http_200_with_headers(
+            "",
+            r#"[{"number":11,"title":"Assigned PR 11","state":"open","pull_request":{}},{"number":12,"title":"Assigned 12","state":"open"}]"#,
+        );
+        let prs_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":100,"title":"PR 100","state":"open","head":{"ref":"b1","sha":"1111111111111111111111111111111111111111"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+        let prs_p2 = http_200_with_headers(
+            "",
+            r#"[{"number":101,"title":"PR 101","state":"open","head":{"ref":"b2","sha":"2222222222222222222222222222222222222222"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+        let labels_p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/labels?per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"name":"label-1"}]"#,
+        );
+        let labels_p2 = http_200_with_headers("", r#"[{"name":"label-2"}]"#);
+
+        let mock = MockGhExecutor::new(vec![
+            comments_p1,
+            comments_p2,
+            reviews_p1,
+            reviews_p2,
+            label_issues_p1,
+            label_issues_p2,
+            assigned_p1,
+            assigned_p2,
+            prs_p1,
+            prs_p2,
+            labels_p1,
+            labels_p2,
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let comments = client
+            .get_pr_conversation_comments("example-org/example-repo", 12)
+            .await
+            .unwrap();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[1].body, "c2");
+
+        let reviews = client
+            .get_pr_reviews("example-org/example-repo", 12)
+            .await
+            .unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(reviews[1].state, "APPROVED");
+
+        let (labeled, _) = client
+            .list_open_issues_by_label("example-org/example-repo", "bug")
+            .await
+            .unwrap();
+        assert_eq!(
+            labeled.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        let (assigned, _) = client
+            .list_assigned_open_issues("example-org/example-repo", "agent-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            assigned.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![10, 12]
+        );
+
+        let (prs, _) = client
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(
+            prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![100, 101]
+        );
+
+        let labels = client
+            .list_labels("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(labels, vec!["label-1".to_string(), "label-2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn check_runs_envelope_pagination_aggregates_all_pages() {
+        let sha = "a".repeat(40);
+        let p1 = http_200_with_headers(
+            &format!(
+                "Link: <https://api.github.com/repos/example-org/example-repo/commits/{sha}/check-runs?per_page=100&page=2>; rel=\"next\"\r\n"
+            ),
+            r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Page 1","status":"completed","conclusion":"success"}]}"#,
+        );
+        let p2 = http_200_with_headers(
+            "",
+            r#"{"total_count":2,"check_runs":[{"id":2,"name":"CI Page 2","status":"completed","conclusion":"failure","details_url":"https://github.com/example-org/example-repo/actions/runs/98765/job/2"}]}"#,
+        );
+        let p1_info = p1.clone();
+        let p2_info = p2.clone();
+
+        let mock = MockGhExecutor::new(vec![p1, p2, p1_info, p2_info]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let checks = client
+            .get_pr_checks("example-org/example-repo", &sha)
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "CI Page 1");
+        assert_eq!(checks[1].name, "CI Page 2");
+
+        let infos = client
+            .get_check_runs_info("example-org/example-repo", &sha)
+            .await
+            .unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[1].run_id, Some(98_765));
+    }
+
+    #[tokio::test]
+    async fn get_pr_review_threads_paginates_via_graphql_cursor_and_enforces_page_cap() {
+        let page1 = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_1"},"nodes":[{"id":"PRRT_1","isResolved":false,"isOutdated":false,"path":"a.rs","line":1,"comments":{"nodes":[]}}]}}}}}"#,
+        );
+        let page2 = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_2"},"nodes":[{"id":"PRRT_2","isResolved":true,"isOutdated":false,"path":"b.rs","line":2,"comments":{"nodes":[]}}]}}}}}"#,
+        );
+        let page3 = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"CURSOR_3"},"nodes":[{"id":"PRRT_3","isResolved":false,"isOutdated":true,"path":"c.rs","line":3,"comments":{"nodes":[]}}]}}}}}"#,
+        );
+
+        let mock = MockGhExecutor::new(vec![page1, page2, page3]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let threads = client
+            .get_pr_review_threads("example-org/example-repo", 55)
+            .await
+            .unwrap();
+        assert_eq!(
+            threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["PRRT_1", "PRRT_2", "PRRT_3"]
+        );
+
+        {
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            let cursors: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let body: serde_json::Value =
+                        serde_json::from_str(c.input_body.as_deref().unwrap()).unwrap();
+                    body["variables"]["after"].clone()
+                })
+                .collect();
+            assert_eq!(
+                cursors,
+                vec![
+                    serde_json::Value::Null,
+                    serde_json::json!("CURSOR_1"),
+                    serde_json::json!("CURSOR_2"),
+                ]
+            );
+        }
+
+        // Enforce deterministic safety page cap on GraphQL reviewThreads.
+        let cap_p1 = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#,
+        );
+        let cap_p2 = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"C2"},"nodes":[]}}}}}"#,
+        );
+        let capped_client = GhClient::with_executor(
+            MockGhExecutor::new(vec![cap_p1, cap_p2]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep()
+        .with_max_pagination_pages(2);
+        let err = capped_client
+            .get_pr_review_threads("example-org/example-repo", 55)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+        assert_eq!(capped_client.executor.calls.lock().unwrap().len(), 2);
+
+        // Reject missing endCursor when hasNextPage is true.
+        let missing_cursor = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[]}}}}}"#,
+        );
+        let bad_client = GhClient::with_executor(
+            MockGhExecutor::new(vec![missing_cursor]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let err = bad_client
+            .get_pr_review_threads("example-org/example-repo", 55)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+    }
+
+    #[tokio::test]
+    async fn rest_pagination_rejects_cross_host_links_loops_and_enforces_page_cap() {
+        // 1. Cross-host Link URL rejected without issuing a second request.
+        let cross_host = http_200_with_headers(
+            "Link: <https://evil.example.com/repos/example-org/example-repo/pulls?page=2>; rel=\"next\"\r\n",
+            "[]",
+        );
+        let client_cross = GhClient::with_executor(
+            MockGhExecutor::new(vec![cross_host]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let err = client_cross
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+        assert_eq!(client_cross.executor.calls.lock().unwrap().len(), 1);
+
+        // 2. Unit-check scheme downgrade, port mismatch, protocol-relative, userinfo, and GHE base path.
+        assert!(
+            parse_next_link_endpoint(
+                "<http://api.github.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                DEFAULT_GITHUB_API_BASE_URL
+            )
+            .is_err()
+        );
+        assert!(
+            parse_next_link_endpoint(
+                "<https://api.github.com:8443/repos/o/r/issues?page=2>; rel=\"next\"",
+                DEFAULT_GITHUB_API_BASE_URL
+            )
+            .is_err()
+        );
+        assert!(
+            parse_next_link_endpoint(
+                "<//evil.example.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                DEFAULT_GITHUB_API_BASE_URL
+            )
+            .is_err()
+        );
+        assert!(
+            parse_next_link_endpoint(
+                "<https://attacker@api.github.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                DEFAULT_GITHUB_API_BASE_URL
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_next_link_endpoint(
+                "<https://ghe.example.com/api/v3/repos/o/r/issues?labels=a,b&page=2>; rel=\"next\"",
+                "https://ghe.example.com/api/v3"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("/repos/o/r/issues?labels=a,b&page=2")
+        );
+
+        // 3. Self-looping next link rejected immediately.
+        let looping = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100>; rel=\"next\"\r\n",
+            "[]",
+        );
+        let client_loop = GhClient::with_executor(
+            MockGhExecutor::new(vec![looping]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let err = client_loop
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+        assert_eq!(client_loop.executor.calls.lock().unwrap().len(), 1);
+
+        // 4. Deterministic safety page cap halts without fetching page max+1.
+        let p1 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+            "[]",
+        );
+        let p2 = http_200_with_headers(
+            "Link: <https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100&page=3>; rel=\"next\"\r\n",
+            "[]",
+        );
+        let client_cap = GhClient::with_executor(
+            MockGhExecutor::new(vec![p1, p2]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep()
+        .with_max_pagination_pages(2);
+        let err = client_cap
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+        assert_eq!(client_cap.executor.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn multipage_read_evicts_etag_cache_while_single_page_retains_304_caching() {
+        let single_p1 = http_200_with_headers(
+            "ETag: W/\"single-v1\"\r\n",
+            r#"[{"number":1,"title":"PR 1","state":"open","head":{"ref":"b1","sha":"1111111111111111111111111111111111111111"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+        let single_304 = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 304 Not Modified\r\nDate: Sun, 13 Dec 2026 19:01:00 GMT\r\nETag: W/\"single-v1\"\r\n\r\n".to_string(),
+            stderr: String::new(),
+        };
+        let multi_p1 = http_200_with_headers(
+            "ETag: W/\"multi-v2\"\r\nLink: <https://api.github.com/repos/example-org/example-repo/pulls?state=open&per_page=100&page=2>; rel=\"next\"\r\n",
+            r#"[{"number":1,"title":"PR 1","state":"open","head":{"ref":"b1","sha":"1111111111111111111111111111111111111111"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+        let multi_p2 = http_200_with_headers(
+            "",
+            r#"[{"number":2,"title":"PR 2","state":"open","head":{"ref":"b2","sha":"2222222222222222222222222222222222222222"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+        let multi_next_p1 = multi_p1.clone();
+        let multi_next_p2 = http_200_with_headers(
+            "",
+            r#"[{"number":2,"title":"PR 2","state":"open","head":{"ref":"b2","sha":"2222222222222222222222222222222222222222"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}},{"number":3,"title":"PR 3","state":"open","head":{"ref":"b3","sha":"3333333333333333333333333333333333333333"},"base":{"ref":"main","sha":"0000000000000000000000000000000000000000"}}]"#,
+        );
+
+        let mock = MockGhExecutor::new(vec![
+            single_p1,
+            single_304,
+            multi_p1,
+            multi_p2,
+            multi_next_p1,
+            multi_next_p2,
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        // Call 1: single page cached.
+        let (prs1, r1) = client
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(prs1.len(), 1);
+        assert!(!r1.from_cache);
+
+        // Call 2: hits 304 cache cleanly.
+        let (prs2, r2) = client
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(prs2.len(), 1);
+        assert!(r2.from_cache);
+
+        // Call 3: grows to 2 pages -> returns both pages and evicts ETag cache.
+        let (prs3, r3) = client
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(prs3.len(), 2);
+        assert!(!r3.from_cache);
+
+        // Call 4: must NOT send If-None-Match on page 1 so PR #3 appended to page 2 is visible.
+        let (prs4, _) = client
+            .list_open_pull_requests("example-org/example-repo")
+            .await
+            .unwrap();
+        assert_eq!(prs4.len(), 3);
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(
+            calls[1]
+                .args
+                .contains(&"If-None-Match: W/\"single-v1\"".to_string())
+        );
+        assert!(
+            !calls[4]
+                .args
+                .iter()
+                .any(|a| a.starts_with("If-None-Match:"))
+        );
+    }
+
+    #[tokio::test]
+    async fn full_100_item_page_boundary_does_not_mask_page_2_on_304_or_next_poll() {
+        let endpoint = "/repos/example-org/example-repo/issues/249/timeline?per_page=100";
+        let next_link = "Link: <https://api.github.com/repos/example-org/example-repo/issues/249/timeline?per_page=100&page=2>; rel=\"next\"\r\n";
+
+        let full_page_1_events: Vec<serde_json::Value> = (0..100)
+            .map(|idx| {
+                if idx == 0 {
+                    serde_json::json!({
+                        "event": "unlabeled",
+                        "label": { "name": "needs-triage" },
+                        "actor": { "login": "human-1", "type": "User" },
+                        "created_at": "2026-12-13T10:00:00Z"
+                    })
+                } else {
+                    serde_json::json!({
+                        "event": "labeled",
+                        "label": { "name": format!("tag-{idx}") },
+                        "actor": { "login": "agent-a", "type": "User" },
+                        "created_at": "2026-12-13T10:01:00Z"
+                    })
+                }
+            })
+            .collect();
+        let full_page_1_body = serde_json::to_string(&full_page_1_events).unwrap();
+        let page_2_body = r#"[{"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"human-2","type":"User"},"created_at":"2026-12-13T12:00:00Z"}]"#;
+
+        // 1. A full 100-item single page on get_paginated_list(..., true) must not be retained
+        //    in the ETag cache, so the next poll fetches uncached and sees event 101 on page 2.
+        {
+            let poll1_p1 = http_200_with_headers("ETag: W/\"full-100\"\r\n", &full_page_1_body);
+            let poll2_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let poll2_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![poll1_p1, poll2_p1, poll2_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let (first, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 100);
+
+            let (second, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 101);
+            assert_eq!(
+                second[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(
+                !calls[1]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:")),
+                "full 100-item page must not be retained in the ETag cache"
+            );
+        }
+
+        // 2. If a 100-item single-page entry is already cached and page 1 returns 304 without a
+        //    Link header, get_paginated must evict, re-fetch page 1 uncached, and return page 2.
+        {
+            let seed_100 = http_200_with_headers("ETag: W/\"cached-100\"\r\n", &full_page_1_body);
+            let resp_304_no_link = GhCommandOutput {
+                status_code: 0,
+                stdout: "HTTP/2.0 304 Not Modified\r\nDate: Sun, 13 Dec 2026 19:02:00 GMT\r\nETag: W/\"cached-100\"\r\n\r\n".to_string(),
+                stderr: String::new(),
+            };
+            let refetch_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let refetch_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![seed_100, resp_304_no_link, refetch_p1, refetch_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let (items, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 101);
+            assert_eq!(
+                items[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert!(
+                calls[1]
+                    .args
+                    .contains(&"If-None-Match: W/\"cached-100\"".to_string())
+            );
+            assert!(
+                !calls[2]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:"))
+            );
+        }
+
+        // 3. If a 100-item cached entry returns 304 WITH a rel="next" Link header, the 304 branch
+        //    must propagate the Link header, evict the cache entry, and fetch page 2 directly.
+        {
+            let seed_100 =
+                http_200_with_headers("ETag: W/\"cached-100-link\"\r\n", &full_page_1_body);
+            let resp_304_with_link = GhCommandOutput {
+                status_code: 0,
+                stdout: format!(
+                    "HTTP/2.0 304 Not Modified\r\nDate: Sun, 13 Dec 2026 19:03:00 GMT\r\nETag: W/\"cached-100-link\"\r\n{next_link}\r\n"
+                ),
+                stderr: String::new(),
+            };
+            let page2 = http_200_with_headers("", page_2_body);
+            let subsequent_p1 = http_200_with_headers("", "[]");
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![seed_100, resp_304_with_link, page2, subsequent_p1]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let (items, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 101);
+            assert_eq!(
+                items[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            // Confirm cache entry was evicted so the subsequent request omits If-None-Match.
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert!(
+                calls[1]
+                    .args
+                    .contains(&"If-None-Match: W/\"cached-100-link\"".to_string())
+            );
+            assert!(
+                calls[2].args.contains(
+                    &"/repos/example-org/example-repo/issues/249/timeline?per_page=100&page=2"
+                        .to_string()
+                )
+            );
+            assert!(
+                !calls[3]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:"))
+            );
+        }
+
+        // 4. get_issue_unlabel_events never uses ETag caching, so a 100-event timeline followed
+        //    by event 101 on page 2 always observes the new unlabel event without If-None-Match.
+        {
+            let poll1_p1 = http_200_with_headers("ETag: W/\"tl-100\"\r\n", &full_page_1_body);
+            let poll2_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let poll2_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![poll1_p1, poll2_p1, poll2_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let first = client
+                .get_issue_unlabel_events("example-org/example-repo", 249)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 1);
+
+            let second = client
+                .get_issue_unlabel_events("example-org/example-repo", 249)
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 2);
+            assert_eq!(second[1].actor.login, "human-2");
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.args.iter().any(|a| a.starts_with("If-None-Match:")))
+            );
+        }
     }
 }

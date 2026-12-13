@@ -19,7 +19,7 @@ estimated_reading_time: 1
 
 `fabrica-github` encapsulates GitHub API and `gh` CLI side effects per ADRs 0002, 0003, 0004, and 0006:
 
-* `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure.
+* `gh`: Deterministic `gh` CLI wrapper enforcing `GH_TOKEN` identity while stripping `COPILOT_GITHUB_TOKEN` and `COPILOT_PROVIDER_*`, supporting conditional `ETag`/`If-None-Match` (`304 Not Modified`) caching for single-page reads, bounded same-host REST `Link` and GraphQL cursor pagination, adaptive jittered rate-limit backoff, and HTTP `Date` response header exposure.
 * `app`: Pure-Rust RS256 JWT signing and `rustls`-backed GitHub App installation verification, per-agent write App token minting with proactive auto-refresh (`AgentAppTokenProvider`), short-lived read-only token minting and revocation (`DELETE /installation/token`), and `GitHubReadOnlyCredentialProvider`.
 * `init`: Idempotent GitHub repository provisioning for `fabrica init` (ADR 0002 coordination labels and pinned central Backlog Issue).
 * `pool`: GitHub App Manifest loopback provisioning, installation verification, and token-minting services powering `fabrica pool`.
