@@ -3,7 +3,7 @@ use fabrica_core::config::{LogLevel, ObservabilityConfig};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricRecord, MetricsSinkPort, TelemetrySink, events,
-    is_milestone_event, redact_log_record, redact_metric_record,
+    is_milestone_event, redact_log_record, redact_metric_record, truncate_error_for_heartbeat,
 };
 use fabrica_core::telemetry_api::{IngestEventsRequest, IngestMetricsRequest};
 use serde_json::{Map, json};
@@ -220,6 +220,111 @@ struct ShipperBuffers {
     events: BoundedEventBuffer,
     metrics: BoundedMetricBuffer,
     last_drop_warn: Option<Instant>,
+    last_reject_warn: Option<Instant>,
+    rejected_events_since_warn: u64,
+    rejected_metrics_since_warn: u64,
+}
+
+#[derive(Clone)]
+struct ShipperWarnSink {
+    redactor: Arc<RwLock<SecretRedactor>>,
+    stderr_sink: Arc<dyn TelemetrySink>,
+    warn_corr: CorrelationContext,
+    drop_warning_interval: Duration,
+}
+
+impl ShipperWarnSink {
+    fn redact_error_summary(&self, raw: &str) -> String {
+        let truncated = truncate_error_for_heartbeat(raw);
+        let guard = self
+            .redactor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redact(&truncated)
+    }
+
+    fn record_permanent_client_error(
+        &self,
+        buffers: &Arc<Mutex<ShipperBuffers>>,
+        endpoint: &str,
+        batch_len: usize,
+        status: u16,
+        raw_error_body: &str,
+    ) {
+        let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
+        let maybe_counts = {
+            let mut guard = buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if endpoint == "events" {
+                guard.rejected_events_since_warn =
+                    guard.rejected_events_since_warn.saturating_add(count);
+            } else {
+                guard.rejected_metrics_since_warn =
+                    guard.rejected_metrics_since_warn.saturating_add(count);
+            }
+            let now = Instant::now();
+            let allowed = guard
+                .last_reject_warn
+                .is_none_or(|prev| now.duration_since(prev) >= self.drop_warning_interval);
+            if allowed {
+                guard.last_reject_warn = Some(now);
+                let ev = std::mem::take(&mut guard.rejected_events_since_warn);
+                let met = std::mem::take(&mut guard.rejected_metrics_since_warn);
+                Some((ev, met))
+            } else {
+                None
+            }
+        };
+
+        if let Some((dropped_events, dropped_metrics)) = maybe_counts {
+            let mut fields = Map::new();
+            fields.insert("reason".to_string(), json!("permanent_client_error"));
+            fields.insert("endpoint".to_string(), json!(endpoint));
+            fields.insert("http_status".to_string(), json!(status));
+            fields.insert("dropped_events".to_string(), json!(dropped_events));
+            fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
+            let error_summary = self.redact_error_summary(raw_error_body);
+            if !error_summary.is_empty() {
+                fields.insert("error".to_string(), json!(error_summary));
+            }
+            self.stderr_sink.emit(LogRecord::new(
+                LogLevel::Warn,
+                events::TELEMETRY_SHIP_DROPPED,
+                &self.warn_corr,
+                Utc::now(),
+                fields,
+            ));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostOutcome {
+    Delivered,
+    Retryable,
+    PermanentClientError { status: u16, error_summary: String },
+}
+
+fn classify_http_status(status: reqwest::StatusCode) -> PostOutcome {
+    if status.is_success() {
+        return PostOutcome::Delivered;
+    }
+    if status.is_client_error()
+        && !matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        return PostOutcome::PermanentClientError {
+            status: status.as_u16(),
+            error_summary: String::new(),
+        };
+    }
+    PostOutcome::Retryable
 }
 
 /// Non-blocking, failure-isolated HTTP batch telemetry shipper.
@@ -257,6 +362,9 @@ impl TelemetryShipper {
             events: BoundedEventBuffer::new(config.buffer_capacity),
             metrics: BoundedMetricBuffer::new(config.buffer_capacity),
             last_drop_warn: None,
+            last_reject_warn: None,
+            rejected_events_since_warn: 0,
+            rejected_metrics_since_warn: 0,
         }));
         let notify = Arc::new(Notify::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -264,12 +372,19 @@ impl TelemetryShipper {
         let worker_buffers = buffers.clone();
         let worker_notify = notify.clone();
         let worker_config = config.clone();
+        let worker_warn_sink = ShipperWarnSink {
+            redactor: redactor.clone(),
+            stderr_sink: stderr_sink.clone(),
+            warn_corr: warn_corr.clone(),
+            drop_warning_interval: config.drop_warning_interval,
+        };
 
         let handle = tokio::spawn(async move {
             run_shipper_loop(
                 client,
                 worker_config,
                 worker_buffers,
+                worker_warn_sink,
                 worker_notify,
                 shutdown_rx,
             )
@@ -409,6 +524,7 @@ async fn run_shipper_loop(
     client: reqwest::Client,
     config: TelemetryShipperConfig,
     buffers: Arc<Mutex<ShipperBuffers>>,
+    warn_sink: ShipperWarnSink,
     notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -422,17 +538,33 @@ async fn run_shipper_loop(
             () = notify.notified() => {}
             _ = shutdown_rx.changed() => {
                 // Best-effort final flush on shutdown without sleeping on backoff.
-                let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+                let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers, &warn_sink).await;
                 return;
             }
         }
 
         if *shutdown_rx.borrow() {
-            let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+            let _ = flush_once(
+                &client,
+                &config,
+                &events_url,
+                &metrics_url,
+                &buffers,
+                &warn_sink,
+            )
+            .await;
             return;
         }
 
-        let succeeded = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+        let succeeded = flush_once(
+            &client,
+            &config,
+            &events_url,
+            &metrics_url,
+            &buffers,
+            &warn_sink,
+        )
+        .await;
         if succeeded {
             backoff = config.initial_backoff;
         } else {
@@ -442,7 +574,7 @@ async fn run_shipper_loop(
                 () = tokio::time::sleep(sleep_for) => {}
                 _ = shutdown_rx.changed() => {
                     // Best-effort final flush on shutdown even when waking from backoff.
-                    let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers).await;
+                    let _ = flush_once(&client, &config, &events_url, &metrics_url, &buffers, &warn_sink).await;
                     return;
                 }
             }
@@ -456,6 +588,7 @@ async fn flush_once(
     events_url: &str,
     metrics_url: &str,
     buffers: &Arc<Mutex<ShipperBuffers>>,
+    warn_sink: &ShipperWarnSink,
 ) -> bool {
     let mut all_ok = true;
 
@@ -470,16 +603,31 @@ async fn flush_once(
             guard.events.drain_batch(config.batch_size)
         };
 
+        let batch_len = batch.len();
         let payload = IngestEventsRequest { events: batch };
-        if post_json(client, events_url, config.ingest_token.as_ref(), &payload).await {
-            continue;
+        match post_json(client, events_url, config.ingest_token.as_ref(), &payload).await {
+            PostOutcome::Delivered => {}
+            PostOutcome::PermanentClientError {
+                status,
+                error_summary,
+            } => {
+                warn_sink.record_permanent_client_error(
+                    buffers,
+                    "events",
+                    batch_len,
+                    status,
+                    &error_summary,
+                );
+            }
+            PostOutcome::Retryable => {
+                let mut guard = buffers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.events.requeue_front(payload.events);
+                all_ok = false;
+                break;
+            }
         }
-        let mut guard = buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.events.requeue_front(payload.events);
-        all_ok = false;
-        break;
     }
 
     if !all_ok {
@@ -497,16 +645,31 @@ async fn flush_once(
             guard.metrics.drain_batch(config.batch_size)
         };
 
+        let batch_len = batch.len();
         let payload = IngestMetricsRequest { metrics: batch };
-        if post_json(client, metrics_url, config.ingest_token.as_ref(), &payload).await {
-            continue;
+        match post_json(client, metrics_url, config.ingest_token.as_ref(), &payload).await {
+            PostOutcome::Delivered => {}
+            PostOutcome::PermanentClientError {
+                status,
+                error_summary,
+            } => {
+                warn_sink.record_permanent_client_error(
+                    buffers,
+                    "metrics",
+                    batch_len,
+                    status,
+                    &error_summary,
+                );
+            }
+            PostOutcome::Retryable => {
+                let mut guard = buffers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.metrics.requeue_front(payload.metrics);
+                all_ok = false;
+                break;
+            }
         }
-        let mut guard = buffers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.metrics.requeue_front(payload.metrics);
-        all_ok = false;
-        break;
     }
 
     all_ok
@@ -517,7 +680,7 @@ async fn post_json<T: serde::Serialize>(
     url: &str,
     ingest_token: Option<&SecretString>,
     payload: &T,
-) -> bool {
+) -> PostOutcome {
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -528,8 +691,20 @@ async fn post_json<T: serde::Serialize>(
         req = req.header("Authorization", format!("Bearer {}", token.expose()));
     }
     match req.send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+        Ok(resp) => {
+            let status = resp.status();
+            match classify_http_status(status) {
+                PostOutcome::PermanentClientError { status, .. } => {
+                    let body = resp.text().await.unwrap_or_default();
+                    PostOutcome::PermanentClientError {
+                        status,
+                        error_summary: body,
+                    }
+                }
+                other => other,
+            }
+        }
+        Err(_) => PostOutcome::Retryable,
     }
 }
 
@@ -932,5 +1107,288 @@ mod tests {
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].contains("\"work.claimed\""));
         assert!(bodies[0].contains("\"runner.stopped\""));
+    }
+
+    #[test]
+    fn classify_http_status_separates_retryable_from_permanent_client_errors() {
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::OK),
+            PostOutcome::Delivered
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::ACCEPTED),
+            PostOutcome::Delivered
+        );
+
+        for retryable in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                classify_http_status(retryable),
+                PostOutcome::Retryable,
+                "expected {retryable} to be retryable"
+            );
+        }
+
+        for permanent in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert_eq!(
+                classify_http_status(permanent),
+                PostOutcome::PermanentClientError {
+                    status: permanent.as_u16(),
+                    error_summary: String::new(),
+                },
+                "expected {permanent} to be a permanent client error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shipper_drops_permanent_4xx_batches_and_continues_delivering_heartbeats() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let delivered_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_events_srv = delivered_events.clone();
+        let delivered_metrics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_metrics_srv = delivered_metrics.clone();
+
+        let server = tokio::spawn(async move {
+            // 1. First events batch -> 422 with secret in error body
+            // 2. Second events batch (runner.heartbeat) -> 200
+            // 3. First metrics batch -> 400
+            // 4. Second metrics batch -> 200
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+
+                if req.starts_with("POST /v1/ingest/events ") && body.contains("bad-event") {
+                    let err_body =
+                        "Failed to deserialize: duplicate field `head_sha` near secret-err-tok-999";
+                    let resp = format!(
+                        "HTTP/1.1 422 Unprocessable Entity\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.starts_with("POST /v1/ingest/events ") {
+                    delivered_events_srv.lock().unwrap().push(body);
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                        )
+                        .await
+                        .unwrap();
+                } else if req.starts_with("POST /v1/ingest/metrics ") && body.contains("bad-metric")
+                {
+                    let err_body = "invalid metric payload";
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    delivered_metrics_srv.lock().unwrap().push(body);
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new("secret-err-tok-999"));
+        let shared_redactor = Arc::new(RwLock::new(redactor));
+        let stderr_capture = Arc::new(CaptureSink::default());
+
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            drop_warning_interval: Duration::from_secs(60),
+        };
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            shared_redactor,
+            stderr_capture.clone(),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::REVIEW_SUBMITTED,
+            "bad-event",
+        ));
+        shipper.enqueue_event(&make_record(
+            LogLevel::Debug,
+            events::RUNNER_HEARTBEAT,
+            "alive-heartbeat",
+        ));
+
+        let mut bad_labels = BTreeMap::new();
+        bad_labels.insert("tag".to_string(), "bad-metric".to_string());
+        shipper.enqueue_metric(&MetricRecord::counter(
+            METRIC_STAGE_DURATION_MS,
+            1.0,
+            bad_labels,
+            Utc::now(),
+        ));
+        let mut good_labels = BTreeMap::new();
+        good_labels.insert("tag".to_string(), "good-metric".to_string());
+        shipper.enqueue_metric(&MetricRecord::counter(
+            METRIC_STAGE_DURATION_MS,
+            2.0,
+            good_labels,
+            Utc::now(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("shipper must not stall on 422/400 batches")
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        let ev_bodies = delivered_events.lock().unwrap();
+        assert_eq!(ev_bodies.len(), 1);
+        assert!(ev_bodies[0].contains("\"runner.heartbeat\""));
+        assert!(ev_bodies[0].contains("alive-heartbeat"));
+
+        let met_bodies = delivered_metrics.lock().unwrap();
+        assert_eq!(met_bodies.len(), 1);
+        assert!(met_bodies[0].contains("good-metric"));
+
+        let warns = stderr_capture.0.lock().unwrap();
+        let drop_warn = warns
+            .iter()
+            .find(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("permanent_client_error"))
+            })
+            .expect("expected permanent_client_error warning");
+        assert_eq!(drop_warn.fields.get("http_status"), Some(&json!(422)));
+        assert_eq!(drop_warn.fields.get("endpoint"), Some(&json!("events")));
+        let err_text = drop_warn
+            .fields
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        assert!(!err_text.contains("secret-err-tok-999"));
+        assert!(err_text.contains("[REDACTED]"));
+        // Rate limiting: second rejection (400 on metrics) within 60s should not emit a second warning.
+        assert_eq!(
+            warns
+                .iter()
+                .filter(|r| r.event == events::TELEMETRY_SHIP_DROPPED)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn shipper_retries_transient_429_and_500_via_requeue_front() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                match attempt {
+                    0 => {
+                        socket
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        delivered_srv.lock().unwrap().push(body);
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                            )
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_capture = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(30),
+            drop_warning_interval: Duration::from_secs(60),
+        };
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            stderr_capture.clone(),
+            CorrelationContext::default(),
+        )
+        .unwrap();
+
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "must-retry",
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("shipper should retry 429 and 500 and eventually succeed")
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let bodies = delivered.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("must-retry"));
+        assert!(stderr_capture.0.lock().unwrap().is_empty());
     }
 }

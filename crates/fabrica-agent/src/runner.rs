@@ -1126,7 +1126,6 @@ impl IssueAgentRunner {
                             "backlog_issue".to_string(),
                             json!(self.ctx.backlog_issue_number),
                         );
-                        fields.insert("issue_number".to_string(), json!(item.issue_number));
                         fields.insert("had_owner".to_string(), json!(item.had_owner));
                         fields.insert("previous_outcome".to_string(), json!(item.outcome));
                         fields.insert("state_reason".to_string(), json!(live_issue.state_reason));
@@ -1709,8 +1708,6 @@ impl IssueAgentRunner {
 
         let mut pr_fields = Map::new();
         pr_fields.insert("branch".to_string(), json!(branch));
-        pr_fields.insert("base_sha".to_string(), json!(base_sha));
-        pr_fields.insert("head_sha".to_string(), json!(head_sha));
         pr_fields.insert("local_fix_attempts".to_string(), json!(local_fix_attempts));
         pr_fields.insert("claim_to_pr_ms".to_string(), json!(claim_to_pr_ms));
         self.ports.telemetry.emit(LogRecord::new(
@@ -2424,8 +2421,11 @@ impl IssueAgentRunner {
         detail: Option<&str>,
         conwip: Option<(usize, usize)>,
     ) {
+        let mut effective_corr = corr.clone();
+        if effective_corr.issue_number.is_none() {
+            effective_corr.issue_number = Some(issue_number);
+        }
         let mut fields = Map::new();
-        fields.insert("issue_number".to_string(), json!(issue_number));
         fields.insert("reason".to_string(), json!(reason));
         if let Some(owner) = current_owner {
             fields.insert("current_owner".to_string(), json!(owner));
@@ -2440,7 +2440,7 @@ impl IssueAgentRunner {
         self.ports.telemetry.emit(LogRecord::new(
             LogLevel::Info,
             events::WORK_CLAIM_LOST,
-            corr,
+            &effective_corr,
             self.ports.runtime.now_utc(),
             fields,
         ));
@@ -4037,6 +4037,15 @@ mod tests {
             e.event == events::COMMAND_COMPLETED && e.fields["source"] == json!("runner_gate")
         }));
         assert!(evs.iter().any(|e| e.event == events::PR_OPENED));
+        let ingest_json =
+            serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
+                events: evs.clone(),
+            })
+            .expect("serialize pr.opened batch");
+        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+            &ingest_json,
+        )
+        .expect("pr.opened telemetry batch must deserialize cleanly as IngestEventsRequest");
 
         // All emitted canonical metrics carry the `agent` label (ADR 0007 Section 6).
         let recorded_metrics = telemetry.metrics.lock().unwrap();
@@ -5495,12 +5504,17 @@ mod tests {
         let pr52 = guard.open_prs.iter().find(|p| p.number == 52).unwrap();
         assert_eq!(pr52.assignees.len(), 0);
         assert!(pr52.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
-        assert!(
-            telemetry
-                .events()
-                .iter()
-                .any(|e| e.event == events::REVIEW_SUBMITTED)
-        );
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| e.event == events::REVIEW_SUBMITTED));
+        let ingest_json =
+            serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
+                events: evs,
+            })
+            .expect("serialize review.submitted batch");
+        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+            &ingest_json,
+        )
+        .expect("review.submitted telemetry batch must deserialize cleanly as IngestEventsRequest");
     }
 
     #[tokio::test]
@@ -7069,6 +7083,15 @@ mod tests {
         let evs = telemetry.events();
         assert!(evs.iter().any(|e| e.event == events::PR_MERGED));
         assert!(evs.iter().any(|e| e.event == events::ISSUE_COMPLETED));
+        let ingest_json =
+            serde_json::to_string(&fabrica_core::telemetry_api::IngestEventsRequest {
+                events: evs,
+            })
+            .expect("serialize pr.merged batch");
+        let _: fabrica_core::telemetry_api::IngestEventsRequest = serde_json::from_str(
+            &ingest_json,
+        )
+        .expect("pr.merged telemetry batch must deserialize cleanly as IngestEventsRequest");
     }
 
     #[tokio::test]
@@ -9818,7 +9841,7 @@ mod tests {
         assert!(
             alejandro_telemetry.events().iter().any(|e| {
                 e.event == events::WORK_CLAIM_LOST
-                    && e.fields["issue_number"] == json!(45)
+                    && e.issue_number == Some(45)
                     && e.fields["reason"] == json!("already_claimed")
                     && e.fields["current_owner"] == json!("fabrica-beatriz[bot]")
             }),
@@ -9944,7 +9967,7 @@ mod tests {
         );
         assert!(alejandro_telemetry.events().iter().any(|e| {
             e.event == events::WORK_CLAIM_LOST
-                && e.fields["issue_number"] == json!(46)
+                && e.issue_number == Some(46)
                 && e.fields["reason"] == json!("conwip_cap_reached")
                 && e.fields["active"] == json!(1)
                 && e.fields["max"] == json!(1)
@@ -10125,7 +10148,7 @@ mod tests {
         ));
         assert!(alejandro_telemetry.events().iter().any(|e| {
             e.event == events::WORK_CLAIM_LOST
-                && e.fields["issue_number"] == json!(45)
+                && e.issue_number == Some(45)
                 && e.fields["reason"] == json!("ineligible")
         }));
     }
@@ -10182,7 +10205,7 @@ mod tests {
         );
         assert!(telemetry.events().iter().any(|e| {
             e.event == events::WORK_CLAIM_LOST
-                && e.fields["issue_number"] == json!(45)
+                && e.issue_number == Some(45)
                 && e.fields["reason"] == json!("already_claimed")
         }));
     }
