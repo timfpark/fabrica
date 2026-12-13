@@ -90,6 +90,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let mut accepted = 0usize;
             let mut duplicates = 0usize;
             let mut accepted_event_ids = Vec::new();
+            let mut accepted_event_seqs = Vec::new();
 
             for record in events {
                 if !state.event_ids.insert(record.event_id.clone()) {
@@ -103,6 +104,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     record: record.clone(),
                 });
                 accepted_event_ids.push(record.event_id.clone());
+                accepted_event_seqs.push((record.event_id.clone(), seq));
                 accepted += 1;
             }
 
@@ -113,6 +115,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                     rejected: 0,
                 },
                 accepted_event_ids,
+                accepted_event_seqs,
             })
         })
     }

@@ -370,6 +370,7 @@ impl TelemetryStore for PostgresTelemetryStore {
 
             let mut response = IngestResponse::default();
             let mut accepted_event_ids = Vec::new();
+            let mut accepted_event_seqs = Vec::new();
 
             for record in events {
                 if record.event_id.trim().is_empty()
@@ -429,13 +430,18 @@ impl TelemetryStore for PostgresTelemetryStore {
                     TelemetryStoreError::Query(format!("failed to insert telemetry_events: {e}"))
                 })?;
 
-                if inserted.is_none() {
+                let Some(row) = inserted else {
                     response.duplicates += 1;
                     continue;
-                }
+                };
+
+                let seq: i64 = row.try_get("seq").map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed reading telemetry_events.seq: {e}"))
+                })?;
 
                 response.accepted += 1;
                 accepted_event_ids.push(record.event_id.clone());
+                accepted_event_seqs.push((record.event_id.clone(), seq));
 
                 if let Some(fleet_proj) = extract_fleet_projection(record) {
                     upsert_fleet_projection(&mut tx, &fleet_proj).await?;
@@ -455,6 +461,7 @@ impl TelemetryStore for PostgresTelemetryStore {
             Ok(IngestEventsOutcome {
                 response,
                 accepted_event_ids,
+                accepted_event_seqs,
             })
         })
     }

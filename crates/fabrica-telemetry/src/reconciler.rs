@@ -1,3 +1,4 @@
+use crate::stream::TelemetryEventHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::secret::SecretRedactor;
@@ -6,8 +7,9 @@ use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace
 use fabrica_core::telemetry_api::{
     ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
     GitHubTimelineClientError, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
-    PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput, decompose_issue_timeline,
+    PaginationQuery, RepoSyncStatus, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
+    decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -106,6 +108,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     client: Arc<C>,
     config: ReconcilerConfig,
     redactor: SecretRedactor,
+    event_hub: Option<TelemetryEventHub>,
     etags: RwLock<HashMap<EtagKey, String>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
     last_sweep_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
@@ -118,6 +121,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             client,
             config,
             redactor: SecretRedactor::new(),
+            event_hub: None,
             etags: RwLock::new(HashMap::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
             last_sweep_at: RwLock::new(BTreeMap::new()),
@@ -127,6 +131,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     #[must_use]
     pub fn with_redactor(mut self, redactor: SecretRedactor) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// Attaches a live [`TelemetryEventHub`] so reconciled issue lifecycles and synthetic
+    /// milestone events are broadcast to SSE subscribers without coupling reconciliation to HTTP.
+    #[must_use]
+    pub fn with_event_hub(mut self, hub: TelemetryEventHub) -> Self {
+        self.event_hub = Some(hub);
         self
     }
 
@@ -633,12 +645,27 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         );
 
         let mut emitted_reconciled_events = Vec::new();
+        let mut max_synthetic_seq: Option<i64> = None;
         if !synthetic.is_empty() {
             let outcome = self.store.ingest_events(&synthetic).await?;
+            let seq_by_id: HashMap<&str, i64> = outcome
+                .accepted_event_seqs
+                .iter()
+                .map(|(id, seq)| (id.as_str(), *seq))
+                .collect();
             for ev in &synthetic {
                 if outcome.accepted_event_ids.contains(&ev.event_id) {
                     emitted_reconciled_events.push(ev.event.clone());
                     runner_events.push(ev.clone());
+                    if let Some(&seq) = seq_by_id.get(ev.event_id.as_str()) {
+                        max_synthetic_seq = Some(max_synthetic_seq.map_or(seq, |m| m.max(seq)));
+                        if let Some(ref hub) = self.event_hub {
+                            hub.publish_telemetry_event(StoredTelemetryEvent {
+                                seq,
+                                record: ev.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -646,6 +673,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         // 7. Persist materialized issue_lifecycles row before caching ETags so a transient
         // store failure cannot cause subsequent polls to short-circuit on 304 Not Modified.
         self.store.upsert_issue_lifecycle(&lifecycle).await?;
+
+        if let Some(ref hub) = self.event_hub {
+            hub.publish_lifecycle_updated(max_synthetic_seq, lifecycle.clone());
+        }
 
         for (key, etag) in pending_etags {
             self.set_etag(key, etag);
@@ -2115,6 +2146,55 @@ mod tests {
             auth_err,
             ReconcilerError::GitHub(GitHubTimelineClientError::Auth(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn reconcile_issue_publishes_lifecycle_and_reconciled_events_to_event_hub() {
+        use crate::stream::{StreamNotification, TelemetryEventHub};
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+        let hub = TelemetryEventHub::new();
+        let mut rx = hub.subscribe();
+
+        let t0 = dt("2026-12-11T10:00:00Z");
+        let t1 = dt("2026-12-11T10:15:00Z");
+        client.set_issue_snapshot(
+            "octo/demo",
+            GitHubIssueSnapshot {
+                number: 77,
+                state: "open".to_string(),
+                state_reason: None,
+                labels: vec![],
+                created_at: t0,
+                closed_at: None,
+                updated_at: t1,
+            },
+            "\"iss-77\"",
+        );
+        client.set_timeline("octo/demo", 77, vec![], "\"tl-77\"");
+
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        )
+        .with_event_hub(hub);
+
+        let outcome = reconciler
+            .reconcile_issue("octo/demo", 77, None, t1)
+            .await
+            .unwrap();
+        assert_eq!(outcome.lifecycle.issue_number, 77);
+
+        let notif = rx.try_recv().expect("lifecycle.updated notification");
+        match notif {
+            StreamNotification::LifecycleUpdated { lifecycle, .. } => {
+                assert_eq!(lifecycle.repo, "octo/demo");
+                assert_eq!(lifecycle.issue_number, 77);
+            }
+            other => panic!("expected LifecycleUpdated, got {other:?}"),
+        }
     }
 
     #[tokio::test]

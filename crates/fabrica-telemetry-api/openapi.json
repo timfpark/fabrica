@@ -276,6 +276,97 @@
           }
         ]
       }
+    },
+    "/v1/stream/events": {
+      "get": {
+        "tags": [
+          "stream"
+        ],
+        "summary": "Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded\n`Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.",
+        "operationId": "stream_events_handler",
+        "parameters": [
+          {
+            "name": "topics",
+            "in": "query",
+            "description": "Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "fleet,lifecycle,events"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to stream across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Last received SSE event sequence number for bounded reconnection replay",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid stream query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -425,6 +516,18 @@
           }
         }
       },
+      "FleetUpdatedEvent": {
+        "type": "object",
+        "description": "SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes.",
+        "required": [
+          "agent"
+        ],
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/FleetAgentView"
+          }
+        }
+      },
       "HealthResponse": {
         "type": "object",
         "required": [
@@ -524,6 +627,228 @@
           "rejected": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "IssueLifecycleStatus": {
+        "type": "string",
+        "enum": [
+          "open",
+          "in_progress",
+          "awaiting_review",
+          "awaiting_human_merge",
+          "merged",
+          "closed",
+          "escalated"
+        ]
+      },
+      "IssueLifecycleSummary": {
+        "type": "object",
+        "required": [
+          "repo",
+          "issue_number",
+          "issue_trace_id",
+          "status",
+          "pre_claim_triage_wait_ms",
+          "pre_claim_backlog_wait_ms",
+          "active_agent_execution_ms",
+          "remote_ci_wait_ms",
+          "peer_review_queue_wait_ms",
+          "human_wait_ms",
+          "unattributed_gap_ms",
+          "rework_ms",
+          "rework_rounds",
+          "review_rounds",
+          "escalation_count",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens",
+          "updated_at"
+        ],
+        "properties": {
+          "active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "cycle_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalation_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_claimed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "handoff_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "issue_number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": "string"
+          },
+          "lead_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "merged_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer_review_queue_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pr_opened_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pre_claim_backlog_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pre_claim_triage_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remote_ci_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "review_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rework_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/IssueLifecycleStatus"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "triage_completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "unattributed_gap_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "LifecycleUpdatedEvent": {
+        "type": "object",
+        "description": "SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes\nor updates an issue lifecycle.",
+        "required": [
+          "lifecycle"
+        ],
+        "properties": {
+          "lifecycle": {
+            "$ref": "#/components/schemas/IssueLifecycleSummary"
           }
         }
       },
@@ -716,6 +1041,83 @@
         "description": "Validated open-ended stage identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase `snake_case` identifiers matching `^[a-z][a-z0-9_]*$`, including all\nbuilt-in [`Stage`] variants as well as future or custom workflow stages (for example,\n`security_scan` or `design_critique`).",
         "pattern": "^[a-z][a-z0-9_]*$"
       },
+      "StoredTelemetryEvent": {
+        "type": "object",
+        "required": [
+          "seq",
+          "record"
+        ],
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/LogRecord"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "StreamHeartbeatEvent": {
+        "type": "object",
+        "description": "SSE `stream.heartbeat` keep-alive frame emitted periodically so reverse proxies do not drop\nidle connections.",
+        "required": [
+          "server_time"
+        ],
+        "properties": {
+          "last_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "server_time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "StreamResyncRequiredEvent": {
+        "type": "object",
+        "description": "SSE `stream.resync_required` payload signaling that a client fell behind the bounded replay\nor live broadcast window and must execute a full REST snapshot refresh.",
+        "required": [
+          "reason",
+          "replay_window"
+        ],
+        "properties": {
+          "last_event_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replay_window": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "TelemetryStreamEvent": {
+        "type": "object",
+        "description": "SSE `telemetry.event` payload carrying a persisted telemetry event and its store sequence\nnumber.",
+        "required": [
+          "seq",
+          "record"
+        ],
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/LogRecord"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "WorkflowId": {
         "type": "string",
         "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
@@ -742,6 +1144,10 @@
     {
       "name": "fleet",
       "description": "Live agent fleet liveness views"
+    },
+    {
+      "name": "stream",
+      "description": "Live Server-Sent Events (SSE) stream with Last-Event-ID replay"
     }
   ]
 }
