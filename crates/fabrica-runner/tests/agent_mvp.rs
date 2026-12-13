@@ -596,7 +596,7 @@ exit 1
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier),
+            Arc::new(GitWorktreeVerifier::default()),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh"),
     );
@@ -790,7 +790,7 @@ async fn graceful_shutdown_tears_down_active_copilot_process_group_and_cleans_wo
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier),
+            Arc::new(GitWorktreeVerifier::default()),
         )
         .with_binaries(sleeping_copilot.display().to_string(), "gh")
         .with_teardown_grace(Duration::from_millis(200)),
@@ -978,7 +978,7 @@ exit 1
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier),
+            Arc::new(GitWorktreeVerifier::default()),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh"),
     );
@@ -1207,7 +1207,7 @@ exit 1
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier),
+            Arc::new(GitWorktreeVerifier::default()),
         )
         .with_binaries(fake_copilot.display().to_string(), "gh"),
     );

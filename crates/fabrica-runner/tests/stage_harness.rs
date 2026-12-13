@@ -200,7 +200,7 @@ exit 0
         logger,
         metrics,
         creds,
-        Arc::new(GitWorktreeVerifier),
+        Arc::new(GitWorktreeVerifier::default()),
     )
     .with_binaries(
         fake_copilot.display().to_string(),

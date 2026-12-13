@@ -745,6 +745,15 @@ fn build_stage_variables(
     vars.insert("adr_index".to_string(), adr_index);
     vars.insert("relevant_adrs".to_string(), relevant_adrs);
     vars.insert("agents_guide".to_string(), ctx.agents_guide.clone());
+    vars.insert(
+        "base_branch".to_string(),
+        ctx.base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or("main")
+            .to_string(),
+    );
 
     // Stage-specific variables
     let pr_number_str = ctx
@@ -1681,5 +1690,39 @@ mod tests {
                 .content
                 .contains("Full files and Git history remain directly inspectable")
         );
+    }
+
+    #[test]
+    fn prompts_interpolate_non_main_base_branch() {
+        let mut ctx = sample_context();
+        ctx.base_branch = Some("master".to_string());
+        let budgets = PromptBudgetsConfig::default();
+        let overrides = PromptOverrides::default();
+
+        for stage in [
+            Stage::Readiness,
+            Stage::Implementation,
+            Stage::Review,
+            Stage::ConflictResolution,
+            Stage::Followup,
+        ] {
+            let rendered = render_stage_prompt(stage, &ctx, &overrides, &budgets).unwrap();
+            assert!(
+                rendered.content.contains("origin/master"),
+                "stage {} should reference origin/master",
+                stage.as_str()
+            );
+            assert!(
+                !rendered.content.contains("origin/main"),
+                "stage {} should not hardcode origin/main",
+                stage.as_str()
+            );
+        }
+
+        // Blank/None base_branch falls back to "main"
+        ctx.base_branch = None;
+        let fallback =
+            render_stage_prompt(Stage::Implementation, &ctx, &overrides, &budgets).unwrap();
+        assert!(fallback.content.contains("origin/main"));
     }
 }

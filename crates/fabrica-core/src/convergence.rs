@@ -1200,10 +1200,16 @@ pub fn format_ci_inherited_from_main_comment(failing_checks: &[String], main_ref
 
 pub fn format_sync_comment(
     conflict_resolution: Option<&ConflictResolutionOutput>,
+    default_branch: &str,
     marker_line: &str,
 ) -> String {
+    let branch = if default_branch.trim().is_empty() {
+        "main"
+    } else {
+        default_branch.trim()
+    };
     let mut out = String::new();
-    let _ = writeln!(out, "## Synced Branch with `origin/main`\n");
+    let _ = writeln!(out, "## Synced Branch with `origin/{branch}`\n");
     if let Some(cr) = conflict_resolution {
         let _ = writeln!(out, "{}\n", cr.summary.trim());
         if !cr.resolved_files.is_empty() {
@@ -1216,7 +1222,7 @@ pub fn format_sync_comment(
     } else {
         let _ = writeln!(
             out,
-            "Merged `origin/main` cleanly with no conflicts and verified local checks before pushing.\n"
+            "Merged `origin/{branch}` cleanly with no conflicts and verified local checks before pushing.\n"
         );
     }
     let _ = writeln!(out, "{marker_line}");
@@ -1734,5 +1740,32 @@ index 1111111..2222222 100644
                 "PRRT_empty"
             ]
         );
+    }
+
+    #[test]
+    fn format_sync_comment_uses_configured_default_branch() {
+        let marker = "<!-- fabrica:attempt:test -->";
+        let clean = format_sync_comment(None, "master", marker);
+        assert!(clean.contains("`origin/master`"));
+        assert!(!clean.contains("`origin/main`"));
+
+        let fallback = format_sync_comment(None, "   ", marker);
+        assert!(fallback.contains("`origin/main`"));
+
+        let resolved = ConflictResolutionOutput {
+            schema_version: 1,
+            stage: crate::stage::Stage::ConflictResolution,
+            summary: "Resolved Cargo.toml conflict".to_string(),
+            status: crate::output::ConflictResolutionStatus::Resolved,
+            resolved_files: vec![crate::output::ResolvedFile {
+                path: "Cargo.toml".to_string(),
+                resolution_summary: "Kept both entries".to_string(),
+            }],
+            tests_run: vec![],
+            blocking_reason: None,
+        };
+        let conflict_comment = format_sync_comment(Some(&resolved), "trunk", marker);
+        assert!(conflict_comment.contains("`origin/trunk`"));
+        assert!(conflict_comment.contains("### Resolved Conflicts"));
     }
 }
