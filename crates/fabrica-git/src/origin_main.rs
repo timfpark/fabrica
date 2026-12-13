@@ -1,4 +1,7 @@
-use crate::worktree::{WorktreeError, read_file_from_origin_main, scrubbed_git_command};
+use crate::worktree::{
+    DEFAULT_BRANCH_NAME, WorktreeError, normalize_default_branch, origin_branch_ref,
+    read_file_from_origin_branch, scrubbed_git_command,
+};
 use fabrica_core::copilot::{
     GitPostConditionVerifier, GitVerifyError, GitWorktreeState, OriginMainReader,
 };
@@ -25,12 +28,14 @@ fn run_git_status_ok(dir: &Path, args: &[&str]) -> Result<bool, std::io::Error> 
     Ok(status.success())
 }
 
-/// Lists tracked files on `origin/main` under `path_prefix` (or the whole tree when empty).
-pub fn list_files_in_origin_main(
+/// Lists tracked files on `origin/<default_branch>` under `path_prefix` (or the whole tree when empty).
+pub fn list_files_in_origin_branch(
     repo_root: &Path,
+    default_branch: &str,
     path_prefix: &str,
 ) -> Result<Vec<String>, WorktreeError> {
-    let mut args = vec!["ls-tree", "-r", "--name-only", "refs/remotes/origin/main"];
+    let remote_ref = origin_branch_ref(default_branch);
+    let mut args = vec!["ls-tree", "-r", "--name-only", remote_ref.as_str()];
     if !path_prefix.is_empty() {
         args.push("--");
         args.push(path_prefix);
@@ -44,22 +49,45 @@ pub fn list_files_in_origin_main(
         .collect())
 }
 
-/// Reads `.fabrica/prompts/` overrides and Stage 4 `scoped_guides` exclusively from `origin/main`
-/// per ADR 0003 Section 1 so feature/PR branches cannot tamper with prompts or review guides.
+/// Lists tracked files on `origin/main` under `path_prefix` (or the whole tree when empty).
+pub fn list_files_in_origin_main(
+    repo_root: &Path,
+    path_prefix: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    list_files_in_origin_branch(repo_root, DEFAULT_BRANCH_NAME, path_prefix)
+}
+
+/// Reads `.fabrica/prompts/` overrides and Stage 4 `scoped_guides` exclusively from
+/// `origin/<default_branch>` per ADR 0003 Section 1 so feature/PR branches cannot tamper with
+/// prompts or review guides.
 #[derive(Debug, Clone)]
 pub struct OriginMainPromptLoader {
     repo_root: PathBuf,
+    default_branch: String,
 }
 
 impl OriginMainPromptLoader {
     pub fn new(repo_root: impl Into<PathBuf>) -> Self {
         Self {
             repo_root: repo_root.into(),
+            default_branch: DEFAULT_BRANCH_NAME.to_string(),
         }
     }
 
+    /// Configures the remote default branch name (defaults to `"main"` when unspecified or blank).
+    #[must_use]
+    pub fn with_default_branch(mut self, default_branch: impl Into<String>) -> Self {
+        let raw = default_branch.into();
+        self.default_branch = normalize_default_branch(Some(&raw)).to_string();
+        self
+    }
+
+    pub fn default_branch(&self) -> &str {
+        &self.default_branch
+    }
+
     fn read_optional(&self, relative_path: &str) -> Option<String> {
-        read_file_from_origin_main(&self.repo_root, relative_path).ok()
+        read_file_from_origin_branch(&self.repo_root, &self.default_branch, relative_path).ok()
     }
 }
 
@@ -116,10 +144,14 @@ impl OriginMainReader for OriginMainPromptLoader {
             }
         }
 
-        // Load all `.github/instructions/*.instructions.md` from `origin/main` so `fabrica-core`
+        // Load all `.github/instructions/*.instructions.md` from `origin/<default_branch>` so `fabrica-core`
         // can match their `applyTo` globs deterministically against `changed_files`.
         let mut instruction_files = Vec::new();
-        if let Ok(entries) = list_files_in_origin_main(&self.repo_root, ".github/instructions") {
+        if let Ok(entries) = list_files_in_origin_branch(
+            &self.repo_root,
+            &self.default_branch,
+            ".github/instructions",
+        ) {
             for rel_path in entries {
                 if rel_path.ends_with(".instructions.md")
                     && let Some(content) = self.read_optional(&rel_path)
@@ -138,8 +170,29 @@ impl OriginMainReader for OriginMainPromptLoader {
 }
 
 /// Inspects Git post-exit invariants for read-only and mutating stages (ADR 0003).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitWorktreeVerifier;
+#[derive(Debug, Clone)]
+pub struct GitWorktreeVerifier {
+    default_branch: String,
+}
+
+impl Default for GitWorktreeVerifier {
+    fn default() -> Self {
+        Self::new(DEFAULT_BRANCH_NAME)
+    }
+}
+
+impl GitWorktreeVerifier {
+    pub fn new(default_branch: impl Into<String>) -> Self {
+        let raw = default_branch.into();
+        Self {
+            default_branch: normalize_default_branch(Some(&raw)).to_string(),
+        }
+    }
+
+    pub fn default_branch(&self) -> &str {
+        &self.default_branch
+    }
+}
 
 impl GitPostConditionVerifier for GitWorktreeVerifier {
     fn inspect_worktree(
@@ -173,14 +226,10 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
         };
         let has_merge_head = merge_head_path.exists();
 
+        let remote_ref = origin_branch_ref(&self.default_branch);
         let origin_main_is_ancestor = run_git_status_ok(
             workdir,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                "refs/remotes/origin/main",
-                "HEAD",
-            ],
+            &["merge-base", "--is-ancestor", &remote_ref, "HEAD"],
         )
         .unwrap_or(false);
 
@@ -318,7 +367,7 @@ mod tests {
     #[test]
     fn verifies_git_post_conditions_for_readonly_and_mutating_stages() {
         let (_tmp, clone, main_sha) = setup_repo_with_origin_main();
-        let verifier = GitWorktreeVerifier;
+        let verifier = GitWorktreeVerifier::default();
 
         // Feature branch has 1 commit ahead of main_sha and clean tree -> Implementation passes
         let state = verifier.inspect_worktree(&clone, &main_sha).unwrap();
@@ -337,6 +386,90 @@ mod tests {
         assert!(
             check_git_post_conditions(Stage::Implementation, &main_sha, &dirty_state, true)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn prompt_loader_and_verifier_support_non_main_default_branch() {
+        let root = tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let seed = root.path().join("seed");
+        let clone = root.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=master"]);
+        git(&seed, &["init", "--initial-branch=master"]);
+        git(&seed, &["config", "user.name", "Synthetic Bot"]);
+        git(&seed, &["config", "user.email", "bot@example.invalid"]);
+
+        std::fs::create_dir_all(seed.join(".fabrica/prompts")).unwrap();
+        std::fs::create_dir_all(seed.join(".github/instructions")).unwrap();
+        std::fs::create_dir_all(seed.join("crates/core/src")).unwrap();
+        std::fs::write(
+            seed.join(".fabrica/prompts/review.append.md"),
+            "Master review checklist.",
+        )
+        .unwrap();
+        std::fs::write(
+            seed.join("crates/core/AGENTS.md"),
+            "Core AGENTS from master.",
+        )
+        .unwrap();
+        std::fs::write(seed.join("crates/core/src/lib.rs"), "pub fn x() {}\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: seed master"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "master"]);
+
+        git(
+            root.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+        git(&clone, &["config", "user.name", "Synthetic Bot"]);
+        git(&clone, &["config", "user.email", "bot@example.invalid"]);
+        let master_sha = git(&clone, &["rev-parse", "refs/remotes/origin/master"]);
+
+        // Tamper on local feature branch; loader must read from origin/master.
+        git(&clone, &["checkout", "-b", "issue/108-non-main"]);
+        std::fs::write(
+            clone.join(".fabrica/prompts/review.append.md"),
+            "TAMPERED REVIEW",
+        )
+        .unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-m", "feat: branch commit"]);
+
+        let loader = OriginMainPromptLoader::new(&clone).with_default_branch("master");
+        let overrides = loader
+            .load_prompt_overrides(".fabrica/prompts", Stage::Review)
+            .unwrap();
+        assert_eq!(
+            overrides.stage_append.as_deref(),
+            Some("Master review checklist.")
+        );
+
+        let guides = loader
+            .load_scoped_guides(&["crates/core/src/lib.rs".to_string()])
+            .unwrap();
+        assert_eq!(guides.subdir_agents.len(), 1);
+        assert_eq!(guides.subdir_agents[0].1, "Core AGENTS from master.");
+
+        // GitWorktreeVerifier configured for "master" sees origin/master as ancestor.
+        let verifier = GitWorktreeVerifier::new("master");
+        let state = verifier.inspect_worktree(&clone, &master_sha).unwrap();
+        assert!(state.clean);
+        assert_eq!(state.commits_ahead_of_base, 1);
+        assert!(state.origin_main_is_ancestor);
+        assert!(
+            check_git_post_conditions(Stage::ConflictResolution, &master_sha, &state, true).is_ok()
         );
     }
 }

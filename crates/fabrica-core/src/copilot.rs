@@ -892,7 +892,7 @@ pub fn check_git_post_conditions(
                 }
                 if !worktree.origin_main_is_ancestor {
                     return Err(
-                        "conflict_resolution HEAD does not contain origin/main as an ancestor"
+                        "conflict_resolution HEAD does not contain the remote default branch as an ancestor"
                             .to_string(),
                     );
                 }
