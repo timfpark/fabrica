@@ -175,11 +175,12 @@ eval "$(./tools/cli pool env --name alejandro)"
 3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
 4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
 5. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (skipped when `--skip-rust` or explicit Markdown path arguments are passed).
+6. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 
 * `bash` and `git`
-* Node.js (`npx`) or a matching local `markdownlint-cli2` binary
+* Node.js matching `webapp/package.json` (`engines.node`) with `npm` and `npx` (or a matching local `markdownlint-cli2` binary when `--skip-webapp` is passed)
 * Rust toolchain (`cargo`, `rustfmt`, `clippy`) matching `rust-toolchain.toml` (unless `--skip-rust` is passed)
 
 ### Check usage
@@ -191,8 +192,8 @@ eval "$(./tools/cli pool env --name alejandro)"
 # Validate specific Markdown files or directories
 ./tools/check README.md docs/
 
-# Skip Rust workspace checks (for example, when CI runs Rust in parallel jobs)
-./tools/check --skip-rust
+# Skip Rust or webapp checks (for example, when CI runs jobs in parallel)
+./tools/check --skip-rust --skip-webapp
 
 # Allow running checks on the default branch (for example, after pulling main)
 ./tools/check --allow-default-branch
