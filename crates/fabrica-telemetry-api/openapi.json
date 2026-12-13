@@ -220,6 +220,308 @@
         ]
       }
     },
+    "/v1/baselines/ci": {
+      "get": {
+        "tags": [
+          "baselines"
+        ],
+        "summary": "Returns rolling pre/post-merge CI check (or aggregate CI run wait) execution baselines\ngrouped by `(repo, check_name, runner_label, branch_context)`.",
+        "operationId": "get_ci_baselines_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to include all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "check_name",
+            "in": "query",
+            "description": "Optional exact CI check name filter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "rust-test"
+          },
+          {
+            "name": "runner_label",
+            "in": "query",
+            "description": "Optional runner label filter (for example `ubuntu-latest`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "ubuntu-latest"
+          },
+          {
+            "name": "branch_context",
+            "in": "query",
+            "description": "Optional branch context filter (`pr`, `main`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "pr"
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Optional baseline source filter (`ci_check` by default, or `ci_run` for aggregate CI wait time).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "ci_check"
+          },
+          {
+            "name": "max_recent_samples",
+            "in": "query",
+            "description": "Maximum number of recent samples returned per baseline group (default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rolling CI execution duration baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiBaselinesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/baselines/commands": {
+      "get": {
+        "tags": [
+          "baselines"
+        ],
+        "summary": "Returns rolling pre/post-merge command execution baselines grouped by\n`(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`.",
+        "operationId": "get_command_baselines_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to include all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "command_fingerprint",
+            "in": "query",
+            "description": "Optional exact command fingerprint filter.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "cmd:aaa111"
+          },
+          {
+            "name": "host_profile_hash",
+            "in": "query",
+            "description": "Optional exact host profile hash filter (for example `host:0123456789abcdef`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "host:0123456789abcdef"
+          },
+          {
+            "name": "cache_state",
+            "in": "query",
+            "description": "Optional cache state filter (`cold`, `warm`, `unknown`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "warm"
+          },
+          {
+            "name": "branch_context",
+            "in": "query",
+            "description": "Optional branch context filter (`pr`, `main`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "pr"
+          },
+          {
+            "name": "max_recent_samples",
+            "in": "query",
+            "description": "Maximum number of recent samples returned per baseline group (default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rolling command execution duration baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandBaselinesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/fleet/agents": {
       "get": {
         "tags": [
@@ -904,6 +1206,106 @@
         ]
       }
     },
+    "/v1/reviews/effectiveness": {
+      "get": {
+        "tags": [
+          "reviews"
+        ],
+        "summary": "Returns peer review effectiveness metrics grouped by `(author_model, reviewer_model)`\nacross one or all repositories, optionally sliced by `agent` and `[from, to]`.",
+        "operationId": "get_reviews_effectiveness_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (matches either reviewer or author on the reviewed PR/issue).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound on review submission timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound on review submission timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Peer review effectiveness metrics grouped by (author_model, reviewer_model)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewsEffectivenessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/stream/events": {
       "get": {
         "tags": [
@@ -1326,6 +1728,179 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "CiBaselineGroup": {
+        "type": "object",
+        "required": [
+          "repo",
+          "check_name",
+          "runner_label",
+          "branch_context",
+          "distribution",
+          "recent_samples"
+        ],
+        "properties": {
+          "branch_context": {
+            "type": "string"
+          },
+          "check_name": {
+            "type": "string"
+          },
+          "distribution": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "recent_samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CiBaselineSample"
+            }
+          },
+          "repo": {
+            "type": "string"
+          },
+          "runner_label": {
+            "type": "string"
+          }
+        }
+      },
+      "CiBaselineSample": {
+        "type": "object",
+        "required": [
+          "ts",
+          "duration_ms"
+        ],
+        "properties": {
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CiBaselinesResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CiBaselineGroup"
+            }
+          }
+        }
+      },
+      "CommandBaselineGroup": {
+        "type": "object",
+        "required": [
+          "repo",
+          "command_fingerprint",
+          "cache_state",
+          "host_profile_hash",
+          "branch_context",
+          "distribution",
+          "recent_samples"
+        ],
+        "properties": {
+          "branch_context": {
+            "type": "string"
+          },
+          "cache_state": {
+            "type": "string"
+          },
+          "command_fingerprint": {
+            "type": "string"
+          },
+          "distribution": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "host_profile_hash": {
+            "type": "string"
+          },
+          "recent_samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandBaselineSample"
+            }
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "CommandBaselineSample": {
+        "type": "object",
+        "required": [
+          "ts",
+          "duration_ms"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CommandBaselinesResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommandBaselineGroup"
+            }
           }
         }
       },
@@ -2279,6 +2854,85 @@
           }
         }
       },
+      "ReviewEffectivenessGroup": {
+        "type": "object",
+        "required": [
+          "author_model",
+          "reviewer_model",
+          "review_count",
+          "blocking_findings",
+          "non_blocking_findings",
+          "fixed_count",
+          "disputed_count",
+          "deferred_count",
+          "first_pass_approval_rate",
+          "mean_rework_rounds",
+          "review_queue_wait_ms"
+        ],
+        "properties": {
+          "author_model": {
+            "type": "string"
+          },
+          "blocking_findings": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "deferred_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "disputed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "first_pass_approval_rate": {
+            "type": "number",
+            "format": "double"
+          },
+          "fixed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "mean_rework_rounds": {
+            "type": "number",
+            "format": "double"
+          },
+          "non_blocking_findings": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "review_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "reviewer_model": {
+            "type": "string"
+          }
+        }
+      },
+      "ReviewsEffectivenessResponse": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewEffectivenessGroup"
+            }
+          }
+        }
+      },
       "StageBreakdownItem": {
         "type": "object",
         "required": [
@@ -2512,6 +3166,14 @@
     {
       "name": "locks",
       "description": "Backlog lock acquisition, contention, staleness, and wait/hold distributions"
+    },
+    {
+      "name": "reviews",
+      "description": "Peer review effectiveness grouped by author and reviewer models"
+    },
+    {
+      "name": "baselines",
+      "description": "Rolling pre-merge and post-merge command and CI duration baselines"
     },
     {
       "name": "stream",

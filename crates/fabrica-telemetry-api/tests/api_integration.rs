@@ -2395,3 +2395,572 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() {
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::telemetry_api::{
+        CiBaselinesResponse, CommandBaselinesResponse, ReviewsEffectivenessResponse,
+    };
+    use fabrica_telemetry::{TelemetryAuthConfig, compute_host_profile_hash};
+    use serde_json::{Map, json};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("reviews_baselines_e2e.sqlite");
+    let store: Arc<dyn TelemetryStore> = Arc::new(SqliteTelemetryStore::open(&db_path).unwrap());
+
+    let policy = TelemetryAuthConfig {
+        ingest_token: Some(SecretString::new("ingest-secret")),
+        read_token: Some(SecretString::new("read-secret")),
+        allow_insecure_no_auth: false,
+    }
+    .resolve("127.0.0.1:0".parse().unwrap())
+    .unwrap();
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::new(),
+        TelemetryServerConfig {
+            auth: policy,
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    let ts = |hour: u32, min: u32| -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(&format!("2026-12-12T{hour:02}:{min:02}:00Z"))
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+
+    let make_ev = |id: &str,
+                   repo: &str,
+                   agent: &str,
+                   stage: Option<Stage>,
+                   issue_number: Option<u64>,
+                   pr_number: Option<u64>,
+                   event: &str,
+                   occurred: DateTime<Utc>,
+                   fields: Map<String, serde_json::Value>| {
+        let corr = CorrelationContext {
+            agent: agent.to_string(),
+            repo: repo.to_string(),
+            run_id: format!("run-{id}"),
+            stage: stage.map(StageId::from),
+            issue_number,
+            issue_trace_id: issue_number.map(|n| compute_issue_trace_id(repo, n)),
+            pr_number,
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(LogLevel::Info, event, &corr, occurred, fields);
+        rec.event_id = id.to_string();
+        rec
+    };
+
+    let host_linux = HostProfile {
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        cpu_count: 8,
+        containerized: true,
+    };
+    let host_mac = HostProfile {
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        cpu_count: 10,
+        containerized: false,
+    };
+    let host_linux_hash = compute_host_profile_hash(&host_linux);
+
+    let mut impl_sonnet = Map::new();
+    impl_sonnet.insert("model".to_string(), json!("claude-sonnet-4"));
+    impl_sonnet.insert(event_fields::DURATION_MS.to_string(), json!(60_000));
+
+    let mut impl_gemini = Map::new();
+    impl_gemini.insert("model".to_string(), json!("gemini-2.5-pro"));
+    impl_gemini.insert(event_fields::DURATION_MS.to_string(), json!(50_000));
+
+    let mut claim_pr_100_r1 = Map::new();
+    claim_pr_100_r1.insert("target_type".to_string(), json!("pr"));
+    claim_pr_100_r1.insert("queue_wait_ms".to_string(), json!(12_000));
+
+    let mut rev_100_r1 = Map::new();
+    rev_100_r1.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
+    rev_100_r1.insert("blocking_count".to_string(), json!(2));
+    rev_100_r1.insert("non_blocking_count".to_string(), json!(1));
+    rev_100_r1.insert("model".to_string(), json!("gpt-5-codex"));
+
+    let mut fb_100_r1 = Map::new();
+    fb_100_r1.insert("implemented_count".to_string(), json!(2));
+    fb_100_r1.insert("declined_count".to_string(), json!(0));
+    fb_100_r1.insert("deferred_count".to_string(), json!(1));
+
+    let mut claim_pr_100_r2 = Map::new();
+    claim_pr_100_r2.insert("target_type".to_string(), json!("pr"));
+    claim_pr_100_r2.insert("queue_wait_ms".to_string(), json!(6_000));
+
+    let mut rev_100_r2 = Map::new();
+    rev_100_r2.insert(event_fields::VERDICT.to_string(), json!("approve"));
+    rev_100_r2.insert("blocking_count".to_string(), json!(0));
+    rev_100_r2.insert("non_blocking_count".to_string(), json!(0));
+    rev_100_r2.insert("model".to_string(), json!("gpt-5-codex"));
+
+    let mut claim_pr_200 = Map::new();
+    claim_pr_200.insert("target_type".to_string(), json!("pr"));
+    claim_pr_200.insert("queue_wait_ms".to_string(), json!(18_000));
+
+    let mut rev_200 = Map::new();
+    rev_200.insert(event_fields::VERDICT.to_string(), json!("approve"));
+    rev_200.insert("blocking_count".to_string(), json!(0));
+    rev_200.insert("non_blocking_count".to_string(), json!(1));
+    rev_200.insert("model".to_string(), json!("claude-opus-4"));
+
+    let cmd_fields = |fp: &str, cache: &str, host: &HostProfile, branch: &str, dur: u64| {
+        let mut f = Map::new();
+        f.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        f.insert("command_fingerprint".to_string(), json!(fp));
+        f.insert("cache_state".to_string(), json!(cache));
+        f.insert(
+            "host_profile_hash".to_string(),
+            json!(compute_host_profile_hash(host)),
+        );
+        f.insert("branch_context".to_string(), json!(branch));
+        f.insert(event_fields::DURATION_MS.to_string(), json!(dur));
+        f.insert("exit_code".to_string(), json!(0));
+        f
+    };
+
+    let ci_check_fields = |name: &str, runner: &str, branch: &str, dur: u64| {
+        let mut f = Map::new();
+        f.insert("check_name".to_string(), json!(name));
+        f.insert("runner_label".to_string(), json!(runner));
+        f.insert("branch_context".to_string(), json!(branch));
+        f.insert("conclusion".to_string(), json!("success"));
+        f.insert(event_fields::DURATION_MS.to_string(), json!(dur));
+        f
+    };
+
+    let mut ci_run_fields = Map::new();
+    ci_run_fields.insert("branch_context".to_string(), json!("pr"));
+    ci_run_fields.insert("outcome".to_string(), json!("success"));
+    ci_run_fields.insert(event_fields::WAIT_MS.to_string(), json!(42_000));
+
+    let batch = IngestEventsRequest {
+        events: vec![
+            // Review lifecycle in octo/alpha (author=agent-a, reviewer=agent-b)
+            make_ev(
+                "e2e-impl-10",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                Some(10),
+                None,
+                events::COPILOT_COMPLETED,
+                ts(9, 0),
+                impl_sonnet,
+            ),
+            make_ev(
+                "e2e-pr-100",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                Some(10),
+                Some(100),
+                events::PR_OPENED,
+                ts(9, 5),
+                Map::new(),
+            ),
+            make_ev(
+                "e2e-rclaim-100-1",
+                "octo/alpha",
+                "agent-b[bot]",
+                Some(Stage::Review),
+                Some(10),
+                Some(100),
+                events::WORK_CLAIMED,
+                ts(9, 10),
+                claim_pr_100_r1,
+            ),
+            make_ev(
+                "e2e-rev-100-1",
+                "octo/alpha",
+                "agent-b[bot]",
+                Some(Stage::Review),
+                Some(10),
+                Some(100),
+                events::REVIEW_SUBMITTED,
+                ts(9, 15),
+                rev_100_r1,
+            ),
+            make_ev(
+                "e2e-fb-100-1",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::Feedback),
+                Some(10),
+                Some(100),
+                events::FEEDBACK_COMPLETED,
+                ts(9, 25),
+                fb_100_r1,
+            ),
+            make_ev(
+                "e2e-rclaim-100-2",
+                "octo/alpha",
+                "agent-b[bot]",
+                Some(Stage::Review),
+                Some(10),
+                Some(100),
+                events::WORK_CLAIMED,
+                ts(9, 30),
+                claim_pr_100_r2,
+            ),
+            make_ev(
+                "e2e-rev-100-2",
+                "octo/alpha",
+                "agent-b[bot]",
+                Some(Stage::Review),
+                Some(10),
+                Some(100),
+                events::REVIEW_SUBMITTED,
+                ts(9, 35),
+                rev_100_r2,
+            ),
+            // Review lifecycle in octo/beta (author=agent-c, reviewer=agent-a)
+            make_ev(
+                "e2e-impl-20",
+                "octo/beta",
+                "agent-c[bot]",
+                Some(Stage::Implementation),
+                Some(20),
+                None,
+                events::COPILOT_COMPLETED,
+                ts(10, 0),
+                impl_gemini,
+            ),
+            make_ev(
+                "e2e-pr-200",
+                "octo/beta",
+                "agent-c[bot]",
+                Some(Stage::Implementation),
+                Some(20),
+                Some(200),
+                events::PR_OPENED,
+                ts(10, 5),
+                Map::new(),
+            ),
+            make_ev(
+                "e2e-rclaim-200",
+                "octo/beta",
+                "agent-a[bot]",
+                Some(Stage::Review),
+                Some(20),
+                Some(200),
+                events::WORK_CLAIMED,
+                ts(10, 10),
+                claim_pr_200,
+            ),
+            make_ev(
+                "e2e-rev-200",
+                "octo/beta",
+                "agent-a[bot]",
+                Some(Stage::Review),
+                Some(20),
+                Some(200),
+                events::REVIEW_SUBMITTED,
+                ts(10, 15),
+                rev_200,
+            ),
+            // Command baselines across two repos, two hosts, two agents
+            make_ev(
+                "e2e-cmd-1",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                Some(10),
+                Some(100),
+                events::COMMAND_COMPLETED,
+                ts(9, 2),
+                cmd_fields("cmd:cargo-test", "warm", &host_linux, "pr", 2_000),
+            ),
+            make_ev(
+                "e2e-cmd-2",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                Some(10),
+                Some(100),
+                events::COMMAND_COMPLETED,
+                ts(9, 4),
+                cmd_fields("cmd:cargo-test", "warm", &host_linux, "pr", 4_000),
+            ),
+            make_ev(
+                "e2e-cmd-3",
+                "octo/beta",
+                "agent-c[bot]",
+                Some(Stage::Implementation),
+                Some(20),
+                Some(200),
+                events::COMMAND_COMPLETED,
+                ts(10, 2),
+                cmd_fields("cmd:cargo-test", "cold", &host_mac, "main", 8_000),
+            ),
+            // CI check + CI run baselines
+            make_ev(
+                "e2e-ci-1",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::CiFix),
+                Some(10),
+                Some(100),
+                events::CI_CHECK_COMPLETED,
+                ts(9, 6),
+                ci_check_fields("rust-test", "ubuntu-latest", "pr", 20_000),
+            ),
+            make_ev(
+                "e2e-ci-2",
+                "octo/beta",
+                "agent-c[bot]",
+                Some(Stage::CiFix),
+                Some(20),
+                Some(200),
+                events::CI_CHECK_COMPLETED,
+                ts(10, 6),
+                ci_check_fields("rust-test", "ubuntu-latest", "main", 15_000),
+            ),
+            make_ev(
+                "e2e-cirun-1",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::CiFix),
+                Some(10),
+                Some(100),
+                events::CI_RUN_COMPLETED,
+                ts(9, 7),
+                ci_run_fields,
+            ),
+        ],
+    };
+
+    let ingest_resp: IngestResponse = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .bearer_auth("ingest-secret")
+        .json(&batch)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.accepted, 17);
+
+    // 1. Auth enforced on all three endpoints
+    for path in [
+        "/v1/reviews/effectiveness",
+        "/v1/baselines/commands",
+        "/v1/baselines/ci",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base_url}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // 2. GET /v1/reviews/effectiveness: all-repo aggregation
+    let all_reviews: ReviewsEffectivenessResponse = client
+        .get(format!("{base_url}/v1/reviews/effectiveness"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_reviews.groups.len(), 2);
+
+    let g0 = &all_reviews.groups[0];
+    assert_eq!(g0.author_model, "claude-sonnet-4");
+    assert_eq!(g0.reviewer_model, "gpt-5-codex");
+    assert_eq!(g0.review_count, 2);
+    assert_eq!(g0.blocking_findings, 2);
+    assert_eq!(g0.non_blocking_findings, 1);
+    assert_eq!(g0.fixed_count, 2);
+    assert_eq!(g0.disputed_count, 0);
+    assert_eq!(g0.deferred_count, 1);
+    assert!((g0.first_pass_approval_rate - 0.0).abs() < 1e-9);
+    assert!((g0.mean_rework_rounds - 1.0).abs() < 1e-9);
+    assert_eq!(g0.review_queue_wait_ms.count, 2);
+    assert_eq!(g0.review_queue_wait_ms.mean_ms, Some(9_000.0));
+
+    let g1 = &all_reviews.groups[1];
+    assert_eq!(g1.author_model, "gemini-2.5-pro");
+    assert_eq!(g1.reviewer_model, "claude-opus-4");
+    assert_eq!(g1.review_count, 1);
+    assert!((g1.first_pass_approval_rate - 1.0).abs() < 1e-9);
+    assert!((g1.mean_rework_rounds - 0.0).abs() < 1e-9);
+    assert_eq!(g1.review_queue_wait_ms.p50_ms, Some(18_000.0));
+
+    // Single-repo & per-agent review slicing
+    let beta_reviews: ReviewsEffectivenessResponse = client
+        .get(format!("{base_url}/v1/reviews/effectiveness"))
+        .query(&[("repo", "octo/beta")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(beta_reviews.groups.len(), 1);
+    assert_eq!(beta_reviews.groups[0].reviewer_model, "claude-opus-4");
+
+    let agent_b_reviews: ReviewsEffectivenessResponse = client
+        .get(format!("{base_url}/v1/reviews/effectiveness"))
+        .query(&[("agent", "agent-b[bot]")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agent_b_reviews.groups.len(), 1);
+    assert_eq!(agent_b_reviews.groups[0].reviewer_model, "gpt-5-codex");
+
+    // 3. GET /v1/baselines/commands: all-repo, filter params, per-agent, max_recent_samples
+    let all_cmds: CommandBaselinesResponse = client
+        .get(format!("{base_url}/v1/baselines/commands"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_cmds.groups.len(), 2);
+
+    let filtered_cmds: CommandBaselinesResponse = client
+        .get(format!("{base_url}/v1/baselines/commands"))
+        .query(&[
+            ("repo", "octo/alpha"),
+            ("agent", "agent-a[bot]"),
+            ("command_fingerprint", "cmd:cargo-test"),
+            ("host_profile_hash", host_linux_hash.as_str()),
+            ("cache_state", "warm"),
+            ("branch_context", "pr"),
+            ("max_recent_samples", "1"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered_cmds.groups.len(), 1);
+    assert_eq!(filtered_cmds.groups[0].distribution.count, 2);
+    assert_eq!(filtered_cmds.groups[0].distribution.mean_ms, Some(3_000.0));
+    assert_eq!(filtered_cmds.groups[0].recent_samples.len(), 1);
+    assert_eq!(filtered_cmds.groups[0].recent_samples[0].duration_ms, 4_000);
+
+    // 4. GET /v1/baselines/ci: default ci_check, filters, per-agent, and explicit source=ci_run
+    let all_ci: CiBaselinesResponse = client
+        .get(format!("{base_url}/v1/baselines/ci"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_ci.groups.len(), 2);
+
+    let main_ci: CiBaselinesResponse = client
+        .get(format!("{base_url}/v1/baselines/ci"))
+        .query(&[
+            ("agent", "agent-c[bot]"),
+            ("check_name", "rust-test"),
+            ("runner_label", "ubuntu-latest"),
+            ("branch_context", "main"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(main_ci.groups.len(), 1);
+    assert_eq!(main_ci.groups[0].repo, "octo/beta");
+    assert_eq!(main_ci.groups[0].distribution.p50_ms, Some(15_000.0));
+
+    let ci_run: CiBaselinesResponse = client
+        .get(format!("{base_url}/v1/baselines/ci"))
+        .query(&[("source", "ci_run")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ci_run.groups.len(), 1);
+    assert_eq!(ci_run.groups[0].repo, "octo/alpha");
+    assert_eq!(ci_run.groups[0].distribution.p50_ms, Some(42_000.0));
+
+    // 5. Empty time window returns 200 with empty groups across all three endpoints
+    for path in [
+        "/v1/reviews/effectiveness",
+        "/v1/baselines/commands",
+        "/v1/baselines/ci",
+    ] {
+        let val: serde_json::Value = client
+            .get(format!("{base_url}{path}"))
+            .query(&[
+                ("from", "2027-01-01T00:00:00Z"),
+                ("to", "2027-01-02T00:00:00Z"),
+            ])
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(val["groups"], json!([]));
+    }
+
+    server_handle.abort();
+}

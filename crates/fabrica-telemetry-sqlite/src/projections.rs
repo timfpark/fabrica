@@ -337,16 +337,20 @@ pub fn project_execution_baseline(
                 return Ok(());
             };
             let source = field_str(event_fields::SOURCE).unwrap_or_else(|| "ci_run".to_string());
+            let check_name = field_str("check_name")
+                .or_else(|| field_str("workflow_name"))
+                .or_else(|| Some("ci_run".to_string()));
+            let runner_label = field_str("runner_label");
             let branch_context = field_str("branch_context");
             let conclusion = field_str("outcome").or_else(|| field_str("conclusion"));
             (
                 source,
                 None,
                 None,
+                check_name,
                 None,
                 None,
-                None,
-                None,
+                runner_label,
                 branch_context,
                 duration_ms,
                 None,

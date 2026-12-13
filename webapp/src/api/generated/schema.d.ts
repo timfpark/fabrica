@@ -41,6 +41,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/baselines/ci": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns rolling pre/post-merge CI check (or aggregate CI run wait) execution baselines
+         *     grouped by `(repo, check_name, runner_label, branch_context)`.
+         */
+        get: operations["get_ci_baselines_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/baselines/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns rolling pre/post-merge command execution baselines grouped by
+         *     `(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`.
+         */
+        get: operations["get_command_baselines_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/fleet/agents": {
         parameters: {
             query?: never;
@@ -208,6 +248,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/reviews/effectiveness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns peer review effectiveness metrics grouped by `(author_model, reviewer_model)`
+         *     across one or all repositories, optionally sliced by `agent` and `[from, to]`.
+         */
+        get: operations["get_reviews_effectiveness_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/stream/events": {
         parameters: {
             query?: never;
@@ -334,6 +394,48 @@ export interface components {
         ApiErrorResponse: {
             error: string;
             message: string;
+        };
+        CiBaselineGroup: {
+            branch_context: string;
+            check_name: string;
+            distribution: components["schemas"]["DurationDistribution"];
+            recent_samples: components["schemas"]["CiBaselineSample"][];
+            repo: string;
+            runner_label: string;
+        };
+        CiBaselineSample: {
+            conclusion?: string | null;
+            /** Format: int64 */
+            duration_ms: number;
+            head_sha?: string | null;
+            merge_commit_sha?: string | null;
+            /** Format: date-time */
+            ts: string;
+        };
+        CiBaselinesResponse: {
+            groups: components["schemas"]["CiBaselineGroup"][];
+        };
+        CommandBaselineGroup: {
+            branch_context: string;
+            cache_state: string;
+            command_fingerprint: string;
+            distribution: components["schemas"]["DurationDistribution"];
+            host_profile_hash: string;
+            recent_samples: components["schemas"]["CommandBaselineSample"][];
+            repo: string;
+        };
+        CommandBaselineSample: {
+            /** Format: int64 */
+            duration_ms: number;
+            /** Format: int32 */
+            exit_code?: number | null;
+            head_sha?: string | null;
+            merge_commit_sha?: string | null;
+            /** Format: date-time */
+            ts: string;
+        };
+        CommandBaselinesResponse: {
+            groups: components["schemas"]["CommandBaselineGroup"][];
         };
         DurationDistribution: {
             /** Format: int64 */
@@ -594,6 +696,30 @@ export interface components {
             last_synced_at?: string | null;
             repo: string;
         };
+        ReviewEffectivenessGroup: {
+            author_model: string;
+            /** Format: int64 */
+            blocking_findings: number;
+            /** Format: int64 */
+            deferred_count: number;
+            /** Format: int64 */
+            disputed_count: number;
+            /** Format: double */
+            first_pass_approval_rate: number;
+            /** Format: int64 */
+            fixed_count: number;
+            /** Format: double */
+            mean_rework_rounds: number;
+            /** Format: int64 */
+            non_blocking_findings: number;
+            /** Format: int64 */
+            review_count: number;
+            review_queue_wait_ms: components["schemas"]["DurationDistribution"];
+            reviewer_model: string;
+        };
+        ReviewsEffectivenessResponse: {
+            groups: components["schemas"]["ReviewEffectivenessGroup"][];
+        };
         StageBreakdownItem: {
             /** Format: int64 */
             invocations: number;
@@ -791,6 +917,192 @@ export interface operations {
                 };
             };
             /** @description Invalid path or query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_ci_baselines_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to include all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @example octo-agent-alejandro[bot]
+                 */
+                agent?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound timestamp.
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound timestamp.
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+                /**
+                 * @description Optional exact CI check name filter.
+                 * @example rust-test
+                 */
+                check_name?: string;
+                /**
+                 * @description Optional runner label filter (for example `ubuntu-latest`).
+                 * @example ubuntu-latest
+                 */
+                runner_label?: string;
+                /**
+                 * @description Optional branch context filter (`pr`, `main`).
+                 * @example pr
+                 */
+                branch_context?: string;
+                /**
+                 * @description Optional baseline source filter (`ci_check` by default, or `ci_run` for aggregate CI wait time).
+                 * @example ci_check
+                 */
+                source?: string;
+                /**
+                 * @description Maximum number of recent samples returned per baseline group (default 20).
+                 * @example 20
+                 */
+                max_recent_samples?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rolling CI execution duration baselines */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CiBaselinesResponse"];
+                };
+            };
+            /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_command_baselines_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to include all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @example octo-agent-alejandro[bot]
+                 */
+                agent?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound timestamp.
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound timestamp.
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+                /**
+                 * @description Optional exact command fingerprint filter.
+                 * @example cmd:aaa111
+                 */
+                command_fingerprint?: string;
+                /**
+                 * @description Optional exact host profile hash filter (for example `host:0123456789abcdef`).
+                 * @example host:0123456789abcdef
+                 */
+                host_profile_hash?: string;
+                /**
+                 * @description Optional cache state filter (`cold`, `warm`, `unknown`).
+                 * @example warm
+                 */
+                cache_state?: string;
+                /**
+                 * @description Optional branch context filter (`pr`, `main`).
+                 * @example pr
+                 */
+                branch_context?: string;
+                /**
+                 * @description Maximum number of recent samples returned per baseline group (default 20).
+                 * @example 20
+                 */
+                max_recent_samples?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rolling command execution duration baselines */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandBaselinesResponse"];
+                };
+            };
+            /** @description Invalid query parameters */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1267,6 +1579,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LocksHealthResponse"];
+                };
+            };
+            /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_reviews_effectiveness_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional agent login filter (matches either reviewer or author on the reviewed PR/issue).
+                 * @example octo-agent-alejandro[bot]
+                 */
+                agent?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound on review submission timestamp.
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound on review submission timestamp.
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Peer review effectiveness metrics grouped by (author_model, reviewer_model) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewsEffectivenessResponse"];
                 };
             };
             /** @description Invalid query parameters */

@@ -8,6 +8,7 @@ pub mod kpis;
 pub mod locks;
 pub mod openapi;
 pub mod reconciler;
+pub mod reviews;
 pub mod stream;
 
 #[cfg(test)]
@@ -23,10 +24,11 @@ pub use fleet::{
     project_fleet_states,
 };
 pub use http::{
-    AgentActivityQuery, AgentsQuery, ApiErrorResponse, FleetAgentsQuery, IssueTimelineQuery,
-    KpisSummaryQuery, ListIssuesQuery, LocksHealthQuery, MAX_HTTP_BODY_BYTES,
-    NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy, StreamEventsQuery,
-    TelemetryApiError, TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
+    AgentActivityQuery, AgentsQuery, ApiErrorResponse, CiBaselinesQuery, CommandBaselinesQuery,
+    FleetAgentsQuery, IssueTimelineQuery, KpisSummaryQuery, ListIssuesQuery, LocksHealthQuery,
+    MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy,
+    ReviewsEffectivenessQuery, StreamEventsQuery, TelemetryApiError, TelemetryAuthConfig,
+    TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
@@ -40,6 +42,7 @@ pub use reconciler::{
     DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler, ReconcileIssueOutcome,
     ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
 };
+pub use reviews::{ReviewEffectivenessService, compute_reviews_effectiveness};
 pub use stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, DEFAULT_STREAM_CHANNEL_CAPACITY,
     FleetUpdatedEvent, LifecycleUpdatedEvent, SSE_EVENT_FLEET_UPDATED, SSE_EVENT_LIFECYCLE_UPDATED,
