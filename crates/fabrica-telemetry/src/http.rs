@@ -2,6 +2,8 @@ use crate::agents::AgentAnalyticsService;
 use crate::fleet::FleetLivenessService;
 use crate::ingestion::TelemetryIngestionService;
 use crate::issues::IssuesQueryService;
+use crate::kpis::KpisQueryService;
+use crate::locks::LocksHealthQueryService;
 use crate::reconciler::GitHubTimelineReconciler;
 use crate::stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
@@ -21,7 +23,8 @@ use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, FleetAgentsResponse,
     GitHubTimelineClient, HealthResponse, IngestEventsRequest, IngestMetricsRequest,
     IngestResponse, IssueLifecycleStatus, IssueTimelineResponse, IssuesListResponse, IssuesQuery,
-    PaginationQuery, RepoSyncStatus, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    KpisSummaryResponse, LocksHealthResponse, PaginationQuery, RepoSyncStatus, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -237,6 +240,8 @@ pub(crate) struct ApiStateInner {
     fleet: FleetLivenessService<dyn TelemetryStore>,
     agents: AgentAnalyticsService<dyn TelemetryStore>,
     issues: IssuesQueryService<dyn TelemetryStore>,
+    kpis: KpisQueryService<dyn TelemetryStore>,
+    locks: LocksHealthQueryService<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
     event_hub: TelemetryEventHub,
     stream_replay_window: usize,
@@ -334,6 +339,39 @@ pub struct IssueTimelineQuery {
     #[param(example = "octo/demo", required = true)]
     pub repo: Option<String>,
 }
+/// Query parameters for `GET /v1/kpis/summary`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct KpisSummaryQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional inclusive RFC 3339 lower bound timestamp.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound timestamp.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// Query parameters for `GET /v1/locks/health`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LocksHealthQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional inclusive RFC 3339 lower bound timestamp.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound timestamp.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+}
+
 /// Query parameters for `GET /v1/stream/events`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -363,6 +401,8 @@ pub fn build_telemetry_router(
     let fleet = FleetLivenessService::new(Arc::clone(&store));
     let agents = AgentAnalyticsService::new(Arc::clone(&store));
     let issues = IssuesQueryService::new(Arc::clone(&store));
+    let kpis = KpisQueryService::new(Arc::clone(&store));
+    let locks = LocksHealthQueryService::new(Arc::clone(&store));
 
     let state = Arc::new(ApiStateInner {
         store,
@@ -370,6 +410,8 @@ pub fn build_telemetry_router(
         fleet,
         agents,
         issues,
+        kpis,
+        locks,
         repo_sync,
         event_hub,
         stream_replay_window: config.stream_replay_window,
@@ -398,6 +440,8 @@ pub fn build_telemetry_router(
             "/issues/{issue_number}/timeline",
             get(get_issue_timeline_handler),
         )
+        .route("/kpis/summary", get(get_kpis_summary_handler))
+        .route("/locks/health", get(get_locks_health_handler))
         .route("/stream/events", get(stream_events_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -896,6 +940,98 @@ pub(crate) async fn get_issue_timeline_handler(
     }
 }
 
+/// Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket
+/// phase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and
+/// backlog anomaly counts) across one or all repositories and optionally sliced by agent.
+#[utoipa::path(
+    get,
+    path = "/v1/kpis/summary",
+    tag = "kpis",
+    security(("bearer_auth" = [])),
+    params(KpisSummaryQuery),
+    responses(
+        (status = 200, description = "Engineering system KPI summary", body = KpisSummaryResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_kpis_summary_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<KpisSummaryQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        from: query.from,
+        to: query.to,
+    };
+    match state.kpis.get_kpis_summary(&range, Utc::now()).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns Backlog lock health metrics (acquisitions, contention rate, stale lock deletions,
+/// exhaustion count, conflict retries, and wait/hold duration distributions) across one or
+/// all repositories.
+#[utoipa::path(
+    get,
+    path = "/v1/locks/health",
+    tag = "locks",
+    security(("bearer_auth" = [])),
+    params(LocksHealthQuery),
+    responses(
+        (status = 200, description = "Backlog lock health summary", body = LocksHealthResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_locks_health_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<LocksHealthQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: None,
+        from: query.from,
+        to: query.to,
+    };
+    match state.locks.get_locks_health(&range).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,5 +1476,106 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let timeline: IssueTimelineResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(timeline.summary.issue_number, 7);
+    }
+
+    #[tokio::test]
+    async fn kpis_and_locks_routes_enforce_auth_and_validation() {
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        // Unauthorized without token or with ingest token
+        for uri in ["/v1/kpis/summary", "/v1/locks/health"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer ingest-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Inverted time range -> 400 invalid_query
+        for uri in [
+            "/v1/kpis/summary?from=2026-12-13T00:00:00Z&to=2026-12-12T00:00:00Z",
+            "/v1/locks/health?from=2026-12-13T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.error, "invalid_query");
+        }
+
+        // Valid authorized requests return 200 with zeroed defaults on empty store
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/kpis/summary?repo=octo/demo")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let kpis: KpisSummaryResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(kpis.merged_prs, 0);
+        assert_eq!(kpis.credits_per_merge, None);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/locks/health?repo=octo/demo")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let locks: LocksHealthResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(locks.acquisitions, 0);
+        assert_eq!(locks.contention_rate, 0.0);
     }
 }
