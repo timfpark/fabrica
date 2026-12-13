@@ -36,7 +36,7 @@ pub fn project_fleet_state(
             let host_profile_json = serde_json::to_string(&hb.host_profile).map_err(|err| {
                 TelemetryStoreError::Query(format!("failed serializing host_profile: {err}"))
             })?;
-            let stage_str = record.stage.map(|s| s.as_str().to_string());
+            let stage_str = record.stage.as_ref().map(|s| s.as_str().to_string());
             let stage_started_at = hb.stage_started_at.map(format_ts);
             let issue_number = opt_u64_to_i64(record.issue_number, "issue_number")?;
             let pr_number = opt_u64_to_i64(record.pr_number, "pr_number")?;
@@ -47,20 +47,21 @@ pub fn project_fleet_state(
             tx.execute(
                 "INSERT INTO agent_fleet_state (
                     repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                    stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                    workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                     active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
                     last_error, last_seen_at, stopped_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15,
-                    ?16, ?17, NULL
+                    ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16,
+                    ?17, ?18, NULL
                 )
                 ON CONFLICT(repo, agent) DO UPDATE SET
                     run_id = excluded.run_id,
                     runner_version = excluded.runner_version,
                     host_profile_json = excluded.host_profile_json,
                     reported_state = excluded.reported_state,
+                    workflow = excluded.workflow,
                     stage = excluded.stage,
                     stage_started_at = excluded.stage_started_at,
                     issue_number = excluded.issue_number,
@@ -81,6 +82,7 @@ pub fn project_fleet_state(
                     hb.runner_version,
                     host_profile_json,
                     hb.state.as_str(),
+                    record.workflow.as_str(),
                     stage_str,
                     stage_started_at,
                     issue_number,
@@ -108,14 +110,16 @@ pub fn project_fleet_state(
                              ELSE last_seen_at
                          END,
                          reported_state = ?2,
+                         workflow = ?3,
                          stage = NULL,
                          stage_started_at = NULL,
                          active_issue_count = 0
-                     WHERE repo = ?3 AND agent = ?4
-                       AND (run_id = ?5 OR ?1 >= last_seen_at)",
+                     WHERE repo = ?4 AND agent = ?5
+                       AND (run_id = ?6 OR ?1 >= last_seen_at)",
                     params![
                         ts_str,
                         RunnerState::Idle.as_str(),
+                        record.workflow.as_str(),
                         record.repo,
                         record.agent,
                         record.run_id,
@@ -140,14 +144,14 @@ pub fn project_fleet_state(
                 tx.execute(
                     "INSERT INTO agent_fleet_state (
                         repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                        stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                        workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                         active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
                         last_error, last_seen_at, stopped_at
                     ) VALUES (
                         ?1, ?2, ?3, '', ?4, ?5,
-                        NULL, NULL, NULL, NULL, NULL, NULL,
+                        ?6, NULL, NULL, NULL, NULL, NULL, NULL,
                         0, 0, 0,
-                        NULL, ?6, ?6
+                        NULL, ?7, ?7
                     )
                     ON CONFLICT(repo, agent) DO NOTHING",
                     params![
@@ -156,6 +160,7 @@ pub fn project_fleet_state(
                         record.run_id,
                         host_profile_json,
                         RunnerState::Idle.as_str(),
+                        record.workflow.as_str(),
                         ts_str,
                     ],
                 )

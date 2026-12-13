@@ -36,7 +36,7 @@ impl IssueAgentRunner {
             agent: self.ctx.agent_login.clone(),
             repo: self.ctx.repo.clone(),
             run_id: self.ctx.run_id.clone(),
-            stage,
+            stage: stage.map(Into::into),
             issue_number,
             issue_trace_id: issue_number.map(|n| compute_issue_trace_id(&self.ctx.repo, n)),
             pr_number: Some(pr_number),

@@ -1521,14 +1521,14 @@ mod tests {
             dt("2026-12-11T10:00:00Z"),
         );
         author_claim.agent = "agent-author[bot]".to_string();
-        author_claim.stage = Some(Stage::Implementation);
+        author_claim.stage = Some(Stage::Implementation.into());
         author_claim.issue_number = Some(44);
         author_claim.issue_trace_id = None;
 
         let mut author_pr =
             sample_log_record("p-author-2", events::PR_OPENED, dt("2026-12-11T10:30:00Z"));
         author_pr.agent = "agent-author[bot]".to_string();
-        author_pr.stage = Some(Stage::Implementation);
+        author_pr.stage = Some(Stage::Implementation.into());
         author_pr.issue_number = Some(44);
 
         let mut reviewer_claim =
@@ -1546,7 +1546,7 @@ mod tests {
             dt("2026-12-11T11:15:00Z"),
         );
         reviewer_submit.agent = "agent-reviewer[bot]".to_string();
-        reviewer_submit.stage = Some(Stage::Review);
+        reviewer_submit.stage = Some(Stage::Review.into());
         reviewer_submit.issue_number = Some(44);
 
         // Non-work events must not produce participant rows.
@@ -1653,27 +1653,27 @@ mod tests {
         alpha_claim.repo = "octo/repo-a".to_string();
         alpha_claim.agent = "agent-a[bot]".to_string();
         alpha_claim.issue_number = Some(10);
-        alpha_claim.stage = Some(Stage::Implementation);
+        alpha_claim.stage = Some(Stage::Implementation.into());
 
         let mut alpha_pr = sample_log_record("q-2", events::PR_OPENED, dt("2026-12-11T09:30:00Z"));
         alpha_pr.repo = "octo/repo-a".to_string();
         alpha_pr.agent = "agent-a[bot]".to_string();
         alpha_pr.issue_number = Some(10);
-        alpha_pr.stage = Some(Stage::Implementation);
+        alpha_pr.stage = Some(Stage::Implementation.into());
 
         let mut beta_review =
             sample_log_record("q-3", events::REVIEW_SUBMITTED, dt("2026-12-11T10:00:00Z"));
         beta_review.repo = "octo/repo-a".to_string();
         beta_review.agent = "agent-b[bot]".to_string();
         beta_review.issue_number = Some(10);
-        beta_review.stage = Some(Stage::Review);
+        beta_review.stage = Some(Stage::Review.into());
 
         let mut beta_claim =
             sample_log_record("q-4", events::WORK_CLAIMED, dt("2026-12-11T11:00:00Z"));
         beta_claim.repo = "octo/repo-b".to_string();
         beta_claim.agent = "agent-b[bot]".to_string();
         beta_claim.issue_number = Some(20);
-        beta_claim.stage = Some(Stage::Implementation);
+        beta_claim.stage = Some(Stage::Implementation.into());
 
         service
             .ingest_events(IngestEventsRequest {

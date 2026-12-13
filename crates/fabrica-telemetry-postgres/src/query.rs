@@ -1,8 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use fabrica_core::config::LogLevel;
-use fabrica_core::stage::Stage;
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState};
+use fabrica_core::stage::StageId;
+use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
     IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
@@ -170,7 +170,7 @@ pub fn i32_to_u32(value: i32, field: &str) -> Result<u32, TelemetryStoreError> {
 }
 
 const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
-    event, agent, repo, run_id, stage, issue_number, issue_trace_id, pr_number, base_sha, \
+    event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, \
     head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
 
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
@@ -179,8 +179,8 @@ pub fn build_list_fleet_agents_query<'a>(
     agent: Option<&'a str>,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, stage, \
-         stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
+        "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, workflow, \
+         stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
          polling_interval_seconds, heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
          FROM agent_fleet_state WHERE TRUE",
     );
@@ -395,10 +395,15 @@ pub fn row_to_stored_event(row: &PgRow) -> Result<StoredTelemetryEvent, Telemetr
     let run_id: String = row
         .try_get("run_id")
         .map_err(|e| map_row_err("run_id", &e))?;
+    let workflow_raw: String = row
+        .try_get("workflow")
+        .map_err(|e| map_row_err("workflow", &e))?;
+    let workflow = WorkflowId::from_str(&workflow_raw)
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid workflow: {e}")))?;
     let stage_raw: Option<String> = row.try_get("stage").map_err(|e| map_row_err("stage", &e))?;
     let stage = stage_raw
         .as_deref()
-        .map(Stage::from_str)
+        .map(StageId::from_str)
         .transpose()
         .map_err(|e| TelemetryStoreError::Query(format!("invalid stage: {e}")))?;
     let issue_number_i64: Option<i64> = row
@@ -447,6 +452,7 @@ pub fn row_to_stored_event(row: &PgRow) -> Result<StoredTelemetryEvent, Telemetr
             agent,
             repo,
             run_id,
+            workflow,
             stage,
             issue_number,
             issue_trace_id,
@@ -471,10 +477,15 @@ pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, Telemetr
         .try_get("reported_state")
         .map_err(|e| map_row_err("reported_state", &e))?;
     let reported_state = parse_runner_state(&reported_state_raw)?;
+    let workflow_raw: String = row
+        .try_get("workflow")
+        .map_err(|e| map_row_err("workflow", &e))?;
+    let workflow = WorkflowId::from_str(&workflow_raw)
+        .map_err(|e| TelemetryStoreError::Query(format!("invalid workflow: {e}")))?;
     let stage_raw: Option<String> = row.try_get("stage").map_err(|e| map_row_err("stage", &e))?;
     let stage = stage_raw
         .as_deref()
-        .map(Stage::from_str)
+        .map(StageId::from_str)
         .transpose()
         .map_err(|e| TelemetryStoreError::Query(format!("invalid stage: {e}")))?;
 
@@ -515,6 +526,7 @@ pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, Telemetr
             .map_err(|e| map_row_err("runner_version", &e))?,
         host_profile,
         reported_state,
+        workflow,
         stage,
         stage_started_at: row
             .try_get("stage_started_at")

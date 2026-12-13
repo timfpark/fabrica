@@ -128,7 +128,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/repo-a".to_string(),
             run_id: "run-a1".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(Stage::Implementation.into()),
             issue_number: Some(10),
             ..Default::default()
         },
@@ -203,7 +203,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/repo-a".to_string(),
             run_id: "run-a1".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(Stage::Implementation.into()),
             issue_number: Some(10),
             pr_number: Some(100),
             head_sha: Some("abc123".to_string()),
@@ -220,7 +220,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             agent: "octo-agent-beatriz[bot]".to_string(),
             repo: "octo/repo-a".to_string(),
             run_id: "run-r1".to_string(),
-            stage: Some(Stage::Review),
+            stage: Some(Stage::Review.into()),
             issue_number: Some(10),
             pr_number: Some(100),
             ..Default::default()
@@ -243,7 +243,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/repo-a".to_string(),
             run_id: "run-a1".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(Stage::Implementation.into()),
             issue_number: Some(10),
             pr_number: Some(100),
             head_sha: Some("abc123".to_string()),
@@ -698,6 +698,96 @@ async fn advisory_lock_watermark_prevents_skips_under_concurrent_writers() {
     }
 
     assert_eq!(seen_ids.len(), expected_total);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn round_trips_custom_stage_and_workflow_identifiers() {
+    let Some(env) = IsolatedSchema::setup().await else {
+        return;
+    };
+    let store = &env.store;
+    let t0 = dt("2026-12-12T10:00:00Z");
+    let t1 = t0 + Duration::seconds(30);
+
+    let security_stage = fabrica_core::stage::StageId::new("security_scan").unwrap();
+    let critique_stage = fabrica_core::stage::StageId::new("design_critique").unwrap();
+    let security_wf = fabrica_core::telemetry::WorkflowId::new("security-review").unwrap();
+
+    let hb_custom = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_HEARTBEAT,
+        &CorrelationContext {
+            agent: "octo-agent-sec[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-sec-1".to_string(),
+            workflow: Some(security_wf.clone()),
+            stage: Some(security_stage.clone()),
+            issue_number: Some(42),
+            ..Default::default()
+        },
+        t0,
+        fields_from_serialize(&RunnerHeartbeatFields {
+            state: RunnerState::Active,
+            runner_version: "0.1.0".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            stage_started_at: Some(t0),
+            model: Some("gemini-4-neon".to_string()),
+            active_issue_count: 1,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds: 30,
+            last_error: None,
+        }),
+    );
+
+    let ev_default_wf = LogRecord::new(
+        LogLevel::Info,
+        events::STAGE_TRANSITION,
+        &CorrelationContext {
+            agent: "octo-agent-sec[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-sec-1".to_string(),
+            workflow: None,
+            stage: Some(critique_stage.clone()),
+            issue_number: Some(42),
+            ..Default::default()
+        },
+        t1,
+        Map::new(),
+    );
+
+    let outcome = store
+        .ingest_events(&[hb_custom.clone(), ev_default_wf.clone()])
+        .await
+        .unwrap();
+    assert_eq!(outcome.response.accepted, 2);
+
+    let events_out = store
+        .list_events_after_seq(Some("octo/demo"), None, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(events_out.len(), 2);
+    assert_eq!(events_out[0].record.workflow, security_wf);
+    assert_eq!(events_out[0].record.stage, Some(security_stage.clone()));
+    assert_eq!(
+        events_out[1].record.workflow,
+        fabrica_core::telemetry::WorkflowId::default()
+    );
+    assert_eq!(events_out[1].record.stage, Some(critique_stage));
+
+    let fleet = store
+        .get_fleet_state("octo/demo", "octo-agent-sec[bot]")
+        .await
+        .unwrap()
+        .expect("fleet state row must exist");
+    assert_eq!(fleet.workflow, security_wf);
+    assert_eq!(fleet.stage, Some(security_stage));
 
     env.teardown().await;
 }

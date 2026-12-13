@@ -2,7 +2,7 @@ use crate::convert::{
     agent_role_to_str, decode_lifecycle_cursor, encode_lifecycle_cursor, format_ts, i64_to_u32,
     i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u64,
     opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role, str_to_lifecycle_status,
-    str_to_log_level, str_to_runner_state, str_to_stage, u64_to_i64,
+    str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow, u64_to_i64,
 };
 use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{project_execution_baseline, project_fleet_state, upsert_participant_tx};
@@ -224,32 +224,35 @@ fn decode_stored_event(row: &Row<'_>) -> Result<StoredTelemetryEvent, TelemetryS
     let run_id: String = row
         .get(8)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading run_id: {err}")))?;
-    let stage_raw: Option<String> = row
+    let workflow_raw: String = row
         .get(9)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading workflow: {err}")))?;
+    let stage_raw: Option<String> = row
+        .get(10)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading stage: {err}")))?;
     let issue_number_raw: Option<i64> = row
-        .get(10)
+        .get(11)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
-    let issue_trace_id: Option<String> = row.get(11).map_err(|err| {
+    let issue_trace_id: Option<String> = row.get(12).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
     })?;
     let pr_number_raw: Option<i64> = row
-        .get(12)
+        .get(13)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
     let base_sha: Option<String> = row
-        .get(13)
+        .get(14)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?;
     let head_sha: Option<String> = row
-        .get(14)
+        .get(15)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?;
-    let merge_commit_sha: Option<String> = row.get(15).map_err(|err| {
+    let merge_commit_sha: Option<String> = row.get(16).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
     })?;
-    let copilot_session_id: Option<String> = row.get(16).map_err(|err| {
+    let copilot_session_id: Option<String> = row.get(17).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading copilot_session_id: {err}"))
     })?;
     let fields_json: String = row
-        .get(17)
+        .get(18)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading fields_json: {err}")))?;
 
     let fields: Map<String, JsonValue> = serde_json::from_str(&fields_json).map_err(|err| {
@@ -267,6 +270,7 @@ fn decode_stored_event(row: &Row<'_>) -> Result<StoredTelemetryEvent, TelemetryS
             agent,
             repo,
             run_id,
+            workflow: str_to_workflow(&workflow_raw)?,
             stage: stage_raw.as_deref().map(str_to_stage).transpose()?,
             issue_number: opt_i64_to_u64(issue_number_raw, "issue_number")?,
             issue_trace_id,
@@ -299,41 +303,44 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     let reported_state_raw: String = row.get(5).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading reported_state: {err}"))
     })?;
-    let stage_raw: Option<String> = row
+    let workflow_raw: String = row
         .get(6)
+        .map_err(|err| TelemetryStoreError::Query(format!("failed reading workflow: {err}")))?;
+    let stage_raw: Option<String> = row
+        .get(7)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading stage: {err}")))?;
-    let stage_started_at_raw: Option<String> = row.get(7).map_err(|err| {
+    let stage_started_at_raw: Option<String> = row.get(8).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading stage_started_at: {err}"))
     })?;
     let issue_number_raw: Option<i64> = row
-        .get(8)
+        .get(9)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading issue_number: {err}")))?;
-    let issue_trace_id: Option<String> = row.get(9).map_err(|err| {
+    let issue_trace_id: Option<String> = row.get(10).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading issue_trace_id: {err}"))
     })?;
     let pr_number_raw: Option<i64> = row
-        .get(10)
+        .get(11)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading pr_number: {err}")))?;
     let model: Option<String> = row
-        .get(11)
+        .get(12)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading model: {err}")))?;
-    let active_issue_count_raw: i64 = row.get(12).map_err(|err| {
+    let active_issue_count_raw: i64 = row.get(13).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading active_issue_count: {err}"))
     })?;
-    let polling_raw: i64 = row.get(13).map_err(|err| {
+    let polling_raw: i64 = row.get(14).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading polling_interval_seconds: {err}"))
     })?;
-    let heartbeat_raw: i64 = row.get(14).map_err(|err| {
+    let heartbeat_raw: i64 = row.get(15).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading heartbeat_interval_seconds: {err}"))
     })?;
     let last_error: Option<String> = row
-        .get(15)
+        .get(16)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_error: {err}")))?;
     let last_seen_raw: String = row
-        .get(16)
+        .get(17)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading last_seen_at: {err}")))?;
     let stopped_at_raw: Option<String> = row
-        .get(17)
+        .get(18)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading stopped_at: {err}")))?;
 
     let host_profile: HostProfile = serde_json::from_str(&host_profile_json).map_err(|err| {
@@ -347,6 +354,7 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
         runner_version,
         host_profile,
         reported_state: str_to_runner_state(&reported_state_raw)?,
+        workflow: str_to_workflow(&workflow_raw)?,
         stage: stage_raw.as_deref().map(str_to_stage).transpose()?,
         stage_started_at: parse_opt_ts(stage_started_at_raw, "stage_started_at")?,
         issue_number: opt_i64_to_u64(issue_number_raw, "issue_number")?,
@@ -638,12 +646,12 @@ impl TelemetryStore for SqliteTelemetryStore {
                         .execute(
                             "INSERT INTO telemetry_events (
                                 event_id, telemetry_schema_version, ts, level, event, agent, repo,
-                                run_id, stage, issue_number, issue_trace_id, pr_number,
+                                run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
                                 base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
                             ) VALUES (
                                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                                ?8, ?9, ?10, ?11, ?12,
-                                ?13, ?14, ?15, ?16, ?17
+                                ?8, ?9, ?10, ?11, ?12, ?13,
+                                ?14, ?15, ?16, ?17, ?18
                             )
                             ON CONFLICT(event_id) DO NOTHING",
                             params![
@@ -655,7 +663,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                                 record.agent,
                                 record.repo,
                                 record.run_id,
-                                record.stage.map(fabrica_core::stage::Stage::as_str),
+                                record.workflow.as_str(),
+                                record.stage.as_ref().map(fabrica_core::stage::StageId::as_str),
                                 issue_i64,
                                 record.issue_trace_id,
                                 pr_i64,
@@ -854,7 +863,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                                stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                                workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                                 active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
                                 last_error, last_seen_at, stopped_at
                          FROM agent_fleet_state
@@ -891,7 +900,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "failed serializing host_profile: {err}"
                         ))
                     })?;
-                let stage_str = state.stage.map(fabrica_core::stage::Stage::as_str);
+                let stage_str = state.stage.as_ref().map(fabrica_core::stage::StageId::as_str);
                 let stage_started_at = state.stage_started_at.map(format_ts);
                 let issue_number = opt_u64_to_i64(state.issue_number, "issue_number")?;
                 let pr_number = opt_u64_to_i64(state.pr_number, "pr_number")?;
@@ -907,20 +916,21 @@ impl TelemetryStore for SqliteTelemetryStore {
                 conn.execute(
                     "INSERT INTO agent_fleet_state (
                         repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                        stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                        workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                         active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
                         last_error, last_seen_at, stopped_at
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, ?10, ?11, ?12,
-                        ?13, ?14, ?15,
-                        ?16, ?17, ?18
+                        ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                        ?14, ?15, ?16,
+                        ?17, ?18, ?19
                     )
                     ON CONFLICT(repo, agent) DO UPDATE SET
                         run_id = excluded.run_id,
                         runner_version = excluded.runner_version,
                         host_profile_json = excluded.host_profile_json,
                         reported_state = excluded.reported_state,
+                        workflow = excluded.workflow,
                         stage = excluded.stage,
                         stage_started_at = excluded.stage_started_at,
                         issue_number = excluded.issue_number,
@@ -941,6 +951,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                         state.runner_version,
                         host_profile_json,
                         state.reported_state.as_str(),
+                        state.workflow.as_str(),
                         stage_str,
                         stage_started_at,
                         issue_number,
@@ -975,7 +986,7 @@ impl TelemetryStore for SqliteTelemetryStore {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
                     "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                            stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                            workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
                             last_error, last_seen_at, stopped_at
                      FROM agent_fleet_state
@@ -1031,7 +1042,7 @@ impl TelemetryStore for SqliteTelemetryStore {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
                     "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
-                            run_id, stage, issue_number, issue_trace_id, pr_number,
+                            run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
                             base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
                      FROM telemetry_events
                      WHERE seq > ?1",
@@ -1101,7 +1112,7 @@ impl TelemetryStore for SqliteTelemetryStore {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
                     "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
-                            run_id, stage, issue_number, issue_trace_id, pr_number,
+                            run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
                             base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
                      FROM telemetry_events
                      WHERE 1 = 1",
@@ -1177,7 +1188,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo,
-                                run_id, stage, issue_number, issue_trace_id, pr_number,
+                                run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
                                 base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
                          FROM telemetry_events
                          WHERE repo = ?1 AND issue_trace_id = ?2
