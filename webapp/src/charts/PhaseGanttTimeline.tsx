@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import type { KeyboardEvent } from "react";
 import { DataTable, dataTableClasses, StateNotice } from "../components";
 import { cx } from "../lib/cx";
 import {
@@ -89,16 +88,6 @@ export function PhaseGanttTimeline({
     setPinnedSpanId((current) => (current === spanId ? null : spanId));
   }
 
-  function handleBarKeyDown(
-    event: KeyboardEvent<SVGRectElement>,
-    spanId: string,
-  ): void {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      handleTogglePin(spanId);
-    }
-  }
-
   if (layout.bars.length === 0) {
     return (
       <StateNotice
@@ -176,8 +165,6 @@ export function PhaseGanttTimeline({
                   height={layout.barHeight}
                   rx={2}
                   ry={2}
-                  tabIndex={0}
-                  aria-label={formatBarTitle(bar)}
                   data-testid={`gantt-bar-${bar.index}`}
                   className={cx(
                     styles["bar"],
@@ -188,10 +175,7 @@ export function PhaseGanttTimeline({
                   )}
                   onMouseEnter={() => setHoveredSpanId(bar.id)}
                   onMouseLeave={() => setHoveredSpanId(null)}
-                  onFocus={() => setHoveredSpanId(bar.id)}
-                  onBlur={() => setHoveredSpanId(null)}
                   onClick={() => handleTogglePin(bar.id)}
-                  onKeyDown={(event) => handleBarKeyDown(event, bar.id)}
                 >
                   <title>{formatBarTitle(bar)}</title>
                 </rect>
