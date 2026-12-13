@@ -11,7 +11,11 @@ use fabrica_core::telemetry_api::{
     IngestMetricsRequest, IngestResponse, StoredGitHubTimelineEvent, TelemetryStore,
 };
 use fabrica_telemetry::{
-    ApiErrorResponse, GitHubTimelineReconciler, ReconcilerConfig, TelemetryIngestionService,
+    ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
+    NoopRepoSyncStatusProvider, ReconcilerConfig, SSE_EVENT_FLEET_UPDATED,
+    SSE_EVENT_LIFECYCLE_UPDATED, SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED,
+    SSE_EVENT_TELEMETRY_EVENT, StreamHeartbeatEvent, StreamResyncRequiredEvent, TelemetryEventHub,
+    TelemetryIngestionService, TelemetryServerConfig, TelemetryStreamEvent, build_telemetry_router,
     openapi_json,
 };
 use fabrica_telemetry_sqlite::SqliteTelemetryStore;
@@ -574,4 +578,373 @@ async fn reconciler_respects_explicit_allowlist_vs_dynamic_sqlite_discovery() {
         .await
         .expect("allowlist repos");
     assert_eq!(allowed, vec!["octo/two"]);
+}
+
+#[derive(Debug, Clone)]
+struct SseFrame {
+    event: Option<String>,
+    id: Option<String>,
+    data: String,
+}
+
+struct ReqwestSseReader {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl ReqwestSseReader {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buffer: String::new(),
+        }
+    }
+
+    async fn next_frame(&mut self) -> Option<SseFrame> {
+        loop {
+            if let Some(idx) = self.buffer.find("\n\n") {
+                let block = self.buffer[..idx].to_string();
+                self.buffer.drain(..idx + 2);
+                if let Some(frame) = parse_sse_frame(&block) {
+                    return Some(frame);
+                }
+                continue;
+            }
+            let chunk = self.response.chunk().await.expect("SSE chunk")?;
+            let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
+            self.buffer.push_str(&text);
+        }
+    }
+}
+
+fn parse_sse_frame(block: &str) -> Option<SseFrame> {
+    let mut event = None;
+    let mut id = None;
+    let mut data = Vec::new();
+    for line in block.lines() {
+        if line.starts_with(':') || line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("event:") {
+            event = Some(val.trim().to_string());
+        } else if let Some(val) = line.strip_prefix("id:") {
+            id = Some(val.trim().to_string());
+        } else if let Some(val) = line.strip_prefix("data:") {
+            data.push(val.trim_start().to_string());
+        }
+    }
+    if event.is_none() && id.is_none() && data.is_empty() {
+        return None;
+    }
+    Some(SseFrame {
+        event,
+        id,
+        data: data.join("\n"),
+    })
+}
+
+#[tokio::test]
+async fn sse_stream_e2e_live_delivery_filtering_replay_resync_heartbeat_and_auth() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("sse_e2e.db");
+    let port = free_loopback_port();
+    let bind = format!("127.0.0.1:{port}");
+    let base_url = format!("http://{bind}");
+
+    let _server = spawn_api_server(
+        &bind,
+        &db_path,
+        &[
+            "--stream-replay-window",
+            "2",
+            "--stream-heartbeat-interval-ms",
+            "100",
+        ],
+        &[
+            ("FABRICA_TELEMETRY_INGEST_TOKEN", "sse-ingest-tok"),
+            ("FABRICA_TELEMETRY_READ_TOKEN", "sse-read-tok"),
+        ],
+    );
+    wait_until_healthy(&base_url).await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Read-route auth enforcement on GET /v1/stream/events
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/stream/events"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/stream/events"))
+            .bearer_auth("sse-ingest-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Open filtered live stream (topics=fleet,events, repo=octo/demo, agent=agent-a[bot])
+    let sse_resp = client
+        .get(format!(
+            "{base_url}/v1/stream/events?topics=fleet,events&repo=octo/demo&agent=agent-a%5Bbot%5D"
+        ))
+        .bearer_auth("sse-read-tok")
+        .send()
+        .await
+        .expect("open SSE stream");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let mut reader = ReqwestSseReader::new(sse_resp);
+
+    // Ingest events for another repo, another agent, and matching target
+    let now = Utc::now();
+    let ingest_resp = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .bearer_auth("sse-ingest-tok")
+        .json(&IngestEventsRequest {
+            events: vec![
+                sample_heartbeat("e2e-1", "octo/other", "agent-a[bot]", "run-1", now),
+                sample_heartbeat("e2e-2", "octo/demo", "agent-b[bot]", "run-2", now),
+                sample_heartbeat("e2e-3", "octo/demo", "agent-a[bot]", "run-3", now),
+            ],
+        })
+        .send()
+        .await
+        .expect("ingest batch");
+    assert_eq!(ingest_resp.status(), reqwest::StatusCode::OK);
+
+    // Expect matching telemetry.event (seq 3), fleet.updated (id 3), and stream.heartbeat
+    let mut got_telemetry = false;
+    let mut got_fleet = false;
+    let mut got_heartbeat = false;
+    let mut last_seq: i64 = 0;
+
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), reader.next_frame())
+            .await
+            .expect("SSE frame timeout")
+            .expect("SSE frame");
+        if let Some(id_str) = frame.id.as_deref() {
+            let id_num: i64 = id_str.parse().expect("numeric SSE id");
+            assert!(id_num >= last_seq, "SSE id must be monotonic");
+            last_seq = id_num;
+        }
+        match frame.event.as_deref() {
+            Some(SSE_EVENT_TELEMETRY_EVENT) => {
+                let parsed: TelemetryStreamEvent = serde_json::from_str(&frame.data).unwrap();
+                assert_eq!(parsed.record.event_id, "e2e-3");
+                assert_eq!(parsed.seq, 3);
+                got_telemetry = true;
+            }
+            Some(SSE_EVENT_FLEET_UPDATED) => {
+                let parsed: FleetUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
+                assert_eq!(parsed.agent.repo, "octo/demo");
+                assert_eq!(parsed.agent.agent, "agent-a[bot]");
+                got_fleet = true;
+            }
+            Some(SSE_EVENT_STREAM_HEARTBEAT) => {
+                let parsed: StreamHeartbeatEvent = serde_json::from_str(&frame.data).unwrap();
+                if got_telemetry {
+                    assert_eq!(parsed.last_seq, Some(3));
+                    got_heartbeat = true;
+                }
+            }
+            other => panic!("unexpected SSE event: {other:?}"),
+        }
+        if got_telemetry && got_fleet && got_heartbeat {
+            break;
+        }
+    }
+    assert!(got_telemetry && got_fleet && got_heartbeat);
+    drop(reader);
+
+    // 3. Last-Event-ID replay within bounded window (window=2): replay seq 2 and 3
+    let replay_resp = client
+        .get(format!("{base_url}/v1/stream/events?topics=events"))
+        .bearer_auth("sse-read-tok")
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .expect("replay SSE stream");
+    assert_eq!(replay_resp.status(), reqwest::StatusCode::OK);
+    let mut replay_reader = ReqwestSseReader::new(replay_resp);
+
+    let mut replayed_seqs = Vec::new();
+    while replayed_seqs.len() < 2 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), replay_reader.next_frame())
+            .await
+            .expect("replay frame timeout")
+            .expect("replay frame");
+        if frame.event.as_deref() == Some(SSE_EVENT_TELEMETRY_EVENT) {
+            let parsed: TelemetryStreamEvent = serde_json::from_str(&frame.data).unwrap();
+            replayed_seqs.push(parsed.seq);
+        }
+    }
+    assert_eq!(replayed_seqs, vec![2, 3]);
+    drop(replay_reader);
+
+    // 4. Last-Event-ID replay overflow (3 missed events > replay_window=2) -> stream.resync_required
+    let overflow_resp = client
+        .get(format!("{base_url}/v1/stream/events"))
+        .bearer_auth("sse-read-tok")
+        .header("Last-Event-ID", "0")
+        .send()
+        .await
+        .expect("overflow SSE stream");
+    assert_eq!(overflow_resp.status(), reqwest::StatusCode::OK);
+    let mut overflow_reader = ReqwestSseReader::new(overflow_resp);
+
+    let resync_frame = tokio::time::timeout(Duration::from_secs(3), overflow_reader.next_frame())
+        .await
+        .expect("resync frame timeout")
+        .expect("resync frame");
+    assert_eq!(
+        resync_frame.event.as_deref(),
+        Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+    );
+    let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+    assert_eq!(resync.reason, "replay_window_exceeded");
+    assert_eq!(resync.last_event_id, Some(0));
+    assert_eq!(resync.replay_window, 2);
+}
+
+#[tokio::test]
+async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
+    struct SingleIssueClient;
+
+    impl GitHubTimelineClient for SingleIssueClient {
+        fn fetch_issue_timeline<'a>(
+            &'a self,
+            _repo: &'a str,
+            _issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async {
+                Ok(ConditionalResponse::Modified {
+                    value: vec![],
+                    etag: Some("\"tl-1\"".to_string()),
+                })
+            })
+        }
+
+        fn fetch_issue_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async move {
+                let now = Utc::now();
+                Ok(ConditionalResponse::Modified {
+                    value: GitHubIssueSnapshot {
+                        number: issue_number,
+                        state: "open".to_string(),
+                        state_reason: None,
+                        labels: vec![],
+                        created_at: now - ChronoDuration::minutes(5),
+                        closed_at: None,
+                        updated_at: now,
+                    },
+                    etag: Some("\"iss-1\"".to_string()),
+                })
+            })
+        }
+
+        fn fetch_pr_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            _pr_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
+        {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+
+        fn list_recently_updated_issues<'a>(
+            &'a self,
+            _repo: &'a str,
+            _since: DateTime<Utc>,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+    }
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+    let hub = TelemetryEventHub::new();
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::new(SingleIssueClient),
+        ReconcilerConfig::for_repos(["octo/demo"]),
+    )
+    .with_event_hub(hub.clone());
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        fabrica_core::secret::SecretRedactor::new(),
+        TelemetryServerConfig {
+            event_hub: Some(hub),
+            stream_heartbeat_interval: Duration::from_secs(60),
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!(
+            "http://{addr}/v1/stream/events?topics=lifecycle&repo=octo/demo"
+        ))
+        .send()
+        .await
+        .expect("connect SSE");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let mut reader = ReqwestSseReader::new(resp);
+
+    reconciler
+        .reconcile_issue("octo/demo", 118, None, Utc::now())
+        .await
+        .expect("reconcile issue");
+
+    let frame = tokio::time::timeout(Duration::from_secs(3), reader.next_frame())
+        .await
+        .expect("lifecycle frame timeout")
+        .expect("lifecycle frame");
+    assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_LIFECYCLE_UPDATED));
+    let parsed: LifecycleUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
+    assert_eq!(parsed.lifecycle.repo, "octo/demo");
+    assert_eq!(parsed.lifecycle.issue_number, 118);
+
+    server_handle.abort();
 }

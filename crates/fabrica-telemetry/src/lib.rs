@@ -4,6 +4,7 @@ pub mod http;
 pub mod ingestion;
 pub mod openapi;
 pub mod reconciler;
+pub mod stream;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -18,8 +19,8 @@ pub use fleet::{
 };
 pub use http::{
     ApiErrorResponse, FleetAgentsQuery, MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider,
-    RepoSyncStatusProvider, ResolvedAuthPolicy, TelemetryApiError, TelemetryAuthConfig,
-    TelemetryServerConfig, build_telemetry_router,
+    RepoSyncStatusProvider, ResolvedAuthPolicy, StreamEventsQuery, TelemetryApiError,
+    TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
@@ -29,4 +30,11 @@ pub use reconciler::{
     DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_RECONCILER_AGENT, DEFAULT_SWEEP_INTERVAL_SECONDS,
     DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler, ReconcileIssueOutcome,
     ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
+};
+pub use stream::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, DEFAULT_STREAM_CHANNEL_CAPACITY,
+    FleetUpdatedEvent, LifecycleUpdatedEvent, SSE_EVENT_FLEET_UPDATED, SSE_EVENT_LIFECYCLE_UPDATED,
+    SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED, SSE_EVENT_TELEMETRY_EVENT,
+    StreamFilter, StreamHeartbeatEvent, StreamNotification, StreamResyncRequiredEvent,
+    StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
 };

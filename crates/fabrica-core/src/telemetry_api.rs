@@ -42,6 +42,8 @@ pub struct IngestEventsOutcome {
     pub response: IngestResponse,
     /// `event_id`s of records newly inserted (non-duplicate) by this call.
     pub accepted_event_ids: Vec<String>,
+    /// `(event_id, seq)` pairs for newly inserted records in insertion order.
+    pub accepted_event_seqs: Vec<(String, i64)>,
 }
 
 // ---------- Fleet liveness model (ADR 0007 Section 2) ----------
@@ -273,6 +275,7 @@ pub struct PaginationQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StoredTelemetryEvent {
     pub seq: i64,
     pub record: LogRecord,
@@ -580,6 +583,7 @@ pub struct KpisSummaryResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IssueLifecycleStatus {
     Open,
@@ -592,6 +596,7 @@ pub enum IssueLifecycleStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IssueLifecycleSummary {
     pub repo: String,
     pub issue_number: u64,

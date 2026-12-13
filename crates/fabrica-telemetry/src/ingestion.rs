@@ -1,14 +1,16 @@
 use crate::baselines::project_execution_baseline;
 use crate::fleet::{project_fleet_event, sort_fleet_events};
+use crate::stream::TelemetryEventHub;
+use chrono::Utc;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::telemetry::{
     LogRecord, MetricRecord, events, redact_log_record, redact_metric_record,
 };
 use fabrica_core::telemetry_api::{
-    AgentIssueRole, ExecutionBaselineRecord, IngestEventsRequest, IngestMetricsRequest,
-    IngestResponse, IssueParticipantRecord, TelemetryStore, TelemetryStoreError,
-    derive_issue_participant,
+    AgentIssueRole, ExecutionBaselineRecord, FleetAgentView, IngestEventsRequest,
+    IngestMetricsRequest, IngestResponse, IssueParticipantRecord, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, derive_issue_participant,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -140,6 +142,7 @@ pub struct TelemetryIngestionService<S: TelemetryStore + ?Sized> {
     max_event_bytes: usize,
     pending_projection_ids: Arc<StdMutex<BoundedPendingIds>>,
     agent_locks: Arc<AgentLockMap>,
+    event_hub: Option<TelemetryEventHub>,
 }
 
 impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
@@ -152,12 +155,21 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 MAX_PENDING_PROJECTION_IDS,
             ))),
             agent_locks: Arc::new(StdMutex::new(HashMap::new())),
+            event_hub: None,
         }
     }
 
     #[must_use]
     pub fn with_redactor(mut self, redactor: SecretRedactor) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// Attaches a live [`TelemetryEventHub`] so newly accepted events and updated fleet
+    /// snapshots are broadcast to SSE subscribers without coupling ingestion to HTTP.
+    #[must_use]
+    pub fn with_event_hub(mut self, hub: TelemetryEventHub) -> Self {
+        self.event_hub = Some(hub);
         self
     }
 
@@ -218,6 +230,29 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
         let stored = self.store.ingest_events(&valid).await?;
 
+        let seq_by_id: HashMap<&str, i64> = stored
+            .accepted_event_seqs
+            .iter()
+            .map(|(id, seq)| (id.as_str(), *seq))
+            .collect();
+
+        if let Some(ref hub) = self.event_hub
+            && !stored.accepted_event_seqs.is_empty()
+        {
+            let record_by_id: HashMap<&str, &LogRecord> = valid
+                .iter()
+                .map(|record| (record.event_id.as_str(), record))
+                .collect();
+            for (event_id, seq) in &stored.accepted_event_seqs {
+                if let Some(&record) = record_by_id.get(event_id.as_str()) {
+                    hub.publish_telemetry_event(StoredTelemetryEvent {
+                        seq: *seq,
+                        record: record.clone(),
+                    });
+                }
+            }
+        }
+
         let to_project_ids = self.claim_projection_ids(&stored.accepted_event_ids, &valid);
 
         if !to_project_ids.is_empty() {
@@ -226,7 +261,10 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
                 .filter(|record| to_project_ids.contains(&record.event_id))
                 .collect();
 
-            if let Err(err) = self.project_accepted_events(&records_to_project).await {
+            if let Err(err) = self
+                .project_accepted_events(&records_to_project, &seq_by_id)
+                .await
+            {
                 self.requeue_projection_ids(to_project_ids);
                 return Err(err);
             }
@@ -250,7 +288,8 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             return Ok(());
         }
         let refs: Vec<&LogRecord> = records.iter().collect();
-        self.project_accepted_events(&refs).await?;
+        let empty_seqs = HashMap::new();
+        self.project_accepted_events(&refs, &empty_seqs).await?;
         let mut pending = self
             .pending_projection_ids
             .lock()
@@ -315,6 +354,7 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
     async fn project_accepted_events(
         &self,
         accepted_records: &[&LogRecord],
+        seq_by_id: &HashMap<&str, i64>,
     ) -> Result<(), TelemetryStoreError> {
         let mut fleet_batches: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
         let mut baselines: Vec<ExecutionBaselineRecord> = Vec::new();
@@ -368,6 +408,10 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
 
         for ((repo, agent), mut records) in fleet_batches {
             sort_fleet_events(&mut records);
+            let max_seq = records
+                .iter()
+                .filter_map(|r| seq_by_id.get(r.event_id.as_str()).copied())
+                .max();
             let lock_entry = self.acquire_agent_lock_entry(repo, agent);
             let _guard = lock_entry.lock.lock().await;
             let mut current = self.store.get_fleet_state(repo, agent).await?;
@@ -380,6 +424,12 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
             }
             if changed && let Some(updated) = current {
                 self.store.upsert_fleet_state(&updated).await?;
+                if let Some(ref hub) = self.event_hub {
+                    hub.publish_fleet_updated(
+                        max_seq,
+                        FleetAgentView::from_state(&updated, Utc::now()),
+                    );
+                }
             }
         }
 

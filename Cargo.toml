@@ -49,6 +49,7 @@ fabrica-observability = { path = "crates/fabrica-observability" }
 fabrica-telemetry = { path = "crates/fabrica-telemetry" }
 fabrica-telemetry-postgres = { path = "crates/fabrica-telemetry-postgres" }
 fabrica-telemetry-sqlite = { path = "crates/fabrica-telemetry-sqlite" }
+futures-core = "0.3"
 globset = "0.4"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 process-wrap = { version = "8", default-features = false, features = ["tokio1", "process-session"] }

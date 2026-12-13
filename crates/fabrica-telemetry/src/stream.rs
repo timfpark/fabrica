@@ -1,0 +1,1211 @@
+use axum::response::sse::Event;
+use chrono::{DateTime, Utc};
+use fabrica_core::telemetry::LogRecord;
+use fabrica_core::telemetry_api::{
+    FleetAgentView, IssueLifecycleSummary, StoredTelemetryEvent, TelemetryStore,
+};
+use futures_core::Stream;
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
+use utoipa::ToSchema;
+
+/// Default bounded replay window for `Last-Event-ID` reconnection replay per ADR 0007 Section 6.
+pub const DEFAULT_REPLAY_WINDOW: usize = 1_000;
+
+/// Default SSE keep-alive heartbeat interval per ADR 0007 Section 6 and ADR 0008 Section 3.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default in-memory broadcast channel capacity for live SSE change notifications.
+pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 1_024;
+
+/// Per-subscriber outbound SSE frame buffer capacity.
+const SUBSCRIBER_MPSC_CAPACITY: usize = 256;
+
+pub const SSE_EVENT_FLEET_UPDATED: &str = "fleet.updated";
+pub const SSE_EVENT_LIFECYCLE_UPDATED: &str = "lifecycle.updated";
+pub const SSE_EVENT_TELEMETRY_EVENT: &str = "telemetry.event";
+pub const SSE_EVENT_STREAM_HEARTBEAT: &str = "stream.heartbeat";
+pub const SSE_EVENT_STREAM_RESYNC_REQUIRED: &str = "stream.resync_required";
+
+/// SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FleetUpdatedEvent {
+    pub agent: FleetAgentView,
+}
+
+/// SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes
+/// or updates an issue lifecycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct LifecycleUpdatedEvent {
+    pub lifecycle: IssueLifecycleSummary,
+}
+
+/// SSE `telemetry.event` payload carrying a persisted telemetry event and its store sequence
+/// number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct TelemetryStreamEvent {
+    pub seq: i64,
+    pub record: LogRecord,
+}
+
+/// SSE `stream.heartbeat` keep-alive frame emitted periodically so reverse proxies do not drop
+/// idle connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StreamHeartbeatEvent {
+    pub server_time: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<i64>,
+}
+
+/// SSE `stream.resync_required` payload signaling that a client fell behind the bounded replay
+/// or live broadcast window and must execute a full REST snapshot refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StreamResyncRequiredEvent {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_event_id: Option<i64>,
+    pub replay_window: usize,
+}
+
+/// Selected SSE topics from the `topics` query parameter (`fleet`, `lifecycle`, `events`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTopics {
+    pub fleet: bool,
+    pub lifecycle: bool,
+    pub events: bool,
+}
+
+impl Default for StreamTopics {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl StreamTopics {
+    pub const fn all() -> Self {
+        Self {
+            fleet: true,
+            lifecycle: true,
+            events: true,
+        }
+    }
+
+    /// Parses an optional comma-separated `topics` query value (`fleet,lifecycle,events`).
+    /// When omitted or empty, defaults to all three topics.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = raw else {
+            return Ok(Self::all());
+        };
+        let mut fleet = false;
+        let mut lifecycle = false;
+        let mut events = false;
+        let mut any = false;
+
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            any = true;
+            match trimmed {
+                "fleet" => fleet = true,
+                "lifecycle" => lifecycle = true,
+                "events" => events = true,
+                other => {
+                    return Err(format!(
+                        "unknown stream topic '{other}'; expected fleet, lifecycle, or events"
+                    ));
+                }
+            }
+        }
+
+        if !any {
+            return Ok(Self::all());
+        }
+
+        Ok(Self {
+            fleet,
+            lifecycle,
+            events,
+        })
+    }
+}
+
+/// Subscription filter applied to replayed and live SSE frames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamFilter {
+    pub topics: StreamTopics,
+    pub repo: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl StreamFilter {
+    fn matches_repo(&self, repo: &str) -> bool {
+        self.repo.as_deref().is_none_or(|target| target == repo)
+    }
+
+    fn matches_agent(&self, agent: &str) -> bool {
+        self.agent.as_deref().is_none_or(|target| target == agent)
+    }
+
+    fn matches_optional_agent(&self, agent: Option<&str>) -> bool {
+        self.agent
+            .as_deref()
+            .is_none_or(|target| agent == Some(target))
+    }
+}
+
+/// Live change notification broadcast from ingestion and reconciliation services to SSE
+/// subscribers without coupling core services to HTTP transport.
+#[derive(Debug, Clone)]
+pub enum StreamNotification {
+    TelemetryEvent(StoredTelemetryEvent),
+    FleetUpdated {
+        seq: Option<i64>,
+        view: FleetAgentView,
+    },
+    LifecycleUpdated {
+        seq: Option<i64>,
+        lifecycle: IssueLifecycleSummary,
+    },
+}
+
+/// Lightweight in-process broadcast hub connecting telemetry producers
+/// ([`crate::TelemetryIngestionService`] and [`crate::GitHubTimelineReconciler`]) to live
+/// `GET /v1/stream/events` subscribers.
+#[derive(Debug, Clone)]
+pub struct TelemetryEventHub {
+    tx: broadcast::Sender<StreamNotification>,
+}
+
+impl Default for TelemetryEventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelemetryEventHub {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_STREAM_CHANNEL_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(1));
+        Self { tx }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<StreamNotification> {
+        self.tx.subscribe()
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    pub fn publish_telemetry_event(&self, event: StoredTelemetryEvent) {
+        let _ = self.tx.send(StreamNotification::TelemetryEvent(event));
+    }
+
+    pub fn publish_fleet_updated(&self, seq: Option<i64>, view: FleetAgentView) {
+        let _ = self.tx.send(StreamNotification::FleetUpdated { seq, view });
+    }
+
+    pub fn publish_lifecycle_updated(&self, seq: Option<i64>, lifecycle: IssueLifecycleSummary) {
+        let _ = self
+            .tx
+            .send(StreamNotification::LifecycleUpdated { seq, lifecycle });
+    }
+}
+
+/// Parsed `Last-Event-ID` header value for SSE reconnection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedLastEventId {
+    None,
+    Valid(i64),
+    Invalid,
+}
+
+pub(crate) fn parse_last_event_id(raw: Option<&str>) -> ParsedLastEventId {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ParsedLastEventId::None;
+    };
+    match raw.parse::<i64>() {
+        Ok(seq) if seq >= 0 => ParsedLastEventId::Valid(seq),
+        _ => ParsedLastEventId::Invalid,
+    }
+}
+
+/// Minimal `futures_core::Stream` adapter over a bounded Tokio `mpsc::Receiver` for Axum SSE.
+pub(crate) struct MpscSseStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for MpscSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Spawns the per-connection SSE replay and live-tailing task and returns the stream adapter.
+///
+/// Subscribes to `hub` synchronously **before** querying `store.list_events_after_seq` so
+/// events committed concurrently with replay are buffered in the broadcast receiver and then
+/// deduplicated by `replay_cutoff_seq` for a race-free handoff.
+pub(crate) fn spawn_sse_stream(
+    store: Arc<dyn TelemetryStore>,
+    hub: &TelemetryEventHub,
+    filter: StreamFilter,
+    last_event_id: ParsedLastEventId,
+    replay_window: usize,
+    heartbeat_interval: Duration,
+) -> MpscSseStream {
+    let mut broadcast_rx = hub.subscribe();
+    let (tx, rx) = mpsc::channel(SUBSCRIBER_MPSC_CAPACITY);
+
+    tokio::spawn(async move {
+        let mut replay_cutoff_seq: Option<i64> = None;
+        let mut last_emitted_seq: Option<i64> = None;
+
+        match last_event_id {
+            ParsedLastEventId::None => {}
+            ParsedLastEventId::Invalid => {
+                let frame = build_resync_event("invalid_last_event_id", None, replay_window, None);
+                if tx.send(Ok(frame)).await.is_err() {
+                    return;
+                }
+            }
+            ParsedLastEventId::Valid(after_seq) => {
+                let fetch_limit = replay_window.saturating_add(1);
+                match store
+                    .list_events_after_seq(
+                        filter.repo.as_deref(),
+                        filter.agent.as_deref(),
+                        after_seq,
+                        fetch_limit,
+                    )
+                    .await
+                {
+                    Ok(replayed) if replayed.len() > replay_window => {
+                        let latest_seen = replayed.last().map_or(after_seq, |e| e.seq);
+                        replay_cutoff_seq = Some(latest_seen);
+                        last_emitted_seq = Some(latest_seen);
+                        let frame = build_resync_event(
+                            "replay_window_exceeded",
+                            Some(after_seq),
+                            replay_window,
+                            Some(latest_seen),
+                        );
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(replayed) => {
+                        let mut max_seq = after_seq;
+                        for stored in replayed {
+                            if stored.seq > max_seq {
+                                max_seq = stored.seq;
+                            }
+                            if filter.topics.events {
+                                let frame = build_telemetry_event(&stored, max_seq);
+                                if tx.send(Ok(frame)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        replay_cutoff_seq = Some(max_seq);
+                        last_emitted_seq = Some(max_seq);
+                    }
+                    Err(_) => {
+                        replay_cutoff_seq = Some(after_seq);
+                        last_emitted_seq = Some(after_seq);
+                        let frame = build_resync_event(
+                            "replay_store_error",
+                            Some(after_seq),
+                            replay_window,
+                            Some(after_seq),
+                        );
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let period = heartbeat_interval.max(Duration::from_millis(10));
+        let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                _ = heartbeat.tick() => {
+                    let frame = build_heartbeat_event(Utc::now(), last_emitted_seq);
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                recv = broadcast_rx.recv() => {
+                    match recv {
+                        Ok(notification) => {
+                            if let Some(frame) = handle_notification(
+                                &filter,
+                                notification,
+                                replay_cutoff_seq,
+                                &mut last_emitted_seq,
+                            )
+                                && tx.send(Ok(frame)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let frame = build_resync_event(
+                                "stream_lagged",
+                                last_emitted_seq,
+                                replay_window,
+                                last_emitted_seq,
+                            );
+                            if tx.send(Ok(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    MpscSseStream { rx }
+}
+
+fn handle_notification(
+    filter: &StreamFilter,
+    notification: StreamNotification,
+    replay_cutoff_seq: Option<i64>,
+    last_emitted_seq: &mut Option<i64>,
+) -> Option<Event> {
+    match notification {
+        StreamNotification::TelemetryEvent(stored) => {
+            if replay_cutoff_seq.is_some_and(|cutoff| stored.seq <= cutoff) {
+                return None;
+            }
+            if !filter.topics.events
+                || !filter.matches_repo(&stored.record.repo)
+                || !filter.matches_agent(&stored.record.agent)
+            {
+                return None;
+            }
+            let frame_id = advance_seq(last_emitted_seq, Some(stored.seq))
+                .expect("stored.seq always produces a frame id");
+            Some(build_telemetry_event(&stored, frame_id))
+        }
+        StreamNotification::FleetUpdated { seq, view } => {
+            if !filter.topics.fleet
+                || !filter.matches_repo(&view.repo)
+                || !filter.matches_agent(&view.agent)
+            {
+                return None;
+            }
+            let frame_id = advance_seq(last_emitted_seq, seq);
+            Some(build_fleet_event(view, frame_id))
+        }
+        StreamNotification::LifecycleUpdated { seq, lifecycle } => {
+            if !filter.topics.lifecycle
+                || !filter.matches_repo(&lifecycle.repo)
+                || !filter.matches_optional_agent(lifecycle.owner_agent.as_deref())
+            {
+                return None;
+            }
+            let frame_id = advance_seq(last_emitted_seq, seq);
+            Some(build_lifecycle_event(lifecycle, frame_id))
+        }
+    }
+}
+
+fn advance_seq(last_emitted_seq: &mut Option<i64>, candidate: Option<i64>) -> Option<i64> {
+    if let Some(seq) = candidate {
+        let next = last_emitted_seq.map_or(seq, |prev| prev.max(seq));
+        *last_emitted_seq = Some(next);
+    }
+    *last_emitted_seq
+}
+
+fn build_telemetry_event(stored: &StoredTelemetryEvent, frame_id: i64) -> Event {
+    let payload = TelemetryStreamEvent {
+        seq: stored.seq,
+        record: stored.record.clone(),
+    };
+    let data = serde_json::to_string(&payload).expect("TelemetryStreamEvent serialization");
+    Event::default()
+        .event(SSE_EVENT_TELEMETRY_EVENT)
+        .id(frame_id.to_string())
+        .data(data)
+}
+
+fn build_fleet_event(agent: FleetAgentView, frame_id: Option<i64>) -> Event {
+    let payload = FleetUpdatedEvent { agent };
+    let data = serde_json::to_string(&payload).expect("FleetUpdatedEvent serialization");
+    let mut ev = Event::default().event(SSE_EVENT_FLEET_UPDATED).data(data);
+    if let Some(id) = frame_id {
+        ev = ev.id(id.to_string());
+    }
+    ev
+}
+
+fn build_lifecycle_event(lifecycle: IssueLifecycleSummary, frame_id: Option<i64>) -> Event {
+    let payload = LifecycleUpdatedEvent { lifecycle };
+    let data = serde_json::to_string(&payload).expect("LifecycleUpdatedEvent serialization");
+    let mut ev = Event::default()
+        .event(SSE_EVENT_LIFECYCLE_UPDATED)
+        .data(data);
+    if let Some(id) = frame_id {
+        ev = ev.id(id.to_string());
+    }
+    ev
+}
+
+fn build_heartbeat_event(server_time: DateTime<Utc>, last_seq: Option<i64>) -> Event {
+    let payload = StreamHeartbeatEvent {
+        server_time,
+        last_seq,
+    };
+    let data = serde_json::to_string(&payload).expect("StreamHeartbeatEvent serialization");
+    let mut ev = Event::default()
+        .event(SSE_EVENT_STREAM_HEARTBEAT)
+        .data(data);
+    if let Some(id) = last_seq {
+        ev = ev.id(id.to_string());
+    }
+    ev
+}
+
+fn build_resync_event(
+    reason: &str,
+    last_event_id: Option<i64>,
+    replay_window: usize,
+    frame_id: Option<i64>,
+) -> Event {
+    let payload = StreamResyncRequiredEvent {
+        reason: reason.to_string(),
+        last_event_id,
+        replay_window,
+    };
+    let data = serde_json::to_string(&payload).expect("StreamResyncRequiredEvent serialization");
+    let mut ev = Event::default()
+        .event(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        .data(data);
+    if let Some(id) = frame_id {
+        ev = ev.id(id.to_string());
+    }
+    ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_topics_with_defaults_and_rejects_unknown() {
+        assert_eq!(StreamTopics::parse(None).unwrap(), StreamTopics::all());
+        assert_eq!(StreamTopics::parse(Some("")).unwrap(), StreamTopics::all());
+        assert_eq!(
+            StreamTopics::parse(Some(" , ")).unwrap(),
+            StreamTopics::all()
+        );
+        assert_eq!(
+            StreamTopics::parse(Some("fleet,events")).unwrap(),
+            StreamTopics {
+                fleet: true,
+                lifecycle: false,
+                events: true,
+            }
+        );
+        assert_eq!(
+            StreamTopics::parse(Some(" lifecycle ")).unwrap(),
+            StreamTopics {
+                fleet: false,
+                lifecycle: true,
+                events: false,
+            }
+        );
+        let err = StreamTopics::parse(Some("fleet,unknown")).unwrap_err();
+        assert!(err.contains("unknown"));
+    }
+
+    #[test]
+    fn parses_last_event_id_variants() {
+        assert_eq!(parse_last_event_id(None), ParsedLastEventId::None);
+        assert_eq!(parse_last_event_id(Some("  ")), ParsedLastEventId::None);
+        assert_eq!(parse_last_event_id(Some("0")), ParsedLastEventId::Valid(0));
+        assert_eq!(
+            parse_last_event_id(Some(" 42 ")),
+            ParsedLastEventId::Valid(42)
+        );
+        assert_eq!(parse_last_event_id(Some("-1")), ParsedLastEventId::Invalid);
+        assert_eq!(parse_last_event_id(Some("abc")), ParsedLastEventId::Invalid);
+    }
+
+    #[test]
+    fn advance_seq_is_monotonically_non_decreasing() {
+        let mut last = None;
+        assert_eq!(advance_seq(&mut last, None), None);
+        assert_eq!(advance_seq(&mut last, Some(5)), Some(5));
+        assert_eq!(advance_seq(&mut last, Some(3)), Some(5));
+        assert_eq!(advance_seq(&mut last, Some(7)), Some(7));
+        assert_eq!(advance_seq(&mut last, None), Some(7));
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ParsedSseFrame {
+        event: Option<String>,
+        id: Option<String>,
+        data: String,
+    }
+
+    struct SseFrameReader {
+        stream: axum::body::BodyDataStream,
+        buffer: String,
+    }
+
+    impl SseFrameReader {
+        fn new(body: axum::body::Body) -> Self {
+            Self {
+                stream: body.into_data_stream(),
+                buffer: String::new(),
+            }
+        }
+
+        async fn next_frame(&mut self) -> Option<ParsedSseFrame> {
+            loop {
+                if let Some(idx) = self.buffer.find("\n\n") {
+                    let block = self.buffer[..idx].to_string();
+                    self.buffer.drain(..idx + 2);
+                    if let Some(frame) = parse_sse_block(&block) {
+                        return Some(frame);
+                    }
+                    continue;
+                }
+                let next_chunk =
+                    std::future::poll_fn(|cx| Pin::new(&mut self.stream).poll_next(cx)).await?;
+                let bytes = next_chunk.expect("SSE body chunk");
+                let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                self.buffer.push_str(&text);
+            }
+        }
+    }
+
+    fn parse_sse_block(block: &str) -> Option<ParsedSseFrame> {
+        let mut event = None;
+        let mut id = None;
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if line.starts_with(':') || line.is_empty() {
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("event:") {
+                event = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("id:") {
+                id = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("data:") {
+                data_lines.push(val.trim_start().to_string());
+            }
+        }
+        if event.is_none() && id.is_none() && data_lines.is_empty() {
+            return None;
+        }
+        Some(ParsedSseFrame {
+            event,
+            id,
+            data: data_lines.join("\n"),
+        })
+    }
+
+    fn sample_lifecycle(
+        repo: &str,
+        issue_number: u64,
+        owner: Option<&str>,
+    ) -> IssueLifecycleSummary {
+        IssueLifecycleSummary {
+            repo: repo.to_string(),
+            issue_number,
+            issue_trace_id: format!("trace-{repo}-{issue_number}"),
+            status: fabrica_core::telemetry_api::IssueLifecycleStatus::InProgress,
+            owner_agent: owner.map(ToString::to_string),
+            pr_number: None,
+            issue_created_at: None,
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ingestion_publishes_live_telemetry_and_fleet_notifications_without_duplicates() {
+        use crate::ingestion::TelemetryIngestionService;
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let mut rx = hub.subscribe();
+        let ingestion = TelemetryIngestionService::new(store).with_event_hub(hub);
+
+        let now = Utc::now();
+        let hb = sample_heartbeat_event(
+            "hb-live-1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now),
+            30,
+            now,
+        );
+
+        let res = ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![hb.clone()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.accepted, 1);
+
+        let first = rx.try_recv().expect("telemetry.event notification");
+        match first {
+            StreamNotification::TelemetryEvent(stored) => {
+                assert_eq!(stored.seq, 1);
+                assert_eq!(stored.record.event_id, "hb-live-1");
+            }
+            other => panic!("expected TelemetryEvent, got {other:?}"),
+        }
+
+        let second = rx.try_recv().expect("fleet.updated notification");
+        match second {
+            StreamNotification::FleetUpdated { seq, view } => {
+                assert_eq!(seq, Some(1));
+                assert_eq!(view.repo, "octo/demo");
+                assert_eq!(view.agent, "agent-a[bot]");
+            }
+            other => panic!("expected FleetUpdated, got {other:?}"),
+        }
+
+        // Duplicate ingest must not publish additional notifications.
+        let dup = ingestion
+            .ingest_events(IngestEventsRequest { events: vec![hb] })
+            .await
+            .unwrap();
+        assert_eq!(dup.duplicates, 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_filters_topics_repo_agent_and_emits_heartbeats() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_heartbeat_interval: Duration::from_millis(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet,events&repo=octo/demo&agent=agent-a%5Bbot%5D")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        assert_eq!(resp.headers().get("x-accel-buffering").unwrap(), "no");
+
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Publish a lifecycle update (filtered out by topics=fleet,events).
+        hub.publish_lifecycle_updated(None, sample_lifecycle("octo/demo", 1, Some("agent-a[bot]")));
+
+        // Ingest non-matching repo, non-matching agent, and matching event.
+        let now = Utc::now();
+        let events = vec![
+            sample_heartbeat_event(
+                "hb-other-repo",
+                "octo/other",
+                "agent-a[bot]",
+                "run-1",
+                RunnerState::Active,
+                Some(Stage::Implementation),
+                Some(now),
+                30,
+                now,
+            ),
+            sample_heartbeat_event(
+                "hb-other-agent",
+                "octo/demo",
+                "agent-b[bot]",
+                "run-2",
+                RunnerState::Active,
+                Some(Stage::Implementation),
+                Some(now),
+                30,
+                now,
+            ),
+            sample_heartbeat_event(
+                "hb-match",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-3",
+                RunnerState::Active,
+                Some(Stage::Implementation),
+                Some(now),
+                30,
+                now,
+            ),
+        ];
+        let body = serde_json::to_vec(&IngestEventsRequest { events }).unwrap();
+        let ingest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("telemetry frame timeout")
+            .expect("telemetry frame");
+        assert_eq!(f1.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        assert_eq!(f1.id.as_deref(), Some("3"));
+        let ev: TelemetryStreamEvent = serde_json::from_str(&f1.data).unwrap();
+        assert_eq!(ev.seq, 3);
+        assert_eq!(ev.record.event_id, "hb-match");
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fleet frame timeout")
+            .expect("fleet frame");
+        assert_eq!(f2.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(f2.id.as_deref(), Some("3"));
+        let fleet_ev: FleetUpdatedEvent = serde_json::from_str(&f2.data).unwrap();
+        assert_eq!(fleet_ev.agent.agent, "agent-a[bot]");
+
+        let f3 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("heartbeat frame timeout")
+            .expect("heartbeat frame");
+        assert_eq!(f3.event.as_deref(), Some(SSE_EVENT_STREAM_HEARTBEAT));
+        assert_eq!(f3.id.as_deref(), Some("3"));
+        let hb_ev: StreamHeartbeatEvent = serde_json::from_str(&f3.data).unwrap();
+        assert_eq!(hb_ev.last_seq, Some(3));
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_replays_last_event_id_and_suppresses_duplicates() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=3)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Simulate a duplicate live broadcast of seq 2 alongside a real new live event (seq 4).
+        hub.publish_telemetry_event(StoredTelemetryEvent {
+            seq: 2,
+            record: initial[1].clone(),
+        });
+        let live_ev = sample_heartbeat_event(
+            "ev-4",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(4),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest {
+            events: vec![live_ev],
+        })
+        .unwrap();
+        let ingest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        let mut received_seqs = Vec::new();
+        for _ in 0..3 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+                .await
+                .expect("frame timeout")
+                .expect("frame");
+            assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+            let parsed: TelemetryStreamEvent = serde_json::from_str(&frame.data).unwrap();
+            assert_eq!(frame.id.as_deref(), Some(parsed.seq.to_string().as_str()));
+            received_seqs.push(parsed.seq);
+        }
+        assert_eq!(received_seqs, vec![2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_delivers_fleet_updated_at_or_below_replay_cutoff_after_reconnect() {
+        use crate::fleet::project_fleet_event;
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=3)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        // Reconnect with Last-Event-ID=1 so replay advances replay_cutoff_seq to 3.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Publish FleetUpdated carrying seq == replay_cutoff_seq (3), simulating the gap
+        // between store.ingest_events committing and fleet state projection completing.
+        let fleet_state = project_fleet_event(None, &initial[2]).expect("fleet state");
+        let view = FleetAgentView::from_state(&fleet_state, now + chrono::Duration::seconds(3));
+        hub.publish_fleet_updated(Some(3), view.clone());
+
+        // Also publish a FleetUpdated with seq < cutoff (2) to verify frame id stays monotonic.
+        hub.publish_fleet_updated(Some(2), view);
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fleet.updated frame at cutoff timeout")
+            .expect("fleet.updated frame at cutoff");
+        assert_eq!(f1.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(f1.id.as_deref(), Some("3"));
+        let parsed1: FleetUpdatedEvent = serde_json::from_str(&f1.data).unwrap();
+        assert_eq!(parsed1.agent.repo, "octo/demo");
+        assert_eq!(parsed1.agent.agent, "agent-a[bot]");
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fleet.updated frame below cutoff timeout")
+            .expect("fleet.updated frame below cutoff");
+        assert_eq!(f2.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(f2.id.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_emits_resync_required_on_replay_window_overflow() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=4)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 2,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events")
+                    .header("Last-Event-ID", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("resync frame timeout")
+            .expect("resync frame");
+        assert_eq!(
+            frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&frame.data).unwrap();
+        assert_eq!(resync.reason, "replay_window_exceeded");
+        assert_eq!(resync.last_event_id, Some(0));
+        assert_eq!(resync.replay_window, 2);
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_enforces_read_auth_and_validates_topics() {
+        use crate::http::{
+            ApiErrorResponse, NoopRepoSyncStatusProvider, TelemetryAuthConfig,
+            TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::InMemoryTelemetryStore;
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::{SecretRedactor, SecretString};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let auth = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-secret")),
+            read_token: Some(SecretString::new("read-secret")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080))
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                auth,
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        // Missing auth -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth.headers().get("www-authenticate").unwrap(), "Bearer");
+
+        // Ingest token rejected on read route -> 401
+        let wrong_tok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events")
+                    .header("Authorization", "Bearer ingest-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid read token + invalid topics -> 400
+        let bad_topics = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=bogus")
+                    .header("Authorization", "Bearer read-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_topics.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(bad_topics.into_body(), usize::MAX).await.unwrap();
+        let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.error, "invalid_query");
+    }
+}
