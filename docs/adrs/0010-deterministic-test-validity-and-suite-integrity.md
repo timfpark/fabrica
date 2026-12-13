@@ -291,7 +291,7 @@ On Stage 5a/5b/5c pushes, the runner updates the `### Test Validity & Suite Inte
 
 * Add three canonical NDJSON events to `fabrica-core::telemetry::events`:
   * `test_validity.started` (`change_class`, `trigger_source`, `mode`, `base_sha`, `head_sha`, `suites`)
-  * `test_validity.completed` (`change_class`, `trigger_source`, `mode`, `verdict`, `base_sha`, `head_sha`, `targeted_count`, `red_to_green_count`, `vacuous_count`, `inconclusive_count`, `flaky_count`, `removed_tests_count`, `added_skip_markers_count`, `duration_ms`)
+  * `test_validity.completed` (`change_class`, `trigger_source`, `mode`, `verdict`, `base_sha`, `head_sha`, `base_test_count`, `head_test_count`, `added_tests_count`, `suite_test_counts` as `[{suite, base_count, head_count, added_count, removed_count}]`, `targeted_count`, `red_to_green_count`, `vacuous_count`, `inconclusive_count`, `flaky_count`, `removed_tests_count`, `added_skip_markers_count`, `duration_ms`)
   * `test_validity.integrity_violation` (`suite`, `kind`, `test_id`, `path`, `blocking`)
 * Add `CommandSource::TestValidity` (`source: "test_validity"`) to `fabrica-core::telemetry::CommandSource`. Every `command.completed` event emitted by test-validity runs (test listing, base-overlay runs, and head flake reruns) MUST set `source: "test_validity"`.
 * **ADR 0007 baseline isolation:** `crates/fabrica-telemetry`'s `project_command_completed` projector MUST exclude `source == "test_validity"` from `execution_baselines` so targeted base-overlay and flake-rerun timings never contaminate rolling `runner_gate` or `copilot_tool` build/test baselines.
