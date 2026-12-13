@@ -1,0 +1,948 @@
+use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
+use chrono::{DateTime, Duration, Utc};
+use fabrica_core::diagnostics::validate_read_only_token;
+use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::telemetry_api::{
+    BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
+    GitHubTimelineClientError, StoredGitHubTimelineEvent,
+};
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, RETRY_AFTER};
+use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
+
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
+const MAX_PAGINATION_PAGES: usize = 20;
+const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
+const GITHUB_API_VERSION: &str = "2022-11-28";
+
+/// Configured read-only GitHub credential source for [`HttpGitHubTimelineClient`] (ADR 0007).
+#[derive(Debug, Clone)]
+pub enum TimelineCredentialSource {
+    /// Shared read-only GitHub App (`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`).
+    GitHubApp { app_id: String, key_file: PathBuf },
+    /// Fine-grained read-only PAT (`github_pat_...`) or installation token (`ghs_...`).
+    ReadOnlyToken(SecretString),
+}
+
+#[derive(Debug, Clone)]
+struct CachedRepoToken {
+    token: SecretString,
+    expires_at: DateTime<Utc>,
+}
+
+/// Concrete [`GitHubTimelineClient`] adapter backed by pure-Rust `rustls` (`reqwest`)
+/// using strictly read-only GitHub credentials and conditional `ETag` polling (ADR 0007).
+#[derive(Debug)]
+pub struct HttpGitHubTimelineClient {
+    credential_source: TimelineCredentialSource,
+    api_base_url: String,
+    http: Client,
+    redactor: Arc<RwLock<SecretRedactor>>,
+    cached_tokens: AsyncMutex<BTreeMap<String, CachedRepoToken>>,
+}
+
+impl HttpGitHubTimelineClient {
+    /// Constructs a new read-only [`HttpGitHubTimelineClient`].
+    pub fn new(
+        credential_source: TimelineCredentialSource,
+        mut redactor: SecretRedactor,
+    ) -> Result<Self, GitHubTimelineClientError> {
+        match &credential_source {
+            TimelineCredentialSource::GitHubApp { app_id, key_file } => {
+                if app_id.trim().is_empty() {
+                    return Err(GitHubTimelineClientError::Auth(
+                        "read-only GitHub App ID must not be empty".to_string(),
+                    ));
+                }
+                if key_file.as_os_str().is_empty() {
+                    return Err(GitHubTimelineClientError::Auth(
+                        "read-only GitHub App key file path must not be empty".to_string(),
+                    ));
+                }
+            }
+            TimelineCredentialSource::ReadOnlyToken(token) => {
+                redactor.register(token);
+                validate_read_only_token(token.expose(), None)
+                    .map_err(|e| GitHubTimelineClientError::Auth(e.to_string()))?;
+            }
+        }
+
+        let http = Client::builder()
+            .user_agent(format!("fabrica-github/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+
+        Ok(Self {
+            credential_source,
+            api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            http,
+            redactor: Arc::new(RwLock::new(redactor)),
+            cached_tokens: AsyncMutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Constructs a client backed by a shared read-only GitHub App installation.
+    pub fn from_read_only_app(
+        app_id: impl Into<String>,
+        key_file: impl Into<PathBuf>,
+        redactor: SecretRedactor,
+    ) -> Result<Self, GitHubTimelineClientError> {
+        Self::new(
+            TimelineCredentialSource::GitHubApp {
+                app_id: app_id.into(),
+                key_file: key_file.into(),
+            },
+            redactor,
+        )
+    }
+
+    /// Constructs a client backed by a validated fine-grained read-only GitHub token.
+    pub fn from_read_only_token(
+        token: SecretString,
+        redactor: SecretRedactor,
+    ) -> Result<Self, GitHubTimelineClientError> {
+        Self::new(TimelineCredentialSource::ReadOnlyToken(token), redactor)
+    }
+
+    /// Constructs a client from ADR 0007 environment variables:
+    /// `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`, falling back to
+    /// `FABRICA_GITHUB_READ_TOKEN` or `GH_TOKEN`.
+    pub fn from_env(redactor: SecretRedactor) -> Result<Self, GitHubTimelineClientError> {
+        let app_id = std::env::var("FABRICA_GITHUB_READ_APP_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let key_file = std::env::var("FABRICA_GITHUB_READ_APP_KEY_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
+        if let (Some(app_id), Some(key_file)) = (app_id, key_file) {
+            return Self::from_read_only_app(app_id, key_file, redactor);
+        }
+
+        if let Ok(token) = std::env::var("FABRICA_GITHUB_READ_TOKEN")
+            && !token.trim().is_empty()
+        {
+            return Self::from_read_only_token(SecretString::new(token), redactor);
+        }
+
+        if let Ok(token) = std::env::var("GH_TOKEN")
+            && !token.trim().is_empty()
+        {
+            return Self::from_read_only_token(SecretString::new(token), redactor);
+        }
+
+        Err(GitHubTimelineClientError::Auth(
+            "missing read-only GitHub credentials: set FABRICA_GITHUB_READ_APP_ID + FABRICA_GITHUB_READ_APP_KEY_FILE or a read-only FABRICA_GITHUB_READ_TOKEN / GH_TOKEN".to_string(),
+        ))
+    }
+
+    /// Overrides the GitHub REST API base URL (primarily for tests or GitHub Enterprise).
+    #[must_use]
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into();
+        self
+    }
+
+    fn redactor_snapshot(&self) -> SecretRedactor {
+        self.redactor
+            .read()
+            .map_or_else(|e| e.into_inner().clone(), |r| r.clone())
+    }
+
+    async fn resolve_token(&self, repo: &str) -> Result<SecretString, GitHubTimelineClientError> {
+        match &self.credential_source {
+            TimelineCredentialSource::ReadOnlyToken(token) => Ok(token.clone()),
+            TimelineCredentialSource::GitHubApp { app_id, key_file } => {
+                let mut cache = self.cached_tokens.lock().await;
+                let now = Utc::now();
+                let margin = Duration::seconds(TOKEN_REFRESH_MARGIN_SECS);
+                if let Some(cached) = cache.get(repo)
+                    && cached.expires_at > now + margin
+                {
+                    return Ok(cached.token.clone());
+                }
+
+                let redactor = self.redactor_snapshot();
+                let minted = mint_read_only_installation_token_with_base_url(
+                    &self.api_base_url,
+                    app_id,
+                    key_file,
+                    repo,
+                    &redactor,
+                )
+                .await
+                .map_err(|e| GitHubTimelineClientError::Auth(redactor.redact(&e.to_string())))?;
+
+                if let Ok(mut guard) = self.redactor.write() {
+                    guard.register(&minted.token);
+                }
+
+                let expires_at = minted
+                    .expires_at
+                    .unwrap_or_else(|| now + Duration::minutes(55));
+                let token = minted.token.clone();
+                cache.insert(
+                    repo.to_string(),
+                    CachedRepoToken {
+                        token: minted.token,
+                        expires_at,
+                    },
+                );
+                Ok(token)
+            }
+        }
+    }
+
+    async fn get_conditional_raw(
+        &self,
+        repo: &str,
+        url: &str,
+        etag: Option<&str>,
+    ) -> Result<ConditionalResponse<RawPage>, GitHubTimelineClientError> {
+        let token = self.resolve_token(repo).await?;
+        let redactor = self.redactor_snapshot();
+
+        let mut req = self
+            .http
+            .get(url)
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+
+        if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
+            req = req.header(IF_NONE_MATCH, tag);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(ConditionalResponse::NotModified);
+        }
+
+        let response_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let next_url = resp
+            .headers()
+            .get(LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|link| parse_next_link(link, &self.api_base_url));
+        let rate_limit_remaining = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+
+        if !status.is_success() {
+            let redacted_body = redactor.redact(body.trim());
+            let detail = format!("GET {url} returned HTTP {status}: {redacted_body}");
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(GitHubTimelineClientError::RateLimited(detail));
+            }
+            if status == StatusCode::FORBIDDEN {
+                let lower = redacted_body.to_ascii_lowercase();
+                if rate_limit_remaining.as_deref() == Some("0")
+                    || retry_after.is_some()
+                    || lower.contains("rate limit")
+                {
+                    return Err(GitHubTimelineClientError::RateLimited(detail));
+                }
+                return Err(GitHubTimelineClientError::Auth(detail));
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(GitHubTimelineClientError::Auth(detail));
+            }
+            return Err(GitHubTimelineClientError::Request(detail));
+        }
+
+        Ok(ConditionalResponse::Modified {
+            value: RawPage { body, next_url },
+            etag: response_etag,
+        })
+    }
+
+    async fn get_paginated<T>(
+        &self,
+        repo: &str,
+        initial_url: &str,
+        etag: Option<&str>,
+    ) -> Result<ConditionalResponse<Vec<T>>, GitHubTimelineClientError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let first = self.get_conditional_raw(repo, initial_url, etag).await?;
+        let (first_page, first_etag) = match first {
+            ConditionalResponse::NotModified => return Ok(ConditionalResponse::NotModified),
+            ConditionalResponse::Modified { value, etag } => (value, etag),
+        };
+
+        let redactor = self.redactor_snapshot();
+        let mut items: Vec<T> = serde_json::from_str(&first_page.body)
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+        let mut next_url = first_page.next_url;
+
+        for _ in 1..MAX_PAGINATION_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let page = match self.get_conditional_raw(repo, &url, None).await? {
+                ConditionalResponse::NotModified => break,
+                ConditionalResponse::Modified { value, .. } => value,
+            };
+            let mut page_items: Vec<T> = serde_json::from_str(&page.body)
+                .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+            items.append(&mut page_items);
+            next_url = page.next_url;
+        }
+
+        Ok(ConditionalResponse::Modified {
+            value: items,
+            etag: first_etag,
+        })
+    }
+}
+
+struct RawPage {
+    body: String,
+    next_url: Option<String>,
+}
+
+fn validate_repo_slug(repo: &str) -> Result<(&str, &str), GitHubTimelineClientError> {
+    let trimmed = repo.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(GitHubTimelineClientError::Request(format!(
+            "invalid repository identifier '{repo}' (expected <owner>/<name>)"
+        )));
+    };
+    let valid_segment = |s: &str| {
+        !s.is_empty()
+            && !s.contains('/')
+            && !s.contains("..")
+            && !s.contains('?')
+            && !s.contains('#')
+            && !s.chars().any(char::is_whitespace)
+    };
+    if !valid_segment(owner) || !valid_segment(name) {
+        return Err(GitHubTimelineClientError::Request(format!(
+            "invalid repository identifier '{repo}' (expected <owner>/<name>)"
+        )));
+    }
+    Ok((owner, name))
+}
+
+fn parse_next_link(link_header: &str, api_base_url: &str) -> Option<String> {
+    let base = Url::parse(api_base_url).ok()?;
+    for part in link_header.split(',') {
+        let mut sections = part.split(';').map(str::trim);
+        let url_part = sections.next()?;
+        let is_next = sections.any(|param| param.eq_ignore_ascii_case("rel=\"next\""));
+        if !is_next {
+            continue;
+        }
+        let raw_url = url_part.strip_prefix('<')?.strip_suffix('>')?.trim();
+        let candidate = Url::parse(raw_url).ok()?;
+        if candidate.scheme() == base.scheme()
+            && candidate.host_str() == base.host_str()
+            && candidate.port_or_known_default() == base.port_or_known_default()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiActor {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiLabel {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiIssueResponse {
+    number: u64,
+    state: String,
+    #[serde(default)]
+    state_reason: Option<String>,
+    #[serde(default)]
+    labels: Vec<ApiLabel>,
+    created_at: DateTime<Utc>,
+    #[serde(default)]
+    closed_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+impl From<ApiIssueResponse> for GitHubIssueSnapshot {
+    fn from(raw: ApiIssueResponse) -> Self {
+        Self {
+            number: raw.number,
+            state: raw.state,
+            state_reason: raw.state_reason,
+            labels: raw.labels.into_iter().map(|l| l.name).collect(),
+            created_at: raw.created_at,
+            closed_at: raw.closed_at,
+            updated_at: raw.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPrResponse {
+    number: u64,
+    state: String,
+    created_at: DateTime<Utc>,
+    #[serde(default)]
+    merged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    merged_by: Option<ApiActor>,
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
+    #[serde(default)]
+    closed_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<ApiPrResponse> for GitHubPrSnapshot {
+    fn from(raw: ApiPrResponse) -> Self {
+        Self {
+            number: raw.number,
+            state: raw.state,
+            created_at: raw.created_at,
+            merged_at: raw.merged_at,
+            merged_by: raw.merged_by.map(|a| a.login),
+            merge_commit_sha: raw.merge_commit_sha,
+            closed_at: raw.closed_at,
+            updated_at: raw.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTimelineSourceIssue {
+    number: u64,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTimelineSource {
+    #[serde(default)]
+    issue: Option<ApiTimelineSourceIssue>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTimelineCommitter {
+    #[serde(default)]
+    date: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTimelineEvent {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    actor: Option<ApiActor>,
+    #[serde(default)]
+    label: Option<ApiLabel>,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    state_reason: Option<String>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    submitted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    committer: Option<ApiTimelineCommitter>,
+    #[serde(default)]
+    source: Option<ApiTimelineSource>,
+}
+
+fn normalize_timeline_event(
+    repo: &str,
+    issue_number: u64,
+    raw: ApiTimelineEvent,
+) -> Option<StoredGitHubTimelineEvent> {
+    let event_type = raw.event?.trim().to_string();
+    if event_type.is_empty() {
+        return None;
+    }
+
+    let occurred_at = raw
+        .created_at
+        .or(raw.submitted_at)
+        .or_else(|| raw.committer.and_then(|c| c.date))?;
+
+    let actor = raw.actor.map(|a| a.login);
+    let label_name = raw.label.map(|l| l.name);
+    let pr_number = raw
+        .source
+        .and_then(|s| s.issue)
+        .filter(|i| i.pull_request.is_some())
+        .map(|i| i.number);
+    let merge_commit_sha = raw.commit_id;
+
+    let github_event_id = raw
+        .id
+        .map(|id| id.to_string())
+        .or_else(|| raw.node_id.filter(|n| !n.trim().is_empty()))
+        .unwrap_or_else(|| {
+            let discriminator = label_name
+                .as_deref()
+                .or(merge_commit_sha.as_deref())
+                .or(actor.as_deref())
+                .unwrap_or("-");
+            format!(
+                "synthetic:{event_type}:{}:{discriminator}",
+                occurred_at.timestamp_millis()
+            )
+        });
+
+    Some(StoredGitHubTimelineEvent {
+        repo: repo.to_string(),
+        entity_type: "issue".to_string(),
+        entity_number: issue_number,
+        github_event_id,
+        event_type,
+        actor,
+        label_name,
+        pr_number,
+        merge_commit_sha,
+        state_reason: raw.state_reason,
+        occurred_at,
+    })
+}
+
+impl GitHubTimelineClient for HttpGitHubTimelineClient {
+    fn fetch_issue_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+    > {
+        Box::pin(async move {
+            let (owner, name) = validate_repo_slug(repo)?;
+            let url = format!(
+                "{}/repos/{owner}/{name}/issues/{issue_number}/timeline?per_page=100",
+                self.api_base_url.trim_end_matches('/')
+            );
+
+            match self
+                .get_paginated::<ApiTimelineEvent>(repo, &url, etag)
+                .await?
+            {
+                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
+                ConditionalResponse::Modified { value, etag } => {
+                    let normalized = value
+                        .into_iter()
+                        .filter_map(|raw| normalize_timeline_event(repo, issue_number, raw))
+                        .collect();
+                    Ok(ConditionalResponse::Modified {
+                        value: normalized,
+                        etag,
+                    })
+                }
+            }
+        })
+    }
+
+    fn fetch_issue_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>>
+    {
+        Box::pin(async move {
+            let (owner, name) = validate_repo_slug(repo)?;
+            let url = format!(
+                "{}/repos/{owner}/{name}/issues/{issue_number}",
+                self.api_base_url.trim_end_matches('/')
+            );
+            let redactor = self.redactor_snapshot();
+
+            match self.get_conditional_raw(repo, &url, etag).await? {
+                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
+                ConditionalResponse::Modified { value, etag } => {
+                    let parsed: ApiIssueResponse =
+                        serde_json::from_str(&value.body).map_err(|e| {
+                            GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
+                        })?;
+                    Ok(ConditionalResponse::Modified {
+                        value: parsed.into(),
+                        etag,
+                    })
+                }
+            }
+        })
+    }
+
+    fn fetch_pr_snapshot<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
+    {
+        Box::pin(async move {
+            let (owner, name) = validate_repo_slug(repo)?;
+            let url = format!(
+                "{}/repos/{owner}/{name}/pulls/{pr_number}",
+                self.api_base_url.trim_end_matches('/')
+            );
+            let redactor = self.redactor_snapshot();
+
+            match self.get_conditional_raw(repo, &url, etag).await? {
+                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
+                ConditionalResponse::Modified { value, etag } => {
+                    let parsed: ApiPrResponse = serde_json::from_str(&value.body).map_err(|e| {
+                        GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
+                    })?;
+                    Ok(ConditionalResponse::Modified {
+                        value: parsed.into(),
+                        etag,
+                    })
+                }
+            }
+        })
+    }
+
+    fn list_recently_updated_issues<'a>(
+        &'a self,
+        repo: &'a str,
+        since: DateTime<Utc>,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+    > {
+        Box::pin(async move {
+            let (owner, name) = validate_repo_slug(repo)?;
+            let mut url = Url::parse(&format!(
+                "{}/repos/{owner}/{name}/issues",
+                self.api_base_url.trim_end_matches('/')
+            ))
+            .map_err(|e| GitHubTimelineClientError::Request(e.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("state", "all")
+                .append_pair("sort", "updated")
+                .append_pair("direction", "desc")
+                .append_pair("since", &since.to_rfc3339())
+                .append_pair("per_page", "100");
+
+            match self
+                .get_paginated::<ApiIssueResponse>(repo, url.as_str(), etag)
+                .await?
+            {
+                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
+                ConditionalResponse::Modified { value, etag } => {
+                    // GitHub's /issues endpoint includes PRs; filter them out.
+                    let issues = value
+                        .into_iter()
+                        .filter(|item| item.pull_request.is_none())
+                        .map(GitHubIssueSnapshot::from)
+                        .collect();
+                    Ok(ConditionalResponse::Modified {
+                        value: issues,
+                        etag,
+                    })
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_server<F>(responses: F) -> String
+    where
+        F: Fn(String) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(responses);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = handler(req);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn fetch_issue_timeline_supports_etag_pagination_and_normalization() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let base_url = spawn_mock_server(move |req| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            assert!(req.contains("authorization: Bearer github_pat_readonly_test_123"));
+
+            if req.contains("if-none-match: W/\"tl-etag-1\"") {
+                return "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    .to_string();
+            }
+
+            if req.contains("page=2") {
+                let body = r#"[
+                    {
+                        "id": 2002,
+                        "event": "unlabeled",
+                        "actor": { "login": "octocat" },
+                        "label": { "name": "needs-triage" },
+                        "created_at": "2026-12-11T10:15:00Z"
+                    },
+                    {
+                        "node_id": "CE_pr_link",
+                        "event": "cross-referenced",
+                        "actor": { "login": "agent-a[bot]" },
+                        "created_at": "2026-12-11T10:30:00Z",
+                        "source": {
+                            "issue": {
+                                "number": 77,
+                                "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/77" }
+                            }
+                        }
+                    }
+                ]"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            assert_eq!(n, 0);
+            let host = req
+                .lines()
+                .find_map(|l| l.strip_prefix("host: ").or_else(|| l.strip_prefix("Host: ")))
+                .unwrap()
+                .trim();
+            let body = r#"[
+                {
+                    "id": 2001,
+                    "event": "labeled",
+                    "actor": { "login": "octocat" },
+                    "label": { "name": "needs-triage" },
+                    "created_at": "2026-12-11T10:00:00Z"
+                }
+            ]"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"tl-etag-1\"\r\nLink: <http://{host}/repos/octo/demo/issues/45/timeline?per_page=100&page=2>; rel=\"next\"\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_test_123"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let first = client
+            .fetch_issue_timeline("octo/demo", 45, None)
+            .await
+            .unwrap();
+        let ConditionalResponse::Modified { value, etag } = first else {
+            panic!("expected Modified response");
+        };
+        assert_eq!(etag.as_deref(), Some("W/\"tl-etag-1\""));
+        assert_eq!(value.len(), 3);
+        assert_eq!(value[0].github_event_id, "2001");
+        assert_eq!(value[0].event_type, "labeled");
+        assert_eq!(value[0].label_name.as_deref(), Some("needs-triage"));
+        assert_eq!(value[1].github_event_id, "2002");
+        assert_eq!(value[1].event_type, "unlabeled");
+        assert_eq!(value[2].github_event_id, "CE_pr_link");
+        assert_eq!(value[2].pr_number, Some(77));
+
+        let second = client
+            .fetch_issue_timeline("octo/demo", 45, etag.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(second, ConditionalResponse::NotModified);
+    }
+
+    #[tokio::test]
+    async fn fetch_pr_snapshot_and_list_recently_updated_issues_filter_prs() {
+        let base_url = spawn_mock_server(|req| {
+            if req.starts_with("GET /repos/octo/demo/pulls/77 ") {
+                let body = r#"{
+                    "number": 77,
+                    "state": "closed",
+                    "created_at": "2026-12-11T10:30:00Z",
+                    "merged_at": "2026-12-11T12:00:00Z",
+                    "merged_by": { "login": "maintainer" },
+                    "merge_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "closed_at": "2026-12-11T12:00:00Z",
+                    "updated_at": "2026-12-11T12:00:00Z"
+                }"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: \"pr-77\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            if req.starts_with("GET /repos/octo/demo/issues?") {
+                let body = r#"[
+                    {
+                        "number": 45,
+                        "state": "open",
+                        "state_reason": null,
+                        "labels": [{ "name": "needs-review" }],
+                        "created_at": "2026-12-11T10:00:00Z",
+                        "closed_at": null,
+                        "updated_at": "2026-12-11T11:00:00Z"
+                    },
+                    {
+                        "number": 77,
+                        "state": "closed",
+                        "labels": [],
+                        "created_at": "2026-12-11T10:30:00Z",
+                        "closed_at": "2026-12-11T12:00:00Z",
+                        "updated_at": "2026-12-11T12:00:00Z",
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/77" }
+                    }
+                ]"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: \"issues-list\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("ghs_readonly_test_456"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let ConditionalResponse::Modified { value: pr, etag } = client
+            .fetch_pr_snapshot("octo/demo", 77, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected PR snapshot");
+        };
+        assert_eq!(etag.as_deref(), Some("\"pr-77\""));
+        assert_eq!(pr.number, 77);
+        assert_eq!(pr.merged_by.as_deref(), Some("maintainer"));
+        assert_eq!(
+            pr.merge_commit_sha.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let since = DateTime::parse_from_rfc3339("2026-12-11T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ConditionalResponse::Modified { value: issues, .. } = client
+            .list_recently_updated_issues("octo/demo", since, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected issues list");
+        };
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 45);
+        assert_eq!(issues[0].labels, vec!["needs-review".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn maps_rate_limit_and_auth_errors_and_rejects_classic_pat() {
+        let classic = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("ghp_classic_should_fail"),
+            SecretRedactor::new(),
+        );
+        assert!(matches!(classic, Err(GitHubTimelineClientError::Auth(_))));
+
+        let base_url = spawn_mock_server(|req| {
+            if req.contains("/issues/1") {
+                let body = r#"{"message":"API rate limit exceeded"}"#;
+                return format!(
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nX-RateLimit-Remaining: 0\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            let body = r#"{"message":"Bad credentials"}"#;
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_test_789"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let rl = client.fetch_issue_snapshot("octo/demo", 1, None).await;
+        assert!(matches!(rl, Err(GitHubTimelineClientError::RateLimited(_))));
+
+        let auth = client.fetch_issue_snapshot("octo/demo", 2, None).await;
+        assert!(matches!(auth, Err(GitHubTimelineClientError::Auth(_))));
+    }
+}
