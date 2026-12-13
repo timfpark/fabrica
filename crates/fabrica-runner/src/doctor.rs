@@ -1,4 +1,5 @@
 use crate::config_loader::load_config;
+use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::config::{CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning};
 use fabrica_core::diagnostics::{
     MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_default_personal_copilot_home,
@@ -6,7 +7,7 @@ use fabrica_core::diagnostics::{
     validate_read_only_token,
 };
 use fabrica_core::secret::{SecretRedactor, SecretString};
-use fabrica_git::worktree::resolve_repo_root;
+use fabrica_git::worktree::{GitTokenProvider, resolve_repo_root};
 use fabrica_github::app::{
     AgentAppTokenProvider, build_app_jwt, fetch_authenticated_app_info,
     verify_agent_app_installation, verify_read_only_app_installation,
@@ -143,12 +144,60 @@ pub struct DoctorOutcome {
 pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
     let mut redactor = SecretRedactor::new();
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
+    let shared_redactor = Arc::new(RwLock::new(redactor.clone()));
 
     let runner_version_str = env!("CARGO_PKG_VERSION").to_string();
     let runner_semver =
         Version::parse(&runner_version_str).unwrap_or_else(|_| Version::new(0, 1, 0));
 
     let repo_root = resolve_repo_root(&opts.repo_dir).ok();
+    let gh_token_env = std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new);
+    let copilot_token_env = std::env::var("COPILOT_GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new);
+    let agent_app_env = resolve_agent_app_env();
+
+    let mut bootstrap_app_provider: Option<(String, Arc<AgentAppTokenProvider>)> = None;
+    let git_token_provider: Option<GitTokenProvider> = if opts.refresh_remote
+        && opts.prefer_origin_main
+        && opts.explicit_config.is_none()
+    {
+        match &agent_app_env {
+            AgentAppEnvConfig::Configured { app_id, key_file } => {
+                let bootstrap_repo = match opts.cli_overrides.repo.clone().or_else(|| {
+                    std::env::var("FABRICA_REPO")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                }) {
+                    Some(repo) => Some(repo),
+                    None => match repo_root.as_deref() {
+                        Some(root) => parse_origin_remote_repo(root).await,
+                        None => None,
+                    },
+                };
+                bootstrap_repo.map(|repo| {
+                    let provider = Arc::new(AgentAppTokenProvider::new(
+                        app_id.clone(),
+                        key_file.clone(),
+                        repo.clone(),
+                        shared_redactor.clone(),
+                    ));
+                    bootstrap_app_provider = Some((repo, provider.clone()));
+                    build_app_git_token_provider(provider)
+                })
+            }
+            AgentAppEnvConfig::Unset => gh_token_env.clone().map(build_static_git_token_provider),
+            AgentAppEnvConfig::Partial(_) => None,
+        }
+    } else {
+        None
+    };
+
     let mut checks = Vec::new();
     let mut loaded_config: Option<FabricaConfig> = None;
     let mut config_source: Option<String> = None;
@@ -161,11 +210,15 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         opts.prefer_origin_main,
         opts.refresh_remote,
         &opts.cli_overrides,
+        git_token_provider.as_ref(),
     ) {
         Ok(loaded) => {
-            redactor.register_from_env(&loaded.config.observability.extra_secret_env_vars, |key| {
-                std::env::var(key).ok()
-            });
+            if let Ok(mut guard) = shared_redactor.write() {
+                guard
+                    .register_from_env(&loaded.config.observability.extra_secret_env_vars, |key| {
+                        std::env::var(key).ok()
+                    });
+            }
             config_source = Some(loaded.source.to_string());
             checks.push(CheckResult {
                 name: "config".to_string(),
@@ -247,16 +300,9 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
     checks.push(check_copilot_help_flags(sandbox_enabled).await);
 
     // 4. Target repository resolution (resolved early so Agent GitHub App installation can be verified)
-    let gh_token_env = std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(SecretString::new);
-    let copilot_token_env = std::env::var("COPILOT_GITHUB_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(SecretString::new);
-    let agent_app_env = resolve_agent_app_env();
-
+    redactor = shared_redactor
+        .read()
+        .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
     let bootstrap_gh = GhClient::new(gh_token_env.clone(), redactor.clone());
     let target_repo = resolve_target_repo(
         loaded_config.as_ref().and_then(|c| c.repo.as_deref()),
@@ -305,12 +351,19 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
                         {
                             Ok((install_id, _)) => {
                                 actor_login = Some(bot_login.clone());
-                                let provider = Arc::new(AgentAppTokenProvider::new(
-                                    app_id.clone(),
-                                    key_file.clone(),
-                                    repo.to_string(),
-                                    Arc::new(RwLock::new(redactor.clone())),
-                                ));
+                                let provider = match bootstrap_app_provider.as_ref() {
+                                    Some((boot_repo, prov))
+                                        if boot_repo.eq_ignore_ascii_case(repo) =>
+                                    {
+                                        prov.clone()
+                                    }
+                                    _ => Arc::new(AgentAppTokenProvider::new(
+                                        app_id.clone(),
+                                        key_file.clone(),
+                                        repo.to_string(),
+                                        shared_redactor.clone(),
+                                    )),
+                                };
                                 gh_client = GhClient::with_agent_app(provider, redactor.clone());
                                 checks.push(CheckResult {
                                     name: "gh_token_identity".to_string(),
@@ -461,10 +514,14 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
         checks,
     };
 
+    let final_redactor = shared_redactor
+        .read()
+        .map_or_else(|e| e.into_inner().clone(), |r| r.clone());
+
     DoctorOutcome {
         report,
         config: loaded_config,
-        redactor,
+        redactor: final_redactor,
     }
 }
 
