@@ -1,0 +1,238 @@
+import type { components } from "../../api/client";
+
+export type AgentRoleFilter = components["schemas"]["AgentRoleFilter"];
+export type IssueLifecycleStatus =
+  components["schemas"]["IssueLifecycleStatus"];
+export type IssueLifecycleSummary =
+  components["schemas"]["IssueLifecycleSummary"];
+export type IssuesListResponse = components["schemas"]["IssuesListResponse"];
+export type IssueTimelineResponse =
+  components["schemas"]["IssueTimelineResponse"];
+export type PhaseSpan = components["schemas"]["PhaseSpan"];
+export type StageBreakdownItem = components["schemas"]["StageBreakdownItem"];
+export type TimelineEntry = components["schemas"]["TimelineEntry"];
+export type TimelineEntrySource = components["schemas"]["TimelineEntrySource"];
+
+export const DEFAULT_ISSUES_LIMIT = 50;
+export const MAX_DETAIL_VALUE_LENGTH = 160;
+
+export const ISSUE_STATUS_OPTIONS: ReadonlyArray<{
+  readonly value: IssueLifecycleStatus;
+  readonly label: string;
+}> = [
+  { value: "open", label: "Open" },
+  { value: "in_progress", label: "In Progress" },
+  { value: "awaiting_review", label: "Awaiting Review" },
+  { value: "awaiting_human_merge", label: "Awaiting Human Merge" },
+  { value: "merged", label: "Merged" },
+  { value: "closed", label: "Closed" },
+  { value: "escalated", label: "Escalated" },
+];
+
+export const AGENT_ROLE_OPTIONS: ReadonlyArray<{
+  readonly value: AgentRoleFilter;
+  readonly label: string;
+}> = [
+  { value: "any", label: "Any role" },
+  { value: "author", label: "Author" },
+  { value: "reviewer", label: "Reviewer" },
+];
+
+const ISSUE_STATUS_SET = new Set<string>(
+  ISSUE_STATUS_OPTIONS.map((option) => option.value),
+);
+
+const AGENT_ROLE_SET = new Set<string>(
+  AGENT_ROLE_OPTIONS.map((option) => option.value),
+);
+
+const ISSUE_STATUS_LABELS: Readonly<Record<IssueLifecycleStatus, string>> = {
+  open: "Open",
+  in_progress: "In Progress",
+  awaiting_review: "Awaiting Review",
+  awaiting_human_merge: "Awaiting Human Merge",
+  merged: "Merged",
+  closed: "Closed",
+  escalated: "Escalated",
+};
+
+export function isIssueLifecycleStatus(
+  value: string | null,
+): value is IssueLifecycleStatus {
+  return value !== null && ISSUE_STATUS_SET.has(value);
+}
+
+export function isAgentRoleFilter(
+  value: string | null,
+): value is AgentRoleFilter {
+  return value !== null && AGENT_ROLE_SET.has(value);
+}
+
+export function isActiveIssueStatus(status: IssueLifecycleStatus): boolean {
+  return status !== "merged" && status !== "closed";
+}
+
+export function formatIssueLifecycleStatus(
+  status: IssueLifecycleStatus,
+): string {
+  return ISSUE_STATUS_LABELS[status];
+}
+
+export function formatTimelineSourceLabel(source: TimelineEntrySource): string {
+  return source === "git_hub" ? "GitHub" : "Runner";
+}
+
+export function parsePositiveIssueNumber(
+  raw: string | undefined,
+): number | null {
+  if (raw === undefined || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function getIssueKey(
+  issue: Pick<
+    IssueLifecycleSummary,
+    "issue_trace_id" | "repo" | "issue_number"
+  >,
+): string {
+  if (issue.issue_trace_id.length > 0) {
+    return issue.issue_trace_id;
+  }
+  return `${issue.repo}#${issue.issue_number}`;
+}
+
+export function appendPaginatedIssues(
+  previous: ReadonlyArray<IssueLifecycleSummary>,
+  nextPage: ReadonlyArray<IssueLifecycleSummary>,
+): ReadonlyArray<IssueLifecycleSummary> {
+  if (nextPage.length === 0) {
+    return previous;
+  }
+  const seen = new Set(previous.map(getIssueKey));
+  const merged = previous.slice();
+  for (const incoming of nextPage) {
+    const key = getIssueKey(incoming);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(incoming);
+    }
+  }
+  return merged;
+}
+
+export function updateVisibleIssueSummary(
+  previous: ReadonlyArray<IssueLifecycleSummary>,
+  incoming: IssueLifecycleSummary,
+): ReadonlyArray<IssueLifecycleSummary> {
+  const idx = previous.findIndex(
+    (item) =>
+      item.repo === incoming.repo &&
+      item.issue_number === incoming.issue_number,
+  );
+  if (idx === -1) {
+    return previous;
+  }
+  const next = previous.slice();
+  next[idx] = incoming;
+  return next;
+}
+
+export function sortTimelineEntriesChronologically(
+  entries: ReadonlyArray<TimelineEntry>,
+): ReadonlyArray<TimelineEntry> {
+  return entries
+    .map((entry, index) => ({
+      entry,
+      index,
+      tsMs: Date.parse(entry.ts),
+    }))
+    .sort((a, b) => {
+      const aValid = !Number.isNaN(a.tsMs);
+      const bValid = !Number.isNaN(b.tsMs);
+      if (aValid && bValid && a.tsMs !== b.tsMs) {
+        return a.tsMs - b.tsMs;
+      }
+      if (aValid !== bValid) {
+        return aValid ? -1 : 1;
+      }
+      return a.index - b.index;
+    })
+    .map((item) => item.entry);
+}
+
+export function shouldLinkTimelineActor(entry: TimelineEntry): boolean {
+  const actor = entry.agent_or_actor?.trim() ?? "";
+  if (actor.length === 0) {
+    return false;
+  }
+  return entry.source === "runner" || actor.endsWith("[bot]");
+}
+
+function truncateText(value: string, maxLength: number): string {
+  const normalized = value.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLength) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(0, maxLength - 1))}…`;
+}
+
+function stringifyDetailValue(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  if (typeof value === "string") {
+    return truncateText(value, MAX_DETAIL_VALUE_LENGTH);
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  try {
+    return truncateText(JSON.stringify(value), MAX_DETAIL_VALUE_LENGTH);
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+export interface FormattedDetailPair {
+  readonly key: string;
+  readonly value: string;
+}
+
+export function formatTimelineDetails(
+  details: unknown,
+): ReadonlyArray<FormattedDetailPair> {
+  if (details === null || details === undefined) {
+    return [];
+  }
+  if (typeof details === "object" && !Array.isArray(details)) {
+    const pairs: FormattedDetailPair[] = [];
+    for (const [key, rawValue] of Object.entries(details)) {
+      if (rawValue === undefined || rawValue === null) {
+        continue;
+      }
+      if (typeof rawValue === "string" && rawValue.trim().length === 0) {
+        continue;
+      }
+      pairs.push({ key, value: stringifyDetailValue(rawValue) });
+    }
+    return pairs;
+  }
+  const rendered = stringifyDetailValue(details);
+  if (rendered.length === 0) {
+    return [];
+  }
+  return [{ key: "details", value: rendered }];
+}
+
+export function isAlertTimelineEvent(eventName: string): boolean {
+  const lower = eventName.toLowerCase();
+  return (
+    lower.includes("escalat") ||
+    lower.includes("fail") ||
+    lower.includes("error") ||
+    lower.includes("timeout")
+  );
+}
