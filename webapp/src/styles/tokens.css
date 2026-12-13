@@ -1,21 +1,63 @@
 :root {
   color-scheme: light dark;
 
-  --color-bg: #f6f8fa;
+  /* Light mode — cool-neutral Better Stack-inspired palette (WCAG 2.1 AA) */
+  --color-bg: #fafbfc;
   --color-surface: #ffffff;
-  --color-surface-subtle: #eef2f6;
-  --color-border: #d0d7de;
-  --color-text: #1f2328;
-  --color-text-muted: #59636e;
-  --color-accent: #0969da;
-  --color-accent-subtle: #ddf4ff;
+  --color-surface-elevated: #ffffff;
+  --color-surface-subtle: #f3f5f8;
+  --color-surface-hover: #eef1f6;
 
-  --color-status-active: #1a7f37;
-  --color-status-idle: #59636e;
-  --color-status-stale: #9a6700;
-  --color-status-offline: #cf222e;
-  --color-status-unmonitored: #8250df;
+  --color-border: #e5e7eb;
+  --color-border-subtle: #edf0f4;
+  --color-border-strong: #d1d5db;
 
+  --color-text: #0f172a;
+  --color-text-secondary: #475569;
+  --color-text-muted: #64748b;
+
+  --color-accent: #4f46e5;
+  --color-accent-hover: #4338ca;
+  --color-accent-subtle: #eef2ff;
+  --color-accent-border: #c7d2fe;
+  --color-focus-ring: #4f46e5;
+
+  /* Semantic liveness status tokens (dot, accessible text, surface, border) */
+  --color-status-active: #047857;
+  --color-status-active-dot: #10b981;
+  --color-status-active-bg: #ecfdf5;
+  --color-status-active-border: #a7f3d0;
+
+  --color-status-idle: #475569;
+  --color-status-idle-dot: #64748b;
+  --color-status-idle-bg: #f1f5f9;
+  --color-status-idle-border: #cbd5e1;
+
+  --color-status-stale: #92400e;
+  --color-status-stale-dot: #d97706;
+  --color-status-stale-bg: #fffbeb;
+  --color-status-stale-border: #fde68a;
+
+  --color-status-offline: #b91c1c;
+  --color-status-offline-dot: #dc2626;
+  --color-status-offline-bg: #fef2f2;
+  --color-status-offline-border: #fecaca;
+
+  --color-status-unmonitored: #4b5563;
+  --color-status-unmonitored-dot: #6b7280;
+  --color-status-unmonitored-bg: #f3f4f6;
+  --color-status-unmonitored-border: #d1d5db;
+
+  /* Semantic banner / notice tones */
+  --color-warning-bg: #fffbeb;
+  --color-warning-border: #fcd34d;
+  --color-warning-text: #92400e;
+
+  --color-danger-bg: #fef2f2;
+  --color-danger-border: #fca5a5;
+  --color-danger-text: #991b1b;
+
+  /* Typography */
   --font-sans:
     system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
     Arial, sans-serif;
@@ -23,33 +65,92 @@
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
     "Courier New", monospace;
 
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+
+  --tracking-tight: -0.02em;
+  --tracking-snug: -0.01em;
+
+  /* Spacing scale */
   --space-1: 0.25rem;
   --space-2: 0.5rem;
   --space-3: 0.75rem;
   --space-4: 1rem;
+  --space-5: 1.25rem;
   --space-6: 1.5rem;
   --space-8: 2rem;
+  --space-10: 2.5rem;
 
-  --radius-sm: 4px;
+  /* Restrained radius tokens */
+  --radius-sm: 6px;
   --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 9999px;
+
+  /* Layout */
+  --layout-max-width: 1360px;
+  --nav-height: 3.25rem;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-bg: #0d1117;
-    --color-surface: #161b22;
-    --color-surface-subtle: #21262d;
-    --color-border: #30363d;
-    --color-text: #e6edf3;
-    --color-text-muted: #8b949e;
-    --color-accent: #58a6ff;
-    --color-accent-subtle: #13233a;
+    /* Dark mode — obsidian-slate canvas & hairline borders (WCAG 2.1 AA) */
+    --color-bg: #0b0d14;
+    --color-surface: #131722;
+    --color-surface-elevated: #161b26;
+    --color-surface-subtle: #0f131d;
+    --color-surface-hover: #1c2233;
 
-    --color-status-active: #3fb950;
-    --color-status-idle: #8b949e;
-    --color-status-stale: #d29922;
-    --color-status-offline: #f85149;
-    --color-status-unmonitored: #a371f7;
+    --color-border: #1f2636;
+    --color-border-subtle: #181e2c;
+    --color-border-strong: #2d374c;
+
+    --color-text: #f3f5f9;
+    --color-text-secondary: #b0b9c8;
+    --color-text-muted: #8b95a7;
+
+    --color-accent: #7c7ff6;
+    --color-accent-hover: #9093f8;
+    --color-accent-subtle: rgba(124, 127, 246, 0.14);
+    --color-accent-border: rgba(124, 127, 246, 0.36);
+    --color-focus-ring: #8b8ef8;
+
+    --color-status-active: #6ee7b7;
+    --color-status-active-dot: #34d399;
+    --color-status-active-bg: rgba(16, 185, 129, 0.12);
+    --color-status-active-border: rgba(52, 211, 153, 0.3);
+
+    --color-status-idle: #cbd5e1;
+    --color-status-idle-dot: #94a3b8;
+    --color-status-idle-bg: rgba(148, 163, 184, 0.12);
+    --color-status-idle-border: rgba(148, 163, 184, 0.25);
+
+    --color-status-stale: #fcd34d;
+    --color-status-stale-dot: #fbbf24;
+    --color-status-stale-bg: rgba(245, 158, 11, 0.12);
+    --color-status-stale-border: rgba(251, 191, 36, 0.3);
+
+    --color-status-offline: #fca5a5;
+    --color-status-offline-dot: #f87171;
+    --color-status-offline-bg: rgba(239, 68, 68, 0.12);
+    --color-status-offline-border: rgba(248, 113, 113, 0.3);
+
+    --color-status-unmonitored: #d1d5db;
+    --color-status-unmonitored-dot: #9ca3af;
+    --color-status-unmonitored-bg: rgba(156, 163, 175, 0.12);
+    --color-status-unmonitored-border: rgba(156, 163, 175, 0.25);
+
+    --color-warning-bg: rgba(245, 158, 11, 0.1);
+    --color-warning-border: rgba(251, 191, 36, 0.32);
+    --color-warning-text: #fcd34d;
+
+    --color-danger-bg: rgba(239, 68, 68, 0.12);
+    --color-danger-border: rgba(248, 113, 113, 0.35);
+    --color-danger-text: #fca5a5;
   }
 }
 
@@ -64,6 +165,23 @@ body {
   background-color: var(--color-bg);
   color: var(--color-text);
   font-family: var(--font-sans);
+  font-size: var(--text-base);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
 }
