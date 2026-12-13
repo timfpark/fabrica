@@ -1,3 +1,4 @@
+use crate::agents::AgentAnalyticsService;
 use crate::fleet::FleetLivenessService;
 use crate::ingestion::TelemetryIngestionService;
 use crate::reconciler::GitHubTimelineReconciler;
@@ -5,18 +6,19 @@ use crate::stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
     TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
 };
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
-    FleetAgentsResponse, GitHubTimelineClient, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, RepoSyncStatus, TelemetryStore, TelemetryStoreError,
+    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse, GitHubTimelineClient,
+    HealthResponse, IngestEventsRequest, IngestMetricsRequest, IngestResponse, PaginationQuery,
+    RepoSyncStatus, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -230,6 +232,7 @@ pub(crate) struct ApiStateInner {
     store: Arc<dyn TelemetryStore>,
     ingestion: TelemetryIngestionService<dyn TelemetryStore>,
     fleet: FleetLivenessService<dyn TelemetryStore>,
+    agents: AgentAnalyticsService<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
     event_hub: TelemetryEventHub,
     stream_replay_window: usize,
@@ -251,6 +254,42 @@ pub struct FleetAgentsQuery {
     /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
     #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
     pub agent: Option<String>,
+}
+
+/// Query parameters for `GET /v1/agents`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AgentsQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional inclusive lower bound timestamp (RFC 3339).
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive upper bound timestamp (RFC 3339).
+    #[param(example = "2026-12-12T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// Query parameters for `GET /v1/agents/{agent}/activity`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AgentActivityQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional inclusive lower bound timestamp (RFC 3339).
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive upper bound timestamp (RFC 3339).
+    #[param(example = "2026-12-12T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+    /// Maximum number of recent runner events returned per page (default 50).
+    #[param(example = 50, nullable = false)]
+    pub limit: Option<usize>,
+    /// Opaque pagination cursor returned as `next_cursor` by a previous page.
+    #[param(nullable = false)]
+    pub cursor: Option<String>,
 }
 
 /// Query parameters for `GET /v1/stream/events`.
@@ -280,11 +319,13 @@ pub fn build_telemetry_router(
         .with_redactor(redactor.clone())
         .with_event_hub(event_hub.clone());
     let fleet = FleetLivenessService::new(Arc::clone(&store));
+    let agents = AgentAnalyticsService::new(Arc::clone(&store));
 
     let state = Arc::new(ApiStateInner {
         store,
         ingestion,
         fleet,
+        agents,
         repo_sync,
         event_hub,
         stream_replay_window: config.stream_replay_window,
@@ -306,6 +347,8 @@ pub fn build_telemetry_router(
 
     let read_routes = Router::new()
         .route("/fleet/agents", get(list_fleet_agents_handler))
+        .route("/agents", get(list_agents_handler))
+        .route("/agents/{agent}/activity", get(get_agent_activity_handler))
         .route("/stream/events", get(stream_events_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -514,6 +557,104 @@ pub(crate) async fn list_fleet_agents_handler(
     let repo = non_empty_trimmed(query.repo.as_deref());
     let agent = non_empty_trimmed(query.agent.as_deref());
     match state.fleet.list_fleet_agents(repo, agent, Utc::now()).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+fn validate_time_range(
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<(), Response> {
+    if let (Some(start), Some(end)) = (from, to)
+        && start > end
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "invalid_query",
+                "`from` timestamp must be less than or equal to `to`",
+            )),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Lists the cross-repo or single-repo agent roster grouped by unique agent identity.
+#[utoipa::path(
+    get,
+    path = "/v1/agents",
+    tag = "agents",
+    security(("bearer_auth" = [])),
+    params(AgentsQuery),
+    responses(
+        (status = 200, description = "Agent roster grouped by unique agent identity", body = AgentsSummaryResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn list_agents_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<AgentsQuery>,
+) -> Response {
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: None,
+        from: query.from,
+        to: query.to,
+    };
+    match state.agents.list_agents(&range, Utc::now()).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns per-agent cross-repo (or single-repo) fleet liveness, per-repo and aggregate metrics,
+/// participated issues, and cursor-paginated recent runner events.
+#[utoipa::path(
+    get,
+    path = "/v1/agents/{agent}/activity",
+    tag = "agents",
+    security(("bearer_auth" = [])),
+    params(
+        ("agent" = String, Path, description = "RFC 3986 percent-encoded agent login (for example `octo-agent-alejandro%5Bbot%5D`)", example = "octo-agent-alejandro[bot]"),
+        AgentActivityQuery
+    ),
+    responses(
+        (status = 200, description = "Per-agent cross-repo activity drill-down", body = AgentActivityResponse),
+        (status = 400, description = "Invalid path or query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_agent_activity_handler(
+    State(state): State<ApiState>,
+    Path(agent): Path<String>,
+    Query(query): Query<AgentActivityQuery>,
+) -> Response {
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: None,
+        from: query.from,
+        to: query.to,
+    };
+    let pagination = PaginationQuery {
+        limit: query.limit,
+        cursor: non_empty_trimmed(query.cursor.as_deref()).map(ToString::to_string),
+    };
+    match state
+        .agents
+        .get_agent_activity(&agent, &range, &pagination, Utc::now())
+        .await
+    {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => store_error_response(&state.redactor, &err),
     }
@@ -781,6 +922,7 @@ mod tests {
 
         // 6. Unknown /v1/* route returns JSON 404
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/v1/does-not-exist")
@@ -793,5 +935,70 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err_json.error, "not_found");
+
+        // 7. GET /v1/agents requires read token and returns roster
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/agents")
+                    .header("authorization", "Bearer ingest-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/agents")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let roster: AgentsSummaryResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(roster.agents.len(), 1);
+        assert_eq!(roster.agents[0].agent, "agent-a[bot]");
+
+        // 8. GET /v1/agents/{agent}/activity decodes RFC 3986 percent-encoded [bot] segment
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/agents/agent-a%5Bbot%5D/activity")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let activity: AgentActivityResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(activity.agent, "agent-a[bot]");
+        assert_eq!(activity.fleet_states.len(), 1);
+
+        // 9. Inverted time range returns 400 invalid_query
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/agents?from=2026-12-12T12:00:00Z&to=2026-12-11T12:00:00Z")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err_json.error, "invalid_query");
     }
 }

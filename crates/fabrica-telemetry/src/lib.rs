@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod baselines;
 pub mod fleet;
 pub mod http;
@@ -9,6 +10,7 @@ pub mod stream;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use agents::AgentAnalyticsService;
 pub use baselines::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
     compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
@@ -18,9 +20,9 @@ pub use fleet::{
     project_fleet_states,
 };
 pub use http::{
-    ApiErrorResponse, FleetAgentsQuery, MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider,
-    RepoSyncStatusProvider, ResolvedAuthPolicy, StreamEventsQuery, TelemetryApiError,
-    TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
+    AgentActivityQuery, AgentsQuery, ApiErrorResponse, FleetAgentsQuery, MAX_HTTP_BODY_BYTES,
+    NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy, StreamEventsQuery,
+    TelemetryApiError, TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,

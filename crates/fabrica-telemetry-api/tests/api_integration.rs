@@ -3,12 +3,14 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
-    events, fields_from_serialize,
+    compute_issue_trace_id, event_fields, events, fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    BoxFuture, ConditionalResponse, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
+    AgentActivityResponse, AgentIssueRole, AgentsSummaryResponse, BoxFuture, ConditionalResponse,
+    FleetAgentStatus, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
     GitHubTimelineClient, GitHubTimelineClientError, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, StoredGitHubTimelineEvent, TelemetryStore,
+    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
+    StoredGitHubTimelineEvent, TelemetryStore,
 };
 use fabrica_telemetry::{
     ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
@@ -945,6 +947,404 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
     let parsed: LifecycleUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
     assert_eq!(parsed.lifecycle.repo, "octo/demo");
     assert_eq!(parsed.lifecycle.issue_number, 118);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn end_to_end_agents_roster_and_activity_over_sqlite() {
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+
+    let auth = fabrica_telemetry::TelemetryAuthConfig {
+        ingest_token: Some(fabrica_core::secret::SecretString::new("agents-ingest")),
+        read_token: Some(fabrica_core::secret::SecretString::new("agents-read")),
+        allow_insecure_no_auth: false,
+    }
+    .resolve("0.0.0.0:8080".parse().unwrap())
+    .expect("valid auth");
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        fabrica_core::secret::SecretRedactor::new(),
+        TelemetryServerConfig {
+            auth,
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now = Utc::now();
+    let alejandro = "octo-agent-alejandro[bot]";
+    let beatriz = "octo-agent-beatriz[bot]";
+
+    let make_rec = |event_id: &str,
+                    repo: &str,
+                    agent: &str,
+                    event: &str,
+                    stage: Option<Stage>,
+                    issue: Option<u64>,
+                    pr: Option<u64>,
+                    ts: DateTime<Utc>,
+                    fields: serde_json::Map<String, serde_json::Value>| {
+        let corr = CorrelationContext {
+            agent: agent.to_string(),
+            repo: repo.to_string(),
+            run_id: "run-e2e".to_string(),
+            stage: stage.map(StageId::from),
+            issue_number: issue,
+            issue_trace_id: issue.map(|n| compute_issue_trace_id(repo, n)),
+            pr_number: pr,
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, fields);
+        rec.event_id = event_id.to_string();
+        rec
+    };
+
+    let mut copilot_fields = serde_json::Map::new();
+    copilot_fields.insert("ai_credits".to_string(), serde_json::json!(4.25));
+    copilot_fields.insert("input_tokens".to_string(), serde_json::json!(3000));
+    copilot_fields.insert("output_tokens".to_string(), serde_json::json!(900));
+    copilot_fields.insert(
+        event_fields::DURATION_MS.to_string(),
+        serde_json::json!(20_000),
+    );
+
+    let mut gate_fields = serde_json::Map::new();
+    gate_fields.insert(
+        event_fields::SOURCE.to_string(),
+        serde_json::json!("runner_gate"),
+    );
+    gate_fields.insert(
+        event_fields::DURATION_MS.to_string(),
+        serde_json::json!(5_000),
+    );
+
+    let old_ts = now - ChronoDuration::hours(48);
+    let recent_base = now - ChronoDuration::minutes(30);
+
+    let batch = IngestEventsRequest {
+        events: vec![
+            // Older event outside the 24h window
+            make_rec(
+                "old-review",
+                "octo/repo-a",
+                alejandro,
+                events::REVIEW_SUBMITTED,
+                Some(Stage::Review),
+                Some(9),
+                Some(90),
+                old_ts,
+                serde_json::Map::new(),
+            ),
+            // Live heartbeats across two repos
+            sample_heartbeat("hb-a", "octo/repo-a", alejandro, "run-a", now),
+            sample_heartbeat("hb-b", "octo/repo-b", alejandro, "run-b", now),
+            sample_heartbeat("hb-beatriz", "octo/repo-a", beatriz, "run-c", now),
+            // Alejandro authors & merges #101 in repo-a
+            make_rec(
+                "claim-101",
+                "octo/repo-a",
+                alejandro,
+                events::WORK_CLAIMED,
+                Some(Stage::Implementation),
+                Some(101),
+                None,
+                recent_base,
+                serde_json::Map::new(),
+            ),
+            make_rec(
+                "copilot-101",
+                "octo/repo-a",
+                alejandro,
+                events::COPILOT_COMPLETED,
+                Some(Stage::Implementation),
+                Some(101),
+                Some(1001),
+                recent_base + ChronoDuration::minutes(2),
+                copilot_fields,
+            ),
+            make_rec(
+                "gate-101",
+                "octo/repo-a",
+                alejandro,
+                events::COMMAND_COMPLETED,
+                Some(Stage::Implementation),
+                Some(101),
+                Some(1001),
+                recent_base + ChronoDuration::minutes(3),
+                gate_fields,
+            ),
+            make_rec(
+                "merged-101",
+                "octo/repo-a",
+                alejandro,
+                events::PR_MERGED,
+                None,
+                Some(101),
+                Some(1001),
+                recent_base + ChronoDuration::minutes(5),
+                serde_json::Map::new(),
+            ),
+            // Alejandro reviews #202 in repo-b (and also authored it -> both roles)
+            make_rec(
+                "claim-202",
+                "octo/repo-b",
+                alejandro,
+                events::WORK_CLAIMED,
+                Some(Stage::Implementation),
+                Some(202),
+                None,
+                recent_base + ChronoDuration::minutes(6),
+                serde_json::Map::new(),
+            ),
+            make_rec(
+                "review-202",
+                "octo/repo-b",
+                alejandro,
+                events::REVIEW_SUBMITTED,
+                Some(Stage::Review),
+                Some(202),
+                Some(2002),
+                recent_base + ChronoDuration::minutes(7),
+                serde_json::Map::new(),
+            ),
+            make_rec(
+                "esc-202",
+                "octo/repo-b",
+                alejandro,
+                events::ESCALATION_TRIGGERED,
+                Some(Stage::Feedback),
+                Some(202),
+                Some(2002),
+                recent_base + ChronoDuration::minutes(8),
+                serde_json::Map::new(),
+            ),
+        ],
+    };
+
+    let ingest_resp = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .bearer_auth("agents-ingest")
+        .json(&batch)
+        .send()
+        .await
+        .expect("ingest events");
+    assert_eq!(ingest_resp.status(), reqwest::StatusCode::OK);
+
+    // Upsert lifecycles to verify join in recent_issues
+    store
+        .upsert_issue_lifecycle(&IssueLifecycleSummary {
+            repo: "octo/repo-a".to_string(),
+            issue_number: 101,
+            issue_trace_id: compute_issue_trace_id("octo/repo-a", 101),
+            status: IssueLifecycleStatus::Merged,
+            owner_agent: Some(alejandro.to_string()),
+            pr_number: Some(1001),
+            issue_created_at: None,
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: Some(recent_base + ChronoDuration::minutes(5)),
+            closed_at: None,
+            merged_by: Some(alejandro.to_string()),
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 25_000,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 4.25,
+            total_input_tokens: 3000,
+            total_output_tokens: 900,
+            updated_at: recent_base + ChronoDuration::minutes(5),
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_issue_lifecycle(&IssueLifecycleSummary {
+            repo: "octo/repo-b".to_string(),
+            issue_number: 202,
+            issue_trace_id: compute_issue_trace_id("octo/repo-b", 202),
+            status: IssueLifecycleStatus::Escalated,
+            owner_agent: Some(alejandro.to_string()),
+            pr_number: Some(2002),
+            issue_created_at: None,
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 1,
+            escalation_count: 1,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: recent_base + ChronoDuration::minutes(8),
+        })
+        .await
+        .unwrap();
+
+    // 1. Auth enforcement on both endpoints
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/agents"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "{base_url}/v1/agents/octo-agent-alejandro%5Bbot%5D/activity"
+            ))
+            .bearer_auth("agents-ingest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 2. All-repo roster filtered to the last 24h (excludes old-review)
+    let from_24h = (now - ChronoDuration::hours(24)).to_rfc3339();
+    let roster: AgentsSummaryResponse = client
+        .get(format!("{base_url}/v1/agents"))
+        .query(&[("from", from_24h.as_str())])
+        .bearer_auth("agents-read")
+        .send()
+        .await
+        .expect("GET /v1/agents")
+        .json()
+        .await
+        .expect("roster json");
+
+    assert_eq!(roster.agents.len(), 2);
+    let a = &roster.agents[0];
+    assert_eq!(a.agent, alejandro);
+    assert_eq!(a.overall_status, FleetAgentStatus::Active);
+    assert_eq!(a.repos, vec!["octo/repo-a", "octo/repo-b"]);
+    assert_eq!(a.active_issue_count, 2);
+    assert_eq!(a.authored_issues, 2);
+    assert_eq!(a.merged_prs, 1);
+    assert_eq!(a.reviews_submitted, 1);
+    assert_eq!(a.escalations, 1);
+    assert!((a.total_ai_credits - 4.25).abs() < f64::EPSILON);
+
+    // 3. Single-repo roster (octo/repo-a only)
+    let repo_a_roster: AgentsSummaryResponse = client
+        .get(format!("{base_url}/v1/agents"))
+        .query(&[("repo", "octo/repo-a"), ("from", from_24h.as_str())])
+        .bearer_auth("agents-read")
+        .send()
+        .await
+        .expect("GET /v1/agents?repo=octo/repo-a")
+        .json()
+        .await
+        .expect("repo-a roster json");
+    assert_eq!(repo_a_roster.agents.len(), 2);
+    assert_eq!(repo_a_roster.agents[0].repos, vec!["octo/repo-a"]);
+    assert_eq!(repo_a_roster.agents[0].authored_issues, 1);
+    assert_eq!(repo_a_roster.agents[0].reviews_submitted, 0);
+
+    // 4. Percent-encoded [bot] drill-down with cursor pagination over SQLite
+    let page1: AgentActivityResponse = client
+        .get(format!(
+            "{base_url}/v1/agents/octo-agent-alejandro%5Bbot%5D/activity"
+        ))
+        .query(&[("from", from_24h.as_str()), ("limit", "3")])
+        .bearer_auth("agents-read")
+        .send()
+        .await
+        .expect("GET activity page 1")
+        .json()
+        .await
+        .expect("activity page 1 json");
+
+    assert_eq!(page1.agent, alejandro);
+    assert_eq!(page1.overall_status, FleetAgentStatus::Active);
+    assert_eq!(page1.fleet_states.len(), 2);
+    assert_eq!(page1.repos.len(), 2);
+    assert_eq!(page1.totals.authored_issues, 2);
+    assert_eq!(page1.totals.merged_prs, 1);
+    assert_eq!(page1.totals.reviews_submitted, 1);
+    assert_eq!(page1.totals.escalations, 1);
+    assert_eq!(page1.totals.active_execution_ms, 25_000);
+    assert_eq!(page1.totals.total_input_tokens, 3000);
+    assert_eq!(page1.totals.total_output_tokens, 900);
+
+    // recent_issues preserves author+reviewer roles and lifecycle status
+    assert_eq!(page1.recent_issues.len(), 2);
+    assert_eq!(page1.recent_issues[0].repo, "octo/repo-b");
+    assert_eq!(page1.recent_issues[0].issue_number, 202);
+    assert_eq!(
+        page1.recent_issues[0].roles,
+        vec![AgentIssueRole::Author, AgentIssueRole::Reviewer]
+    );
+    assert_eq!(
+        page1.recent_issues[0].status,
+        IssueLifecycleStatus::Escalated
+    );
+    assert_eq!(page1.recent_issues[1].repo, "octo/repo-a");
+    assert_eq!(page1.recent_issues[1].issue_number, 101);
+    assert_eq!(page1.recent_issues[1].roles, vec![AgentIssueRole::Author]);
+    assert_eq!(page1.recent_issues[1].status, IssueLifecycleStatus::Merged);
+
+    // Cursor pagination over SQLite returns descending non-overlapping event pages
+    assert_eq!(page1.recent_events.len(), 3);
+    assert!(page1.recent_events[0].seq > page1.recent_events[1].seq);
+    let cursor = page1.next_cursor.expect("expected next_cursor");
+
+    let page2: AgentActivityResponse = client
+        .get(format!(
+            "{base_url}/v1/agents/octo-agent-alejandro%5Bbot%5D/activity"
+        ))
+        .query(&[
+            ("from", from_24h.as_str()),
+            ("limit", "3"),
+            ("cursor", cursor.as_str()),
+        ])
+        .bearer_auth("agents-read")
+        .send()
+        .await
+        .expect("GET activity page 2")
+        .json()
+        .await
+        .expect("activity page 2 json");
+    assert_eq!(page2.recent_events.len(), 3);
+    assert!(page2.recent_events[0].seq < page1.recent_events.last().unwrap().seq);
 
     server_handle.abort();
 }

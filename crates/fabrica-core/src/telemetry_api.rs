@@ -239,6 +239,7 @@ pub struct TimeRangeQuery {
 
 /// Role an agent played on a tracked issue/PR (`issue_participants` table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentIssueRole {
     Author,
@@ -389,6 +390,7 @@ pub fn derive_issue_participant(record: &LogRecord) -> Option<IssueParticipantRe
 
 /// Per-agent roster row returned by `GET /v1/agents` (grouped across one or all repositories).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentRosterSummary {
     pub agent: String,
     pub overall_status: FleetAgentStatus,
@@ -403,12 +405,14 @@ pub struct AgentRosterSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentsSummaryResponse {
     pub agents: Vec<AgentRosterSummary>,
 }
 
 /// Per-repository activity breakdown for a single agent in `GET /v1/agents/{agent}/activity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentRepoActivitySummary {
     pub repo: String,
     pub authored_issues: u64,
@@ -425,6 +429,7 @@ pub struct AgentRepoActivitySummary {
 
 /// Aggregate activity totals across matched repositories in `GET /v1/agents/{agent}/activity`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentActivityTotals {
     pub authored_issues: u64,
     pub merged_prs: u64,
@@ -438,6 +443,7 @@ pub struct AgentActivityTotals {
 
 /// Cross-repo participated issue/PR row in `GET /v1/agents/{agent}/activity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentIssueWorkItem {
     pub repo: String,
     pub issue_number: u64,
@@ -451,6 +457,7 @@ pub struct AgentIssueWorkItem {
 
 /// Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentActivityResponse {
     pub agent: String,
     pub overall_status: FleetAgentStatus,
