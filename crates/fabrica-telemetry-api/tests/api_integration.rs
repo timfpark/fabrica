@@ -948,3 +948,488 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
+    use chrono::TimeZone;
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::telemetry::event_fields;
+    use fabrica_core::telemetry_api::{
+        AgentIssueRole, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+        IssueTimelineResponse, IssuesListResponse, PhaseBucket, TimelineEntrySource,
+    };
+    use fabrica_telemetry::TelemetryAuthConfig;
+    use serde_json::{Map, json};
+
+    let dt = |hour: u32, min: u32| Utc.with_ymd_and_hms(2026, 12, 12, hour, min, 0).unwrap();
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+
+    let make_lc = |repo: &str,
+                   issue_number: u64,
+                   status: IssueLifecycleStatus,
+                   owner: &str,
+                   updated_at: DateTime<Utc>| IssueLifecycleSummary {
+        repo: repo.to_string(),
+        issue_number,
+        issue_trace_id: format!("trace-{repo}-{issue_number}"),
+        status,
+        owner_agent: Some(owner.to_string()),
+        pr_number: Some(issue_number + 100),
+        issue_created_at: Some(dt(8, 0)),
+        triage_completed_at: Some(dt(8, 10)),
+        first_claimed_at: Some(dt(8, 20)),
+        pr_opened_at: Some(dt(8, 40)),
+        handoff_at: None,
+        merged_at: (status == IssueLifecycleStatus::Merged).then_some(dt(9, 0)),
+        closed_at: None,
+        merged_by: (status == IssueLifecycleStatus::Merged).then(|| "human-maintainer".to_string()),
+        lead_time_ms: Some(3_600_000),
+        cycle_time_ms: Some(2_400_000),
+        pre_claim_triage_wait_ms: 600_000,
+        pre_claim_backlog_wait_ms: 600_000,
+        active_agent_execution_ms: 1_200_000,
+        remote_ci_wait_ms: 0,
+        peer_review_queue_wait_ms: 0,
+        human_wait_ms: 1_200_000,
+        unattributed_gap_ms: 0,
+        rework_ms: 0,
+        rework_rounds: 0,
+        review_rounds: 1,
+        escalation_count: 0,
+        total_ai_credits: 2.0,
+        total_input_tokens: 8_000,
+        total_output_tokens: 1_500,
+        updated_at,
+    };
+
+    let lc1 = make_lc(
+        "octo/alpha",
+        10,
+        IssueLifecycleStatus::Merged,
+        "agent-a[bot]",
+        dt(10, 0),
+    );
+    let lc2 = make_lc(
+        "octo/beta",
+        20,
+        IssueLifecycleStatus::InProgress,
+        "agent-b[bot]",
+        dt(11, 0),
+    );
+    let lc3 = make_lc(
+        "octo/alpha",
+        30,
+        IssueLifecycleStatus::AwaitingReview,
+        "agent-a[bot]",
+        dt(12, 0),
+    );
+    for lc in [&lc1, &lc2, &lc3] {
+        store.upsert_issue_lifecycle(lc).await.unwrap();
+    }
+
+    store
+        .upsert_issue_participants(&[
+            IssueParticipantRecord {
+                repo: "octo/alpha".to_string(),
+                issue_number: 10,
+                issue_trace_id: lc1.issue_trace_id.clone(),
+                agent: "agent-a[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt(8, 20),
+                last_seen_at: dt(9, 0),
+            },
+            IssueParticipantRecord {
+                repo: "octo/alpha".to_string(),
+                issue_number: 10,
+                issue_trace_id: lc1.issue_trace_id.clone(),
+                agent: "agent-b[bot]".to_string(),
+                role: AgentIssueRole::Reviewer,
+                first_seen_at: dt(8, 45),
+                last_seen_at: dt(8, 50),
+            },
+            IssueParticipantRecord {
+                repo: "octo/beta".to_string(),
+                issue_number: 20,
+                issue_trace_id: lc2.issue_trace_id.clone(),
+                agent: "agent-b[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt(10, 30),
+                last_seen_at: dt(11, 0),
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Seed runner events and GitHub issue + PR timeline milestones for octo/alpha#10
+    let mut impl_fields = Map::new();
+    impl_fields.insert("model".to_string(), json!("claude-sonnet-4"));
+    impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(450_000));
+    impl_fields.insert("ai_credits".to_string(), json!(1.5));
+    impl_fields.insert("input_tokens".to_string(), json!(6_000));
+    impl_fields.insert("output_tokens".to_string(), json!(1_100));
+
+    let mut review_fields = Map::new();
+    review_fields.insert("model".to_string(), json!("gpt-5"));
+    review_fields.insert(event_fields::DURATION_MS.to_string(), json!(150_000));
+    review_fields.insert("ai_credits".to_string(), json!(0.5));
+    review_fields.insert("input_tokens".to_string(), json!(2_000));
+    review_fields.insert("output_tokens".to_string(), json!(400));
+
+    let make_ev = |id: &str,
+                   agent: &str,
+                   stage: Option<Stage>,
+                   event: &str,
+                   ts: DateTime<Utc>,
+                   fields: Map<String, serde_json::Value>| {
+        let corr = CorrelationContext {
+            agent: agent.to_string(),
+            repo: "octo/alpha".to_string(),
+            run_id: "run-e2e".to_string(),
+            stage: stage.map(StageId::from),
+            issue_number: Some(10),
+            issue_trace_id: Some(lc1.issue_trace_id.clone()),
+            pr_number: Some(110),
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, fields);
+        rec.event_id = id.to_string();
+        rec
+    };
+
+    store
+        .ingest_events(&[
+            make_ev(
+                "iss-ev-1",
+                "agent-a[bot]",
+                None,
+                events::WORK_CLAIMED,
+                dt(8, 20),
+                Map::new(),
+            ),
+            make_ev(
+                "iss-ev-2",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                events::COPILOT_COMPLETED,
+                dt(8, 35),
+                impl_fields,
+            ),
+            make_ev(
+                "iss-ev-3",
+                "agent-a[bot]",
+                Some(Stage::Implementation),
+                events::PR_OPENED,
+                dt(8, 40),
+                Map::new(),
+            ),
+            make_ev(
+                "iss-ev-4",
+                "agent-b[bot]",
+                Some(Stage::Review),
+                events::COPILOT_COMPLETED,
+                dt(8, 50),
+                review_fields,
+            ),
+        ])
+        .await
+        .unwrap();
+
+    store
+        .upsert_github_timeline_events(&[
+            StoredGitHubTimelineEvent {
+                repo: "octo/alpha".to_string(),
+                entity_type: "issue".to_string(),
+                entity_number: 10,
+                github_event_id: "gh-issue-1".to_string(),
+                event_type: "unlabeled".to_string(),
+                actor: Some("human-maintainer".to_string()),
+                label_name: Some("needs-triage".to_string()),
+                pr_number: None,
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: dt(8, 10),
+            },
+            StoredGitHubTimelineEvent {
+                repo: "octo/alpha".to_string(),
+                entity_type: "pr".to_string(),
+                entity_number: 110,
+                github_event_id: "gh-pr-1".to_string(),
+                event_type: "merged".to_string(),
+                actor: Some("human-maintainer".to_string()),
+                label_name: None,
+                pr_number: Some(110),
+                merge_commit_sha: Some("abcdef1234".to_string()),
+                state_reason: None,
+                occurred_at: dt(9, 0),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let policy = TelemetryAuthConfig {
+        ingest_token: Some(SecretString::new("ingest-secret")),
+        read_token: Some(SecretString::new("read-secret")),
+        allow_insecure_no_auth: false,
+    }
+    .resolve("127.0.0.1:0".parse().unwrap())
+    .unwrap();
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::new(),
+        TelemetryServerConfig {
+            auth: policy,
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Auth enforced on both endpoints
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues/10/timeline?repo=octo/alpha"))
+            .bearer_auth("ingest-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 2. All-repo aggregation + cursor pagination (limit=2)
+    let page1: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues?limit=2"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1.issues.len(), 2);
+    assert_eq!(page1.issues[0].issue_number, 30);
+    assert_eq!(page1.issues[1].issue_number, 20);
+    let cursor = page1.next_cursor.expect("page1 should have next_cursor");
+
+    let page2: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[("limit", "2"), ("cursor", cursor.as_str())])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2.issues.len(), 1);
+    assert_eq!(page2.issues[0].issue_number, 10);
+    assert!(page2.next_cursor.is_none());
+
+    // Invalid cursor -> 400
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues?cursor=not-valid-base64"))
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // 3. Single-repo + status filter
+    let single_repo: IssuesListResponse = client
+        .get(format!(
+            "{base_url}/v1/issues?repo=octo/alpha&status=merged"
+        ))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_repo.issues.len(), 1);
+    assert_eq!(single_repo.issues[0].issue_number, 10);
+
+    // 4. Per-agent & role slicing across repos (agent-b[bot]: reviewer on alpha#10, author on beta#20)
+    let any_role: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[("agent", "agent-b[bot]"), ("role", "any")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(any_role.issues.len(), 2);
+
+    let reviewer_only: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[("agent", "agent-b[bot]"), ("role", "reviewer")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reviewer_only.issues.len(), 1);
+    assert_eq!(reviewer_only.issues[0].repo, "octo/alpha");
+    assert_eq!(reviewer_only.issues[0].issue_number, 10);
+
+    let author_only: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[("agent", "agent-b[bot]"), ("role", "author")])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(author_only.issues.len(), 1);
+    assert_eq!(author_only.issues[0].repo, "octo/beta");
+    assert_eq!(author_only.issues[0].issue_number, 20);
+
+    // 5. Empty window -> 200 with empty list; inverted window -> 400
+    let empty_window: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[
+            ("from", "2026-12-13T00:00:00Z"),
+            ("to", "2026-12-14T00:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_window.issues.len(), 0);
+    assert!(empty_window.next_cursor.is_none());
+
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues"))
+            .query(&[
+                ("from", "2026-12-14T00:00:00Z"),
+                ("to", "2026-12-13T00:00:00Z"),
+            ])
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // 6. Timeline validation: missing repo -> 400, blank repo -> 400, unknown issue -> 404
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues/10/timeline"))
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues/10/timeline?repo=%20%20"))
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}/v1/issues/999/timeline?repo=octo/alpha"))
+            .bearer_auth("read-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+
+    // 7. Timeline 200 joins runner + GitHub issue/PR milestones, phase spans, and stage breakdown
+    let timeline: IssueTimelineResponse = client
+        .get(format!("{base_url}/v1/issues/10/timeline?repo=octo/alpha"))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(timeline.summary.repo, "octo/alpha");
+    assert_eq!(timeline.summary.issue_number, 10);
+    assert_eq!(timeline.entries.len(), 6);
+    assert_eq!(timeline.entries[0].source, TimelineEntrySource::GitHub);
+    assert_eq!(timeline.entries[0].event, "unlabeled");
+    assert_eq!(timeline.entries[1].source, TimelineEntrySource::Runner);
+    assert_eq!(timeline.entries[1].event, events::WORK_CLAIMED);
+    assert_eq!(
+        timeline.entries.last().unwrap().source,
+        TimelineEntrySource::GitHub
+    );
+    assert_eq!(timeline.entries.last().unwrap().event, "merged");
+    assert_eq!(timeline.entries.last().unwrap().pr_number, Some(110));
+
+    assert!(
+        timeline
+            .phase_spans
+            .iter()
+            .any(|s| s.bucket == PhaseBucket::PreClaimTriageWait)
+    );
+    assert!(
+        timeline
+            .phase_spans
+            .iter()
+            .any(|s| s.bucket == PhaseBucket::ActiveAgentExecution)
+    );
+    assert_eq!(timeline.stage_breakdown.len(), 2);
+
+    server_handle.abort();
+}

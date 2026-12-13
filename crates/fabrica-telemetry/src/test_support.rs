@@ -306,12 +306,21 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
         Box::pin(async move {
             let state = self.inner.lock().unwrap();
-            let list = state
+            let linked_pr = state
+                .lifecycles
+                .get(&(repo.to_string(), issue_number))
+                .and_then(|lc| lc.pr_number);
+            let mut list: Vec<StoredGitHubTimelineEvent> = state
                 .github_events
                 .iter()
-                .filter(|e| e.repo == repo && e.entity_number == issue_number)
+                .filter(|e| {
+                    e.repo == repo
+                        && ((e.entity_type == "issue" && e.entity_number == issue_number)
+                            || (e.entity_type == "pr" && linked_pr == Some(e.entity_number)))
+                })
                 .cloned()
                 .collect();
+            list.sort_by_key(|e| e.occurred_at);
             Ok(list)
         })
     }
@@ -322,21 +331,45 @@ impl TelemetryStore for InMemoryTelemetryStore {
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
         Box::pin(async move {
+            if pagination.limit == Some(0) {
+                return Ok(IssuesListResponse::default());
+            }
+            let cursor = match pagination.cursor.as_deref() {
+                Some(raw) => {
+                    let parts: Vec<&str> = raw.splitn(3, '|').collect();
+                    if parts.len() != 3 {
+                        return Err(TelemetryStoreError::Validation(format!(
+                            "invalid issue lifecycle cursor: {raw}"
+                        )));
+                    }
+                    let ts = DateTime::parse_from_rfc3339(parts[0])
+                        .map_err(|_| {
+                            TelemetryStoreError::Validation(format!(
+                                "invalid issue lifecycle cursor timestamp: {raw}"
+                            ))
+                        })?
+                        .with_timezone(&Utc);
+                    let issue_num = parts[2].parse::<u64>().map_err(|_| {
+                        TelemetryStoreError::Validation(format!(
+                            "invalid issue lifecycle cursor issue_number: {raw}"
+                        ))
+                    })?;
+                    Some((ts, parts[1].to_string(), issue_num))
+                }
+                None => None,
+            };
+
             let state = self.inner.lock().unwrap();
             let limit = pagination.limit.unwrap_or(50);
             let role_filter = query.role.unwrap_or_default();
-            let issues = state
+            let mut matched: Vec<IssueLifecycleSummary> = state
                 .lifecycles
                 .values()
                 .filter(|item| query.range.repo.as_deref().is_none_or(|r| item.repo == r))
                 .filter(|item| query.status.is_none_or(|s| item.status == s))
                 .filter(|item| {
-                    let ts = item.first_claimed_at.or(item.issue_created_at);
-                    query
-                        .range
-                        .from
-                        .is_none_or(|from| ts.is_none_or(|t| t >= from))
-                        && query.range.to.is_none_or(|to| ts.is_none_or(|t| t <= to))
+                    query.range.from.is_none_or(|from| item.updated_at >= from)
+                        && query.range.to.is_none_or(|to| item.updated_at <= to)
                 })
                 .filter(|item| {
                     let Some(agent) = query.range.agent.as_deref() else {
@@ -350,20 +383,54 @@ impl TelemetryStore for InMemoryTelemetryStore {
                             role,
                         ))
                     };
+                    let is_owner = item.owner_agent.as_deref() == Some(agent);
                     match role_filter {
                         AgentRoleFilter::Any => {
-                            has_role(AgentIssueRole::Author) || has_role(AgentIssueRole::Reviewer)
+                            is_owner
+                                || has_role(AgentIssueRole::Author)
+                                || has_role(AgentIssueRole::Reviewer)
                         }
-                        AgentRoleFilter::Author => has_role(AgentIssueRole::Author),
+                        AgentRoleFilter::Author => is_owner || has_role(AgentIssueRole::Author),
                         AgentRoleFilter::Reviewer => has_role(AgentIssueRole::Reviewer),
                     }
                 })
-                .take(limit)
                 .cloned()
                 .collect();
+
+            matched.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.repo.cmp(&b.repo))
+                    .then_with(|| b.issue_number.cmp(&a.issue_number))
+            });
+
+            if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
+                matched.retain(|item| {
+                    item.updated_at < cur_ts
+                        || (item.updated_at == cur_ts && item.repo > cur_repo)
+                        || (item.updated_at == cur_ts
+                            && item.repo == cur_repo
+                            && item.issue_number < cur_issue)
+                });
+            }
+
+            let has_more = matched.len() > limit;
+            matched.truncate(limit);
+            let next_cursor = if has_more {
+                matched.last().map(|i| {
+                    format!(
+                        "{}|{}|{}",
+                        i.updated_at.to_rfc3339(),
+                        i.repo,
+                        i.issue_number
+                    )
+                })
+            } else {
+                None
+            };
             Ok(IssuesListResponse {
-                issues,
-                next_cursor: None,
+                issues: matched,
+                next_cursor,
             })
         })
     }
