@@ -22,5 +22,5 @@ estimated_reading_time: 1
 
 * Selects and initializes `fabrica-telemetry-sqlite` (default) or `fabrica-telemetry-postgres` (`postgres://` / `postgresql://`) from `FABRICA_TELEMETRY_DATABASE_URL`, supporting `--migrate-only` and `--no-migrate`.
 * Enforces `127.0.0.1:8080` default bind and ADR 0007 / ADR 0008 bearer-token authentication rules (`FABRICA_TELEMETRY_INGEST_TOKEN`, `FABRICA_TELEMETRY_READ_TOKEN`, `--allow-insecure-no-auth`).
-* Wires `HttpGitHubTimelineClient` and `GitHubTimelineReconciler` when read-only GitHub credentials are configured, tracking either `FABRICA_TELEMETRY_REPOS` / `--repos` or dynamically discovered repositories from telemetry state.
+* Wires `HttpGitHubTimelineClient` and `GitHubTimelineReconciler` when read-only GitHub credentials are configured, tracking either `FABRICA_TELEMETRY_REPOS` / `--repos` or dynamically discovered repositories from telemetry state, and shares a `TelemetryEventHub` between ingestion, reconciliation, and `GET /v1/stream/events` SSE subscribers (configurable via `--stream-replay-window` and `--stream-heartbeat-interval-ms`).
 * Exposes `fabrica-telemetry-api healthcheck` for exec-form container health checks and `fabrica-telemetry-api openapi` to emit the deterministic OpenAPI 3.1.0 specification committed at `crates/fabrica-telemetry-api/openapi.json`.

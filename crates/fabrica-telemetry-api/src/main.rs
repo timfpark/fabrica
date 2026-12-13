@@ -3,8 +3,9 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::TelemetryStore;
 use fabrica_github::timeline::HttpGitHubTimelineClient;
 use fabrica_telemetry::{
-    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler,
-    NoopRepoSyncStatusProvider, ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig,
+    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW,
+    DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler, NoopRepoSyncStatusProvider,
+    ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig, TelemetryEventHub,
     TelemetryServerConfig, build_telemetry_router, openapi_json,
 };
 use fabrica_telemetry_postgres::{PostgresStoreConfig, PostgresTelemetryStore};
@@ -105,6 +106,23 @@ struct ServeArgs {
     /// Recently-updated GitHub issue sweep interval in seconds.
     #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL_SECONDS)]
     reconciler_sweep_interval: u64,
+
+    /// Maximum number of missed events replayed on SSE `Last-Event-ID` reconnect before
+    /// emitting `stream.resync_required` (default: 1000).
+    #[arg(
+        long,
+        env = "FABRICA_TELEMETRY_STREAM_REPLAY_WINDOW",
+        default_value_t = DEFAULT_REPLAY_WINDOW
+    )]
+    stream_replay_window: usize,
+
+    /// Interval in milliseconds between SSE `stream.heartbeat` keep-alive frames (default: 15000).
+    #[arg(
+        long,
+        env = "FABRICA_TELEMETRY_STREAM_HEARTBEAT_INTERVAL_MS",
+        default_value_t = 15_000
+    )]
+    stream_heartbeat_interval_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -252,14 +270,22 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_shutdown_signal_handler(shutdown_tx);
 
+    let event_hub = TelemetryEventHub::new();
+
     let (repo_sync_provider, reconciler_handle) = start_optional_reconciler(
         Arc::clone(&store),
         &args,
         redactor.clone(),
+        event_hub.clone(),
         shutdown_rx.clone(),
     );
 
     let ui_enabled = args.ui_enabled && !args.no_ui;
+    let stream_heartbeat_interval = if args.stream_heartbeat_interval_ms == 0 {
+        DEFAULT_HEARTBEAT_INTERVAL
+    } else {
+        Duration::from_millis(args.stream_heartbeat_interval_ms)
+    };
     let router = build_telemetry_router(
         Arc::clone(&store),
         repo_sync_provider,
@@ -267,6 +293,9 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
         TelemetryServerConfig {
             auth: auth_policy,
             ui_enabled,
+            stream_replay_window: args.stream_replay_window,
+            stream_heartbeat_interval,
+            event_hub: Some(event_hub),
         },
     );
 
@@ -352,6 +381,7 @@ fn start_optional_reconciler(
     store: Arc<dyn TelemetryStore>,
     args: &ServeArgs,
     redactor: SecretRedactor,
+    event_hub: TelemetryEventHub,
     shutdown_rx: watch::Receiver<bool>,
 ) -> (
     Arc<dyn RepoSyncStatusProvider>,
@@ -374,7 +404,8 @@ fn start_optional_reconciler(
             };
             let reconciler = Arc::new(
                 GitHubTimelineReconciler::new(store, Arc::new(client), config)
-                    .with_redactor(redactor),
+                    .with_redactor(redactor)
+                    .with_event_hub(event_hub),
             );
             let provider: Arc<dyn RepoSyncStatusProvider> = reconciler.clone();
             let handle = tokio::spawn(async move {

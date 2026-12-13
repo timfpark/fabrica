@@ -567,6 +567,7 @@ impl TelemetryStore for SqliteTelemetryStore {
 
                 let mut resp = IngestResponse::default();
                 let mut accepted_event_ids = Vec::new();
+                let mut accepted_event_seqs = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -627,7 +628,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                     }
 
                     resp.accepted += 1;
+                    let seq = tx.last_insert_rowid();
                     accepted_event_ids.push(record.event_id.clone());
+                    accepted_event_seqs.push((record.event_id.clone(), seq));
                     project_fleet_state(&tx, record)?;
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
@@ -644,6 +647,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 Ok(IngestEventsOutcome {
                     response: resp,
                     accepted_event_ids,
+                    accepted_event_seqs,
                 })
             })
             .await

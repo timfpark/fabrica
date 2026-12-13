@@ -1,11 +1,15 @@
 use crate::fleet::FleetLivenessService;
 use crate::ingestion::TelemetryIngestionService;
 use crate::reconciler::GitHubTimelineReconciler;
+use crate::stream::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
+    TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
+};
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -18,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use utoipa::{IntoParams, ToSchema};
 
 /// Maximum HTTP request body size accepted by ingestion endpoints (8 MiB).
@@ -175,6 +180,13 @@ pub struct TelemetryServerConfig {
     /// Whether embedded web UI serving is enabled (`--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED`).
     /// Reserved for `rust-embed` static asset serving wired in a follow-up slice.
     pub ui_enabled: bool,
+    /// Maximum number of missed events replayed on `Last-Event-ID` reconnect before emitting
+    /// `stream.resync_required` (default: 1,000 per ADR 0007 Section 6).
+    pub stream_replay_window: usize,
+    /// Interval between SSE `stream.heartbeat` keep-alive frames (default: 15 seconds).
+    pub stream_heartbeat_interval: Duration,
+    /// Optional shared live notification hub (created automatically when `None`).
+    pub event_hub: Option<TelemetryEventHub>,
 }
 
 impl Default for TelemetryServerConfig {
@@ -182,6 +194,9 @@ impl Default for TelemetryServerConfig {
         Self {
             auth: ResolvedAuthPolicy::default(),
             ui_enabled: true,
+            stream_replay_window: DEFAULT_REPLAY_WINDOW,
+            stream_heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            event_hub: None,
         }
     }
 }
@@ -216,6 +231,9 @@ pub(crate) struct ApiStateInner {
     ingestion: TelemetryIngestionService<dyn TelemetryStore>,
     fleet: FleetLivenessService<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
+    event_hub: TelemetryEventHub,
+    stream_replay_window: usize,
+    stream_heartbeat_interval: Duration,
     auth: ResolvedAuthPolicy,
     redactor: SecretRedactor,
     ui_enabled: bool,
@@ -235,6 +253,21 @@ pub struct FleetAgentsQuery {
     pub agent: Option<String>,
 }
 
+/// Query parameters for `GET /v1/stream/events`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StreamEventsQuery {
+    /// Comma-separated topics to subscribe to (`fleet`, `lifecycle`, `events`). Defaults to all three.
+    #[param(example = "fleet,lifecycle,events", nullable = false)]
+    pub topics: Option<String>,
+    /// Optional `owner/name` repository filter. Omit to stream across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+}
+
 /// Builds the Axum HTTP router for the Fabrica Telemetry API.
 pub fn build_telemetry_router(
     store: Arc<dyn TelemetryStore>,
@@ -242,8 +275,10 @@ pub fn build_telemetry_router(
     redactor: SecretRedactor,
     config: TelemetryServerConfig,
 ) -> Router {
-    let ingestion =
-        TelemetryIngestionService::new(Arc::clone(&store)).with_redactor(redactor.clone());
+    let event_hub = config.event_hub.unwrap_or_default();
+    let ingestion = TelemetryIngestionService::new(Arc::clone(&store))
+        .with_redactor(redactor.clone())
+        .with_event_hub(event_hub.clone());
     let fleet = FleetLivenessService::new(Arc::clone(&store));
 
     let state = Arc::new(ApiStateInner {
@@ -251,6 +286,9 @@ pub fn build_telemetry_router(
         ingestion,
         fleet,
         repo_sync,
+        event_hub,
+        stream_replay_window: config.stream_replay_window,
+        stream_heartbeat_interval: config.stream_heartbeat_interval,
         auth: config.auth,
         redactor,
         ui_enabled: config.ui_enabled,
@@ -268,6 +306,7 @@ pub fn build_telemetry_router(
 
     let read_routes = Router::new()
         .route("/fleet/agents", get(list_fleet_agents_handler))
+        .route("/stream/events", get(stream_events_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_read_auth,
@@ -480,6 +519,68 @@ pub(crate) async fn list_fleet_agents_handler(
     }
 }
 
+/// Streams live fleet, lifecycle, and telemetry events over Server-Sent Events with bounded
+/// `Last-Event-ID` replay and periodic `stream.heartbeat` keep-alive frames.
+#[utoipa::path(
+    get,
+    path = "/v1/stream/events",
+    tag = "stream",
+    security(("bearer_auth" = [])),
+    params(
+        StreamEventsQuery,
+        ("Last-Event-ID" = Option<i64>, Header, description = "Last received SSE event sequence number for bounded reconnection replay")
+    ),
+    responses(
+        (status = 200, description = "Server-Sent Events stream emitting fleet.updated, lifecycle.updated, telemetry.event, stream.heartbeat, and stream.resync_required frames", content_type = "text/event-stream", body = String),
+        (status = 400, description = "Invalid stream query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn stream_events_handler(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<StreamEventsQuery>,
+) -> Response {
+    let topics = match StreamTopics::parse(query.topics.as_deref()) {
+        Ok(topics) => topics,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", message)),
+            )
+                .into_response();
+        }
+    };
+
+    let filter = StreamFilter {
+        topics,
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+    };
+
+    let last_event_id = parse_last_event_id(
+        headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok()),
+    );
+
+    let stream = spawn_sse_stream(
+        Arc::clone(&state.store),
+        &state.event_hub,
+        filter,
+        last_event_id,
+        state.stream_replay_window,
+        state.stream_heartbeat_interval,
+    );
+
+    let mut response = Sse::new(stream).into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +678,7 @@ mod tests {
             TelemetryServerConfig {
                 auth,
                 ui_enabled: true,
+                ..TelemetryServerConfig::default()
             },
         );
 

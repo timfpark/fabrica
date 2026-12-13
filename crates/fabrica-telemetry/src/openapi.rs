@@ -1,13 +1,19 @@
 use crate::http::{
     __path_health_handler, __path_ingest_events_handler, __path_ingest_metrics_handler,
-    __path_ingest_ndjson_handler, __path_list_fleet_agents_handler, ApiErrorResponse,
+    __path_ingest_ndjson_handler, __path_list_fleet_agents_handler, __path_stream_events_handler,
+    ApiErrorResponse,
+};
+use crate::stream::{
+    FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
+    TelemetryStreamEvent,
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
     FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, RepoSyncStatus,
+    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
+    RepoSyncStatus, StoredTelemetryEvent,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -46,6 +52,7 @@ impl Modify for SecurityAddon {
         ingest_metrics_handler,
         ingest_ndjson_handler,
         list_fleet_agents_handler,
+        stream_events_handler,
     ),
     components(
         schemas(
@@ -53,17 +60,25 @@ impl Modify for SecurityAddon {
             FleetAgentStatus,
             FleetAgentView,
             FleetAgentsResponse,
+            FleetUpdatedEvent,
             HealthResponse,
             HostProfile,
             IngestEventsRequest,
             IngestMetricsRequest,
             IngestResponse,
+            IssueLifecycleStatus,
+            IssueLifecycleSummary,
+            LifecycleUpdatedEvent,
             LogLevel,
             LogRecord,
             MetricKind,
             MetricRecord,
             RepoSyncStatus,
             StageId,
+            StoredTelemetryEvent,
+            StreamHeartbeatEvent,
+            StreamResyncRequiredEvent,
+            TelemetryStreamEvent,
             WorkflowId,
         )
     ),
@@ -71,7 +86,8 @@ impl Modify for SecurityAddon {
     tags(
         (name = "health", description = "Service liveness and storage/reconciler status"),
         (name = "ingestion", description = "Idempotent telemetry event and metric ingestion"),
-        (name = "fleet", description = "Live agent fleet liveness views")
+        (name = "fleet", description = "Live agent fleet liveness views"),
+        (name = "stream", description = "Live Server-Sent Events (SSE) stream with Last-Event-ID replay")
     )
 )]
 pub struct TelemetryApiDoc;
@@ -106,6 +122,12 @@ mod tests {
         assert!(parsed["paths"]["/v1/ingest/metrics"]["post"].is_object());
         assert!(parsed["paths"]["/v1/ingest/ndjson"]["post"].is_object());
         assert!(parsed["paths"]["/v1/fleet/agents"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/stream/events"]["get"].is_object());
+        assert!(parsed["components"]["schemas"]["FleetUpdatedEvent"].is_object());
+        assert!(parsed["components"]["schemas"]["LifecycleUpdatedEvent"].is_object());
+        assert!(parsed["components"]["schemas"]["TelemetryStreamEvent"].is_object());
+        assert!(parsed["components"]["schemas"]["StreamHeartbeatEvent"].is_object());
+        assert!(parsed["components"]["schemas"]["StreamResyncRequiredEvent"].is_object());
         assert!(parsed["components"]["securitySchemes"]["bearer_auth"].is_object());
     }
 }
