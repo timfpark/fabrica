@@ -30,7 +30,7 @@ use fabrica_core::telemetry::{
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
 use fabrica_git::origin_main::{GitWorktreeVerifier, OriginMainPromptLoader};
-use fabrica_git::worktree::{self, read_file_from_origin_main};
+use fabrica_git::worktree::{self, read_file_from_origin_branch};
 use fabrica_github::agent_adapter::{GitHubAgentAdapter, GitHubBacklogAdapter};
 use fabrica_github::app::{AgentAppTokenProvider, GitHubReadOnlyCredentialProvider};
 use fabrica_github::gh::GhClient;
@@ -134,6 +134,10 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
 fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let repo_root = worktree::resolve_repo_root(&cwd).ok();
+    let default_branch = repo_root.as_deref().map_or_else(
+        || worktree::DEFAULT_BRANCH_NAME.to_string(),
+        worktree::resolve_local_default_branch,
+    );
 
     let mut redactor = SecretRedactor::new();
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
@@ -141,6 +145,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
     let loaded = match load_config(
         repo_root.as_deref(),
         args.overrides.config.as_deref(),
+        Some(&default_branch),
         true,
         false,
         &args.overrides.to_cli_overrides(),
@@ -169,7 +174,8 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
 
     let (overrides, scoped_guides, agents_guide, adr_index) = match &repo_root {
         Some(root) => {
-            let origin_reader = OriginMainPromptLoader::new(root);
+            let origin_reader =
+                OriginMainPromptLoader::new(root).with_default_branch(&default_branch);
             let ov = origin_reader
                 .load_prompt_overrides(&loaded.config.prompts.dir, args.stage)
                 .unwrap_or_default();
@@ -178,10 +184,10 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
             } else {
                 None
             };
-            let agents = read_file_from_origin_main(root, "AGENTS.md")
-                .unwrap_or_else(|_| "(no AGENTS.md on origin/main)".to_string());
-            let adrs = read_file_from_origin_main(root, "docs/adrs/README.md")
-                .unwrap_or_else(|_| "(no docs/adrs/README.md on origin/main)".to_string());
+            let agents = read_file_from_origin_branch(root, &default_branch, "AGENTS.md")
+                .unwrap_or_else(|_| format!("(no AGENTS.md on origin/{default_branch})"));
+            let adrs = read_file_from_origin_branch(root, &default_branch, "docs/adrs/README.md")
+                .unwrap_or_else(|_| format!("(no docs/adrs/README.md on origin/{default_branch})"));
             (ov, guides, agents, adrs)
         }
         None => (
@@ -209,7 +215,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         pr_title: args.pr.map(|n| format!("Dry-run PR #{n}")),
         pr_body: args.pr.map(|_| "(dry-run preview PR body)".to_string()),
         changed_files: args.changed_files.clone(),
-        base_branch: Some("main".to_string()),
+        base_branch: Some(default_branch),
         head_branch: Some(format!("issue/{}-dry-run", args.issue)),
         head_sha: Some("0000000000000000000000000000000000000000".to_string()),
         merge_commit_sha: Some("0000000000000000000000000000000000000000".to_string()),
@@ -353,6 +359,47 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         }
     };
 
+    // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
+    let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
+
+    let (gh_token, gh_client, git_token_provider) = match resolve_agent_app_env() {
+        AgentAppEnvConfig::Configured { app_id, key_file } => {
+            let provider = Arc::new(AgentAppTokenProvider::new(
+                app_id,
+                key_file,
+                target_repo.clone(),
+                shared_redactor.clone(),
+            ));
+            let client = Arc::new(GhClient::with_agent_app(
+                provider.clone(),
+                outcome.redactor.clone(),
+            ));
+            let git_provider = build_app_git_token_provider(provider);
+            (None, client, Some(git_provider))
+        }
+        AgentAppEnvConfig::Partial(msg) => {
+            eprintln!("fatal_config_error: {msg}");
+            return ExitCode::FAILURE;
+        }
+        AgentAppEnvConfig::Unset => {
+            let token = std::env::var("GH_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(SecretString::new);
+            let client = Arc::new(GhClient::new(token.clone(), outcome.redactor.clone()));
+            let git_provider = token.clone().map(build_static_git_token_provider);
+            (token, client, git_provider)
+        }
+    };
+    let default_branch = match gh_client.get_repo_default_branch(&target_repo).await {
+        Ok(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
+        _ => outcome
+            .report
+            .default_branch
+            .clone()
+            .unwrap_or_else(|| worktree::resolve_local_default_branch(&repo_root)),
+    };
+
     // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
     let worktree_root = args
         .workdir
@@ -361,11 +408,13 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let worktree_base =
         fabrica_core::worktree::agent_worktree_base_dir(&worktree_root, &actor_login);
     let worktree_manager = match worktree::WorktreeManager::new(&repo_root, &worktree_base, &[]) {
-        Ok(mgr) => mgr.with_holder(fabrica_core::worktree::WorktreeHolder {
-            agent_login: actor_login.clone(),
-            run_id: run_id.clone(),
-            pid: std::process::id(),
-        }),
+        Ok(mgr) => mgr.with_default_branch(&default_branch).with_holder(
+            fabrica_core::worktree::WorktreeHolder {
+                agent_login: actor_login.clone(),
+                run_id: run_id.clone(),
+                pid: std::process::id(),
+            },
+        ),
         Err(e) => {
             eprintln!(
                 "{}",
@@ -390,8 +439,6 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_shutdown_signal_handler(shutdown_tx);
 
-    // Composition root wiring for telemetry, metrics, GitHub, Git, Copilot harness, and local checks.
-    let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
     let log_format = effective_log_format(false, args.overrides.log_format, Some(&config));
     let host_profile = detect_host_profile();
     let started_at = std::time::Instant::now();
@@ -475,42 +522,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         logger.clone(),
         metrics.clone(),
         cred_provider,
-        Arc::new(GitWorktreeVerifier),
+        Arc::new(GitWorktreeVerifier::new(&default_branch)),
     ));
-
-    let (gh_token, gh_client, git_token_provider) = match resolve_agent_app_env() {
-        AgentAppEnvConfig::Configured { app_id, key_file } => {
-            let provider = Arc::new(AgentAppTokenProvider::new(
-                app_id,
-                key_file,
-                target_repo.clone(),
-                shared_redactor.clone(),
-            ));
-            let client = Arc::new(GhClient::with_agent_app(
-                provider.clone(),
-                outcome.redactor.clone(),
-            ));
-            let git_provider = build_app_git_token_provider(provider);
-            (None, client, Some(git_provider))
-        }
-        AgentAppEnvConfig::Partial(msg) => {
-            eprintln!("fatal_config_error: {msg}");
-            return ExitCode::FAILURE;
-        }
-        AgentAppEnvConfig::Unset => {
-            let token = std::env::var("GH_TOKEN")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(SecretString::new);
-            let client = Arc::new(GhClient::new(token.clone(), outcome.redactor.clone()));
-            let git_provider = token.clone().map(build_static_git_token_provider);
-            (token, client, git_provider)
-        }
-    };
-    let default_branch = gh_client
-        .get_repo_default_branch(&target_repo)
-        .await
-        .unwrap_or_else(|_| "main".to_string());
 
     let copilot_home = resolve_copilot_home();
 
@@ -578,9 +591,23 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     if let Some(git_provider) = git_token_provider {
         git_adapter = git_adapter.with_token_provider(git_provider);
     }
-    if let Some(update_dir) = &args.update_repo_dir {
-        git_adapter = git_adapter.with_update_repo_root(update_dir);
-    }
+    let update_default_branch = if let Some(update_dir) = &args.update_repo_dir {
+        let same_repo = std::fs::canonicalize(update_dir)
+            .ok()
+            .zip(std::fs::canonicalize(&repo_root).ok())
+            .is_some_and(|(a, b)| a == b);
+        let branch = if same_repo {
+            default_branch.clone()
+        } else {
+            worktree::resolve_local_default_branch(update_dir)
+        };
+        git_adapter = git_adapter
+            .with_update_repo_root(update_dir)
+            .with_update_default_branch(&branch);
+        branch
+    } else {
+        default_branch.clone()
+    };
 
     let runner_ports = RunnerPorts {
         github: Arc::new(GitHubAgentAdapter::new(gh_client.clone())),
@@ -647,7 +674,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             let short_base = &baseline_sha[..baseline_sha.len().min(12)];
             let short_remote = &remote_sha[..remote_sha.len().min(12)];
             eprintln!(
-                "origin/main updated ({short_base} -> {short_remote}); exiting with code {UPDATE_AVAILABLE_EXIT_CODE} for restart."
+                "origin/{update_default_branch} updated ({short_base} -> {short_remote}); exiting with code {UPDATE_AVAILABLE_EXIT_CODE} for restart."
             );
             ExitCode::from(UPDATE_AVAILABLE_EXIT_CODE)
         }

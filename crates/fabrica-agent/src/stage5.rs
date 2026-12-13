@@ -1317,8 +1317,10 @@ impl IssueAgentRunner {
                             Stage::ConflictResolution,
                             "merge_state_inconsistent",
                             &format!(
-                                "GitHub reported mergeable={:?}, mergeable_state={:?} for PR #{pr_number}, but `origin/main` is already an ancestor of HEAD.",
-                                merge_detail.mergeable, merge_detail.mergeable_state
+                                "GitHub reported mergeable={:?}, mergeable_state={:?} for PR #{pr_number}, but `origin/{}` is already an ancestor of HEAD.",
+                                merge_detail.mergeable,
+                                merge_detail.mergeable_state,
+                                self.ctx.default_branch
                             ),
                             &issue_budget,
                         )
@@ -1451,7 +1453,7 @@ impl IssueAgentRunner {
                 }
             };
 
-            // Verify `origin/main` is an ancestor of HEAD before running local checks and pushing.
+            // Verify `origin/<default_branch>` is an ancestor of HEAD before running local checks and pushing.
             if !self.ports.git.is_origin_main_ancestor(worktree.path())? {
                 let _ = worktree.cleanup();
                 return self
@@ -1460,7 +1462,10 @@ impl IssueAgentRunner {
                         pr_number,
                         Stage::ConflictResolution,
                         "contract_violation",
-                        "Merged HEAD does not contain origin/main as an ancestor after Stage 5c sync.",
+                        &format!(
+                            "Merged HEAD does not contain origin/{} as an ancestor after Stage 5c sync.",
+                            self.ctx.default_branch
+                        ),
                         &issue_budget,
                     )
                     .await;
@@ -1539,8 +1544,11 @@ impl IssueAgentRunner {
                 credits: (delta_credits > 0.0).then_some(delta_credits),
             };
             let marker_line = marker.format_comment_line().unwrap_or_default();
-            let sync_comment =
-                self.redact(&format_sync_comment(conflict_output.as_ref(), &marker_line));
+            let sync_comment = self.redact(&format_sync_comment(
+                conflict_output.as_ref(),
+                &self.ctx.default_branch,
+                &marker_line,
+            ));
             self.ports
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)

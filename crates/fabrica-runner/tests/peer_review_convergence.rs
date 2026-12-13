@@ -106,6 +106,12 @@ fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
 }
 
 fn seed_origin_and_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    seed_origin_and_two_clones_with_branch("main")
+}
+
+fn seed_origin_and_two_clones_with_branch(
+    default_branch: &str,
+) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let root = tempdir().unwrap();
     let origin = root.path().join("origin.git");
     let seed = root.path().join("seed");
@@ -114,8 +120,18 @@ fn seed_origin_and_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf
 
     std::fs::create_dir_all(&origin).unwrap();
     std::fs::create_dir_all(&seed).unwrap();
-    run_git(&origin, &["init", "--bare", "--initial-branch=main"]);
-    run_git(&seed, &["init", "--initial-branch=main"]);
+    run_git(
+        &origin,
+        &[
+            "init",
+            "--bare",
+            &format!("--initial-branch={default_branch}"),
+        ],
+    );
+    run_git(
+        &seed,
+        &["init", &format!("--initial-branch={default_branch}")],
+    );
     run_git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
     run_git(&seed, &["config", "user.email", "bot@example.invalid"]);
 
@@ -156,7 +172,7 @@ fn seed_origin_and_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf
         &seed,
         &["remote", "add", "origin", &origin.display().to_string()],
     );
-    run_git(&seed, &["push", "-u", "origin", "main"]);
+    run_git(&seed, &["push", "-u", "origin", default_branch]);
 
     for clone in [&clone_author, &clone_peer] {
         run_git(
@@ -691,7 +707,10 @@ impl GhExecutor for MultiAgentMockGh {
         if method == "GET" && endpoint == "/repos/example-org/example-repo" {
             return Ok(http_ok(json!({ "default_branch": "main" })));
         }
-        if method == "GET" && endpoint.contains("/commits/main") {
+        if method == "GET"
+            && endpoint.starts_with("/repos/example-org/example-repo/commits/")
+            && !endpoint.contains("/check-runs")
+        {
             return Ok(http_ok(
                 json!({ "commit": { "tree": { "sha": "t".repeat(40) } } }),
             ));
@@ -966,6 +985,31 @@ fn build_agent_runner(
     log_buf: SharedBuffer,
     shutdown_rx: watch::Receiver<bool>,
 ) -> IssueAgentRunner {
+    build_agent_runner_with_branch(
+        actor_login,
+        gh_token,
+        clone_dir,
+        wt_dir,
+        copilot_script,
+        gh_state,
+        log_buf,
+        shutdown_rx,
+        "main",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_runner_with_branch(
+    actor_login: &str,
+    gh_token: &str,
+    clone_dir: &Path,
+    wt_dir: &Path,
+    copilot_script: &Path,
+    gh_state: Arc<Mutex<SharedGitHubState>>,
+    log_buf: SharedBuffer,
+    shutdown_rx: watch::Receiver<bool>,
+    default_branch: &str,
+) -> IssueAgentRunner {
     let mut redactor = SecretRedactor::new();
     redactor.register(&SecretString::new(gh_token));
     let shared_redactor = Arc::new(RwLock::new(redactor.clone()));
@@ -988,14 +1032,16 @@ fn build_agent_runner(
             .without_sleep(),
     );
 
-    let wt_mgr = WorktreeManager::new(clone_dir, wt_dir, &[]).unwrap();
+    let wt_mgr = WorktreeManager::new(clone_dir, wt_dir, &[])
+        .unwrap()
+        .with_default_branch(default_branch);
     let harness = Arc::new(
         CopilotStageHarness::new(
             shared_redactor.clone(),
             logger.clone(),
             metrics.clone(),
             Arc::new(NoReadOnlyCredentialProvider),
-            Arc::new(GitWorktreeVerifier),
+            Arc::new(GitWorktreeVerifier::new(default_branch)),
         )
         .with_binaries(copilot_script.display().to_string(), "gh"),
     );
@@ -1011,7 +1057,7 @@ fn build_agent_runner(
 
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
-        default_branch: "main".to_string(),
+        default_branch: default_branch.to_string(),
         backlog_issue_number: 1,
         agent_login: actor_login.to_string(),
         run_id: format!("run-{actor_login}"),
@@ -1031,7 +1077,7 @@ fn build_agent_runner(
             metrics.clone(),
             actor_login,
             format!("run-{actor_login}"),
-            Some("main".to_string()),
+            Some(default_branch.to_string()),
             InstantLockRuntime,
         )),
         git: Arc::new(GitWorkspaceAdapter::new(clone_dir, wt_mgr)),
@@ -1848,4 +1894,204 @@ fi
         run_git(&clone_author, &["branch", "--list", "issue/*"]).is_empty(),
         "local feature branch must be deleted even on Stage 7 failure"
     );
+}
+
+#[tokio::test]
+async fn non_main_default_branch_master_runs_stages_sync_and_merges() {
+    let (repo_tmp, origin, clone_author, clone_peer) =
+        seed_origin_and_two_clones_with_branch("master");
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    // Fake copilot script that also asserts prompts reference origin/master rather than origin/main.
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot",
+        r#"#!/bin/sh
+set -eu
+WORKDIR="$PWD"
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'origin/main' "$PROMPT_FILE"; then
+  echo "ERROR: prompt unexpectedly referenced origin/main on a master repository" >&2
+  exit 99
+fi
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  grep -q 'origin/master' "$PROMPT_FILE"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready on master\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Feature\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  grep -q 'origin/master' "$PROMPT_FILE"
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "feat: implement story 40 on master"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Done\",\"status\":\"completed\",\"commit_summary\":\"feat: implement story 40 on master\",\"pr_title\":\"feat: implement story 40 on master\",\"pr_summary_bullets\":[\"Add feature\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  grep -q 'origin/master' "$PROMPT_FILE"
+  grep -q 'Synthetic src subdirectory guide' "$PROMPT_FILE"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM on master\",\"verdict\":\"approve\",\"review_body\":\"Approved.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  grep -q 'origin/master' "$PROMPT_FILE"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"No follow-ups\",\"follow_up_issues\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+fi
+"#,
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        40,
+        (
+            "Support non-main master branch".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 40 | #40 Support non-main master branch | `agent` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 500,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        resolved_threads: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let mut author = build_agent_runner_with_branch(
+        "agent-adam",
+        "gho_synthetic_author_token_77777",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+        "master",
+    );
+    let mut peer = build_agent_runner_with_branch(
+        "agent-betty",
+        "gho_synthetic_peer_token_88888",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        SharedBuffer::default(),
+        rx,
+        "master",
+    );
+
+    // 1. Author claims issue #40, runs Stages 1–3 on `master`, opens PR #100 targeting `master`.
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened {
+            pr_number: 100,
+            branch,
+            ..
+        } => branch,
+        other => panic!(
+            "expected PrOpened(#100), got {other:?}\nlogs:\n{}",
+            String::from_utf8_lossy(&author_logs.0.lock().unwrap())
+        ),
+    };
+    {
+        let st = gh_state.lock().unwrap();
+        assert_eq!(st.prs[0].base_ref, "master");
+    }
+
+    // 2. Peer reviews PR #100 on `master` (loads scoped guides from origin/master) and approves.
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    gh_state.lock().unwrap().check_runs_by_sha.insert(
+        head_sha,
+        vec![json!({
+            "id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-10T22:00:00Z",
+            "completed_at": "2026-12-10T22:01:00Z"
+        })],
+    );
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // 3. Advance origin/master on the remote -> triggers Stage 5c sync with origin/master, then Stage 6–7 merge!
+    let advancer = repo_tmp.path().join("advancer");
+    run_git(
+        repo_tmp.path(),
+        &[
+            "clone",
+            &origin.display().to_string(),
+            &advancer.display().to_string(),
+        ],
+    );
+    run_git(&advancer, &["config", "user.name", "Synthetic Test Bot"]);
+    run_git(&advancer, &["config", "user.email", "bot@example.invalid"]);
+    std::fs::write(advancer.join("CHANGELOG.md"), "master update\n").unwrap();
+    run_git(&advancer, &["add", "CHANGELOG.md"]);
+    run_git(&advancer, &["commit", "-m", "chore: advance master"]);
+    run_git(&advancer, &["push", "origin", "master"]);
+
+    let final_outcome = author.run_once().await.unwrap();
+    assert!(
+        matches!(
+            final_outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 40,
+                pr_number: 100,
+                backlog_updated: true,
+                ..
+            }
+        ),
+        "expected PrMergedAndCompleted on master, got {final_outcome:?}\nlogs:\n{}",
+        String::from_utf8_lossy(&author_logs.0.lock().unwrap())
+    );
+    {
+        let st = gh_state.lock().unwrap();
+        let sync_comments = st.comments.get(&100).unwrap();
+        assert!(sync_comments.iter().any(|c| {
+            let body = c["body"].as_str().unwrap_or("");
+            body.contains("`origin/master`") && !body.contains("`origin/main`")
+        }));
+        assert_eq!(st.merged_prs.len(), 1);
+        assert!(st.closed_issues.contains(&40));
+    }
 }

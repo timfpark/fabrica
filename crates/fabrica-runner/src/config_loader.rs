@@ -2,7 +2,8 @@ use fabrica_core::config::{
     CliOverrides, ConfigError, EnvOverrides, FabricaConfig, ModelDiversityWarning,
 };
 use fabrica_git::worktree::{
-    GitTokenProvider, read_file_from_origin_main, refresh_origin_main_with_token,
+    GitTokenProvider, read_file_from_origin_branch, refresh_origin_branch_with_token,
+    resolve_local_default_branch,
 };
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ pub const DEFAULT_CONFIG_REL_PATH: &str = ".fabrica/config.yml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
     ExplicitFile(PathBuf),
-    OriginMain,
+    OriginBranch(String),
     LocalFile(PathBuf),
     BuiltInDefaults,
 }
@@ -20,7 +21,7 @@ impl std::fmt::Display for ConfigSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExplicitFile(p) | Self::LocalFile(p) => write!(f, "{}", p.display()),
-            Self::OriginMain => write!(f, "origin/main:{DEFAULT_CONFIG_REL_PATH}"),
+            Self::OriginBranch(branch) => write!(f, "origin/{branch}:{DEFAULT_CONFIG_REL_PATH}"),
             Self::BuiltInDefaults => write!(f, "built-in defaults"),
         }
     }
@@ -41,11 +42,12 @@ pub struct LoadedConfig {
     pub diversity_warning: Option<ModelDiversityWarning>,
 }
 
-/// Loads `.fabrica/config.yml` from `--config`, `origin/main` (when `prefer_origin_main` is true),
+/// Loads `.fabrica/config.yml` from `--config`, `origin/<default_branch>` (when `prefer_origin_main` is true),
 /// local repository file, or built-in defaults, applying strict override precedence.
 pub fn load_config(
     repo_root: Option<&Path>,
     explicit_path: Option<&Path>,
+    default_branch: Option<&str>,
     prefer_origin_main: bool,
     refresh_remote: bool,
     cli: &CliOverrides,
@@ -64,12 +66,18 @@ pub fn load_config(
         )
     } else if let Some(root) = repo_root {
         if prefer_origin_main {
+            let branch = default_branch
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map_or_else(|| resolve_local_default_branch(root), ToString::to_string);
             if refresh_remote {
                 let token = git_token_provider.and_then(|provider| provider().ok().flatten());
-                let _ = refresh_origin_main_with_token(root, token.as_ref());
+                let _ = refresh_origin_branch_with_token(root, &branch, token.as_ref());
             }
-            if let Ok(content) = read_file_from_origin_main(root, DEFAULT_CONFIG_REL_PATH) {
-                (Some(content), ConfigSource::OriginMain)
+            if let Ok(content) =
+                read_file_from_origin_branch(root, &branch, DEFAULT_CONFIG_REL_PATH)
+            {
+                (Some(content), ConfigSource::OriginBranch(branch))
             } else {
                 load_local_or_default(root)?
             }
@@ -112,18 +120,97 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
-    fn run_git_ok(dir: &Path, args: &[&str]) {
+    fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
-            .unwrap();
+            .expect("git command should spawn");
         assert!(
             out.status.success(),
-            "git {args:?} failed: {}",
+            "git {:?} failed: {}",
+            args,
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn loads_config_from_origin_master_via_origin_head_and_explicit_branch() {
+        let tmp = tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=master"]);
+        git(&seed, &["init", "--initial-branch=master"]);
+        git(&seed, &["config", "user.name", "Synthetic Bot"]);
+        git(&seed, &["config", "user.email", "bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(
+            seed.join(".fabrica/config.yml"),
+            "version: 1\nlimits:\n  max_review_rounds: 5\n",
+        )
+        .unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: seed master config"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "master"]);
+
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+
+        // 1. Auto-detects origin/master via origin/HEAD when default_branch is None.
+        let loaded = load_config(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.source,
+            ConfigSource::OriginBranch("master".to_string())
+        );
+        assert_eq!(
+            loaded.source.to_string(),
+            "origin/master:.fabrica/config.yml"
+        );
+        assert_eq!(loaded.config.limits.max_review_rounds, 5);
+
+        // 2. When origin/HEAD is absent, explicit default_branch ("master") still loads origin/master.
+        git(&clone, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        let loaded_explicit = load_config(
+            Some(&clone),
+            None,
+            Some("master"),
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_explicit.source,
+            ConfigSource::OriginBranch("master".to_string())
+        );
+        assert_eq!(loaded_explicit.config.limits.max_review_rounds, 5);
     }
 
     #[test]
@@ -135,20 +222,20 @@ mod tests {
 
         std::fs::create_dir_all(&origin).unwrap();
         std::fs::create_dir_all(&seed).unwrap();
-        run_git_ok(&origin, &["init", "--bare", "--initial-branch=main"]);
-        run_git_ok(&seed, &["init", "--initial-branch=main"]);
-        run_git_ok(&seed, &["config", "user.name", "Synthetic Test Bot"]);
-        run_git_ok(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
         std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
         std::fs::write(seed.join(".fabrica/config.yml"), "version: 1\n").unwrap();
-        run_git_ok(&seed, &["add", "."]);
-        run_git_ok(&seed, &["commit", "-m", "chore: initial config"]);
-        run_git_ok(
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: initial config"]);
+        git(
             &seed,
             &["remote", "add", "origin", &origin.display().to_string()],
         );
-        run_git_ok(&seed, &["push", "-u", "origin", "main"]);
-        run_git_ok(
+        git(&seed, &["push", "-u", "origin", "main"]);
+        git(
             tmp.path(),
             &[
                 "clone",
@@ -166,13 +253,19 @@ mod tests {
 
         let cli = CliOverrides::default();
         let loaded_no_refresh =
-            load_config(Some(&clone), None, true, false, &cli, Some(&provider)).unwrap();
-        assert_eq!(loaded_no_refresh.source, ConfigSource::OriginMain);
+            load_config(Some(&clone), None, None, true, false, &cli, Some(&provider)).unwrap();
+        assert_eq!(
+            loaded_no_refresh.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let loaded_refresh =
-            load_config(Some(&clone), None, true, true, &cli, Some(&provider)).unwrap();
-        assert_eq!(loaded_refresh.source, ConfigSource::OriginMain);
+            load_config(Some(&clone), None, None, true, true, &cli, Some(&provider)).unwrap();
+        assert_eq!(
+            loaded_refresh.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
