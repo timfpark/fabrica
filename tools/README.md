@@ -21,15 +21,17 @@ The `tools/` directory contains standalone shell scripts for local development, 
 
 ## Available tools
 
-| Role             | Tool                           | Purpose                                                                           |
-|------------------|--------------------------------|-----------------------------------------------------------------------------------|
-| Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
-| Development      | [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances  |
-| Development      | [check](./check)               | Runs deterministic validation checks across the repository                        |
-| Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
-| Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
-| Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup   |
-| Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           |
+| Role             | Tool                           | Purpose                                                                            |
+|------------------|--------------------------------|------------------------------------------------------------------------------------|
+| Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments    |
+| Development      | [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances   |
+| Development      | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials |
+| Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
+| Development      | [check](./check)               | Runs deterministic validation checks across the repository                         |
+| Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR      |
+| Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease  |
+| Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup    |
+| Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)            |
 
 ## `tools/setup`
 
@@ -147,7 +149,7 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 ### Run-agent prerequisites
 
 * `bash`, `git`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
-* Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to `fabrica pool env` / `./tools/cli pool env`)
+* Agent credentials either exported in the environment or loaded via `--agent <name>` (delegating to the freshly staged `fabrica` binary's `pool env` on each run so pooled credentials and telemetry settings stay current without relying on a global `fabrica` install on `PATH`)
 
 ### Run-agent usage
 
@@ -164,6 +166,65 @@ eval "$(./tools/cli pool env --name alejandro)"
 
 # Run without pulling main (disables update restarts)
 ./tools/run-agent --agent beatriz --no-pull --log-format pretty
+```
+
+## `tools/start-api`
+
+`tools/start-api` builds the embedded Observability Web UI (`webapp/dist/`) and starts `fabrica-telemetry-api` locally against SQLite using `pool.json` (`${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/pools/shared/pool.json`) as the single mode-`0600` source of truth shared with `fabrica pool env` and `tools/run-agent`:
+
+1. Resolves bind address (`--bind` > `FABRICA_TELEMETRY_BIND` > `pool.json` `telemetry.api_url` > `127.0.0.1:${FABRICA_TELEMETRY_PORT:-8090}`) and enforces loopback binding whenever `--allow-insecure-no-auth` is enabled.
+2. Resolves the bearer ingest token (`FABRICA_TELEMETRY_INGEST_TOKEN` > `pool.json` `telemetry.ingest_token`) without exposing it in command-line arguments or logs. With `--init-pool`, idempotently generates a 32-byte hex token when absent and atomically persists the `telemetry` block in `pool.json` (mode `0600`).
+3. Automatically loads `read_only_app` (`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) from `pool.json` for background GitHub timeline reconciliation unless `--no-github-sync` or explicit environment overrides are set.
+4. Builds `webapp/dist/` (unless `--skip-webapp-build` or `--no-ui` is passed), builds `fabrica-telemetry-api` in Cargo release mode, and `exec`s the server directly so `SIGINT`/`SIGTERM` triggers graceful shutdown.
+
+### Start-api prerequisites
+
+* `bash`, `jq`, and Rust toolchain (`cargo`) matching `rust-toolchain.toml`
+* Node.js matching `webapp/package.json` (`engines.node`) with `npm` (unless `--skip-webapp-build` or `--no-ui` is passed)
+* `openssl` when initializing a new ingest token with `--init-pool`
+
+### Start-api usage
+
+```bash
+# First-time local setup: generate ingest token in pool.json and start on 127.0.0.1:8090
+./tools/start-api --init-pool
+
+# Subsequent runs: reads bind URL, ingest token, and read-only App from pool.json
+./tools/start-api
+
+# Preview resolved configuration without modifying pool.json or starting the server
+./tools/start-api --dry-run
+
+# Reuse existing webapp/dist/ on a custom loopback port
+./tools/start-api --bind 127.0.0.1:8095 --skip-webapp-build
+```
+
+## `tools/start-webapp`
+
+`tools/start-webapp` starts the [webapp/](../webapp/README.md) Vite dev server on `http://127.0.0.1:5180` with hot module reload and same-origin `/v1` proxying (REST JSON and SSE) pointed at your local `fabrica-telemetry-api`:
+
+1. Resolves the telemetry API loopback port with precedence `--api-port` > `FABRICA_TELEMETRY_PORT` > `FABRICA_TELEMETRY_BIND` > `FABRICA_TELEMETRY_API_URL` > `pool.json` `telemetry.api_url` > `8090` (matching `tools/start-api`).
+2. Runs a non-blocking `/v1/health` probe against the resolved API target and logs a warning if `fabrica-telemetry-api` is not yet reachable.
+3. Ensures `webapp/node_modules` is installed (`npm ci` when absent) and `exec`s `npm run dev` with `FABRICA_TELEMETRY_PORT` exported.
+
+When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-api --skip-webapp-build` (or `--no-ui`) in another terminal so API restarts skip the production bundle build.
+
+### Start-webapp prerequisites
+
+* `bash` and Node.js matching `webapp/package.json` (`engines.node`) with `npm`
+* `jq` (when reading `telemetry.api_url` from `pool.json`)
+
+### Start-webapp usage
+
+```bash
+# Start Vite dev server proxying /v1 to the telemetry API configured in pool.json
+./tools/start-webapp
+
+# Target a custom API port and open the browser automatically
+./tools/start-webapp --api-port 8095 --open
+
+# Preview resolved proxy target and Vite command without starting the server
+./tools/start-webapp --dry-run
 ```
 
 ## `tools/check`
