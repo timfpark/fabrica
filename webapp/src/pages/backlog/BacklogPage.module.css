@@ -120,8 +120,39 @@
   background-color: var(--color-surface-subtle);
 }
 
+.countBadgeWarning {
+  color: var(--color-warning-text);
+  border-color: var(--color-warning-border);
+  background-color: var(--color-warning-bg);
+}
+
 .errorBannerWrap {
   padding: var(--space-4) var(--space-5);
+}
+
+.truncationBanner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-warning-border);
+  background-color: var(--color-warning-bg);
+  color: var(--color-warning-text);
+}
+
+.truncationTitle {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-warning-text);
+}
+
+.truncationDescription {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--color-warning-text);
 }
 
 .scopeNote {
