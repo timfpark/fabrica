@@ -758,12 +758,18 @@ export interface components {
             server_time: string;
         };
         /**
-         * @description SSE `stream.resync_required` payload signaling that a client fell behind the bounded replay
-         *     or live broadcast window and must execute a full REST snapshot refresh.
+         * @description SSE `stream.resync_required` payload signaling that the client must execute a full REST
+         *     snapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an
+         *     invalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live
+         *     projection topics (`fleet` or `lifecycle`).
          */
         StreamResyncRequiredEvent: {
             /** Format: int64 */
             last_event_id?: number | null;
+            /**
+             * @description Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,
+             *     `replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`).
+             */
             reason: string;
             replay_window: number;
         };
