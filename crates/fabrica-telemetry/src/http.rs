@@ -1,8 +1,12 @@
 use crate::agents::AgentAnalyticsService;
+use crate::baselines::{
+    BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
+};
 use crate::fleet::FleetLivenessService;
 use crate::ingestion::TelemetryIngestionService;
 use crate::issues::IssuesQueryService;
 use crate::reconciler::GitHubTimelineReconciler;
+use crate::reviews::ReviewEffectivenessService;
 use crate::stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
     TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
@@ -18,10 +22,11 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
-    AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, FleetAgentsResponse,
-    GitHubTimelineClient, HealthResponse, IngestEventsRequest, IngestMetricsRequest,
-    IngestResponse, IssueLifecycleStatus, IssueTimelineResponse, IssuesListResponse, IssuesQuery,
-    PaginationQuery, RepoSyncStatus, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, CiBaselinesResponse,
+    CommandBaselinesResponse, FleetAgentsResponse, GitHubTimelineClient, HealthResponse,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
+    IssueTimelineResponse, IssuesListResponse, IssuesQuery, PaginationQuery, RepoSyncStatus,
+    ReviewsEffectivenessResponse, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -237,6 +242,8 @@ pub(crate) struct ApiStateInner {
     fleet: FleetLivenessService<dyn TelemetryStore>,
     agents: AgentAnalyticsService<dyn TelemetryStore>,
     issues: IssuesQueryService<dyn TelemetryStore>,
+    reviews: ReviewEffectivenessService<dyn TelemetryStore>,
+    baselines: BaselineProjectorService<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
     event_hub: TelemetryEventHub,
     stream_replay_window: usize,
@@ -334,6 +341,90 @@ pub struct IssueTimelineQuery {
     #[param(example = "octo/demo", required = true)]
     pub repo: Option<String>,
 }
+/// Query parameters for `GET /v1/reviews/effectiveness`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ReviewsEffectivenessQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (matches either reviewer or author on the reviewed PR/issue).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional inclusive RFC 3339 lower bound on review submission timestamp.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound on review submission timestamp.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// Query parameters for `GET /v1/baselines/commands`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CommandBaselinesQuery {
+    /// Optional `owner/name` repository filter. Omit to include all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional inclusive RFC 3339 lower bound timestamp.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound timestamp.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+    /// Optional exact command fingerprint filter.
+    #[param(example = "cmd:aaa111", nullable = false)]
+    pub command_fingerprint: Option<String>,
+    /// Optional exact host profile hash filter (for example `host:0123456789abcdef`).
+    #[param(example = "host:0123456789abcdef", nullable = false)]
+    pub host_profile_hash: Option<String>,
+    /// Optional cache state filter (`cold`, `warm`, `unknown`).
+    #[param(example = "warm", nullable = false)]
+    pub cache_state: Option<String>,
+    /// Optional branch context filter (`pr`, `main`).
+    #[param(example = "pr", nullable = false)]
+    pub branch_context: Option<String>,
+    /// Maximum number of recent samples returned per baseline group (default 20).
+    #[param(example = 20, nullable = false)]
+    pub max_recent_samples: Option<usize>,
+}
+
+/// Query parameters for `GET /v1/baselines/ci`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CiBaselinesQuery {
+    /// Optional `owner/name` repository filter. Omit to include all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional inclusive RFC 3339 lower bound timestamp.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound timestamp.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+    /// Optional exact CI check name filter.
+    #[param(example = "rust-test", nullable = false)]
+    pub check_name: Option<String>,
+    /// Optional runner label filter (for example `ubuntu-latest`).
+    #[param(example = "ubuntu-latest", nullable = false)]
+    pub runner_label: Option<String>,
+    /// Optional branch context filter (`pr`, `main`).
+    #[param(example = "pr", nullable = false)]
+    pub branch_context: Option<String>,
+    /// Optional baseline source filter (`ci_check` by default, or `ci_run` for aggregate CI wait time).
+    #[param(example = "ci_check", nullable = false)]
+    pub source: Option<String>,
+    /// Maximum number of recent samples returned per baseline group (default 20).
+    #[param(example = 20, nullable = false)]
+    pub max_recent_samples: Option<usize>,
+}
+
 /// Query parameters for `GET /v1/stream/events`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -363,6 +454,8 @@ pub fn build_telemetry_router(
     let fleet = FleetLivenessService::new(Arc::clone(&store));
     let agents = AgentAnalyticsService::new(Arc::clone(&store));
     let issues = IssuesQueryService::new(Arc::clone(&store));
+    let reviews = ReviewEffectivenessService::new(Arc::clone(&store));
+    let baselines = BaselineProjectorService::new(Arc::clone(&store));
 
     let state = Arc::new(ApiStateInner {
         store,
@@ -370,6 +463,8 @@ pub fn build_telemetry_router(
         fleet,
         agents,
         issues,
+        reviews,
+        baselines,
         repo_sync,
         event_hub,
         stream_replay_window: config.stream_replay_window,
@@ -398,6 +493,12 @@ pub fn build_telemetry_router(
             "/issues/{issue_number}/timeline",
             get(get_issue_timeline_handler),
         )
+        .route(
+            "/reviews/effectiveness",
+            get(get_reviews_effectiveness_handler),
+        )
+        .route("/baselines/commands", get(get_command_baselines_handler))
+        .route("/baselines/ci", get(get_ci_baselines_handler))
         .route("/stream/events", get(stream_events_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -896,6 +997,172 @@ pub(crate) async fn get_issue_timeline_handler(
     }
 }
 
+/// Returns peer review effectiveness metrics grouped by `(author_model, reviewer_model)`
+/// across one or all repositories, optionally sliced by `agent` and `[from, to]`.
+#[utoipa::path(
+    get,
+    path = "/v1/reviews/effectiveness",
+    tag = "reviews",
+    security(("bearer_auth" = [])),
+    params(ReviewsEffectivenessQuery),
+    responses(
+        (status = 200, description = "Peer review effectiveness metrics grouped by (author_model, reviewer_model)", body = ReviewsEffectivenessResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_reviews_effectiveness_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<ReviewsEffectivenessQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        from: query.from,
+        to: query.to,
+    };
+
+    match state.reviews.get_reviews_effectiveness(&range).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns rolling pre/post-merge command execution baselines grouped by
+/// `(repo, command_fingerprint, cache_state, host_profile_hash, branch_context)`.
+#[utoipa::path(
+    get,
+    path = "/v1/baselines/commands",
+    tag = "baselines",
+    security(("bearer_auth" = [])),
+    params(CommandBaselinesQuery),
+    responses(
+        (status = 200, description = "Rolling command execution duration baselines", body = CommandBaselinesResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_command_baselines_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<CommandBaselinesQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        from: query.from,
+        to: query.to,
+    };
+    let filter = CommandBaselineFilter {
+        command_fingerprint: non_empty_trimmed(query.command_fingerprint.as_deref())
+            .map(ToString::to_string),
+        host_profile_hash: non_empty_trimmed(query.host_profile_hash.as_deref())
+            .map(ToString::to_string),
+        cache_state: non_empty_trimmed(query.cache_state.as_deref()).map(ToString::to_string),
+        branch_context: non_empty_trimmed(query.branch_context.as_deref()).map(ToString::to_string),
+    };
+    let max_recent_samples = query
+        .max_recent_samples
+        .unwrap_or(DEFAULT_MAX_RECENT_SAMPLES);
+
+    match state
+        .baselines
+        .query_command_baselines(&range, &filter, max_recent_samples)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns rolling pre/post-merge CI check (or aggregate CI run wait) execution baselines
+/// grouped by `(repo, check_name, runner_label, branch_context)`.
+#[utoipa::path(
+    get,
+    path = "/v1/baselines/ci",
+    tag = "baselines",
+    security(("bearer_auth" = [])),
+    params(CiBaselinesQuery),
+    responses(
+        (status = 200, description = "Rolling CI execution duration baselines", body = CiBaselinesResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_ci_baselines_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<CiBaselinesQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let range = TimeRangeQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        from: query.from,
+        to: query.to,
+    };
+    let filter = CiBaselineFilter {
+        check_name: non_empty_trimmed(query.check_name.as_deref()).map(ToString::to_string),
+        runner_label: non_empty_trimmed(query.runner_label.as_deref()).map(ToString::to_string),
+        branch_context: non_empty_trimmed(query.branch_context.as_deref()).map(ToString::to_string),
+        source: non_empty_trimmed(query.source.as_deref()).map(ToString::to_string),
+    };
+    let max_recent_samples = query
+        .max_recent_samples
+        .unwrap_or(DEFAULT_MAX_RECENT_SAMPLES);
+
+    match state
+        .baselines
+        .query_ci_baselines(&range, &filter, max_recent_samples)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,5 +1607,87 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let timeline: IssueTimelineResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(timeline.summary.issue_number, 7);
+    }
+
+    #[tokio::test]
+    async fn reviews_and_baselines_routes_enforce_auth_and_validation() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        for uri in [
+            "/v1/reviews/effectiveness",
+            "/v1/baselines/commands",
+            "/v1/baselines/ci",
+        ] {
+            // Missing token -> 401
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+            // Ingest token rejected on read routes when distinct read token is configured -> 401
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer ingest-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+            // Empty store returns 200 with empty groups
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            // Inverted time window returns structured 400 JSON
+            let inverted = format!("{uri}?from=2026-12-12T12:00:00Z&to=2026-12-11T12:00:00Z");
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&inverted)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.error, "invalid_query");
+        }
     }
 }

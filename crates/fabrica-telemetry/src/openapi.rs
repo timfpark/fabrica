@@ -1,8 +1,10 @@
 use crate::http::{
-    __path_get_agent_activity_handler, __path_get_issue_timeline_handler, __path_health_handler,
-    __path_ingest_events_handler, __path_ingest_metrics_handler, __path_ingest_ndjson_handler,
-    __path_list_agents_handler, __path_list_fleet_agents_handler, __path_list_issues_handler,
-    __path_stream_events_handler, ApiErrorResponse,
+    __path_get_agent_activity_handler, __path_get_ci_baselines_handler,
+    __path_get_command_baselines_handler, __path_get_issue_timeline_handler,
+    __path_get_reviews_effectiveness_handler, __path_health_handler, __path_ingest_events_handler,
+    __path_ingest_metrics_handler, __path_ingest_ndjson_handler, __path_list_agents_handler,
+    __path_list_fleet_agents_handler, __path_list_issues_handler, __path_stream_events_handler,
+    ApiErrorResponse,
 };
 use crate::stream::{
     FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
@@ -14,10 +16,13 @@ use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, 
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
     AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary, AgentsSummaryResponse,
-    FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssueTimelineResponse, IssuesListResponse, PhaseBucket, PhaseSpan, RepoSyncStatus,
-    StageBreakdownItem, StoredTelemetryEvent, TimelineEntry, TimelineEntrySource,
+    CiBaselineGroup, CiBaselineSample, CiBaselinesResponse, CommandBaselineGroup,
+    CommandBaselineSample, CommandBaselinesResponse, DurationDistribution, FleetAgentStatus,
+    FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest, IngestMetricsRequest,
+    IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary, IssueTimelineResponse,
+    IssuesListResponse, PhaseBucket, PhaseSpan, RepoSyncStatus, ReviewEffectivenessGroup,
+    ReviewsEffectivenessResponse, StageBreakdownItem, StoredTelemetryEvent, TimelineEntry,
+    TimelineEntrySource,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -60,6 +65,9 @@ impl Modify for SecurityAddon {
         get_agent_activity_handler,
         list_issues_handler,
         get_issue_timeline_handler,
+        get_reviews_effectiveness_handler,
+        get_command_baselines_handler,
+        get_ci_baselines_handler,
         stream_events_handler,
     ),
     components(
@@ -73,6 +81,13 @@ impl Modify for SecurityAddon {
             AgentRosterSummary,
             AgentsSummaryResponse,
             ApiErrorResponse,
+            CiBaselineGroup,
+            CiBaselineSample,
+            CiBaselinesResponse,
+            CommandBaselineGroup,
+            CommandBaselineSample,
+            CommandBaselinesResponse,
+            DurationDistribution,
             FleetAgentStatus,
             FleetAgentView,
             FleetAgentsResponse,
@@ -94,6 +109,8 @@ impl Modify for SecurityAddon {
             PhaseBucket,
             PhaseSpan,
             RepoSyncStatus,
+            ReviewEffectivenessGroup,
+            ReviewsEffectivenessResponse,
             StageBreakdownItem,
             StageId,
             StoredTelemetryEvent,
@@ -112,6 +129,8 @@ impl Modify for SecurityAddon {
         (name = "fleet", description = "Live agent fleet liveness views"),
         (name = "agents", description = "Cross-repo and single-repo agent roster and activity drill-down"),
         (name = "issues", description = "Tracked issue lifecycles and unified runner + GitHub timelines"),
+        (name = "reviews", description = "Peer review effectiveness grouped by author and reviewer models"),
+        (name = "baselines", description = "Rolling pre-merge and post-merge command and CI duration baselines"),
         (name = "stream", description = "Live Server-Sent Events (SSE) stream with Last-Event-ID replay")
     )
 )]
@@ -151,9 +170,16 @@ mod tests {
         assert!(parsed["paths"]["/v1/agents/{agent}/activity"]["get"].is_object());
         assert!(parsed["paths"]["/v1/issues"]["get"].is_object());
         assert!(parsed["paths"]["/v1/issues/{issue_number}/timeline"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/reviews/effectiveness"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/baselines/commands"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/baselines/ci"]["get"].is_object());
         assert!(parsed["paths"]["/v1/stream/events"]["get"].is_object());
         assert!(parsed["components"]["schemas"]["AgentsSummaryResponse"].is_object());
         assert!(parsed["components"]["schemas"]["AgentActivityResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["ReviewsEffectivenessResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["CommandBaselinesResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["CiBaselinesResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["DurationDistribution"].is_object());
         assert!(parsed["components"]["schemas"]["FleetUpdatedEvent"].is_object());
         assert!(parsed["components"]["schemas"]["LifecycleUpdatedEvent"].is_object());
         assert!(parsed["components"]["schemas"]["TelemetryStreamEvent"].is_object());

@@ -291,6 +291,14 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         filter: &CommandBaselineFilter,
         max_recent_samples: usize,
     ) -> Result<CommandBaselinesResponse, TelemetryStoreError> {
+        if let (Some(from), Some(to)) = (range.from, range.to)
+            && from > to
+        {
+            return Err(TelemetryStoreError::Validation(
+                "`from` must not be later than `to`".to_string(),
+            ));
+        }
+
         let raw = self.store.query_execution_baselines(None, range).await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
@@ -339,6 +347,14 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         filter: &CiBaselineFilter,
         max_recent_samples: usize,
     ) -> Result<CiBaselinesResponse, TelemetryStoreError> {
+        if let (Some(from), Some(to)) = (range.from, range.to)
+            && from > to
+        {
+            return Err(TelemetryStoreError::Validation(
+                "`from` must not be later than `to`".to_string(),
+            ));
+        }
+
         let source = filter.source.as_deref().unwrap_or("ci_check");
         let raw = self
             .store
@@ -672,5 +688,87 @@ mod tests {
         assert_eq!(ci_resp.groups[0].distribution.p50_ms, Some(10_000.0));
         assert_eq!(ci_resp.groups[1].repo, "octo/beta");
         assert_eq!(ci_resp.groups[1].distribution.p50_ms, Some(40_000.0));
+    }
+
+    #[tokio::test]
+    async fn baseline_queries_filter_by_agent_and_reject_inverted_windows() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store);
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+
+        let mut cmd_a = sample_command_event(
+            "cmd-a",
+            "octo/demo",
+            "cmd:test",
+            "warm",
+            &host,
+            "pr",
+            1_200,
+            0,
+            dt("2026-12-11T10:00:00Z"),
+        );
+        cmd_a.agent = "agent-a[bot]".to_string();
+
+        let mut cmd_b = sample_command_event(
+            "cmd-b",
+            "octo/demo",
+            "cmd:test",
+            "warm",
+            &host,
+            "pr",
+            4_800,
+            0,
+            dt("2026-12-11T10:05:00Z"),
+        );
+        cmd_b.agent = "agent-b[bot]".to_string();
+
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![cmd_a, cmd_b],
+            })
+            .await
+            .unwrap();
+
+        let agent_a_resp = baselines
+            .query_command_baselines(
+                &TimeRangeQuery {
+                    agent: Some("agent-a[bot]".to_string()),
+                    ..Default::default()
+                },
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent_a_resp.groups.len(), 1);
+        assert_eq!(agent_a_resp.groups[0].distribution.count, 1);
+        assert_eq!(agent_a_resp.groups[0].distribution.p50_ms, Some(1_200.0));
+
+        let inverted = TimeRangeQuery {
+            from: Some(dt("2026-12-12T00:00:00Z")),
+            to: Some(dt("2026-12-11T00:00:00Z")),
+            ..Default::default()
+        };
+        assert!(matches!(
+            baselines
+                .query_command_baselines(&inverted, &CommandBaselineFilter::default(), 20)
+                .await
+                .unwrap_err(),
+            TelemetryStoreError::Validation(_)
+        ));
+        assert!(matches!(
+            baselines
+                .query_ci_baselines(&inverted, &CiBaselineFilter::default(), 20)
+                .await
+                .unwrap_err(),
+            TelemetryStoreError::Validation(_)
+        ));
     }
 }

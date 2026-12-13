@@ -548,6 +548,7 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DurationDistribution {
     pub count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -729,6 +730,7 @@ pub struct IssueTimelineResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ReviewEffectivenessGroup {
     pub author_model: String,
     pub reviewer_model: String,
@@ -744,6 +746,7 @@ pub struct ReviewEffectivenessGroup {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ReviewsEffectivenessResponse {
     pub groups: Vec<ReviewEffectivenessGroup>,
 }
@@ -761,6 +764,7 @@ pub struct LocksHealthResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CommandBaselineSample {
     pub ts: DateTime<Utc>,
     pub duration_ms: u64,
@@ -773,6 +777,7 @@ pub struct CommandBaselineSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CommandBaselineGroup {
     pub repo: String,
     pub command_fingerprint: String,
@@ -784,11 +789,13 @@ pub struct CommandBaselineGroup {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CommandBaselinesResponse {
     pub groups: Vec<CommandBaselineGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CiBaselineSample {
     pub ts: DateTime<Utc>,
     pub duration_ms: u64,
@@ -801,6 +808,7 @@ pub struct CiBaselineSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CiBaselineGroup {
     pub repo: String,
     pub check_name: String,
@@ -811,6 +819,7 @@ pub struct CiBaselineGroup {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CiBaselinesResponse {
     pub groups: Vec<CiBaselineGroup>,
 }
