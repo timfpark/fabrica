@@ -2,7 +2,7 @@
 title: "ADR 0001: Monorepo Structure and Software Factory Foundations"
 description: Foundational decisions for repository layout, GitHub Issues backlog coordination, per-role gh CLI authentication, and a lean development container
 author: Tim Park
-ms.date: 2026-12-09
+ms.date: 2026-12-13
 ms.topic: concept
 subsystems:
   - repo
@@ -15,14 +15,14 @@ keywords:
   - github copilot cli
   - github issues
   - devcontainer
-estimated_reading_time: 7
+estimated_reading_time: 8
 ---
 
 ## Decision summary
 
-* Status: Accepted (2026-12-08)
+* Status: Accepted (2026-12-08); amended 2026-12-13 to codify the low-churn `AGENTS.md` hierarchy, `crates/<crate>/README.md` per-crate source-of-truth rule, reserved-path (`**/AGENTS.md`) hygiene, and canonical `docs/cli.md` CLI reference
 * Subsystems: `repo`, `backlog`, `devcontainer`
-* Fabrica starts as a minimal monorepo anchored by `docs/adrs/`, `.devcontainer/`, `README.md`, and `AGENTS.md`. New subsystem directories are introduced alongside the ADRs that govern them.
+* Fabrica starts as a minimal monorepo anchored by `docs/adrs/`, `.devcontainer/`, `README.md`, and `AGENTS.md`. New subsystem directories are introduced alongside the ADRs that govern them. As the repository grows, root `AGENTS.md` remains a concise, low-churn map paired with subsystem-level guides (`crates/AGENTS.md`, `docs/AGENTS.md`, `tools/AGENTS.md`, `webapp/AGENTS.md`), each Rust crate documents its responsibility and modules in `crates/<crate>/README.md` (deliberately avoiding per-crate `AGENTS.md` files so routine crate PRs do not trip `merge.require_human_paths` (`**/AGENTS.md`)), and `docs/cli.md` serves as the single canonical `fabrica` CLI reference.
 * Work tracking uses GitHub Issues: individual work items live as GitHub Issues paired with a pinned central Backlog Issue holding human-maintained priority order, owners, and prerequisites. Issue Agents update central Backlog Issue rows directly under an atomic Git-ref lock (`refs/fabrica/locks/backlog`).
 * Agents perform all repository interactions through the `gh` CLI using per-role or per-agent `GH_TOKEN` identities decoupled from GitHub Copilot CLI authentication.
 * Development and containerized agent environments start from a lean `.devcontainer/` containing Git, `gh`, GitHub Copilot CLI (`copilot`), Node.js LTS, and core shell utilities, deferring application runtime stacks to a later ADR.
@@ -52,6 +52,15 @@ The initial repository layout contains four top-level elements:
 | `AGENTS.md`      | Concise repository map and working rules for coding agents            |
 
 Subsystems such as `.github/workflows/`, reusable Copilot agent definitions, and any orchestration CLI or SDK package are omitted until their designs are settled in follow-up ADRs. The plural `docs/adrs/` directory matches the existing ADR index and serves as the single canonical record log across all subsystems.
+
+#### Low-churn `AGENTS.md` hierarchy and documentation boundaries
+
+As subsequent ADRs introduce Rust workspace crates, repository scripts, documentation guides, and the observability web UI, repository guidance follows a tiered, low-churn hierarchy designed to prevent documentation drift and avoid unnecessarily triggering Stage 6 human merge gates ([ADR 0002](./0002-issue-agent-lifecycle.md)):
+
+* **Concise root `AGENTS.md`:** Root `AGENTS.md` acts strictly as a low-churn repository map and cross-cutting operating contract (development workflow, reserved-path policy, ADR conventions, GitHub interactions, and backlog protocol). It links to subsystem guides and canonical reference docs rather than duplicating per-crate module lists, script inventories, or CLI flag tables.
+* **Subsystem-level `AGENTS.md` guides and glob-scoped instructions:** Subdirectory guides live only at major subsystem boundaries (`crates/AGENTS.md`, `docs/AGENTS.md`, `tools/AGENTS.md`, and `webapp/AGENTS.md`), complemented by path-scoped `.github/instructions/*.instructions.md` files (such as `.github/instructions/rust.instructions.md`).
+* **`crates/<crate>/README.md` as per-crate source of truth and reserved-path hygiene:** Because `.fabrica/config.yml` includes `**/AGENTS.md` in `merge.require_human_paths`, any pull request modifying an `AGENTS.md` file stops at the Stage 6 human merge gate (`needs-human`). Each Rust crate therefore documents its responsibility, crate kind, public modules, and capabilities in `crates/<crate>/README.md` as its single source of truth, and per-crate `AGENTS.md` files are intentionally avoided unless a crate develops sharp, non-obvious footguns. This keeps routine crate feature and bug-fix PRs autonomously mergeable while keeping crate documentation co-located with the code it describes.
+* **Canonical `docs/cli.md` CLI reference:** All `fabrica` CLI subcommands, shared override flags, configuration precedence rules, environment variables, and exit codes live in [docs/cli.md](../cli.md) as the single authoritative reference, linked from `README.md`, `docs/AGENTS.md`, and `docs/operations.md` rather than duplicated across contributor and operator guides.
 
 ### 2. GitHub Issues backlog with locked direct updates
 
