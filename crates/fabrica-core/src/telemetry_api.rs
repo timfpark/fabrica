@@ -2,7 +2,7 @@ use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
 use crate::telemetry::{
     HostProfile, LogRecord, MetricRecord, RunnerState, WorkflowId, compute_issue_trace_id,
-    deserialize_workflow_or_default, event_fields, events,
+    deserialize_workflow_or_default, event_fields, events, sha256_hex,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -495,8 +495,8 @@ pub struct StoredGitHubTimelineEvent {
 /// Normalized projection of `command.completed`, `ci.check.completed`, and `ci.run.completed`.
 ///
 /// For `source = "ci_run"` rows projected from `ci.run.completed`, `duration_ms` stores the
-/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `duration_ms` when `wait_ms` is
-/// absent) rather than individual check execution time.
+/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `ci_wait_ms` and then
+/// `duration_ms`) rather than individual check execution time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBaselineRecord {
     pub event_id: String,
@@ -1308,6 +1308,220 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
     {
         sorted[idx] as f64
     }
+}
+
+/// Canonical `command.completed` `source` value excluded from `execution_baselines`
+/// projections and rolling command baseline queries per ADR 0010.
+pub const TEST_VALIDITY_SOURCE: &str = "test_validity";
+
+/// Computes a deterministic `host:<16-hex>` comparability key for a [`HostProfile`].
+pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
+    let canonical = format!(
+        "{}|{}|{}|{}",
+        profile.os.trim().to_ascii_lowercase(),
+        profile.arch.trim().to_ascii_lowercase(),
+        profile.cpu_count,
+        profile.containerized
+    );
+    let digest = sha256_hex(canonical.as_bytes());
+    format!("host:{}", &digest[..16])
+}
+
+/// Projects a [`LogRecord`] (`command.completed`, `ci.check.completed`, or `ci.run.completed`)
+/// into a normalized [`ExecutionBaselineRecord`] for rolling baseline storage and queries.
+///
+/// Per ADR 0010, `command.completed` events with `source == "test_validity"` are excluded
+/// and return `None`.
+///
+/// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
+/// aggregate CI wall-clock wait time (`wait_ms`, falling back to `ci_wait_ms` and then
+/// `duration_ms`) rather than individual check execution time.
+pub fn project_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    if record.repo.trim().is_empty() || record.event_id.trim().is_empty() {
+        return None;
+    }
+
+    match record.event.as_str() {
+        events::COMMAND_COMPLETED => project_command_completed(record),
+        events::CI_CHECK_COMPLETED => project_ci_check_completed(record),
+        events::CI_RUN_COMPLETED => project_ci_run_completed(record),
+        _ => None,
+    }
+}
+
+/// Projects a slice of [`LogRecord`] events into normalized [`ExecutionBaselineRecord`] rows.
+pub fn project_execution_baselines(records: &[LogRecord]) -> Vec<ExecutionBaselineRecord> {
+    records
+        .iter()
+        .filter_map(project_execution_baseline)
+        .collect()
+}
+
+fn baseline_str_field(record: &LogRecord, key: &str) -> Option<String> {
+    record
+        .fields
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn infer_baseline_branch_context(record: &LogRecord) -> Option<String> {
+    baseline_str_field(record, "branch_context").or_else(|| {
+        if record
+            .merge_commit_sha
+            .as_deref()
+            .is_some_and(|sha| !sha.trim().is_empty())
+        {
+            Some("main".to_string())
+        } else if record.pr_number.is_some() {
+            Some("pr".to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn project_command_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    let duration_ms = record
+        .fields
+        .get(event_fields::DURATION_MS)
+        .and_then(serde_json::Value::as_u64)?;
+
+    let source =
+        baseline_str_field(record, event_fields::SOURCE).unwrap_or_else(|| "command".to_string());
+    if source == TEST_VALIDITY_SOURCE {
+        return None;
+    }
+
+    let category = baseline_str_field(record, "category");
+    let command_fingerprint = baseline_str_field(record, "command_fingerprint");
+    let cache_state = baseline_str_field(record, "cache_state");
+
+    let host_profile_hash = baseline_str_field(record, "host_profile_hash").or_else(|| {
+        record
+            .fields
+            .get("host_profile")
+            .and_then(|v| serde_json::from_value::<HostProfile>(v.clone()).ok())
+            .map(|p| compute_host_profile_hash(&p))
+    });
+
+    let branch_context = infer_baseline_branch_context(record);
+
+    let exit_code = record
+        .fields
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+
+    let conclusion = baseline_str_field(record, "conclusion").or_else(|| {
+        record
+            .fields
+            .get("passed")
+            .and_then(serde_json::Value::as_bool)
+            .map(|passed| if passed { "passed" } else { "failed" }.to_string())
+    });
+
+    Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
+        repo: record.repo.clone(),
+        source,
+        category,
+        command_fingerprint,
+        check_name: None,
+        cache_state,
+        host_profile_hash,
+        runner_label: None,
+        branch_context,
+        base_sha: record.base_sha.clone(),
+        head_sha: record.head_sha.clone(),
+        merge_commit_sha: record.merge_commit_sha.clone(),
+        duration_ms,
+        exit_code,
+        conclusion,
+        ts: record.ts,
+    })
+}
+
+fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    let duration_ms = record
+        .fields
+        .get(event_fields::DURATION_MS)
+        .and_then(serde_json::Value::as_u64)?;
+
+    let check_name = baseline_str_field(record, "check_name")?;
+    let runner_label = baseline_str_field(record, "runner_label");
+    let branch_context = infer_baseline_branch_context(record);
+    let conclusion = baseline_str_field(record, "conclusion");
+
+    Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
+        repo: record.repo.clone(),
+        source: "ci_check".to_string(),
+        category: Some("ci".to_string()),
+        command_fingerprint: None,
+        check_name: Some(check_name),
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label,
+        branch_context,
+        base_sha: record.base_sha.clone(),
+        head_sha: record.head_sha.clone(),
+        merge_commit_sha: record.merge_commit_sha.clone(),
+        duration_ms,
+        exit_code: None,
+        conclusion,
+        ts: record.ts,
+    })
+}
+
+fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    let duration_ms = record
+        .fields
+        .get(event_fields::WAIT_MS)
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            record
+                .fields
+                .get("ci_wait_ms")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .or_else(|| {
+            record
+                .fields
+                .get(event_fields::DURATION_MS)
+                .and_then(serde_json::Value::as_u64)
+        })?;
+
+    let check_name = baseline_str_field(record, "check_name")
+        .or_else(|| baseline_str_field(record, "workflow_name"))
+        .or_else(|| Some("ci_run".to_string()));
+
+    let runner_label = baseline_str_field(record, "runner_label");
+    let branch_context = infer_baseline_branch_context(record);
+    let conclusion =
+        baseline_str_field(record, "conclusion").or_else(|| baseline_str_field(record, "outcome"));
+
+    Some(ExecutionBaselineRecord {
+        event_id: record.event_id.clone(),
+        repo: record.repo.clone(),
+        source: "ci_run".to_string(),
+        category: Some("ci".to_string()),
+        command_fingerprint: None,
+        check_name,
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label,
+        branch_context,
+        base_sha: record.base_sha.clone(),
+        head_sha: record.head_sha.clone(),
+        merge_commit_sha: record.merge_commit_sha.clone(),
+        duration_ms,
+        exit_code: None,
+        conclusion,
+        ts: record.ts,
+    })
 }
 
 /// Groups command baseline records by
@@ -2137,5 +2351,199 @@ mod tests {
             Map::new(),
         );
         assert!(derive_issue_participant(&not_owned_ev).is_none());
+    }
+
+    #[test]
+    fn host_profile_hash_normalizes_case_and_distinguishes_hosts() {
+        let linux_4 = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+        let linux_4_upper = HostProfile {
+            os: "  Linux ".to_string(),
+            arch: " X86_64 ".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+        let mac_8 = HostProfile {
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_count: 8,
+            containerized: false,
+        };
+
+        let hash = compute_host_profile_hash(&linux_4);
+        assert!(hash.starts_with("host:"));
+        assert_eq!(hash.len(), "host:".len() + 16);
+        assert_eq!(hash, compute_host_profile_hash(&linux_4_upper));
+        assert_ne!(hash, compute_host_profile_hash(&mac_8));
+    }
+
+    #[test]
+    fn project_execution_baseline_aligns_precedence_and_excludes_test_validity() {
+        let ts = dt("2026-12-11T13:00:00Z");
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 8,
+            containerized: true,
+        };
+
+        // 1. command.completed: infers branch_context="pr", computes host_profile_hash, maps passed->conclusion
+        let pr_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-1".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            pr_number: Some(42),
+            head_sha: Some("head-1".to_string()),
+            ..Default::default()
+        };
+        let mut cmd_fields = Map::new();
+        cmd_fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        cmd_fields.insert("category".to_string(), json!("check"));
+        cmd_fields.insert("command_fingerprint".to_string(), json!("cmd:check"));
+        cmd_fields.insert("cache_state".to_string(), json!("warm"));
+        cmd_fields.insert("host_profile".to_string(), json!(host));
+        cmd_fields.insert("exit_code".to_string(), json!(0));
+        cmd_fields.insert("passed".to_string(), json!(true));
+        cmd_fields.insert(event_fields::DURATION_MS.to_string(), json!(1_250));
+        let mut cmd_ev = LogRecord::new(
+            LogLevel::Info,
+            events::COMMAND_COMPLETED,
+            &pr_corr,
+            ts,
+            cmd_fields,
+        );
+        cmd_ev.event_id = "ev-cmd-1".to_string();
+
+        let cmd_row = project_execution_baseline(&cmd_ev).expect("command baseline");
+        assert_eq!(cmd_row.source, "runner_gate");
+        assert_eq!(cmd_row.category.as_deref(), Some("check"));
+        assert_eq!(cmd_row.command_fingerprint.as_deref(), Some("cmd:check"));
+        assert_eq!(cmd_row.branch_context.as_deref(), Some("pr"));
+        assert_eq!(
+            cmd_row.host_profile_hash.as_deref(),
+            Some(compute_host_profile_hash(&host).as_str())
+        );
+        assert_eq!(cmd_row.exit_code, Some(0));
+        assert_eq!(cmd_row.conclusion.as_deref(), Some("passed"));
+        assert_eq!(cmd_row.duration_ms, 1_250);
+
+        // 2. command.completed with source="test_validity" is excluded per ADR 0010
+        let mut tv_fields = Map::new();
+        tv_fields.insert(event_fields::SOURCE.to_string(), json!("test_validity"));
+        tv_fields.insert("command_fingerprint".to_string(), json!("cmd:verify"));
+        tv_fields.insert(event_fields::DURATION_MS.to_string(), json!(900));
+        let mut tv_ev = LogRecord::new(
+            LogLevel::Info,
+            events::COMMAND_COMPLETED,
+            &pr_corr,
+            ts,
+            tv_fields,
+        );
+        tv_ev.event_id = "ev-tv-1".to_string();
+        assert!(project_execution_baseline(&tv_ev).is_none());
+
+        // 3. ci.check.completed: infers branch_context="main" from merge_commit_sha, ignores fields.source, sets category="ci"
+        let main_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-2".to_string(),
+            pr_number: Some(42),
+            merge_commit_sha: Some("merge-sha-1".to_string()),
+            ..Default::default()
+        };
+        let mut check_fields = Map::new();
+        check_fields.insert(event_fields::SOURCE.to_string(), json!("custom_source"));
+        check_fields.insert("check_name".to_string(), json!("rust-test"));
+        check_fields.insert("runner_label".to_string(), json!("ubuntu-latest"));
+        check_fields.insert("conclusion".to_string(), json!("success"));
+        check_fields.insert(event_fields::DURATION_MS.to_string(), json!(18_000));
+        let mut check_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_CHECK_COMPLETED,
+            &main_corr,
+            ts,
+            check_fields,
+        );
+        check_ev.event_id = "ev-check-1".to_string();
+
+        let check_row = project_execution_baseline(&check_ev).expect("ci check baseline");
+        assert_eq!(check_row.source, "ci_check");
+        assert_eq!(check_row.category.as_deref(), Some("ci"));
+        assert_eq!(check_row.check_name.as_deref(), Some("rust-test"));
+        assert_eq!(check_row.runner_label.as_deref(), Some("ubuntu-latest"));
+        assert_eq!(check_row.branch_context.as_deref(), Some("main"));
+        assert_eq!(check_row.conclusion.as_deref(), Some("success"));
+        assert_eq!(check_row.duration_ms, 18_000);
+
+        // ci.check.completed without check_name is skipped
+        let mut missing_check_name = Map::new();
+        missing_check_name.insert(event_fields::DURATION_MS.to_string(), json!(5_000));
+        let mut missing_check_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_CHECK_COMPLETED,
+            &main_corr,
+            ts,
+            missing_check_name,
+        );
+        missing_check_ev.event_id = "ev-check-missing".to_string();
+        assert!(project_execution_baseline(&missing_check_ev).is_none());
+
+        // 4. ci.run.completed: duration wait_ms > ci_wait_ms > duration_ms, conclusion > outcome, inferred branch_context
+        let mut run_fields = Map::new();
+        run_fields.insert(event_fields::WAIT_MS.to_string(), json!(null));
+        run_fields.insert("ci_wait_ms".to_string(), json!(41_000));
+        run_fields.insert(event_fields::DURATION_MS.to_string(), json!(99_000));
+        run_fields.insert("workflow_name".to_string(), json!("CI"));
+        run_fields.insert("runner_label".to_string(), json!("ubuntu-latest"));
+        run_fields.insert("conclusion".to_string(), json!("failure"));
+        run_fields.insert("outcome".to_string(), json!("passed"));
+        let mut run_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &pr_corr,
+            ts,
+            run_fields,
+        );
+        run_ev.event_id = "ev-run-1".to_string();
+
+        let run_row = project_execution_baseline(&run_ev).expect("ci run baseline");
+        assert_eq!(run_row.source, "ci_run");
+        assert_eq!(run_row.category.as_deref(), Some("ci"));
+        assert_eq!(run_row.check_name.as_deref(), Some("CI"));
+        assert_eq!(run_row.runner_label.as_deref(), Some("ubuntu-latest"));
+        assert_eq!(run_row.branch_context.as_deref(), Some("pr"));
+        assert_eq!(run_row.conclusion.as_deref(), Some("failure"));
+        assert_eq!(run_row.duration_ms, 41_000);
+
+        // ci.run.completed falls back to outcome when conclusion is absent and "ci_run" when names are absent
+        let mut run_fallback_fields = Map::new();
+        run_fallback_fields.insert(event_fields::DURATION_MS.to_string(), json!(12_000));
+        run_fallback_fields.insert("outcome".to_string(), json!("passed"));
+        let mut run_fallback_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &main_corr,
+            ts,
+            run_fallback_fields,
+        );
+        run_fallback_ev.event_id = "ev-run-2".to_string();
+
+        let run_fallback_row =
+            project_execution_baseline(&run_fallback_ev).expect("ci run fallback baseline");
+        assert_eq!(run_fallback_row.check_name.as_deref(), Some("ci_run"));
+        assert_eq!(run_fallback_row.branch_context.as_deref(), Some("main"));
+        assert_eq!(run_fallback_row.conclusion.as_deref(), Some("passed"));
+        assert_eq!(run_fallback_row.duration_ms, 12_000);
+
+        // Batch helper returns only projected non-excluded rows
+        let projected =
+            project_execution_baselines(&[cmd_ev, tv_ev, check_ev, missing_check_ev, run_ev]);
+        let ids: Vec<&str> = projected.iter().map(|r| r.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["ev-cmd-1", "ev-check-1", "ev-run-1"]);
     }
 }

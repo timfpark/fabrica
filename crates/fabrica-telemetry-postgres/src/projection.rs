@@ -1,11 +1,11 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{
     HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, WorkflowId, compute_issue_trace_id,
-    event_fields, events, sha256_hex,
+    events,
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, ExecutionBaselineRecord, IssueParticipantRecord,
-    derive_issue_participant,
+    compute_host_profile_hash, derive_issue_participant, project_execution_baseline,
 };
 use serde_json::Value;
 
@@ -77,141 +77,14 @@ pub fn extract_issue_participant(record: &LogRecord) -> Option<IssueParticipantR
     derive_issue_participant(record)
 }
 
-/// Computes a stable short hash for a `HostProfile` when an event omits `host_profile_hash`.
+/// Computes a stable short hash for a `HostProfile` via `fabrica-core`'s canonical helper.
 pub fn hash_host_profile(profile: &HostProfile) -> String {
-    let canonical = format!(
-        "{}:{}:{}:{}",
-        profile.os, profile.arch, profile.cpu_count, profile.containerized
-    );
-    let hex = sha256_hex(canonical.as_bytes());
-    format!("host:{}", &hex[..16])
+    compute_host_profile_hash(profile)
 }
 
-/// Extracts an `execution_baselines` row from `command.completed`, `ci.check.completed`,
-/// or `ci.run.completed`.
+/// Extracts an `execution_baselines` row via `fabrica-core`'s canonical projector.
 pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
-    if record.repo.trim().is_empty() {
-        return None;
-    }
-
-    let str_field = |key: &str| -> Option<String> {
-        record
-            .fields
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-
-    let inferred_branch_context = || -> Option<String> {
-        str_field("branch_context").or_else(|| {
-            if record.merge_commit_sha.is_some() {
-                Some("main".to_string())
-            } else if record.pr_number.is_some() {
-                Some("pr".to_string())
-            } else {
-                None
-            }
-        })
-    };
-
-    match record.event.as_str() {
-        events::COMMAND_COMPLETED => {
-            let duration_ms = record
-                .fields
-                .get(event_fields::DURATION_MS)
-                .and_then(Value::as_u64)?;
-            let source = str_field(event_fields::SOURCE).unwrap_or_else(|| "command".to_string());
-            let host_profile_hash = str_field("host_profile_hash").or_else(|| {
-                record
-                    .fields
-                    .get("host_profile")
-                    .and_then(|v| serde_json::from_value::<HostProfile>(v.clone()).ok())
-                    .map(|hp| hash_host_profile(&hp))
-            });
-            let exit_code = record
-                .fields
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok());
-
-            Some(ExecutionBaselineRecord {
-                event_id: record.event_id.clone(),
-                repo: record.repo.clone(),
-                source,
-                category: str_field("category"),
-                command_fingerprint: str_field("command_fingerprint"),
-                check_name: None,
-                cache_state: str_field("cache_state"),
-                host_profile_hash,
-                runner_label: None,
-                branch_context: inferred_branch_context(),
-                base_sha: record.base_sha.clone(),
-                head_sha: record.head_sha.clone(),
-                merge_commit_sha: record.merge_commit_sha.clone(),
-                duration_ms,
-                exit_code,
-                conclusion: None,
-                ts: record.ts,
-            })
-        }
-        events::CI_CHECK_COMPLETED => {
-            let duration_ms = record
-                .fields
-                .get(event_fields::DURATION_MS)
-                .and_then(Value::as_u64)?;
-            Some(ExecutionBaselineRecord {
-                event_id: record.event_id.clone(),
-                repo: record.repo.clone(),
-                source: "ci_check".to_string(),
-                category: None,
-                command_fingerprint: None,
-                check_name: str_field("check_name"),
-                cache_state: None,
-                host_profile_hash: None,
-                runner_label: str_field("runner_label"),
-                branch_context: inferred_branch_context(),
-                base_sha: record.base_sha.clone(),
-                head_sha: record.head_sha.clone(),
-                merge_commit_sha: record.merge_commit_sha.clone(),
-                duration_ms,
-                exit_code: None,
-                conclusion: str_field("conclusion"),
-                ts: record.ts,
-            })
-        }
-        events::CI_RUN_COMPLETED => {
-            let duration_ms = record
-                .fields
-                .get(event_fields::WAIT_MS)
-                .or_else(|| record.fields.get("ci_wait_ms"))
-                .or_else(|| record.fields.get(event_fields::DURATION_MS))
-                .and_then(Value::as_u64)?;
-            Some(ExecutionBaselineRecord {
-                event_id: record.event_id.clone(),
-                repo: record.repo.clone(),
-                source: "ci_run".to_string(),
-                category: None,
-                command_fingerprint: None,
-                check_name: str_field("check_name")
-                    .or_else(|| str_field("workflow_name"))
-                    .or_else(|| Some("ci_run".to_string())),
-                cache_state: None,
-                host_profile_hash: None,
-                runner_label: str_field("runner_label"),
-                branch_context: inferred_branch_context(),
-                base_sha: record.base_sha.clone(),
-                head_sha: record.head_sha.clone(),
-                merge_commit_sha: record.merge_commit_sha.clone(),
-                duration_ms,
-                exit_code: None,
-                conclusion: str_field("conclusion").or_else(|| str_field("outcome")),
-                ts: record.ts,
-            })
-        }
-        _ => None,
-    }
+    project_execution_baseline(record)
 }
 
 /// Default placeholder `HostProfile` used only when a `runner.stopped` event arrives
