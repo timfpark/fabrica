@@ -141,7 +141,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .last_synced_at
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut repos: BTreeSet<String> = self.config.repos.iter().cloned().collect();
+        let mut repos: BTreeSet<String> = self
+            .config
+            .repos
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(ToString::to_string)
+            .collect();
         repos.extend(synced.keys().cloned());
         repos
             .into_iter()
@@ -150,6 +157,72 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 repo,
             })
             .collect()
+    }
+
+    /// Resolves the set of repositories to reconcile on this pass.
+    ///
+    /// When `config.repos` is non-empty, reconciliation is restricted strictly to that
+    /// explicit allowlist. Otherwise, repositories are dynamically discovered from
+    /// observed fleet state, tracked issue lifecycles, and issue participants.
+    pub async fn discover_target_repos(&self) -> Result<Vec<String>, TelemetryStoreError> {
+        let allowlist: BTreeSet<String> = self
+            .config
+            .repos
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !allowlist.is_empty() {
+            return Ok(allowlist.into_iter().collect());
+        }
+
+        let mut discovered = BTreeSet::new();
+
+        for agent in self.store.list_fleet_agents(None, None).await? {
+            let repo = agent.repo.trim();
+            if !repo.is_empty() {
+                discovered.insert(repo.to_string());
+            }
+        }
+
+        let mut cursor: Option<String> = None;
+        let query = IssuesQuery::default();
+        for _ in 0..MAX_LIST_PAGES {
+            let page = self
+                .store
+                .list_issue_lifecycles(
+                    &query,
+                    &PaginationQuery {
+                        limit: Some(LIST_PAGE_SIZE),
+                        cursor: cursor.clone(),
+                    },
+                )
+                .await?;
+            for lc in page.issues {
+                let repo = lc.repo.trim();
+                if !repo.is_empty() {
+                    discovered.insert(repo.to_string());
+                }
+            }
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+
+        for participant in self
+            .store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await?
+        {
+            let repo = participant.repo.trim();
+            if !repo.is_empty() {
+                discovered.insert(repo.to_string());
+            }
+        }
+
+        Ok(discovered.into_iter().collect())
     }
 
     fn get_etag(&self, key: &EtagKey) -> Option<String> {
@@ -607,7 +680,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 _ = active_tick.tick() => {
                     let pass = async {
                         let now = Utc::now();
-                        for repo in &self.config.repos {
+                        let repos = match self.discover_target_repos().await {
+                            Ok(repos) => repos,
+                            Err(err) => {
+                                self.log_reconcile_error(
+                                    "discover_repos",
+                                    "*",
+                                    None,
+                                    &ReconcilerError::Store(err),
+                                );
+                                return;
+                            }
+                        };
+                        for repo in &repos {
                             if let Err(err) = self.reconcile_active_issues(repo, now).await {
                                 self.log_reconcile_error("active_pass", repo, None, &err);
                             }
@@ -624,7 +709,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 _ = sweep_tick.tick() => {
                     let pass = async {
                         let now = Utc::now();
-                        for repo in &self.config.repos {
+                        let repos = match self.discover_target_repos().await {
+                            Ok(repos) => repos,
+                            Err(err) => {
+                                self.log_reconcile_error(
+                                    "discover_repos",
+                                    "*",
+                                    None,
+                                    &ReconcilerError::Store(err),
+                                );
+                                return;
+                            }
+                        };
+                        for repo in &repos {
                             let since = self.compute_sweep_since(repo, now);
                             if let Err(err) = self.reconcile_sweep(repo, since, now).await {
                                 self.log_reconcile_error("sweep_pass", repo, None, &err);
@@ -2305,5 +2402,46 @@ mod tests {
             .await
             .expect("run_until_shutdown must exit promptly on shutdown")
             .expect("reconciler task should not panic");
+    }
+
+    #[tokio::test]
+    async fn discover_target_repos_uses_allowlist_when_configured_else_discovers_from_store() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+
+        // Seed participant in octo/demo
+        let ev = make_runner_event(
+            events::WORK_CLAIMED,
+            "agent-a[bot]",
+            Some(Stage::Implementation),
+            88,
+            None,
+            dt("2026-12-11T10:05:00Z"),
+            Map::new(),
+        );
+        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
+        store.ingest_events(&[ev]).await.unwrap();
+        store
+            .upsert_issue_participants(&[participant])
+            .await
+            .unwrap();
+
+        // Dynamic mode (empty allowlist) discovers octo/demo from store
+        let dyn_reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::default(),
+        );
+        let discovered = dyn_reconciler.discover_target_repos().await.unwrap();
+        assert_eq!(discovered, vec!["octo/demo".to_string()]);
+
+        // Explicit allowlist overrides dynamic discovery
+        let allow_reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/pinned"]),
+        );
+        let allowed = allow_reconciler.discover_target_repos().await.unwrap();
+        assert_eq!(allowed, vec!["octo/pinned".to_string()]);
     }
 }

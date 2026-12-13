@@ -1,0 +1,429 @@
+use clap::{Args, Parser, Subcommand};
+use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::telemetry_api::TelemetryStore;
+use fabrica_github::timeline::HttpGitHubTimelineClient;
+use fabrica_telemetry::{
+    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler,
+    NoopRepoSyncStatusProvider, ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig,
+    TelemetryServerConfig, build_telemetry_router, openapi_json,
+};
+use fabrica_telemetry_postgres::{PostgresStoreConfig, PostgresTelemetryStore};
+use fabrica_telemetry_sqlite::{SqliteStoreConfig, SqliteTelemetryStore};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_DATABASE_URL: &str = "./fabrica-telemetry.db";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "fabrica-telemetry-api",
+    version,
+    about = "Fabrica observability telemetry API server, healthcheck probe, and OpenAPI generator"
+)]
+struct Cli {
+    #[command(flatten)]
+    serve: ServeArgs,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Probe the local /v1/health endpoint and exit 0 on HTTP 200 (for container HEALTHCHECK).
+    Healthcheck(HealthcheckArgs),
+
+    /// Emit the deterministic `OpenAPI` 3.1.0 JSON specification.
+    Openapi(OpenapiArgs),
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// TCP socket address to bind (default: 127.0.0.1:8080).
+    #[arg(long, env = "FABRICA_TELEMETRY_BIND", default_value = DEFAULT_BIND_ADDR)]
+    bind: SocketAddr,
+
+    /// Storage backend URL: SQLite file path / sqlite://... (default) or postgres:// / postgresql://.
+    #[arg(
+        long,
+        env = "FABRICA_TELEMETRY_DATABASE_URL",
+        default_value = DEFAULT_DATABASE_URL
+    )]
+    database_url: String,
+
+    /// Run pending database migrations and exit without starting the HTTP server.
+    #[arg(long, conflicts_with = "no_migrate")]
+    migrate_only: bool,
+
+    /// Skip automatic database migrations on startup.
+    #[arg(long, conflicts_with = "migrate_only")]
+    no_migrate: bool,
+
+    /// Allow binding non-loopback addresses without read-route authentication (for isolated
+    /// loopback-published container networks; `FABRICA_TELEMETRY_INGEST_TOKEN` remains enforced
+    /// on /v1/ingest/* whenever set).
+    #[arg(long)]
+    allow_insecure_no_auth: bool,
+
+    /// Bearer token required on /v1/ingest/* routes (and fallback for read routes unless
+    /// --allow-insecure-no-auth is set).
+    #[arg(long, env = "FABRICA_TELEMETRY_INGEST_TOKEN", hide_env_values = true)]
+    ingest_token: Option<String>,
+
+    /// Optional distinct bearer token required on read-only /v1/* routes.
+    #[arg(long, env = "FABRICA_TELEMETRY_READ_TOKEN", hide_env_values = true)]
+    read_token: Option<String>,
+
+    /// Disable embedded web UI serving (headless API-only mode).
+    #[arg(long)]
+    no_ui: bool,
+
+    /// Enable or disable embedded web UI serving via environment variable (--no-ui takes precedence).
+    #[arg(
+        long,
+        env = "FABRICA_TELEMETRY_UI_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    ui_enabled: bool,
+
+    /// Comma-separated owner/name allowlist for GitHub timeline reconciliation.
+    /// When omitted or empty, repositories are dynamically discovered from telemetry state.
+    #[arg(long, env = "FABRICA_TELEMETRY_REPOS", value_delimiter = ',')]
+    repos: Vec<String>,
+
+    /// Active/handoff GitHub reconciliation poll interval in seconds.
+    #[arg(long, default_value_t = DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS)]
+    reconciler_active_interval: u64,
+
+    /// Recently-updated GitHub issue sweep interval in seconds.
+    #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL_SECONDS)]
+    reconciler_sweep_interval: u64,
+}
+
+#[derive(Debug, Args)]
+struct HealthcheckArgs {
+    /// Explicit health endpoint URL override (defaults to `http://127.0.0.1:<port>/v1/health`).
+    #[arg(long)]
+    url: Option<String>,
+
+    /// Port to probe on 127.0.0.1 when --url is not provided.
+    #[arg(long, env = "FABRICA_TELEMETRY_PORT")]
+    port: Option<u16>,
+
+    /// Request timeout in seconds.
+    #[arg(long, default_value_t = 5)]
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Args)]
+struct OpenapiArgs {
+    /// Optional output file path; prints to stdout when omitted.
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Healthcheck(args)) => run_healthcheck(&args, cli.serve.bind.port()).await,
+        Some(Command::Openapi(args)) => run_openapi(&args),
+        None => run_serve(cli.serve).await,
+    }
+}
+
+fn run_openapi(args: &OpenapiArgs) -> ExitCode {
+    let spec = openapi_json();
+    if let Some(path) = &args.output {
+        if let Err(err) = std::fs::write(path, spec) {
+            eprintln!(
+                "error: failed writing OpenAPI spec to '{}': {err}",
+                path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    } else {
+        print!("{spec}");
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run_healthcheck(args: &HealthcheckArgs, default_port: u16) -> ExitCode {
+    let url = args.url.clone().unwrap_or_else(|| {
+        let port = args.port.unwrap_or(default_port);
+        format!("http://127.0.0.1:{port}/v1/health")
+    });
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(args.timeout_secs.max(1)))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("healthcheck failed to construct HTTP client: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status() == reqwest::StatusCode::OK => ExitCode::SUCCESS,
+        Ok(resp) => {
+            eprintln!("healthcheck failed: {url} returned HTTP {}", resp.status());
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("healthcheck failed: {url}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_serve(args: ServeArgs) -> ExitCode {
+    let mut redactor = SecretRedactor::new();
+    let ingest_secret = args
+        .ingest_token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(SecretString::new);
+    let read_secret = args
+        .read_token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(SecretString::new);
+
+    if let Some(ref secret) = ingest_secret {
+        redactor.register(secret);
+    }
+    if let Some(ref secret) = read_secret {
+        redactor.register(secret);
+    }
+
+    let auth_policy = if args.migrate_only {
+        fabrica_telemetry::ResolvedAuthPolicy::default()
+    } else {
+        match (TelemetryAuthConfig {
+            ingest_token: ingest_secret,
+            read_token: read_secret,
+            allow_insecure_no_auth: args.allow_insecure_no_auth,
+        })
+        .resolve(args.bind)
+        {
+            Ok(policy) => policy,
+            Err(err) => {
+                eprintln!("error: {}", redactor.redact(&err.to_string()));
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let auto_migrate = !args.no_migrate;
+    let store: Arc<dyn TelemetryStore> = match open_store(&args.database_url, auto_migrate).await {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if args.migrate_only {
+        match store.schema_version().await {
+            Ok(version) => {
+                eprintln!(
+                    "fabrica-telemetry-api: migrations complete (backend={}, schema_version={version})",
+                    store.backend_name()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("error: {}", redactor.redact(&err.to_string()));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    spawn_shutdown_signal_handler(shutdown_tx);
+
+    let (repo_sync_provider, reconciler_handle) = start_optional_reconciler(
+        Arc::clone(&store),
+        &args,
+        redactor.clone(),
+        shutdown_rx.clone(),
+    );
+
+    let ui_enabled = args.ui_enabled && !args.no_ui;
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        repo_sync_provider,
+        redactor.clone(),
+        TelemetryServerConfig {
+            auth: auth_policy,
+            ui_enabled,
+        },
+    );
+
+    let listener = match TcpListener::bind(args.bind).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!(
+                "error: failed binding {}: {}",
+                args.bind,
+                redactor.redact(&err.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let bound_addr = listener.local_addr().unwrap_or(args.bind);
+    eprintln!(
+        "fabrica-telemetry-api listening on http://{bound_addr} (backend={}, ui_enabled={ui_enabled})",
+        store.backend_name()
+    );
+
+    let serve_result = axum::serve(listener, router)
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+        .await;
+
+    if let Some(handle) = reconciler_handle {
+        let _ = handle.await;
+    }
+
+    match serve_result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!(
+                "error: server exited with failure: {}",
+                redactor.redact(&err.to_string())
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn open_store(
+    database_url: &str,
+    auto_migrate: bool,
+) -> Result<Arc<dyn TelemetryStore>, String> {
+    let trimmed = database_url.trim();
+    if trimmed.is_empty() {
+        return Err("FABRICA_TELEMETRY_DATABASE_URL must not be empty".to_string());
+    }
+
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        let config = PostgresStoreConfig::new(trimmed).with_run_migrations(auto_migrate);
+        let store = PostgresTelemetryStore::connect(config)
+            .await
+            .map_err(|err| err.to_string())?;
+        return Ok(Arc::new(store));
+    }
+
+    if trimmed == ":memory:" || trimmed == "sqlite://:memory:" {
+        let store = SqliteTelemetryStore::open_in_memory().map_err(|err| err.to_string())?;
+        return Ok(Arc::new(store));
+    }
+
+    let sqlite_path = if let Some(rest) = trimmed.strip_prefix("sqlite://") {
+        if rest.is_empty() {
+            return Err("invalid sqlite:// URL: path must not be empty".to_string());
+        }
+        PathBuf::from(rest)
+    } else if trimmed.contains("://") {
+        return Err(format!(
+            "unsupported database URL scheme in '{trimmed}'; expected sqlite://, file path, postgres://, or postgresql://"
+        ));
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let config = SqliteStoreConfig::new(sqlite_path).with_auto_migrate(auto_migrate);
+    let store = SqliteTelemetryStore::open_with_config(&config).map_err(|err| err.to_string())?;
+    Ok(Arc::new(store))
+}
+
+fn start_optional_reconciler(
+    store: Arc<dyn TelemetryStore>,
+    args: &ServeArgs,
+    redactor: SecretRedactor,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (
+    Arc<dyn RepoSyncStatusProvider>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    match HttpGitHubTimelineClient::from_env(redactor.clone()) {
+        Ok(client) => {
+            let allowlist: Vec<String> = args
+                .repos
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let config = ReconcilerConfig {
+                repos: allowlist,
+                active_poll_interval: Duration::from_secs(args.reconciler_active_interval.max(1)),
+                sweep_interval: Duration::from_secs(args.reconciler_sweep_interval.max(1)),
+                ..ReconcilerConfig::default()
+            };
+            let reconciler = Arc::new(
+                GitHubTimelineReconciler::new(store, Arc::new(client), config)
+                    .with_redactor(redactor),
+            );
+            let provider: Arc<dyn RepoSyncStatusProvider> = reconciler.clone();
+            let handle = tokio::spawn(async move {
+                reconciler.run_until_shutdown(shutdown_rx).await;
+            });
+            (provider, Some(handle))
+        }
+        Err(err) => {
+            eprintln!(
+                "fabrica-telemetry-api: GitHub timeline reconciler disabled ({})",
+                redactor.redact(&err.to_string())
+            );
+            (Arc::new(NoopRepoSyncStatusProvider), None)
+        }
+    }
+}
+
+fn spawn_shutdown_signal_handler(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                () = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = shutdown_tx.send(true);
+    });
+}
+
+async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
