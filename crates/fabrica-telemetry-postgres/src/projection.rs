@@ -194,7 +194,9 @@ pub fn extract_execution_baseline(record: &LogRecord) -> Option<ExecutionBaselin
                 source: "ci_run".to_string(),
                 category: None,
                 command_fingerprint: None,
-                check_name: str_field("check_name"),
+                check_name: str_field("check_name")
+                    .or_else(|| str_field("workflow_name"))
+                    .or_else(|| Some("ci_run".to_string())),
                 cache_state: None,
                 host_profile_hash: None,
                 runner_label: str_field("runner_label"),

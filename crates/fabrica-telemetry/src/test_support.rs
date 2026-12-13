@@ -535,6 +535,15 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .iter()
                 .filter(|b| source.is_none_or(|s| b.source == s))
                 .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
+                .filter(|b| {
+                    query.agent.as_deref().is_none_or(|a| {
+                        state
+                            .events
+                            .iter()
+                            .find(|e| e.record.event_id == b.event_id)
+                            .is_some_and(|e| e.record.agent == a)
+                    })
+                })
                 .filter(|b| query.from.is_none_or(|from| b.ts >= from))
                 .filter(|b| query.to.is_none_or(|to| b.ts <= to))
                 .cloned()
