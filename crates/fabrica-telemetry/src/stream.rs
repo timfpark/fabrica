@@ -410,9 +410,6 @@ fn handle_notification(
             Some(build_telemetry_event(&stored, frame_id))
         }
         StreamNotification::FleetUpdated { seq, view } => {
-            if seq.is_some_and(|s| replay_cutoff_seq.is_some_and(|cutoff| s <= cutoff)) {
-                return None;
-            }
             if !filter.topics.fleet
                 || !filter.matches_repo(&view.repo)
                 || !filter.matches_agent(&view.agent)
@@ -975,6 +972,93 @@ mod tests {
             received_seqs.push(parsed.seq);
         }
         assert_eq!(received_seqs, vec![2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_delivers_fleet_updated_at_or_below_replay_cutoff_after_reconnect() {
+        use crate::fleet::project_fleet_event;
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=3)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        // Reconnect with Last-Event-ID=1 so replay advances replay_cutoff_seq to 3.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Publish FleetUpdated carrying seq == replay_cutoff_seq (3), simulating the gap
+        // between store.ingest_events committing and fleet state projection completing.
+        let fleet_state = project_fleet_event(None, &initial[2]).expect("fleet state");
+        let view = FleetAgentView::from_state(&fleet_state, now + chrono::Duration::seconds(3));
+        hub.publish_fleet_updated(Some(3), view.clone());
+
+        // Also publish a FleetUpdated with seq < cutoff (2) to verify frame id stays monotonic.
+        hub.publish_fleet_updated(Some(2), view);
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fleet.updated frame at cutoff timeout")
+            .expect("fleet.updated frame at cutoff");
+        assert_eq!(f1.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(f1.id.as_deref(), Some("3"));
+        let parsed1: FleetUpdatedEvent = serde_json::from_str(&f1.data).unwrap();
+        assert_eq!(parsed1.agent.repo, "octo/demo");
+        assert_eq!(parsed1.agent.agent, "agent-a[bot]");
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fleet.updated frame below cutoff timeout")
+            .expect("fleet.updated frame below cutoff");
+        assert_eq!(f2.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(f2.id.as_deref(), Some("3"));
     }
 
     #[tokio::test]
