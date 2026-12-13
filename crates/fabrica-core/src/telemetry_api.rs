@@ -17,16 +17,19 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 // ---------- Ingestion batch DTOs (ADR 0007 Section 1 & 6) ----------
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IngestEventsRequest {
     pub events: Vec<LogRecord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IngestMetricsRequest {
     pub metrics: Vec<MetricRecord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IngestResponse {
     pub accepted: usize,
     pub duplicates: usize,
@@ -44,6 +47,7 @@ pub struct IngestEventsOutcome {
 // ---------- Fleet liveness model (ADR 0007 Section 2) ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FleetAgentStatus {
     Active,
@@ -124,6 +128,7 @@ pub fn compute_fleet_liveness(
 
 /// Query view returned by `GET /v1/fleet/agents`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FleetAgentView {
     pub repo: String,
     pub agent: String,
@@ -190,6 +195,7 @@ impl FleetAgentView {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FleetAgentsResponse {
     pub agents: Vec<FleetAgentView>,
 }
@@ -514,6 +520,7 @@ pub struct ExecutionBaselineRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RepoSyncStatus {
     pub repo: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,6 +528,7 @@ pub struct RepoSyncStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct HealthResponse {
     pub status: String,
     pub storage_backend: String,

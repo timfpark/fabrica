@@ -1,0 +1,31 @@
+[package]
+name = "fabrica-telemetry-api"
+description = "HTTP telemetry ingestion, observability query API, and GitHub timeline reconciler binary for Fabrica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fabrica-telemetry-api"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+fabrica-core.workspace = true
+fabrica-github.workspace = true
+fabrica-telemetry.workspace = true
+fabrica-telemetry-postgres.workspace = true
+fabrica-telemetry-sqlite.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+chrono = { workspace = true, features = ["clock"] }
+serde_json.workspace = true
+tempfile.workspace = true
