@@ -1,5 +1,5 @@
 ---
-title: "ADR 0012: Periodic Security Review Workflow Topology"
+title: "ADR 0013: Periodic Security Review Workflow Topology"
 description: Defines Fabrica's first non-feature-delivery workflow topology (security_review) covering triggers and pool coordination, dual-mode watermark persistence, read-only scan and cross-model peer verification, safe-by-default disclosure and deduplication, and telemetry
 author: Tim Park
 ms.date: 2026-12-13

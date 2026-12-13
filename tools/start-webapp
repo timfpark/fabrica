@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local launcher for the Fabrica Observability Web UI Vite dev server (`webapp/`).
+#
+# Resolves the local `fabrica-telemetry-api` port from CLI flags, environment variables,
+# or `pool.json` (`telemetry.api_url`) so Vite's same-origin `/v1` proxy (REST + SSE)
+# automatically targets the same loopback port as `./tools/start-api`.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly REPO_ROOT
+WEBAPP_DIR="${REPO_ROOT}/webapp"
+readonly WEBAPP_DIR
+
+readonly DEFAULT_API_PORT="8090"
+readonly DEFAULT_WEBAPP_PORT="5180"
+
+API_PORT_ARG=""
+WEBAPP_PORT_ARG=""
+POOL_DIR_ARG=""
+POOL_FILE_ARG=""
+OPEN_BROWSER="false"
+DRY_RUN="false"
+FORWARDED_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: tools/start-webapp [options] [-- <vite args...>]
+
+Start the Observability Web UI Vite dev server (`http://127.0.0.1:5180`) with hot
+module reload and `/v1` (REST JSON + SSE) proxied to your local `fabrica-telemetry-api`.
+
+API port precedence (highest to lowest):
+  1. Explicit --api-port <port> flag
+  2. Environment variables (FABRICA_TELEMETRY_PORT, FABRICA_TELEMETRY_BIND,
+     FABRICA_TELEMETRY_API_URL)
+  3. Local pool.json (${XDG_CONFIG_HOME:-$HOME/.config}/fabrica/pools/shared/pool.json)
+     `telemetry.api_url`
+  4. Built-in default (8090, matching ./tools/start-api)
+
+Options:
+  --api-port <port>    Loopback port of fabrica-telemetry-api for the /v1 proxy
+  --port <port>        Vite dev server port on 127.0.0.1 (default: 5180)
+  --pool-dir <dir>     Pool directory containing pool.json
+  --pool-file <path>   Explicit path to pool.json (conflicts with --pool-dir)
+  --open               Open the dashboard in the default browser on startup
+  -n, --dry-run        Print resolved configuration and command without executing
+  -h, --help           Show this help text
+
+Examples:
+  # Start the Vite dev server proxying /v1 to the telemetry API from pool.json
+  ./tools/start-webapp
+
+  # Start against a telemetry API running on a custom port and open the browser
+  ./tools/start-webapp --api-port 8095 --open
+
+  # Preview resolved proxy target and Vite command without starting the server
+  ./tools/start-webapp --dry-run
+EOF
+}
+
+log() {
+  printf '[start-webapp] %s\n' "$*" >&2
+}
+
+err() {
+  printf '[start-webapp] error: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    err "Required command '${cmd}' not found in PATH."
+    exit 1
+  fi
+}
+
+validate_port() {
+  local label="$1"
+  local port="$2"
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then
+    err "${label} must be an integer port between 1 and 65535 (got '${port}')."
+    exit 1
+  fi
+}
+
+ensure_node_in_path() {
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local nvm_dir="${NVM_DIR:-${HOME}/.nvm}"
+  local candidate_bin=""
+
+  if [[ -f "${nvm_dir}/alias/default" ]]; then
+    local default_alias
+    default_alias="$(tr -d '[:space:]' < "${nvm_dir}/alias/default")"
+    if [[ -n "$default_alias" ]]; then
+      local match
+      for match in "${nvm_dir}/versions/node/${default_alias}"* "${nvm_dir}/versions/node/v${default_alias}"*; do
+        if [[ -x "${match}/bin/npm" ]]; then
+          candidate_bin="${match}/bin"
+        fi
+      done
+    fi
+  fi
+
+  if [[ -z "$candidate_bin" && -d "${nvm_dir}/versions/node" ]]; then
+    local latest_dir
+    latest_dir="$(
+      find "${nvm_dir}/versions/node" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+        | awk -F/ '{ print $NF "\t" $0 }' \
+        | sed 's/^v//' \
+        | LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n \
+        | tail -n 1 \
+        | cut -f2- || true
+    )"
+    if [[ -n "$latest_dir" && -x "${latest_dir}/bin/npm" ]]; then
+      candidate_bin="${latest_dir}/bin"
+    fi
+  fi
+
+  if [[ -n "$candidate_bin" ]]; then
+    export PATH="${candidate_bin}:${PATH}"
+  fi
+}
+
+# Extracts a numeric loopback port from an http:// URL or SocketAddr (<host>:<port>).
+extract_loopback_port() {
+  local raw="$1"
+  local authority="$raw"
+
+  if [[ "$authority" == http://* ]]; then
+    authority="${authority#http://}"
+  elif [[ "$authority" == *://* ]]; then
+    return 1
+  fi
+
+  authority="${authority%/}"
+
+  case "$authority" in
+    */* | *\?* | *#* | *@*)
+      return 1
+      ;;
+  esac
+
+  local port=""
+  if [[ "$authority" =~ ^localhost:([0-9]+)$ ]]; then
+    port="${BASH_REMATCH[1]}"
+  elif [[ "$authority" =~ ^127\.([0-9]{1,3}\.){2}[0-9]{1,3}:([0-9]+)$ ]]; then
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$authority" =~ ^\[::1\]:([0-9]+)$ ]]; then
+    port="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+
+  if [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then
+    return 1
+  fi
+
+  printf '%s\n' "$port"
+  return 0
+}
+
+resolve_pool_file() {
+  if [[ -n "$POOL_DIR_ARG" && -n "$POOL_FILE_ARG" ]]; then
+    err "Cannot specify both --pool-dir and --pool-file."
+    exit 1
+  fi
+
+  if [[ -n "$POOL_FILE_ARG" ]]; then
+    printf '%s\n' "$POOL_FILE_ARG"
+    return 0
+  fi
+
+  if [[ -n "$POOL_DIR_ARG" ]]; then
+    printf '%s/pool.json\n' "${POOL_DIR_ARG%/}"
+    return 0
+  fi
+
+  local config_base="${XDG_CONFIG_HOME:-}"
+  if [[ -z "$config_base" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      return 1
+    fi
+    config_base="${HOME}/.config"
+  fi
+
+  printf '%s/fabrica/pools/shared/pool.json\n' "${config_base%/}"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --api-port)
+        if [[ $# -lt 2 ]]; then
+          err "--api-port requires a numeric port value (e.g., 8090)."
+          exit 1
+        fi
+        API_PORT_ARG="$2"
+        shift 2
+        ;;
+      --api-port=*)
+        API_PORT_ARG="${1#--api-port=}"
+        shift
+        ;;
+      --port)
+        if [[ $# -lt 2 ]]; then
+          err "--port requires a numeric port value (e.g., 5180)."
+          exit 1
+        fi
+        WEBAPP_PORT_ARG="$2"
+        shift 2
+        ;;
+      --port=*)
+        WEBAPP_PORT_ARG="${1#--port=}"
+        shift
+        ;;
+      --pool-dir)
+        if [[ $# -lt 2 ]]; then
+          err "--pool-dir requires a directory path."
+          exit 1
+        fi
+        POOL_DIR_ARG="$2"
+        shift 2
+        ;;
+      --pool-dir=*)
+        POOL_DIR_ARG="${1#--pool-dir=}"
+        shift
+        ;;
+      --pool-file)
+        if [[ $# -lt 2 ]]; then
+          err "--pool-file requires a file path."
+          exit 1
+        fi
+        POOL_FILE_ARG="$2"
+        shift 2
+        ;;
+      --pool-file=*)
+        POOL_FILE_ARG="${1#--pool-file=}"
+        shift
+        ;;
+      --open)
+        OPEN_BROWSER="true"
+        shift
+        ;;
+      -n | --dry-run)
+        DRY_RUN="true"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          FORWARDED_ARGS+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        err "Unknown option '$1'. Pass extra Vite flags after '--', or run with --help."
+        exit 1
+        ;;
+      *)
+        err "Unexpected positional argument '$1'. Pass extra Vite flags after '--', or run with --help."
+        exit 1
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ ! -f "${WEBAPP_DIR}/package.json" ]]; then
+    err "Webapp manifest not found: ${WEBAPP_DIR}/package.json"
+    exit 1
+  fi
+
+  local pool_file=""
+  local pool_api_url=""
+  if pool_file="$(resolve_pool_file)"; then
+    if [[ -f "$pool_file" ]]; then
+      if command -v jq >/dev/null 2>&1; then
+        if ! jq empty "$pool_file" >/dev/null 2>&1; then
+          err "Invalid JSON in pool file: ${pool_file}"
+          exit 1
+        fi
+        pool_api_url="$(jq -r '.telemetry.api_url // empty' "$pool_file")"
+      elif [[ -n "$POOL_DIR_ARG" || -n "$POOL_FILE_ARG" ]]; then
+        err "Required command 'jq' not found in PATH (needed to read ${pool_file})."
+        exit 1
+      fi
+    elif [[ -n "$POOL_DIR_ARG" || -n "$POOL_FILE_ARG" ]]; then
+      err "Specified pool file does not exist: ${pool_file}"
+      exit 1
+    fi
+  fi
+
+  # 1. Resolve telemetry API port: --api-port > env > pool.json telemetry.api_url > default.
+  local api_port=""
+  local api_port_source=""
+  if [[ -n "$API_PORT_ARG" ]]; then
+    validate_port "--api-port" "$API_PORT_ARG"
+    api_port="$API_PORT_ARG"
+    api_port_source="flag"
+  elif [[ -n "${FABRICA_TELEMETRY_PORT:-}" ]]; then
+    validate_port "FABRICA_TELEMETRY_PORT" "$FABRICA_TELEMETRY_PORT"
+    api_port="$FABRICA_TELEMETRY_PORT"
+    api_port_source="env (FABRICA_TELEMETRY_PORT)"
+  elif [[ -n "${FABRICA_TELEMETRY_BIND:-}" ]]; then
+    if api_port="$(extract_loopback_port "$FABRICA_TELEMETRY_BIND")"; then
+      api_port_source="env (FABRICA_TELEMETRY_BIND)"
+    else
+      log "Ignoring non-loopback FABRICA_TELEMETRY_BIND '${FABRICA_TELEMETRY_BIND}' for Vite proxy."
+    fi
+  elif [[ -n "${FABRICA_TELEMETRY_API_URL:-}" ]]; then
+    if api_port="$(extract_loopback_port "$FABRICA_TELEMETRY_API_URL")"; then
+      api_port_source="env (FABRICA_TELEMETRY_API_URL)"
+    else
+      log "Ignoring non-loopback FABRICA_TELEMETRY_API_URL '${FABRICA_TELEMETRY_API_URL}' for Vite proxy."
+    fi
+  fi
+
+  if [[ -z "$api_port" && -n "$pool_api_url" ]]; then
+    if api_port="$(extract_loopback_port "$pool_api_url")"; then
+      api_port_source="pool.json"
+    else
+      log "Ignoring non-loopback telemetry.api_url '${pool_api_url}' in ${pool_file}; using default port ${DEFAULT_API_PORT}."
+    fi
+  fi
+
+  if [[ -z "$api_port" ]]; then
+    api_port="$DEFAULT_API_PORT"
+    api_port_source="default"
+  fi
+
+  # 2. Resolve Vite dev server port.
+  local webapp_port="$DEFAULT_WEBAPP_PORT"
+  if [[ -n "$WEBAPP_PORT_ARG" ]]; then
+    validate_port "--port" "$WEBAPP_PORT_ARG"
+    webapp_port="$WEBAPP_PORT_ARG"
+  fi
+
+  local vite_args=()
+  if [[ "$webapp_port" != "$DEFAULT_WEBAPP_PORT" ]]; then
+    vite_args+=(--port "$webapp_port")
+  fi
+  if [[ "$OPEN_BROWSER" == "true" ]]; then
+    vite_args+=(--open)
+  fi
+  if [[ ${#FORWARDED_ARGS[@]} -gt 0 ]]; then
+    vite_args+=("${FORWARDED_ARGS[@]}")
+  fi
+
+  export FABRICA_TELEMETRY_PORT="$api_port"
+
+  local api_target="http://127.0.0.1:${api_port}"
+  local webapp_url="http://127.0.0.1:${webapp_port}"
+
+  log "Webapp URL:    ${webapp_url}"
+  log "API proxy:     ${api_target}/v1 (source: ${api_port_source})"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    if [[ ! -d "${WEBAPP_DIR}/node_modules" ]]; then
+      log "[dry-run] Would run: (cd ${WEBAPP_DIR} && npm ci)"
+    fi
+    if [[ ${#vite_args[@]} -gt 0 ]]; then
+      log "[dry-run] Would exec: (cd ${WEBAPP_DIR} && FABRICA_TELEMETRY_PORT=${api_port} npm run dev -- ${vite_args[*]})"
+    else
+      log "[dry-run] Would exec: (cd ${WEBAPP_DIR} && FABRICA_TELEMETRY_PORT=${api_port} npm run dev)"
+    fi
+    exit 0
+  fi
+
+  # Non-blocking health check so operators know immediately if the API isn't running yet.
+  if command -v curl >/dev/null 2>&1; then
+    local health_code=""
+    health_code="$(curl --silent --show-error --max-time 2 -o /dev/null -w '%{http_code}' "${api_target}/v1/health" 2>/dev/null || true)"
+    if [[ "$health_code" == "200" ]]; then
+      log "API health:    reachable (${api_target}/v1/health -> HTTP 200)"
+    elif [[ -n "$health_code" && "$health_code" != "000" ]]; then
+      log "Warning: ${api_target}/v1/health returned HTTP ${health_code}."
+    else
+      log "Warning: telemetry API is not reachable at ${api_target}/v1/health (start it with ./tools/start-api)."
+    fi
+  fi
+
+  ensure_node_in_path
+  require_cmd npm
+
+  if [[ ! -d "${WEBAPP_DIR}/node_modules" ]]; then
+    log "Installing webapp dependencies (npm ci)..."
+    (cd "$WEBAPP_DIR" && npm ci)
+  fi
+
+  log "Starting Vite dev server on ${webapp_url}..."
+  cd "$WEBAPP_DIR"
+  if [[ ${#vite_args[@]} -gt 0 ]]; then
+    exec npm run dev -- "${vite_args[@]}"
+  else
+    exec npm run dev
+  fi
+}
+
+main "$@"
