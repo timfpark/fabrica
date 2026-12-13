@@ -1,11 +1,13 @@
 use crate::agents::AgentAnalyticsService;
 use crate::fleet::FleetLivenessService;
 use crate::ingestion::TelemetryIngestionService;
+use crate::issues::IssuesQueryService;
 use crate::reconciler::GitHubTimelineReconciler;
 use crate::stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
     TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
 };
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -16,9 +18,10 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
-    AgentActivityResponse, AgentsSummaryResponse, FleetAgentsResponse, GitHubTimelineClient,
-    HealthResponse, IngestEventsRequest, IngestMetricsRequest, IngestResponse, PaginationQuery,
-    RepoSyncStatus, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, FleetAgentsResponse,
+    GitHubTimelineClient, HealthResponse, IngestEventsRequest, IngestMetricsRequest,
+    IngestResponse, IssueLifecycleStatus, IssueTimelineResponse, IssuesListResponse, IssuesQuery,
+    PaginationQuery, RepoSyncStatus, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -233,6 +236,7 @@ pub(crate) struct ApiStateInner {
     ingestion: TelemetryIngestionService<dyn TelemetryStore>,
     fleet: FleetLivenessService<dyn TelemetryStore>,
     agents: AgentAnalyticsService<dyn TelemetryStore>,
+    issues: IssuesQueryService<dyn TelemetryStore>,
     repo_sync: Arc<dyn RepoSyncStatusProvider>,
     event_hub: TelemetryEventHub,
     stream_replay_window: usize,
@@ -292,6 +296,44 @@ pub struct AgentActivityQuery {
     pub cursor: Option<String>,
 }
 
+/// Query parameters for `GET /v1/issues`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListIssuesQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional issue lifecycle status filter.
+    #[param(nullable = false)]
+    pub status: Option<IssueLifecycleStatus>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional agent participation role filter (`any`, `author`, or `reviewer`; defaults to `any` when `agent` is set).
+    #[param(nullable = false)]
+    pub role: Option<AgentRoleFilter>,
+    /// Optional inclusive RFC 3339 lower bound on `updated_at`.
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound on `updated_at`.
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+    /// Maximum number of issue summaries to return per page (default 50).
+    #[param(example = 50, nullable = false)]
+    pub limit: Option<usize>,
+    /// Opaque pagination cursor returned in `next_cursor` by a previous page.
+    #[param(nullable = false)]
+    pub cursor: Option<String>,
+}
+
+/// Query parameters for `GET /v1/issues/{issue_number}/timeline`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct IssueTimelineQuery {
+    /// Required `owner/name` repository slug (issue numbers are repository-scoped).
+    #[param(example = "octo/demo", required = true)]
+    pub repo: Option<String>,
+}
 /// Query parameters for `GET /v1/stream/events`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -320,12 +362,14 @@ pub fn build_telemetry_router(
         .with_event_hub(event_hub.clone());
     let fleet = FleetLivenessService::new(Arc::clone(&store));
     let agents = AgentAnalyticsService::new(Arc::clone(&store));
+    let issues = IssuesQueryService::new(Arc::clone(&store));
 
     let state = Arc::new(ApiStateInner {
         store,
         ingestion,
         fleet,
         agents,
+        issues,
         repo_sync,
         event_hub,
         stream_replay_window: config.stream_replay_window,
@@ -349,6 +393,11 @@ pub fn build_telemetry_router(
         .route("/fleet/agents", get(list_fleet_agents_handler))
         .route("/agents", get(list_agents_handler))
         .route("/agents/{agent}/activity", get(get_agent_activity_handler))
+        .route("/issues", get(list_issues_handler))
+        .route(
+            "/issues/{issue_number}/timeline",
+            get(get_issue_timeline_handler),
+        )
         .route("/stream/events", get(stream_events_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -722,6 +771,131 @@ pub(crate) async fn stream_events_handler(
     response
 }
 
+/// Lists tracked issue lifecycles across one or all repositories with optional status,
+/// agent/role, time-range, and cursor pagination filters.
+#[utoipa::path(
+    get,
+    path = "/v1/issues",
+    tag = "issues",
+    security(("bearer_auth" = [])),
+    params(ListIssuesQuery),
+    responses(
+        (status = 200, description = "Paginated list of tracked issue lifecycles", body = IssuesListResponse),
+        (status = 400, description = "Invalid query parameters or pagination cursor", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn list_issues_handler(
+    State(state): State<ApiState>,
+    query: Result<Query<ListIssuesQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+
+    let issues_query = IssuesQuery {
+        range: TimeRangeQuery {
+            repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+            agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+            from: query.from,
+            to: query.to,
+        },
+        status: query.status,
+        role: query.role,
+    };
+    let pagination = PaginationQuery {
+        limit: query.limit,
+        cursor: non_empty_trimmed(query.cursor.as_deref()).map(ToString::to_string),
+    };
+
+    match state.issues.list_issues(&issues_query, &pagination).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,
+/// and per-stage breakdown for a single repository-scoped issue.
+#[utoipa::path(
+    get,
+    path = "/v1/issues/{issue_number}/timeline",
+    tag = "issues",
+    security(("bearer_auth" = [])),
+    params(
+        ("issue_number" = u64, Path, description = "GitHub issue number within the specified repository"),
+        IssueTimelineQuery
+    ),
+    responses(
+        (status = 200, description = "Unified issue timeline", body = IssueTimelineResponse),
+        (status = 400, description = "Missing/blank `repo` query parameter or invalid issue number", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 404, description = "Issue not found", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_issue_timeline_handler(
+    State(state): State<ApiState>,
+    issue_number: Result<Path<u64>, PathRejection>,
+    query: Result<Query<IssueTimelineQuery>, QueryRejection>,
+) -> Response {
+    let Path(issue_number) = match issue_number {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_path", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(repo) = non_empty_trimmed(query.repo.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "invalid_query",
+                "`repo` query parameter is required and must not be blank",
+            )),
+        )
+            .into_response();
+    };
+
+    match state
+        .issues
+        .get_issue_timeline(repo, issue_number, Utc::now())
+        .await
+    {
+        Ok(Some(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse::new(
+                "not_found",
+                format!("issue {repo}#{issue_number} not found"),
+            )),
+        )
+            .into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1174,171 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err_json.error, "invalid_query");
+    }
+
+    #[tokio::test]
+    async fn issues_and_timeline_routes_enforce_auth_validation_and_404() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = Utc::now();
+        store
+            .upsert_issue_lifecycle(&fabrica_core::telemetry_api::IssueLifecycleSummary {
+                repo: "octo/demo".to_string(),
+                issue_number: 7,
+                issue_trace_id: "trace-demo-7".to_string(),
+                status: IssueLifecycleStatus::InProgress,
+                owner_agent: Some("agent-a[bot]".to_string()),
+                pr_number: Some(17),
+                issue_created_at: Some(now - ChronoDuration::minutes(30)),
+                triage_completed_at: None,
+                first_claimed_at: Some(now - ChronoDuration::minutes(20)),
+                pr_opened_at: None,
+                handoff_at: None,
+                merged_at: None,
+                closed_at: None,
+                merged_by: None,
+                lead_time_ms: None,
+                cycle_time_ms: None,
+                pre_claim_triage_wait_ms: 0,
+                pre_claim_backlog_wait_ms: 600_000,
+                active_agent_execution_ms: 0,
+                remote_ci_wait_ms: 0,
+                peer_review_queue_wait_ms: 0,
+                human_wait_ms: 0,
+                unattributed_gap_ms: 0,
+                rework_ms: 0,
+                rework_rounds: 0,
+                review_rounds: 0,
+                escalation_count: 0,
+                total_ai_credits: 0.0,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        // Unauthorized without read token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid /v1/issues with read token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues?repo=octo/demo&status=in_progress")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let list: IssuesListResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.issues.len(), 1);
+        assert_eq!(list.issues[0].issue_number, 7);
+
+        // Invalid status query returns structured 400 JSON
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues?status=not_a_status")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.error, "invalid_query");
+
+        // Timeline missing repo -> 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues/7/timeline")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Timeline blank repo -> 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues/7/timeline?repo=%20%20")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Timeline unknown issue -> 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues/999/timeline?repo=octo/demo")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Timeline found -> 200
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/issues/7/timeline?repo=octo/demo")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let timeline: IssueTimelineResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(timeline.summary.issue_number, 7);
     }
 }

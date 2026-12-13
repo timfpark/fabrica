@@ -3,6 +3,7 @@ pub mod baselines;
 pub mod fleet;
 pub mod http;
 pub mod ingestion;
+pub mod issues;
 pub mod openapi;
 pub mod reconciler;
 pub mod stream;
@@ -20,13 +21,15 @@ pub use fleet::{
     project_fleet_states,
 };
 pub use http::{
-    AgentActivityQuery, AgentsQuery, ApiErrorResponse, FleetAgentsQuery, MAX_HTTP_BODY_BYTES,
-    NoopRepoSyncStatusProvider, RepoSyncStatusProvider, ResolvedAuthPolicy, StreamEventsQuery,
-    TelemetryApiError, TelemetryAuthConfig, TelemetryServerConfig, build_telemetry_router,
+    AgentActivityQuery, AgentsQuery, ApiErrorResponse, FleetAgentsQuery, IssueTimelineQuery,
+    ListIssuesQuery, MAX_HTTP_BODY_BYTES, NoopRepoSyncStatusProvider, RepoSyncStatusProvider,
+    ResolvedAuthPolicy, StreamEventsQuery, TelemetryApiError, TelemetryAuthConfig,
+    TelemetryServerConfig, build_telemetry_router,
 };
 pub use ingestion::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_PENDING_PROJECTION_IDS, TelemetryIngestionService,
 };
+pub use issues::{IssuesQueryService, build_stage_breakdown, build_timeline_entries};
 pub use openapi::{TelemetryApiDoc, openapi_json, openapi_spec};
 pub use reconciler::{
     DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_RECONCILER_AGENT, DEFAULT_SWEEP_INTERVAL_SECONDS,
