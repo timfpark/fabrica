@@ -29,10 +29,11 @@ Runtime settings resolve strictly in the following order (highest to lowest):
 3. **`.fabrica/config.yml`** read from `origin/main` (or the explicit `--config <path>` file)
 4. **Built-in defaults**
 
-Stage-specific model and reasoning-effort settings follow the per-stage precedence chain from [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md):
+Stage-specific model, reasoning-effort, and context-tier settings follow the per-stage precedence chain from [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md):
 
 * `CLI --model` > `FABRICA_MODEL_<STAGE>` > `FABRICA_MODEL` > `models.<stage>` > `models.default`
 * `CLI --reasoning-effort` > `FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`
+* `CLI --context-tier` > `FABRICA_CONTEXT_TIER_<STAGE>` > `FABRICA_CONTEXT_TIER` > `context_tier.<stage>` > `context_tier.default`
 
 Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`.
 
@@ -46,6 +47,7 @@ The `run`, `doctor`, and `render-prompt` subcommands accept the following shared
 | `--config <path>`             | Explicit `.fabrica/config.yml` path (bypasses `origin/main` lookup)                       |
 | `--model <model>`             | Override Copilot model for all stages (highest precedence)                                |
 | `--reasoning-effort <level>`  | Override reasoning effort for all stages (`none\|minimal\|low\|medium\|high\|xhigh\|max`) |
+| `--context-tier <tier>`       | Override context window tier for all stages (`default\|long_context`)                     |
 | `--max-ai-credits <n>`        | Override per-session Copilot credit ceiling (`--max-ai-credits`)                          |
 | `--max-credits-per-issue <n>` | Override cumulative per-issue Copilot credit ceiling                                      |
 | `--log-format <json\|pretty>` | Override structured log output format on `stderr` (default: `json`)                       |
@@ -64,12 +66,12 @@ fabrica run --once --log-format pretty
 fabrica run --log-format pretty
 ```
 
-| Flag                      | Description                                                                                                          |
-|---------------------------|----------------------------------------------------------------------------------------------------------------------|
-| `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                          |
-| `--once`                  | Execute a single poll/execution cycle and exit                                                                       |
-| `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)            |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+| Flag                      | Description                                                                                                                            |
+|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                            |
+| `--once`                  | Execute a single poll/execution cycle and exit                                                                                         |
+| `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                              |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
 
 ### `fabrica init`
 
@@ -97,11 +99,11 @@ fabrica doctor --log-format pretty
 fabrica doctor --json
 ```
 
-| Flag                      | Description                                                                                                          |
-|---------------------------|----------------------------------------------------------------------------------------------------------------------|
-| `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                    |
-| `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                             |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+| Flag                      | Description                                                                                                                            |
+|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                                      |
+| `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                                               |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
 
 ### `fabrica render-prompt`
 
@@ -112,13 +114,13 @@ fabrica render-prompt --stage readiness --issue 42
 fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fabrica-core/src/config.rs
 ```
 
-| Flag                      | Description                                                                                                                     |
-|---------------------------|---------------------------------------------------------------------------------------------------------------------------------|
-| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`) |
-| `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                          |
-| `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                               |
-| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                        |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`            |
+| Flag                      | Description                                                                                                                            |
+|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`)        |
+| `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                 |
+| `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                      |
+| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                               |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
 
 ### `fabrica pool`
 
@@ -181,6 +183,8 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `FABRICA_MODEL_<STAGE>`            | Per-stage Copilot model override (overrides `FABRICA_MODEL` and YAML)                                           |
 | `FABRICA_REASONING_EFFORT`         | Global reasoning-effort override across all stages                                                              |
 | `FABRICA_REASONING_EFFORT_<STAGE>` | Per-stage reasoning-effort override                                                                             |
+| `FABRICA_CONTEXT_TIER`             | Global context-tier override across all stages (`default` or `long_context`)                                    |
+| `FABRICA_CONTEXT_TIER_<STAGE>`     | Per-stage context-tier override (`default` or `long_context`)                                                   |
 | `FABRICA_MAX_AI_CREDITS`           | Per-session Copilot credit ceiling override                                                                     |
 | `FABRICA_MAX_CREDITS_PER_ISSUE`    | Cumulative per-issue Copilot credit ceiling override                                                            |
 | `FABRICA_LOG_FORMAT`               | Structured log format (`json` or `pretty`)                                                                      |

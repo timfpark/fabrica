@@ -104,6 +104,45 @@ impl FromStr for ReasoningEffort {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTier {
+    Default,
+    LongContext,
+}
+
+impl ContextTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::LongContext => "long_context",
+        }
+    }
+}
+
+impl fmt::Display for ContextTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ContextTier {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "long_context" => Ok(Self::LongContext),
+            other => Err(ConfigError::InvalidValue {
+                field: "context_tier".to_string(),
+                message: format!(
+                    "unsupported context tier '{other}' (expected one of: default, long_context)"
+                ),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeStrategy {
     Squash,
@@ -277,6 +316,60 @@ impl ReasoningEffortConfig {
 
     pub fn resolve(&self, stage: Stage) -> Option<ReasoningEffort> {
         self.stage_override(stage).or(self.default)
+    }
+
+    pub fn has_any_configured(&self) -> bool {
+        Stage::ALL
+            .iter()
+            .any(|&stage| self.resolve(stage).is_some())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextTierConfig {
+    pub default: Option<ContextTier>,
+    pub readiness: Option<ContextTier>,
+    pub implementation: Option<ContextTier>,
+    pub review: Option<ContextTier>,
+    pub feedback: Option<ContextTier>,
+    pub ci_fix: Option<ContextTier>,
+    pub conflict_resolution: Option<ContextTier>,
+    pub followup: Option<ContextTier>,
+}
+
+impl ContextTierConfig {
+    pub fn stage_override(&self, stage: Stage) -> Option<ContextTier> {
+        match stage {
+            Stage::Readiness => self.readiness,
+            Stage::Implementation => self.implementation,
+            Stage::Review => self.review,
+            Stage::Feedback => self.feedback,
+            Stage::CiFix => self.ci_fix,
+            Stage::ConflictResolution => self.conflict_resolution,
+            Stage::Followup => self.followup,
+        }
+    }
+
+    pub fn set_stage_override(&mut self, stage: Stage, tier: Option<ContextTier>) {
+        match stage {
+            Stage::Readiness => self.readiness = tier,
+            Stage::Implementation => self.implementation = tier,
+            Stage::Review => self.review = tier,
+            Stage::Feedback => self.feedback = tier,
+            Stage::CiFix => self.ci_fix = tier,
+            Stage::ConflictResolution => self.conflict_resolution = tier,
+            Stage::Followup => self.followup = tier,
+        }
+    }
+
+    pub fn resolve(&self, stage: Stage) -> Option<ContextTier> {
+        self.stage_override(stage).or(self.default)
+    }
+
+    pub fn has_any_configured(&self) -> bool {
+        Stage::ALL
+            .iter()
+            .any(|&stage| self.resolve(stage).is_some())
     }
 }
 
@@ -554,6 +647,7 @@ pub struct FabricaConfig {
     pub backlog: BacklogConfig,
     pub models: ModelsConfig,
     pub reasoning_effort: ReasoningEffortConfig,
+    pub context_tier: ContextTierConfig,
     pub polling: PollingConfig,
     pub checks: ChecksConfig,
     pub review: ReviewConfig,
@@ -575,6 +669,7 @@ impl Default for FabricaConfig {
             backlog: BacklogConfig::default(),
             models: ModelsConfig::default(),
             reasoning_effort: ReasoningEffortConfig::default(),
+            context_tier: ContextTierConfig::default(),
             polling: PollingConfig::default(),
             checks: ChecksConfig::default(),
             review: ReviewConfig::default(),
@@ -599,6 +694,7 @@ struct RawFabricaConfig {
     backlog: Option<RawBacklogConfig>,
     models: Option<RawModelsConfig>,
     reasoning_effort: Option<RawReasoningEffortConfig>,
+    context_tier: Option<RawContextTierConfig>,
     polling: Option<RawPollingConfig>,
     checks: Option<RawChecksConfig>,
     review: Option<RawReviewConfig>,
@@ -661,6 +757,26 @@ struct RawReasoningEffortConfig {
     conflict_resolution: Nullable<ReasoningEffort>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     followup: Nullable<ReasoningEffort>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawContextTierConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    default: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    readiness: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    implementation: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    review: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    feedback: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    ci_fix: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    conflict_resolution: Nullable<ContextTier>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    followup: Nullable<ContextTier>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -788,6 +904,8 @@ pub struct EnvOverrides {
     pub stage_models: BTreeMap<Stage, String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub stage_reasoning_efforts: BTreeMap<Stage, ReasoningEffort>,
+    pub context_tier: Option<ContextTier>,
+    pub stage_context_tiers: BTreeMap<Stage, ContextTier>,
     pub max_ai_credits: Option<f64>,
     pub max_credits_per_issue: Option<f64>,
     pub log_format: Option<LogFormat>,
@@ -830,6 +948,22 @@ impl EnvOverrides {
                 overrides.stage_reasoning_efforts.insert(stage, parsed);
             }
         }
+        if let Some(val) = non_empty(lookup("FABRICA_CONTEXT_TIER")) {
+            overrides.context_tier = Some(val.parse().map_err(|_| ConfigError::InvalidValue {
+                field: "FABRICA_CONTEXT_TIER".to_string(),
+                message: format!("invalid context tier '{val}'"),
+            })?);
+        }
+        for stage in Stage::ALL {
+            let key = format!("FABRICA_CONTEXT_TIER_{}", stage.env_suffix());
+            if let Some(val) = non_empty(lookup(&key)) {
+                let parsed = val.parse().map_err(|_| ConfigError::InvalidValue {
+                    field: key.clone(),
+                    message: format!("invalid context tier '{val}'"),
+                })?;
+                overrides.stage_context_tiers.insert(stage, parsed);
+            }
+        }
         if let Some(val) = non_empty(lookup("FABRICA_MAX_AI_CREDITS")) {
             let parsed = val.parse::<f64>().map_err(|_| ConfigError::InvalidValue {
                 field: "FABRICA_MAX_AI_CREDITS".to_string(),
@@ -864,6 +998,7 @@ pub struct CliOverrides {
     pub repo: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub context_tier: Option<ContextTier>,
     pub max_ai_credits: Option<f64>,
     pub max_credits_per_issue: Option<f64>,
     pub log_format: Option<LogFormat>,
@@ -992,6 +1127,19 @@ impl FabricaConfig {
             re.conflict_resolution
                 .apply_to(&mut self.reasoning_effort.conflict_resolution);
             re.followup.apply_to(&mut self.reasoning_effort.followup);
+        }
+
+        if let Some(ct) = raw.context_tier {
+            ct.default.apply_to(&mut self.context_tier.default);
+            ct.readiness.apply_to(&mut self.context_tier.readiness);
+            ct.implementation
+                .apply_to(&mut self.context_tier.implementation);
+            ct.review.apply_to(&mut self.context_tier.review);
+            ct.feedback.apply_to(&mut self.context_tier.feedback);
+            ct.ci_fix.apply_to(&mut self.context_tier.ci_fix);
+            ct.conflict_resolution
+                .apply_to(&mut self.context_tier.conflict_resolution);
+            ct.followup.apply_to(&mut self.context_tier.followup);
         }
 
         if let Some(polling) = raw.polling {
@@ -1244,6 +1392,18 @@ impl FabricaConfig {
                 .set_stage_override(stage, Some(effort));
         }
 
+        // Per ADR 0003: FABRICA_CONTEXT_TIER_<STAGE> > FABRICA_CONTEXT_TIER >
+        // context_tier.<stage> > context_tier.default.
+        if let Some(global_tier) = env.context_tier {
+            self.context_tier.default = Some(global_tier);
+            for stage in Stage::ALL {
+                self.context_tier.set_stage_override(stage, None);
+            }
+        }
+        for (&stage, &tier) in &env.stage_context_tiers {
+            self.context_tier.set_stage_override(stage, Some(tier));
+        }
+
         if let Some(v) = env.max_ai_credits {
             self.copilot.max_ai_credits = Some(v);
         }
@@ -1272,6 +1432,12 @@ impl FabricaConfig {
             self.reasoning_effort.default = Some(effort);
             for stage in Stage::ALL {
                 self.reasoning_effort.set_stage_override(stage, None);
+            }
+        }
+        if let Some(tier) = cli.context_tier {
+            self.context_tier.default = Some(tier);
+            for stage in Stage::ALL {
+                self.context_tier.set_stage_override(stage, None);
             }
         }
         if let Some(v) = cli.max_ai_credits {
@@ -1532,6 +1698,10 @@ impl FabricaConfig {
         self.reasoning_effort.resolve(stage)
     }
 
+    pub fn resolved_context_tier(&self, stage: Stage) -> Option<ContextTier> {
+        self.context_tier.resolve(stage)
+    }
+
     /// Checks ADR 0002 Section 2 cross-model family diversity between `implementation` and `review`.
     pub fn check_model_diversity(&self) -> Option<ModelDiversityWarning> {
         let impl_model = self.resolved_model(Stage::Implementation);
@@ -1726,6 +1896,9 @@ models:
 reasoning_effort:
   default: low
   review: high
+context_tier:
+  default: default
+  review: long_context
 limits:
   max_credits_per_issue: 12.5
 copilot:
@@ -1739,6 +1912,8 @@ observability:
             ("FABRICA_MODEL_REVIEW", "claude-sonnet-5.5"),
             ("FABRICA_REASONING_EFFORT", "medium"),
             ("FABRICA_REASONING_EFFORT_REVIEW", "xhigh"),
+            ("FABRICA_CONTEXT_TIER", "long_context"),
+            ("FABRICA_CONTEXT_TIER_REVIEW", "default"),
             ("FABRICA_MAX_AI_CREDITS", "7.5"),
             ("FABRICA_MAX_CREDITS_PER_ISSUE", "25.0"),
             ("FABRICA_LOG_FORMAT", "pretty"),
@@ -1761,6 +1936,14 @@ observability:
             cfg_env.resolved_reasoning_effort(Stage::Review),
             Some(ReasoningEffort::Xhigh)
         );
+        assert_eq!(
+            cfg_env.resolved_context_tier(Stage::Implementation),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg_env.resolved_context_tier(Stage::Review),
+            Some(ContextTier::Default)
+        );
         assert_eq!(cfg_env.copilot.max_ai_credits, Some(7.5));
         assert_eq!(cfg_env.limits.max_credits_per_issue, Some(25.0));
         assert_eq!(cfg_env.observability.log_format, LogFormat::Pretty);
@@ -1770,6 +1953,7 @@ observability:
             repo: Some("cli-org/cli-repo".to_string()),
             model: Some("gemini-4-argon".to_string()),
             reasoning_effort: Some(ReasoningEffort::Max),
+            context_tier: Some(ContextTier::LongContext),
             max_ai_credits: Some(9.0),
             max_credits_per_issue: Some(30.0),
             log_format: Some(LogFormat::Json),
@@ -1785,9 +1969,156 @@ observability:
             cfg_cli.resolved_reasoning_effort(Stage::Review),
             Some(ReasoningEffort::Max)
         );
+        assert_eq!(
+            cfg_cli.resolved_context_tier(Stage::Review),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg_cli.resolved_context_tier(Stage::Readiness),
+            Some(ContextTier::LongContext)
+        );
         assert_eq!(cfg_cli.copilot.max_ai_credits, Some(9.0));
         assert_eq!(cfg_cli.limits.max_credits_per_issue, Some(30.0));
         assert_eq!(cfg_cli.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn context_tier_yaml_parsing_null_resets_and_invalid_values() {
+        // Built-in defaults resolve every stage to None.
+        let defaults = FabricaConfig::default();
+        assert!(!defaults.context_tier.has_any_configured());
+        for stage in Stage::ALL {
+            assert_eq!(defaults.resolved_context_tier(stage), None);
+        }
+
+        // YAML per-stage override + default inheritance + explicit null reset.
+        let yaml = "
+version: 1
+context_tier:
+  default: default
+  implementation: long_context
+  review: long_context
+  ci_fix: long_context
+  readiness: null
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("valid context_tier yaml");
+        assert!(cfg.context_tier.has_any_configured());
+        assert_eq!(
+            cfg.resolved_context_tier(Stage::Readiness),
+            Some(ContextTier::Default)
+        );
+        assert_eq!(
+            cfg.resolved_context_tier(Stage::Implementation),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg.resolved_context_tier(Stage::Review),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg.resolved_context_tier(Stage::CiFix),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg.resolved_context_tier(Stage::Followup),
+            Some(ContextTier::Default)
+        );
+
+        // Explicit null on default and stage leaves resolved value None.
+        let yaml_all_null = "
+version: 1
+context_tier:
+  default: null
+  implementation: null
+  review: long_context
+";
+        let cfg_partial = FabricaConfig::load_from_yaml_str(
+            Some(yaml_all_null),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("partial context_tier yaml");
+        assert!(cfg_partial.context_tier.has_any_configured());
+        assert_eq!(
+            cfg_partial.resolved_context_tier(Stage::Implementation),
+            None
+        );
+        assert_eq!(
+            cfg_partial.resolved_context_tier(Stage::Review),
+            Some(ContextTier::LongContext)
+        );
+
+        // Global FABRICA_CONTEXT_TIER overrides YAML per-stage overrides.
+        let env_global = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_CONTEXT_TIER").then(|| "default".to_string())
+        })
+        .expect("global env parses");
+        let cfg_env_global =
+            FabricaConfig::load_from_yaml_str(Some(yaml), &env_global, &CliOverrides::default())
+                .expect("config loads");
+        assert_eq!(
+            cfg_env_global.resolved_context_tier(Stage::Implementation),
+            Some(ContextTier::Default)
+        );
+        assert_eq!(
+            cfg_env_global.resolved_context_tier(Stage::Review),
+            Some(ContextTier::Default)
+        );
+
+        // Per-stage FABRICA_CONTEXT_TIER_<STAGE> overrides YAML without clearing other stages.
+        let env_stage = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_CONTEXT_TIER_FOLLOWUP").then(|| "long_context".to_string())
+        })
+        .expect("stage env parses");
+        let cfg_env_stage = FabricaConfig::load_from_yaml_str(
+            Some(yaml_all_null),
+            &env_stage,
+            &CliOverrides::default(),
+        )
+        .expect("config loads");
+        assert_eq!(
+            cfg_env_stage.resolved_context_tier(Stage::Review),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(
+            cfg_env_stage.resolved_context_tier(Stage::Followup),
+            Some(ContextTier::LongContext)
+        );
+        assert_eq!(cfg_env_stage.resolved_context_tier(Stage::Readiness), None);
+
+        // Invalid YAML value is rejected.
+        let err = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\ncontext_tier:\n  default: huge\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Yaml(_)));
+
+        // Invalid global env var is rejected.
+        let err = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_CONTEXT_TIER").then(|| "extended".to_string())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref field, .. } if field == "FABRICA_CONTEXT_TIER"
+        ));
+
+        // Invalid per-stage env var is rejected.
+        let err = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_CONTEXT_TIER_IMPLEMENTATION").then(|| "long-context".to_string())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { ref field, .. } if field == "FABRICA_CONTEXT_TIER_IMPLEMENTATION"
+        ));
     }
 
     #[test]
