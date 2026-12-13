@@ -174,8 +174,8 @@ eval "$(./tools/cli pool env --name alejandro)"
 2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
 3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
 4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
-5. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (skipped when `--skip-rust` or explicit Markdown path arguments are passed).
-6. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
+5. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
+6. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 

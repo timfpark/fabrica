@@ -78,6 +78,14 @@ jobs:
         working-directory: webapp
         run: npm run build
 
+      - name: Upload webapp dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+          if-no-files-found: error
+          retention-days: 1
+
   rust-fmt:
     name: Rust formatting
     runs-on: ubuntu-latest
@@ -114,8 +122,8 @@ jobs:
         with:
           shared-key: "clippy"
 
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run clippy (headless)
+        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 
   rust-test:
     name: Rust build & test
@@ -149,10 +157,42 @@ jobs:
         with:
           shared-key: "test"
 
-      - name: Build workspace
-        run: cargo build --workspace --locked
+      - name: Build workspace (headless)
+        run: cargo build --workspace --no-default-features --locked
 
-      - name: Test workspace
+      - name: Test workspace (headless)
         env:
           FABRICA_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/fabrica_test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --no-default-features --locked
+
+  rust-embed-ui:
+    name: Rust embedded UI verification
+    needs: [webapp]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "embed-ui"
+
+      - name: Run clippy with embedded UI
+        run: cargo clippy -p fabrica-telemetry-api --all-targets --locked -- -D warnings
+
+      - name: Test fabrica-telemetry-api with embedded UI
+        run: cargo test -p fabrica-telemetry-api --locked

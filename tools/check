@@ -27,13 +27,13 @@ Checks:
   2. Conventional Commits format for commits ahead of the base branch
   3. Markdown YAML frontmatter structure and required fields
   4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  5. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
-  6. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+  5. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+  6. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
   --skip-rust             Skip Cargo workspace checks (for split CI jobs)
-  --skip-webapp           Skip webapp checks (for split CI jobs)
+  --skip-webapp           Skip webapp checks (uses --no-default-features for Rust if webapp/dist is absent)
   -h, --help              Show this help message and exit
 
 Arguments:
@@ -502,25 +502,48 @@ check_rust() {
   fi
 
   local status=0
+  local headless_rust="false"
+
+  if [[ "$SKIP_WEBAPP" == "true" && ! -f "${REPO_ROOT}/webapp/dist/index.html" ]]; then
+    headless_rust="true"
+    log "webapp/dist/index.html not found with --skip-webapp; running Cargo checks with --no-default-features (headless mode)."
+  fi
 
   log "Checking Rust formatting (cargo fmt --all -- --check)..."
   if ! (cd "$REPO_ROOT" && cargo fmt --all -- --check); then
     status=1
   fi
 
-  log "Building Rust workspace (cargo build --workspace --locked)..."
-  if ! (cd "$REPO_ROOT" && cargo build --workspace --locked); then
-    status=1
-  fi
+  if [[ "$headless_rust" == "true" ]]; then
+    log "Building Rust workspace (cargo build --workspace --no-default-features --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo build --workspace --no-default-features --locked); then
+      status=1
+    fi
 
-  log "Checking Rust lints (cargo clippy --workspace --all-targets --locked -- -D warnings)..."
-  if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings); then
-    status=1
-  fi
+    log "Checking Rust lints (cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings)..."
+    if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings); then
+      status=1
+    fi
 
-  log "Running Rust tests (cargo test --workspace --locked)..."
-  if ! (cd "$REPO_ROOT" && cargo test --workspace --locked); then
-    status=1
+    log "Running Rust tests (cargo test --workspace --no-default-features --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo test --workspace --no-default-features --locked); then
+      status=1
+    fi
+  else
+    log "Building Rust workspace (cargo build --workspace --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo build --workspace --locked); then
+      status=1
+    fi
+
+    log "Checking Rust lints (cargo clippy --workspace --all-targets --locked -- -D warnings)..."
+    if ! (cd "$REPO_ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings); then
+      status=1
+    fi
+
+    log "Running Rust tests (cargo test --workspace --locked)..."
+    if ! (cd "$REPO_ROOT" && cargo test --workspace --locked); then
+      status=1
+    fi
   fi
 
   return "$status"
@@ -650,11 +673,11 @@ main() {
     status=1
   fi
 
-  if ! check_rust; then
+  if ! check_webapp; then
     status=1
   fi
 
-  if ! check_webapp; then
+  if ! check_rust; then
     status=1
   fi
 

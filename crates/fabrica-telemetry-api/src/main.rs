@@ -1,3 +1,6 @@
+#[cfg(feature = "embed-ui")]
+mod embedded_ui;
+
 use clap::{Args, Parser, Subcommand};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::TelemetryStore;
@@ -280,7 +283,17 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
         shutdown_rx.clone(),
     );
 
-    let ui_enabled = args.ui_enabled && !args.no_ui;
+    let ui_requested = args.ui_enabled && !args.no_ui;
+    #[cfg(feature = "embed-ui")]
+    let ui_assets: Option<Arc<dyn fabrica_telemetry::UiAssetSource>> = if ui_requested {
+        Some(Arc::new(embedded_ui::EmbeddedWebappAssets))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "embed-ui"))]
+    let ui_assets: Option<Arc<dyn fabrica_telemetry::UiAssetSource>> = None;
+
+    let ui_enabled = ui_requested && ui_assets.is_some();
     let stream_heartbeat_interval = if args.stream_heartbeat_interval_ms == 0 {
         DEFAULT_HEARTBEAT_INTERVAL
     } else {
@@ -293,6 +306,7 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
         TelemetryServerConfig {
             auth: auth_policy,
             ui_enabled,
+            ui_assets,
             stream_replay_window: args.stream_replay_window,
             stream_heartbeat_interval,
             event_hub: Some(event_hub),

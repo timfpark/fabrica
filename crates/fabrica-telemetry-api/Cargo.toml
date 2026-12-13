@@ -14,6 +14,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["embed-ui"]
+embed-ui = ["dep:rust-embed"]
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true
@@ -23,6 +27,7 @@ fabrica-telemetry.workspace = true
 fabrica-telemetry-postgres.workspace = true
 fabrica-telemetry-sqlite.workspace = true
 reqwest.workspace = true
+rust-embed = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 
 [dev-dependencies]
