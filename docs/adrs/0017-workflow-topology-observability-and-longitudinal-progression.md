@@ -1,5 +1,5 @@
 ---
-title: "ADR 0016: Workflow Topology Observability, Loop Attribution, and Longitudinal Issue Progression Views"
+title: "ADR 0017: Workflow Topology Observability, Loop Attribution, and Longitudinal Issue Progression Views"
 description: Defines read-side workflow topology descriptors, deterministic backward and intra-phase loop attribution, hybrid SQLite/PostgreSQL projections and /v1/topologies OpenAPI contracts, the Topology View, and the Longitudinal Issue Execution View
 author: Tim Park
 ms.date: 2026-12-13
@@ -185,7 +185,7 @@ All new routes, query parameters, and response schemas are registered in `crates
 
 #### Crate architecture alignment ([ADR 0012](./0012-rust-workspace-crate-architecture-and-testing.md))
 
-| Crate                        | Kind           | Responsibility for ADR 0016                                                                                                                                                                                                                                 |
+| Crate                        | Kind           | Responsibility for ADR 0017                                                                                                                                                                                                                                 |
 |------------------------------|----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `fabrica-core`               | Contract       | `TopologyDescriptor` & built-in catalog, `SpanPassKind`, extended `IssueLifecycleSummary`/`PhaseSpan`/`IssueTimelineResponse`, pure `attribute_workflow_unit` & `decompose_issue_timeline` loop attribution, `TelemetryStore` projection/query port methods |
 | `fabrica-telemetry-sqlite`   | Implementation | Migration `0003_topology_projections.sql`, transactional unit projection writes, indexed topology & sorted keyset issue queries                                                                                                                             |
