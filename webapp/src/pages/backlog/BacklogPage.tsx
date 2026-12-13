@@ -290,7 +290,7 @@ export function BacklogPage() {
   const {
     filters,
     searchParams,
-    timeBounds,
+    getTimeBounds,
     telemetry,
     subscribeToStream,
     subscribeToRefresh,
@@ -348,14 +348,11 @@ export function BacklogPage() {
   const loadBacklog = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
-    return fetchBacklogSnapshot(
-      filters.repo,
-      timeBounds.from,
-      timeBounds.to,
-    ).then((snapshot) => {
+    const { from, to } = getTimeBounds();
+    return fetchBacklogSnapshot(filters.repo, from, to).then((snapshot) => {
       applySnapshot(requestSeq, snapshot);
     });
-  }, [filters.repo, timeBounds.from, timeBounds.to, applySnapshot]);
+  }, [filters.repo, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;

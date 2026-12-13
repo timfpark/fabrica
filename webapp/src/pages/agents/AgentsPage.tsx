@@ -64,7 +64,7 @@ export function AgentsPage() {
     filters,
     searchParams,
     setRepo,
-    timeBounds,
+    getTimeBounds,
     telemetry,
     subscribeToRefresh,
   } = useShell();
@@ -93,12 +93,11 @@ export function AgentsPage() {
   const loadRoster = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
-    return fetchAgentsRoster(filters.repo, timeBounds.from, timeBounds.to).then(
-      (snapshot) => {
-        applySnapshot(requestSeq, snapshot);
-      },
-    );
-  }, [filters.repo, timeBounds.from, timeBounds.to, applySnapshot]);
+    const { from, to } = getTimeBounds();
+    return fetchAgentsRoster(filters.repo, from, to).then((snapshot) => {
+      applySnapshot(requestSeq, snapshot);
+    });
+  }, [filters.repo, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;

@@ -14,6 +14,7 @@ import {
   EVENT_SOURCE_CONNECTING,
   EVENT_SOURCE_OPEN,
   SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_STREAM_HEARTBEAT,
 } from "../../api/stream";
 import { App } from "../../App";
 
@@ -226,6 +227,7 @@ describe("IssuesPage (/issues)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -460,5 +462,225 @@ describe("IssuesPage (/issues)", () => {
     });
 
     expect(await within(table).findByText("Merged")).toBeInTheDocument();
+  });
+
+  it("recomputes rolling preset timeBounds on visibility_resume refresh while pinning snapshot bounds for Load more", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+
+    let visibilityState: DocumentVisibilityState = "visible";
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotIndex = 0;
+
+    stubIssuesFetch((url) => {
+      const cursor = url.searchParams.get("cursor");
+      calls.push({
+        from: url.searchParams.get("from"),
+        to: url.searchParams.get("to"),
+        cursor,
+      });
+
+      if (cursor === null) {
+        snapshotIndex += 1;
+        const payload: IssuesListResponse = {
+          issues: [
+            makeIssueSummary({
+              issue_number: 200 + snapshotIndex,
+              issue_trace_id: `trace-snap-${snapshotIndex}`,
+            }),
+          ],
+          next_cursor: `issues-cursor-${snapshotIndex}`,
+        };
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      const page: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 100 + calls.length,
+            issue_trace_id: `trace-page-${calls.length}`,
+          }),
+        ],
+        next_cursor: null,
+      };
+      return new Response(JSON.stringify(page), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/issues?window=30d"]}>
+          <App />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toEqual({
+        from: "2026-11-13T10:00:00.000Z",
+        to: "2026-12-13T10:00:00.000Z",
+        cursor: null,
+      });
+
+      // Advance clock 25s (SSE live, no refresh) -> Load more stays pinned to initial bounds.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Load more issues" }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toEqual({
+        from: "2026-11-13T10:00:00.000Z",
+        to: "2026-12-13T10:00:00.000Z",
+        cursor: "issues-cursor-1",
+      });
+
+      // Hide tab for 65s (keeping SSE alive with heartbeats) then resume -> visibility_resume recomputes rolling 30d bounds.
+      await act(async () => {
+        visibilityState = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(15_000);
+        StubEventSource.instances[0]!.emitNamedEvent(
+          SSE_EVENT_STREAM_HEARTBEAT,
+          { ts: new Date().toISOString(), latest_seq: 1 },
+        );
+        await vi.advanceTimersByTimeAsync(30_000);
+        StubEventSource.instances[0]!.emitNamedEvent(
+          SSE_EVENT_STREAM_HEARTBEAT,
+          { ts: new Date().toISOString(), latest_seq: 1 },
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        visibilityState = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toEqual({
+        from: "2026-11-13T10:01:30.000Z",
+        to: "2026-12-13T10:01:30.000Z",
+        cursor: null,
+      });
+
+      // Advance clock 10s -> Load more pins to the refreshed snapshot's bounds.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Load more issues" }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(calls).toHaveLength(4);
+      expect(calls[3]).toEqual({
+        from: "2026-11-13T10:01:30.000Z",
+        to: "2026-12-13T10:01:30.000Z",
+        cursor: "issues-cursor-2",
+      });
+    } finally {
+      if (originalVisibility !== undefined) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        delete (document as { visibilityState?: DocumentVisibilityState })
+          .visibilityState;
+      }
+    }
+  });
+
+  it("keeps explicit custom timeBounds fixed across poll refresh and Load more", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+
+    stubIssuesFetch((url) => {
+      const cursor = url.searchParams.get("cursor");
+      calls.push({
+        from: url.searchParams.get("from"),
+        to: url.searchParams.get("to"),
+        cursor,
+      });
+      const payload: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: cursor === null ? 301 : 300,
+            issue_trace_id: cursor === null ? "trace-301" : "trace-300",
+          }),
+        ],
+        next_cursor: cursor === null ? "custom-cursor-1" : null,
+      };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/issues?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls).toEqual([
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: "custom-cursor-1",
+      },
+    ]);
   });
 });

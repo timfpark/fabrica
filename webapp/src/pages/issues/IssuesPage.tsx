@@ -11,6 +11,7 @@ import {
   StateNotice,
 } from "../../components";
 import { cx } from "../../lib/cx";
+import type { TimeBounds } from "../../lib/filters";
 import {
   formatCompactUtc,
   formatDurationMs,
@@ -119,7 +120,7 @@ export function IssuesPage() {
     filters,
     searchParams,
     setRepo,
-    timeBounds,
+    getTimeBounds,
     telemetry,
     subscribeToStream,
     subscribeToRefresh,
@@ -153,15 +154,21 @@ export function IssuesPage() {
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
+  const snapshotBoundsRef = useRef<TimeBounds | null>(null);
 
   const applyFirstPage = useCallback(
-    (requestSeq: number, result: IssuesFetchResult): void => {
+    (
+      requestSeq: number,
+      bounds: TimeBounds,
+      result: IssuesFetchResult,
+    ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
       if (result.data !== null) {
         setIssues(result.data.issues);
         setNextCursor(result.data.next_cursor ?? null);
+        snapshotBoundsRef.current = bounds;
         setIsLoadingMore(false);
         setLoadMoreError(null);
       }
@@ -174,24 +181,24 @@ export function IssuesPage() {
   const loadIssues = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const bounds = getTimeBounds();
     return fetchIssuesPage({
       repo: filters.repo,
       status: statusFilter,
       agent: filters.agent,
       role: roleFilter,
-      from: timeBounds.from,
-      to: timeBounds.to,
+      from: bounds.from,
+      to: bounds.to,
       cursor: null,
     }).then((result) => {
-      applyFirstPage(requestSeq, result);
+      applyFirstPage(requestSeq, bounds, result);
     });
   }, [
     filters.repo,
     statusFilter,
     filters.agent,
     roleFilter,
-    timeBounds.from,
-    timeBounds.to,
+    getTimeBounds,
     applyFirstPage,
   ]);
 
@@ -280,6 +287,7 @@ export function IssuesPage() {
     const requestSeq = requestSeqRef.current;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
+    const bounds = snapshotBoundsRef.current ?? getTimeBounds();
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
@@ -288,8 +296,8 @@ export function IssuesPage() {
       status: statusFilter,
       agent: filters.agent,
       role: roleFilter,
-      from: timeBounds.from,
-      to: timeBounds.to,
+      from: bounds.from,
+      to: bounds.to,
       cursor: nextCursor,
     }).then((result) => {
       if (!activeRef.current) {
@@ -323,8 +331,7 @@ export function IssuesPage() {
     statusFilter,
     filters.agent,
     roleFilter,
-    timeBounds.from,
-    timeBounds.to,
+    getTimeBounds,
   ]);
 
   const handleRetry = useCallback(() => {
