@@ -76,7 +76,7 @@ function TwoLineCell({
 }
 
 export function ReviewEffectivenessPanel() {
-  const { filters, timeBounds, subscribeToRefresh } = useShell();
+  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
   const [response, setResponse] = useState<ReviewsEffectivenessResponse | null>(
     null,
@@ -90,12 +90,13 @@ export function ReviewEffectivenessPanel() {
   const loadData = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const { from, to } = getTimeBounds();
 
     return fetchReviewsEffectiveness(
       filters.repo,
       filters.agent,
-      timeBounds.from,
-      timeBounds.to,
+      from,
+      to,
     ).then((result) => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
@@ -106,7 +107,7 @@ export function ReviewEffectivenessPanel() {
       setError(result.error);
       setIsLoading(false);
     });
-  }, [filters.repo, filters.agent, timeBounds.from, timeBounds.to]);
+  }, [filters.repo, filters.agent, getTimeBounds]);
 
   useEffect(() => {
     activeRef.current = true;

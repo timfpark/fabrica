@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -126,6 +127,7 @@ describe("AgentsPage (/agents)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -338,5 +340,187 @@ describe("AgentsPage (/agents)", () => {
       );
       expect(scopedCall).toBeDefined();
     });
+  });
+
+  it("recomputes rolling preset timeBounds on poll and visibility_resume refreshes", async () => {
+    vi.useFakeTimers();
+    const t0 = new Date("2026-12-13T10:00:00.000Z");
+    vi.setSystemTime(t0);
+    vi.stubGlobal("EventSource", undefined);
+
+    let visibilityState: DocumentVisibilityState = "visible";
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+
+    const agentsBounds: Array<{ from: string | null; to: string | null }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        const parsed = new URL(url);
+        agentsBounds.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+        });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              agents: [makeRosterEntry()],
+            } satisfies AgentsSummaryResponse),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/agents?window=24h"]}>
+          <App />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(agentsBounds).toHaveLength(1);
+      expect(agentsBounds[0]).toEqual({
+        from: "2026-12-12T10:00:00.000Z",
+        to: "2026-12-13T10:00:00.000Z",
+      });
+
+      // Slow poll interval on /agents is 60s -> advances rolling bounds by 60s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(agentsBounds).toHaveLength(2);
+      expect(agentsBounds[1]).toEqual({
+        from: "2026-12-12T10:01:00.000Z",
+        to: "2026-12-13T10:01:00.000Z",
+      });
+
+      // Hide tab > 60s then resume -> visibility_resume advances rolling bounds.
+      await act(async () => {
+        visibilityState = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(65_000);
+        visibilityState = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(agentsBounds).toHaveLength(3);
+      expect(agentsBounds[2]).toEqual({
+        from: "2026-12-12T10:02:05.000Z",
+        to: "2026-12-13T10:02:05.000Z",
+      });
+    } finally {
+      if (originalVisibility !== undefined) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        delete (document as { visibilityState?: DocumentVisibilityState })
+          .visibilityState;
+      }
+    }
+  });
+
+  it("keeps explicit custom timeBounds fixed across poll refreshes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const agentsBounds: Array<{ from: string | null; to: string | null }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        const parsed = new URL(url);
+        agentsBounds.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+        });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              agents: [makeRosterEntry()],
+            } satisfies AgentsSummaryResponse),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/agents?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(agentsBounds).toHaveLength(2);
+    expect(agentsBounds[0]).toEqual({
+      from: "2026-12-10T00:00:00Z",
+      to: "2026-12-12T00:00:00Z",
+    });
+    expect(agentsBounds[1]).toEqual(agentsBounds[0]);
   });
 });

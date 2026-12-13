@@ -278,6 +278,7 @@ describe("AgentDetailPage (/agents/{agent})", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -757,5 +758,267 @@ describe("AgentDetailPage (/agents/{agent})", () => {
     expect(
       screen.queryByRole("button", { name: "Load older events" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("advances rolling bounds on poll refresh while pinning active snapshot bounds for Load older events", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+
+        if (cursor === null) {
+          snapshotCount += 1;
+          if (snapshotCount === 2) {
+            // Simulate a failed poll refresh; pinned bounds from snapshot 1 must stay intact.
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "transient" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          const payload = makeActivityResponse({
+            recent_events: [
+              makeStoredEvent(100 + snapshotCount, {
+                event: `snapshot.${snapshotCount}`,
+              }),
+            ],
+            next_cursor: `cursor-snap-${snapshotCount}`,
+          });
+          return Promise.resolve(
+            new Response(JSON.stringify(payload), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+
+        const page = makeActivityResponse({
+          recent_events: [
+            makeStoredEvent(50 + calls.length, {
+              event: `older.${cursor}`,
+            }),
+          ],
+          next_cursor: null,
+        });
+        return Promise.resolve(
+          new Response(JSON.stringify(page), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: null,
+    });
+
+    // Advance 15s -> fast poll fires and fails (503) using fresh 10:00:15Z bounds.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({
+      from: "2026-12-12T10:00:15.000Z",
+      to: "2026-12-13T10:00:15.000Z",
+      cursor: null,
+    });
+
+    // Advance 5s and click Load older events -> must stay pinned to snapshot 1 (10:00:00Z).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1",
+    });
+
+    // Advance remaining 10s -> next poll at 10:00:30Z succeeds and updates pinned bounds.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(calls).toHaveLength(4);
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:00:30.000Z",
+      to: "2026-12-13T10:00:30.000Z",
+      cursor: null,
+    });
+
+    // Advance 4s and click Load older events -> pinned to snapshot 3 (10:00:30Z).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(5);
+    expect(calls[4]).toEqual({
+      from: "2026-12-12T10:00:30.000Z",
+      to: "2026-12-13T10:00:30.000Z",
+      cursor: "cursor-snap-3",
+    });
+  });
+
+  it("keeps explicit custom timeBounds fixed across refresh and cursor pagination", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+        const payload = makeActivityResponse({
+          recent_events: [makeStoredEvent(cursor === null ? 201 : 200)],
+          next_cursor: cursor === null ? "cursor-custom-1" : null,
+        });
+        return Promise.resolve(
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/agents/octo-agent-alejandro%5Bbot%5D?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls).toEqual([
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: "cursor-custom-1",
+      },
+    ]);
   });
 });

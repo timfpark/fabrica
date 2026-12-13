@@ -15,6 +15,7 @@ import {
   StatusPill,
 } from "../../components";
 import { cx } from "../../lib/cx";
+import type { TimeBounds } from "../../lib/filters";
 import {
   formatCompactUtc,
   formatElapsedDuration,
@@ -129,7 +130,7 @@ export function AgentDetailPage() {
     filters,
     searchParams,
     setRepo,
-    timeBounds,
+    getTimeBounds,
     telemetry,
     subscribeToStream,
     subscribeToRefresh,
@@ -158,9 +159,14 @@ export function AgentDetailPage() {
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
+  const snapshotBoundsRef = useRef<TimeBounds | null>(null);
 
   const applySnapshot = useCallback(
-    (requestSeq: number, result: AgentActivityFetchResult): void => {
+    (
+      requestSeq: number,
+      bounds: TimeBounds,
+      result: AgentActivityFetchResult,
+    ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
@@ -172,6 +178,7 @@ export function AgentDetailPage() {
         setRecentIssues(result.data.recent_issues);
         setEvents(result.data.recent_events);
         setNextCursor(result.data.next_cursor ?? null);
+        snapshotBoundsRef.current = bounds;
         setIsLoadingMore(false);
         setLoadMoreError(null);
       }
@@ -187,15 +194,13 @@ export function AgentDetailPage() {
     }
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
-    return fetchAgentActivity(
-      agent,
-      filters.repo,
-      timeBounds.from,
-      timeBounds.to,
-    ).then((result) => {
-      applySnapshot(requestSeq, result);
-    });
-  }, [agent, filters.repo, timeBounds.from, timeBounds.to, applySnapshot]);
+    const bounds = getTimeBounds();
+    return fetchAgentActivity(agent, filters.repo, bounds.from, bounds.to).then(
+      (result) => {
+        applySnapshot(requestSeq, bounds, result);
+      },
+    );
+  }, [agent, filters.repo, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -255,14 +260,15 @@ export function AgentDetailPage() {
     const requestSeq = requestSeqRef.current;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
+    const bounds = snapshotBoundsRef.current ?? getTimeBounds();
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
     void fetchAgentActivity(
       agent,
       filters.repo,
-      timeBounds.from,
-      timeBounds.to,
+      bounds.from,
+      bounds.to,
       nextCursor,
     ).then((result) => {
       if (!activeRef.current) {
@@ -289,14 +295,7 @@ export function AgentDetailPage() {
         setIsLoadingMore(false);
       }
     });
-  }, [
-    agent,
-    nextCursor,
-    isLoadingMore,
-    filters.repo,
-    timeBounds.from,
-    timeBounds.to,
-  ]);
+  }, [agent, nextCursor, isLoadingMore, filters.repo, getTimeBounds]);
 
   const handleRetry = useCallback(() => {
     setIsLoading(true);

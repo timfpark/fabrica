@@ -133,7 +133,7 @@ export function serializeFilterState(
 }
 
 export function resolveTimeBounds(
-  state: FilterState,
+  state: Pick<FilterState, "window" | "from" | "to">,
   now: Date = new Date(),
 ): TimeBounds {
   if (
