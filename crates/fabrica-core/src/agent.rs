@@ -55,6 +55,13 @@ static ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid issue-link regex")
 });
 
+static CLOSING_ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)\b",
+    )
+    .expect("valid closing issue-link regex")
+});
+
 static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^issue/([1-9][0-9]*)(?:-|$)").expect("valid branch regex"));
 
@@ -405,6 +412,32 @@ pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
 
 pub fn pr_links_issue(pr: &AgentPullRequest, issue_number: u64) -> bool {
     extract_pr_linked_issues(pr).contains(&issue_number)
+}
+
+/// Returns `true` when `body` contains an authoritative closing-issue linkage for
+/// `(repo, issue_number)`: either a GitHub closing keyword (`Closes`/`Fixes`/`Resolves`
+/// followed by `#<n>` or `<repo>#<n>`) or a canonical `<!-- fabrica:trace ... issue=<n> ... -->`
+/// anchor outside fenced code blocks.
+#[must_use]
+pub fn pr_body_links_issue_authoritatively(body: &str, repo: &str, issue_number: u64) -> bool {
+    if let Some(anchor) = parse_trace_anchor(body)
+        && anchor.issue == issue_number
+    {
+        return true;
+    }
+
+    let target_repo = repo.trim();
+    let cleaned = crate::attempt::strip_fenced_code_blocks(body);
+    for caps in CLOSING_ISSUE_LINK_RE.captures_iter(&cleaned) {
+        let repo_matches = caps
+            .get(1)
+            .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
+        if repo_matches && caps[2].parse::<u64>().ok() == Some(issue_number) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Checks whether an open issue assigned to `agent_login` should be resumed in Stage 1 Tier 1
@@ -1422,6 +1455,30 @@ mod tests {
             make_pr(32, "chore/human-pr", "Manual docs update"),
         ];
         assert_eq!(count_conwip_active_items(&scan, &prs), 3);
+    }
+
+    #[test]
+    fn pr_body_links_issue_authoritatively_distinguishes_closing_keywords_from_mentions() {
+        let body = "Implements #21. Related to #157, #158, and #196.\n\nCloses #21\nFixes: octo/demo#22\nResolves other/repo#23\n```\nCloses #157\n```";
+
+        assert!(pr_body_links_issue_authoritatively(body, "octo/demo", 21));
+        assert!(pr_body_links_issue_authoritatively(body, "OCTO/DEMO", 22));
+        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 23));
+        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 157));
+        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 158));
+        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 2));
+
+        let trace_body = "<!-- fabrica:trace v=1 issue=45 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99";
+        assert!(pr_body_links_issue_authoritatively(
+            trace_body,
+            "octo/demo",
+            45
+        ));
+        assert!(!pr_body_links_issue_authoritatively(
+            trace_body,
+            "octo/demo",
+            99
+        ));
     }
 
     #[test]

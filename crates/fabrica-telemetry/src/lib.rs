@@ -39,9 +39,9 @@ pub use kpis::KpisQueryService;
 pub use locks::LocksHealthQueryService;
 pub use openapi::{TelemetryApiDoc, openapi_json, openapi_spec};
 pub use reconciler::{
-    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_RECONCILER_AGENT, DEFAULT_SWEEP_INTERVAL_SECONDS,
-    DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler, ReconcileIssueOutcome,
-    ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
+    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_BACKLOG_LABEL, DEFAULT_RECONCILER_AGENT,
+    DEFAULT_SWEEP_INTERVAL_SECONDS, DEFAULT_SWEEP_LOOKBACK_SECONDS, GitHubTimelineReconciler,
+    ReconcileIssueOutcome, ReconcilePassSummary, ReconcilerConfig, ReconcilerError,
 };
 pub use reviews::{ReviewEffectivenessService, compute_reviews_effectiveness};
 pub use stream::{
