@@ -28,4 +28,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sig
 [dev-dependencies]
 chrono = { workspace = true, features = ["clock"] }
 serde_json.workspace = true
+sqlx-core = { workspace = true, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "json"] }
+sqlx-postgres = { workspace = true, features = ["chrono", "json"] }
 tempfile.workspace = true
+uuid.workspace = true

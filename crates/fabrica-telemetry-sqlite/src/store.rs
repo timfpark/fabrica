@@ -1692,6 +1692,163 @@ impl TelemetryStore for SqliteTelemetryStore {
             .await
         })
     }
+
+    fn list_events_by_names<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        let names: Vec<String> = event_names.iter().map(|s| (*s).to_owned()).collect();
+        let query = query.clone();
+        Box::pin(async move {
+            if names.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.with_conn(move |conn| {
+                let mut sql = format!("{TELEMETRY_EVENT_SELECT} WHERE event IN (");
+                let mut values: Vec<SqlValue> = Vec::with_capacity(names.len() + 4);
+                for (idx, name) in names.into_iter().enumerate() {
+                    if idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    values.push(SqlValue::Text(name));
+                    let _ = write!(sql, "?{}", values.len());
+                }
+                sql.push(')');
+
+                if let Some(r) = query.repo {
+                    values.push(SqlValue::Text(r));
+                    let _ = write!(sql, " AND repo = ?{}", values.len());
+                }
+                if let Some(a) = query.agent {
+                    values.push(SqlValue::Text(a));
+                    let _ = write!(sql, " AND agent = ?{}", values.len());
+                }
+                if let Some(from) = query.from {
+                    values.push(SqlValue::Text(format_ts(from)));
+                    let _ = write!(sql, " AND ts >= ?{}", values.len());
+                }
+                if let Some(to) = query.to {
+                    values.push(SqlValue::Text(format_ts(to)));
+                    let _ = write!(sql, " AND ts <= ?{}", values.len());
+                }
+                sql.push_str(" ORDER BY ts ASC, seq ASC");
+
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing list_events_by_names: {err}"
+                    ))
+                })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying list_events_by_names: {err}"
+                    ))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating list_events_by_names: {err}"
+                    ))
+                })? {
+                    out.push(decode_stored_event(row)?);
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(async move {
+            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
+            self.with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT repo, issue_number, issue_trace_id, status, owner_agent,
+                                pr_number, issue_created_at, triage_completed_at,
+                                first_claimed_at, pr_opened_at, handoff_at, merged_at,
+                                closed_at, merged_by, lead_time_ms, cycle_time_ms,
+                                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                                active_agent_execution_ms, remote_ci_wait_ms,
+                                peer_review_queue_wait_ms, human_wait_ms,
+                                unattributed_gap_ms, rework_ms, rework_rounds,
+                                review_rounds, escalation_count, total_ai_credits,
+                                total_input_tokens, total_output_tokens, updated_at
+                         FROM issue_lifecycles
+                         WHERE repo = ?1 AND issue_number = ?2",
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing get_issue_lifecycle: {err}"
+                        ))
+                    })?;
+
+                let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying get_issue_lifecycle: {err}"
+                    ))
+                })?;
+
+                if let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating get_issue_lifecycle: {err}"
+                    ))
+                })? {
+                    Ok(Some(decode_issue_lifecycle_row(row)?))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+        })
+    }
+
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+        Box::pin(async move {
+            self.with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT repo FROM (
+                            SELECT DISTINCT repo FROM agent_fleet_state WHERE TRIM(repo) <> ''
+                            UNION
+                            SELECT DISTINCT repo FROM issue_lifecycles WHERE TRIM(repo) <> ''
+                            UNION
+                            SELECT DISTINCT repo FROM telemetry_events WHERE TRIM(repo) <> ''
+                        ) AS known_repos
+                        ORDER BY repo ASC",
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing list_known_repos: {err}"
+                        ))
+                    })?;
+
+                let mut rows = stmt.query([]).map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed querying list_known_repos: {err}"))
+                })?;
+
+                let mut repos = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed iterating list_known_repos: {err}"))
+                })? {
+                    let repo: String = row.get(0).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed reading repo in list_known_repos: {err}"
+                        ))
+                    })?;
+                    repos.push(repo);
+                }
+                Ok(repos)
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]

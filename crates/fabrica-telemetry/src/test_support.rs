@@ -472,6 +472,68 @@ impl TelemetryStore for InMemoryTelemetryStore {
             Ok(list)
         })
     }
+
+    fn list_events_by_names<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if event_names.is_empty() {
+                return Ok(Vec::new());
+            }
+            let state = self.inner.lock().unwrap();
+            let mut list: Vec<StoredTelemetryEvent> = state
+                .events
+                .iter()
+                .filter(|e| event_names.contains(&e.record.event.as_str()))
+                .filter(|e| query.repo.as_deref().is_none_or(|r| e.record.repo == r))
+                .filter(|e| query.agent.as_deref().is_none_or(|a| e.record.agent == a))
+                .filter(|e| query.from.is_none_or(|from| e.record.ts >= from))
+                .filter(|e| query.to.is_none_or(|to| e.record.ts <= to))
+                .cloned()
+                .collect();
+            list.sort_by_key(|e| (e.record.ts, e.seq));
+            Ok(list)
+        })
+    }
+
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .lifecycles
+                .get(&(repo.to_string(), issue_number))
+                .cloned())
+        })
+    }
+
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut repos = std::collections::BTreeSet::new();
+            for (repo, _) in state.fleet_state.keys() {
+                if !repo.trim().is_empty() {
+                    repos.insert(repo.clone());
+                }
+            }
+            for (repo, _) in state.lifecycles.keys() {
+                if !repo.trim().is_empty() {
+                    repos.insert(repo.clone());
+                }
+            }
+            for ev in &state.events {
+                if !ev.record.repo.trim().is_empty() {
+                    repos.insert(ev.record.repo.clone());
+                }
+            }
+            Ok(repos.into_iter().collect())
+        })
+    }
 }
 
 pub(crate) fn dt(rfc3339: &str) -> DateTime<Utc> {
@@ -690,4 +752,127 @@ pub(crate) fn sample_ci_run_event(
     let mut rec = LogRecord::new(LogLevel::Info, events::CI_RUN_COMPLETED, &corr, ts, fields);
     rec.event_id = event_id.to_string();
     rec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabrica_core::telemetry::WorkflowId;
+    use fabrica_core::telemetry_api::IssueLifecycleStatus;
+
+    #[tokio::test]
+    async fn in_memory_store_supports_filtered_events_lifecycle_lookup_and_known_repos() {
+        let store = InMemoryTelemetryStore::new();
+        let t0 = dt("2026-12-12T10:00:00Z");
+        let t1 = dt("2026-12-12T10:01:00Z");
+        let t2 = dt("2026-12-12T10:02:00Z");
+
+        let mut ev_late = sample_log_record("ev-late", events::PR_MERGED, t2);
+        ev_late.repo = "octo/alpha".to_string();
+        let mut ev_early = sample_log_record("ev-early", events::PR_MERGED, t0);
+        ev_early.repo = "octo/alpha".to_string();
+        let mut ev_hb = sample_log_record("ev-hb", events::RUNNER_HEARTBEAT, t1);
+        ev_hb.repo = "octo/beta".to_string();
+        store
+            .ingest_events(&[ev_late, ev_early, ev_hb])
+            .await
+            .unwrap();
+
+        let empty = store
+            .list_events_by_names(&[], &TimeRangeQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(empty, Vec::new());
+
+        let merged = store
+            .list_events_by_names(&[events::PR_MERGED], &TimeRangeQuery::default())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = merged.iter().map(|e| e.record.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["ev-early", "ev-late"]);
+
+        let summary = IssueLifecycleSummary {
+            repo: "octo/gamma".to_string(),
+            issue_number: 7,
+            issue_trace_id: "trace-7".to_string(),
+            status: IssueLifecycleStatus::Open,
+            owner_agent: None,
+            pr_number: None,
+            issue_created_at: Some(t0),
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: t1,
+        };
+        store.upsert_issue_lifecycle(&summary).await.unwrap();
+        assert_eq!(
+            store.get_issue_lifecycle("octo/gamma", 7).await.unwrap(),
+            Some(summary)
+        );
+        assert!(
+            store
+                .get_issue_lifecycle("octo/gamma", 99)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let fleet = AgentFleetStateRecord {
+            repo: "octo/delta".to_string(),
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            run_id: "run-2".to_string(),
+            runner_version: "0.1.0".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            reported_state: RunnerState::Idle,
+            workflow: WorkflowId::default(),
+            stage: None,
+            stage_started_at: None,
+            issue_number: None,
+            issue_trace_id: None,
+            pr_number: None,
+            model: None,
+            active_issue_count: 0,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds: 30,
+            last_error: None,
+            last_seen_at: t2,
+            stopped_at: None,
+        };
+        store.upsert_fleet_state(&fleet).await.unwrap();
+
+        assert_eq!(
+            store.list_known_repos().await.unwrap(),
+            vec![
+                "octo/alpha".to_string(),
+                "octo/beta".to_string(),
+                "octo/delta".to_string(),
+                "octo/gamma".to_string(),
+            ]
+        );
+    }
 }

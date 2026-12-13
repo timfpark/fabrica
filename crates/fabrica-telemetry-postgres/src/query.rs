@@ -248,6 +248,34 @@ pub fn build_list_agent_events_query<'a>(
     qb
 }
 
+/// Builds the `list_events_by_names` query (`ts ASC, seq ASC`) for non-empty `event_names`.
+pub fn build_list_events_by_names_query<'a>(
+    event_names: &'a [&'a str],
+    query: &'a TimeRangeQuery,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(TELEMETRY_EVENT_SELECT);
+    qb.push(" WHERE event IN (");
+    let mut separated = qb.separated(", ");
+    for name in event_names {
+        separated.push_bind(*name);
+    }
+    separated.push_unseparated(")");
+    if let Some(r) = query.repo.as_deref() {
+        qb.push(" AND repo = ").push_bind(r);
+    }
+    if let Some(a) = query.agent.as_deref() {
+        qb.push(" AND agent = ").push_bind(a);
+    }
+    if let Some(from) = query.from {
+        qb.push(" AND ts >= ").push_bind(from);
+    }
+    if let Some(to) = query.to {
+        qb.push(" AND ts <= ").push_bind(to);
+    }
+    qb.push(" ORDER BY ts ASC, seq ASC");
+    qb
+}
+
 /// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
 /// `status`, `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
 pub fn build_list_issue_lifecycles_query<'a>(
@@ -870,6 +898,26 @@ mod tests {
         let fleet_both = build_list_fleet_agents_query(Some("octo/a"), Some("bot-a"));
         assert!(fleet_both.sql().contains("AND repo = $1"));
         assert!(fleet_both.sql().contains("AND agent = $2"));
+    }
+
+    #[test]
+    fn list_events_by_names_query_builds_in_clause_and_optional_filters() {
+        let query = TimeRangeQuery {
+            repo: Some("octo/alpha".to_string()),
+            agent: Some("octo-agent-alejandro[bot]".to_string()),
+            from: Some(dt("2026-12-01T00:00:00Z")),
+            to: Some(dt("2026-12-12T00:00:00Z")),
+        };
+        let names = ["pr.merged", "review.submitted"];
+        let qb = build_list_events_by_names_query(&names, &query);
+        let sql = qb.sql();
+
+        assert!(sql.contains("WHERE event IN ($1, $2)"));
+        assert!(sql.contains("AND repo = $3"));
+        assert!(sql.contains("AND agent = $4"));
+        assert!(sql.contains("AND ts >= $5"));
+        assert!(sql.contains("AND ts <= $6"));
+        assert!(sql.contains("ORDER BY ts ASC, seq ASC"));
 
         let range = TimeRangeQuery {
             repo: Some("octo/a".to_string()),

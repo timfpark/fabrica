@@ -27,3 +27,9 @@ estimated_reading_time: 1
 * `reconciler`: Read-only background `GitHubTimelineReconciler` programmed against `TelemetryStore` and `GitHubTimelineClient` (default 60s active/handoff poll, 300s sweep) supporting explicit repository allowlists or dynamic telemetry-driven discovery, deduplicating milestones into `github_timeline_events`, emitting synthetic `pr.merged_reconciled` / `issue.completed_reconciled` close-out events for Stage 6 human-merged PRs, and materializing `issue_lifecycles` via `fabrica-core`'s wall-clock phase-decomposition calculator.
 * `http`: Axum HTTP router and bearer-token authentication middleware implementing `/v1/health`, `/v1/ingest/*`, and `/v1/fleet/agents` per ADRs 0007 and 0008.
 * `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and schemas per ADR 0009.
+
+## Analytical Query Strategy and Performance Revisit Trigger
+
+Analytical query services in `fabrica-telemetry` compute aggregations in memory over time-bounded, event-name-filtered reads (`TelemetryStore::list_events_by_names`, `TelemetryStore::get_issue_lifecycle`, `TelemetryStore::list_known_repos`, and related primitives) rather than pushing dialect-specific aggregation SQL down into both `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`. This keeps `TelemetryStore` compact, avoids duplicating aggregation SQL across SQLite and PostgreSQL, and keeps domain math directly testable against in-memory contract doubles.
+
+**Performance revisit trigger:** Migrate hot analytical aggregations from in-memory filtered reads to SQL pushdown if p95 analytical query latency becomes a bottleneck on large PostgreSQL deployments.
