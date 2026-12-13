@@ -1,0 +1,747 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Fabrica Telemetry API",
+    "description": "Observability ingestion, health, and read-only fleet/analytics API for Fabrica (ADRs 0007, 0008, 0009).",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/fleet/agents": {
+      "get": {
+        "tags": [
+          "fleet"
+        ],
+        "summary": "Lists live agent fleet liveness snapshots across one or all repositories.",
+        "operationId": "list_fleet_agents_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live fleet snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetAgentsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Service health, active storage backend, schema version, and per-repo reconciler sync status.",
+        "operationId": "health_handler",
+        "responses": {
+          "200": {
+            "description": "Service is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage health check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ingest/events": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests a batch of structured Fabrica runner log events idempotently by `event_id`.",
+        "operationId": "ingest_events_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestEventsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Batch processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/ingest/metrics": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests a batch of Fabrica metric samples idempotently by `event_id`.",
+        "operationId": "ingest_metrics_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestMetricsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Batch processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/ingest/ndjson": {
+      "post": {
+        "tags": [
+          "ingestion"
+        ],
+        "summary": "Ingests newline-delimited JSON (`stderr` NDJSON) runner events idempotently by `event_id`.",
+        "operationId": "ingest_ndjson_handler",
+        "requestBody": {
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "NDJSON stream processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiErrorResponse": {
+        "type": "object",
+        "description": "Structured JSON error payload returned by `/v1/*` endpoints on 4xx/5xx responses.",
+        "required": [
+          "error",
+          "message"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "FleetAgentStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "idle",
+          "stale",
+          "offline",
+          "unmonitored"
+        ]
+      },
+      "FleetAgentView": {
+        "type": "object",
+        "description": "Query view returned by `GET /v1/fleet/agents`.",
+        "required": [
+          "repo",
+          "agent",
+          "run_id",
+          "runner_version",
+          "status",
+          "active_issue_count",
+          "host_profile",
+          "last_seen_at"
+        ],
+        "properties": {
+          "active_issue_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "agent": {
+            "type": "string"
+          },
+          "elapsed_stage_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "host_profile": {
+            "$ref": "#/components/schemas/HostProfile"
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "runner_version": {
+            "type": "string"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "stage_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FleetAgentStatus"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        }
+      },
+      "FleetAgentsResponse": {
+        "type": "object",
+        "required": [
+          "agents"
+        ],
+        "properties": {
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetAgentView"
+            }
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "storage_backend",
+          "schema_version",
+          "repo_sync"
+        ],
+        "properties": {
+          "repo_sync": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoSyncStatus"
+            }
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          },
+          "storage_backend": {
+            "type": "string"
+          }
+        }
+      },
+      "HostProfile": {
+        "type": "object",
+        "required": [
+          "os",
+          "arch",
+          "cpu_count",
+          "containerized"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "containerized": {
+            "type": "boolean"
+          },
+          "cpu_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "os": {
+            "type": "string"
+          }
+        }
+      },
+      "IngestEventsRequest": {
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogRecord"
+            }
+          }
+        }
+      },
+      "IngestMetricsRequest": {
+        "type": "object",
+        "required": [
+          "metrics"
+        ],
+        "properties": {
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricRecord"
+            }
+          }
+        }
+      },
+      "IngestResponse": {
+        "type": "object",
+        "required": [
+          "accepted",
+          "duplicates",
+          "rejected"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rejected": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "LogLevel": {
+        "type": "string",
+        "enum": [
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ]
+      },
+      "LogRecord": {
+        "type": "object",
+        "description": "Ingestion-ready NDJSON structured log record per ADR 0003 Section 5.",
+        "required": [
+          "telemetry_schema_version",
+          "event_id",
+          "ts",
+          "level",
+          "event",
+          "agent",
+          "repo",
+          "run_id"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "base_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "copilot_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/components/schemas/LogLevel"
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "telemetry_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowId"
+          }
+        },
+        "additionalProperties": {
+          "type": "object"
+        }
+      },
+      "MetricKind": {
+        "type": "string",
+        "enum": [
+          "counter",
+          "histogram"
+        ]
+      },
+      "MetricRecord": {
+        "type": "object",
+        "required": [
+          "telemetry_schema_version",
+          "event_id",
+          "ts",
+          "name",
+          "kind",
+          "value",
+          "labels"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MetricKind"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "telemetry_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "value": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "RepoSyncStatus": {
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "repo": {
+            "type": "string"
+          }
+        }
+      },
+      "StageId": {
+        "type": "string",
+        "description": "Validated open-ended stage identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase `snake_case` identifiers matching `^[a-z][a-z0-9_]*$`, including all\nbuilt-in [`Stage`] variants as well as future or custom workflow stages (for example,\n`security_scan` or `design_critique`).",
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "WorkflowId": {
+        "type": "string",
+        "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
+        "pattern": "^[a-z][a-z0-9_-]*$"
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Bearer token authentication (FABRICA_TELEMETRY_INGEST_TOKEN for /v1/ingest/*, FABRICA_TELEMETRY_READ_TOKEN for read-only /v1/* routes)"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Service liveness and storage/reconciler status"
+    },
+    {
+      "name": "ingestion",
+      "description": "Idempotent telemetry event and metric ingestion"
+    },
+    {
+      "name": "fleet",
+      "description": "Live agent fleet liveness views"
+    }
+  ]
+}
