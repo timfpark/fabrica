@@ -1,0 +1,59 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "jsx-a11y", "import", "vitest"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "env": {
+    "browser": true,
+    "es2024": true
+  },
+  "rules": {
+    "eslint/no-eval": "error",
+    "eslint/no-new-func": "error",
+    "import/no-unassigned-import": [
+      "error",
+      {
+        "allow": ["**/*.css", "@testing-library/jest-dom/vitest"]
+      }
+    ],
+    "eslint/no-restricted-properties": [
+      "error",
+      {
+        "property": "innerHTML",
+        "message": "Direct innerHTML access is banned under Fabrica's XSS invariants; render untrusted data via React JSX text nodes."
+      }
+    ],
+    "typescript/no-floating-promises": "error",
+    "typescript/no-implied-eval": "error",
+    "react/no-danger": "error",
+    "react/no-danger-with-children": "error",
+    "react/forbid-dom-props": [
+      "error",
+      {
+        "forbid": [
+          {
+            "propName": "style",
+            "message": "Inline JSX style props violate style-src 'self'; use CSS Modules (*.module.css) and design tokens instead."
+          }
+        ]
+      }
+    ],
+    "react/forbid-component-props": [
+      "error",
+      {
+        "forbid": [
+          {
+            "propName": "style",
+            "message": "Inline JSX style props violate style-src 'self'; use CSS Modules (*.module.css) and design tokens instead."
+          }
+        ]
+      }
+    ],
+    "react/react-in-jsx-scope": "off",
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "error"
+  },
+  "ignorePatterns": ["dist/**", "node_modules/**", "src/api/generated/**"]
+}
