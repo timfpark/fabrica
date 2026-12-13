@@ -180,9 +180,9 @@ fn pool_env_reads_legacy_pool_json_and_emits_shell_and_dotenv() {
         .expect("run fabrica pool env shell");
     assert!(shell_out.status.success());
     let shell_stdout = String::from_utf8_lossy(&shell_out.stdout);
-    assert!(shell_stdout.contains("export FABRICA_REPO=\"acme/demo\""));
-    assert!(shell_stdout.contains("export FABRICA_AGENT_APP_ID=\"20001\""));
-    assert!(shell_stdout.contains("export FABRICA_GITHUB_READ_APP_ID=\"10001\""));
+    assert!(shell_stdout.contains("export FABRICA_REPO='acme/demo'"));
+    assert!(shell_stdout.contains("export FABRICA_AGENT_APP_ID='20001'"));
+    assert!(shell_stdout.contains("export FABRICA_GITHUB_READ_APP_ID='10001'"));
     assert!(shell_stdout.ends_with("unset GH_TOKEN\n"));
 
     let dotenv_out = fabrica_bin()
@@ -205,6 +205,216 @@ fn pool_env_reads_legacy_pool_json_and_emits_shell_and_dotenv() {
     assert!(dotenv_stdout.contains("FABRICA_RO_APP_KEY_PATH="));
     assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_ID=20001\n"));
     assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_KEY_PATH="));
+}
+
+#[test]
+fn pool_env_shell_round_trips_metacharacters_without_expansion_or_execution() {
+    let dir = tempdir().unwrap();
+    let sentinel = dir.path().join("injected.sentinel");
+
+    let agent_key_name = "agent 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
+    let ro_key_name = "ro 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
+    let agent_key = dir.path().join(agent_key_name);
+    let ro_key = dir.path().join(ro_key_name);
+    std::fs::write(&agent_key, "dummy").unwrap();
+    std::fs::write(&ro_key, "dummy").unwrap();
+
+    let agent_key_str = agent_key.display().to_string();
+    let ro_key_str = ro_key.display().to_string();
+    let agent_app_id =
+        "20001 'a' \"b\" \\c $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2";
+    let ro_app_id =
+        "10001 'a' \"b\" \\c $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2";
+
+    let pool_json = serde_json::json!({
+        "version": 1,
+        "repo": "acme/demo",
+        "read_only_app": {
+            "display_name": "Read-only",
+            "slug_key": "readonly",
+            "app_id": ro_app_id,
+            "app_slug": "acme-agent-readonly",
+            "app_name": "acme-agent-readonly",
+            "bot_login": "acme-agent-readonly[bot]",
+            "key_file": ro_key_str,
+            "html_url": "https://github.com/apps/acme-agent-readonly",
+            "created_at": "2026-12-11T00:00:00.000Z"
+        },
+        "agents": {
+            "alejandro": {
+                "letter": "A",
+                "display_name": "Alejandro",
+                "slug_key": "alejandro",
+                "gender": "M",
+                "app_id": agent_app_id,
+                "app_slug": "acme-agent-alejandro",
+                "app_name": "acme-agent-alejandro",
+                "bot_login": "acme-agent-alejandro[bot]",
+                "key_file": agent_key_str,
+                "html_url": "https://github.com/apps/acme-agent-alejandro",
+                "created_at": "2026-12-11T00:00:00.000Z"
+            }
+        }
+    });
+    std::fs::write(
+        dir.path().join("pool.json"),
+        serde_json::to_string_pretty(&pool_json).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Single-agent `--format shell`
+    let single_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--name",
+            "alejandro",
+            "--format",
+            "shell",
+        ])
+        .output()
+        .expect("run fabrica pool env --name alejandro --format shell");
+    assert!(
+        single_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let single_exports = String::from_utf8(single_out.stdout).unwrap();
+
+    let single_capture = dir.path().join("single_capture");
+    std::fs::create_dir(&single_capture).unwrap();
+    let sh_single = Command::new("sh")
+        .current_dir(dir.path())
+        .arg("-c")
+        .arg(
+            r#"
+set -eu
+eval "$EXPORTS"
+printf '%s' "$FABRICA_REPO" > "$OUT_DIR/repo"
+printf '%s' "$FABRICA_AGENT_APP_ID" > "$OUT_DIR/agent_app_id"
+printf '%s' "$FABRICA_AGENT_APP_KEY_FILE" > "$OUT_DIR/agent_key_file"
+printf '%s' "$FABRICA_GITHUB_READ_APP_ID" > "$OUT_DIR/ro_app_id"
+printf '%s' "$FABRICA_GITHUB_READ_APP_KEY_FILE" > "$OUT_DIR/ro_key_file"
+printf '%s' "${GH_TOKEN-UNSET}" > "$OUT_DIR/gh_token"
+"#,
+        )
+        .env("EXPORTS", &single_exports)
+        .env("OUT_DIR", &single_capture)
+        .env("VAR", "EXPANDED")
+        .env("GH_TOKEN", "should-be-unset")
+        .output()
+        .expect("run sh eval on single-agent exports");
+    assert!(
+        sh_single.status.success(),
+        "sh single-agent eval failed: {}",
+        String::from_utf8_lossy(&sh_single.stderr)
+    );
+    assert!(
+        !sentinel.exists(),
+        "single-agent eval executed injected command"
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("repo")).unwrap(),
+        "acme/demo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("agent_app_id")).unwrap(),
+        agent_app_id
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("agent_key_file")).unwrap(),
+        agent_key_str
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("ro_app_id")).unwrap(),
+        ro_app_id
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("ro_key_file")).unwrap(),
+        ro_key_str
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("gh_token")).unwrap(),
+        "UNSET"
+    );
+
+    // 2. Full-pool `--format shell`
+    let full_out = fabrica_bin()
+        .args([
+            "pool",
+            "env",
+            "--repo",
+            "acme/demo",
+            "--pool-dir",
+            &dir.path().display().to_string(),
+            "--format",
+            "shell",
+        ])
+        .output()
+        .expect("run fabrica pool env --format shell");
+    assert!(
+        full_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+    let full_exports = String::from_utf8(full_out.stdout).unwrap();
+
+    let full_capture = dir.path().join("full_capture");
+    std::fs::create_dir(&full_capture).unwrap();
+    let sh_full = Command::new("sh")
+        .current_dir(dir.path())
+        .arg("-c")
+        .arg(
+            r#"
+set -eu
+fabrica() {
+    printf '%s' "$1" > "$OUT_DIR/subcmd"
+    printf '%s' "$FABRICA_AGENT_APP_ID" > "$OUT_DIR/agent_app_id"
+    printf '%s' "$FABRICA_AGENT_APP_KEY_FILE" > "$OUT_DIR/agent_key_file"
+    printf '%s' "$FABRICA_GITHUB_READ_APP_ID" > "$OUT_DIR/ro_app_id"
+    printf '%s' "$FABRICA_GITHUB_READ_APP_KEY_FILE" > "$OUT_DIR/ro_key_file"
+}
+eval "$EXPORTS"
+"#,
+        )
+        .env("EXPORTS", &full_exports)
+        .env("OUT_DIR", &full_capture)
+        .env("VAR", "EXPANDED")
+        .output()
+        .expect("run sh eval on full-pool exports");
+    assert!(
+        sh_full.status.success(),
+        "sh full-pool eval failed: {}",
+        String::from_utf8_lossy(&sh_full.stderr)
+    );
+    assert!(
+        !sentinel.exists(),
+        "full-pool eval executed injected command"
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("subcmd")).unwrap(),
+        "doctor"
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("agent_app_id")).unwrap(),
+        agent_app_id
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("agent_key_file")).unwrap(),
+        agent_key_str
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("ro_app_id")).unwrap(),
+        ro_app_id
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("ro_key_file")).unwrap(),
+        ro_key_str
+    );
 }
 
 #[test]
@@ -511,4 +721,82 @@ fn tools_agent_pool_delegates_to_fabrica_pool_with_deprecation_notice() {
     assert!(help_stdout.contains("provision"));
     let help_stderr = String::from_utf8_lossy(&help_out.stderr);
     assert!(help_stderr.contains("deprecated"));
+}
+
+#[test]
+fn pool_status_and_mint_reject_invalid_github_api_base_url_before_signing_jwt() {
+    let dir = tempdir().unwrap();
+    // Deliberately write invalid PEM content so any attempt to sign a JWT would fail
+    // with a PEM/JWT error instead of the URL validation error.
+    let alejandro_key = dir.path().join("alejandro.pem");
+    let ro_key = dir.path().join("readonly.pem");
+    std::fs::write(&alejandro_key, "not-a-valid-pem").unwrap();
+    std::fs::write(&ro_key, "not-a-valid-pem").unwrap();
+    write_legacy_pool_json(dir.path(), &alejandro_key, &ro_key);
+
+    let invalid_urls = [
+        ("http://api.github.com", "loopback"),
+        ("http://evil.example:8080", "loopback"),
+        ("https://user:secret-pass@api.github.com", "credentials"),
+        ("http://user:secret-pass@127.0.0.1:8080", "credentials"),
+        ("not-a-url", "malformed"),
+    ];
+
+    for (bad_url, expected_fragment) in invalid_urls {
+        let status_out = fabrica_bin()
+            .args([
+                "pool",
+                "status",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+            ])
+            .env("FABRICA_GITHUB_API_BASE_URL", bad_url)
+            .output()
+            .expect("run fabrica pool status with invalid FABRICA_GITHUB_API_BASE_URL");
+        assert!(
+            !status_out.status.success(),
+            "expected pool status to reject '{bad_url}'"
+        );
+        let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+        assert!(
+            status_stderr.contains("FABRICA_GITHUB_API_BASE_URL")
+                && status_stderr.contains(expected_fragment),
+            "unexpected status stderr for '{bad_url}': {status_stderr}"
+        );
+        assert!(
+            !status_stderr.contains("secret-pass"),
+            "status stderr must not leak embedded credentials: {status_stderr}"
+        );
+
+        let mint_out = fabrica_bin()
+            .args([
+                "pool",
+                "mint",
+                "--name",
+                "alejandro",
+                "--repo",
+                "acme/demo",
+                "--pool-dir",
+                &dir.path().display().to_string(),
+            ])
+            .env("FABRICA_GITHUB_API_BASE_URL", bad_url)
+            .output()
+            .expect("run fabrica pool mint with invalid FABRICA_GITHUB_API_BASE_URL");
+        assert!(
+            !mint_out.status.success(),
+            "expected pool mint to reject '{bad_url}'"
+        );
+        let mint_stderr = String::from_utf8_lossy(&mint_out.stderr);
+        assert!(
+            mint_stderr.contains("FABRICA_GITHUB_API_BASE_URL")
+                && mint_stderr.contains(expected_fragment),
+            "unexpected mint stderr for '{bad_url}': {mint_stderr}"
+        );
+        assert!(
+            !mint_stderr.contains("secret-pass"),
+            "mint stderr must not leak embedded credentials: {mint_stderr}"
+        );
+    }
 }

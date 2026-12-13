@@ -1,4 +1,4 @@
-use crate::worktree::{WorktreeError, read_file_from_origin_main};
+use crate::worktree::{WorktreeError, read_file_from_origin_main, scrubbed_git_command};
 use fabrica_core::copilot::{
     GitPostConditionVerifier, GitVerifyError, GitWorktreeState, OriginMainReader,
 };
@@ -6,15 +6,9 @@ use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
 use fabrica_core::stage::Stage;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn run_git_capture(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+    let output = scrubbed_git_command(dir).args(args).output()?;
 
     if !output.status.success() {
         return Err(WorktreeError::GitCommand {
@@ -27,12 +21,7 @@ fn run_git_capture(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
 }
 
 fn run_git_status_ok(dir: &Path, args: &[&str]) -> Result<bool, std::io::Error> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .status()?;
+    let status = scrubbed_git_command(dir).args(args).status()?;
     Ok(status.success())
 }
 

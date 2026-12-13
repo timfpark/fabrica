@@ -1,7 +1,9 @@
 mod cli;
 mod config_loader;
 mod doctor;
+mod git_auth;
 mod init;
+mod instance_lock;
 mod pool;
 
 use chrono::Utc;
@@ -39,6 +41,7 @@ use fabrica_observability::metrics::build_metrics_sink;
 use fabrica_observability::shipper::{
     FanoutMetricsSink, FanoutTelemetrySink, TelemetryShipper, TelemetryShipperConfig,
 };
+use git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use serde::Serialize;
 use serde_json::{Map, json};
 use std::process::ExitCode;
@@ -141,6 +144,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
         true,
         false,
         &args.overrides.to_cli_overrides(),
+        None,
     ) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -318,6 +322,37 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
 
     let run_id = Uuid::new_v4().to_string();
 
+    // Acquire the same-host `(repo, agent)` advisory lock before touching worktrees, telemetry, or
+    // GitHub state so duplicate instances fail fast without colliding.
+    let _instance_lock = match instance_lock::acquire(instance_lock::InstanceLockMetadata {
+        pid: std::process::id(),
+        run_id: run_id.clone(),
+        repo: target_repo.clone(),
+        agent: actor_login.clone(),
+        repo_root: repo_root.clone(),
+        started_at: Utc::now(),
+    }) {
+        Ok(guard) => guard,
+        Err(err @ instance_lock::InstanceLockError::AlreadyRunning { .. }) => {
+            eprintln!(
+                "{}",
+                outcome
+                    .redactor
+                    .redact(&format!("fatal_config_error: {err}"))
+            );
+            return ExitCode::from(instance_lock::DUPLICATE_INSTANCE_EXIT_CODE);
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                outcome
+                    .redactor
+                    .redact(&format!("fatal_config_error: {err}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Validate worktree directory placement early (ADR 0003) and isolate per-agent worktree roots.
     let worktree_root = args
         .workdir
@@ -443,7 +478,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         Arc::new(GitWorktreeVerifier),
     ));
 
-    let (gh_token, gh_client) = match resolve_agent_app_env() {
+    let (gh_token, gh_client, git_token_provider) = match resolve_agent_app_env() {
         AgentAppEnvConfig::Configured { app_id, key_file } => {
             let provider = Arc::new(AgentAppTokenProvider::new(
                 app_id,
@@ -451,8 +486,12 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 target_repo.clone(),
                 shared_redactor.clone(),
             ));
-            let client = Arc::new(GhClient::with_agent_app(provider, outcome.redactor.clone()));
-            (None, client)
+            let client = Arc::new(GhClient::with_agent_app(
+                provider.clone(),
+                outcome.redactor.clone(),
+            ));
+            let git_provider = build_app_git_token_provider(provider);
+            (None, client, Some(git_provider))
         }
         AgentAppEnvConfig::Partial(msg) => {
             eprintln!("fatal_config_error: {msg}");
@@ -464,7 +503,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
                 .filter(|v| !v.trim().is_empty())
                 .map(SecretString::new);
             let client = Arc::new(GhClient::new(token.clone(), outcome.redactor.clone()));
-            (token, client)
+            let git_provider = token.clone().map(build_static_git_token_provider);
+            (token, client, git_provider)
         }
     };
     let default_branch = gh_client
@@ -535,6 +575,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     };
 
     let mut git_adapter = GitWorkspaceAdapter::new(&repo_root, worktree_manager);
+    if let Some(git_provider) = git_token_provider {
+        git_adapter = git_adapter.with_token_provider(git_provider);
+    }
     if let Some(update_dir) = &args.update_repo_dir {
         git_adapter = git_adapter.with_update_repo_root(update_dir);
     }

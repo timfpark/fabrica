@@ -25,4 +25,5 @@ estimated_reading_time: 1
 * `prerequisites`: Read-only, per-poll-cycle memoized live GitHub prerequisite evaluator mapping `COMPLETED`/`null`, `OPEN`, `NOT_PLANNED`, `DUPLICATE`, `404`/`410`, and pull requests alongside three-color DFS cycle anomalies.
 * `backlog_lock`: Atomic `refs/fabrica/locks/backlog` Git-ref lease client with fresh orphan commits, `422` contention equal-jitter backoff, server-clock stale takeover, pre-write ownership/TTL fencing, and safe SHA-checked release.
 * `backlog`: Locked Backlog Issue mutation coordinator implementing surgical patching, semantic post-write verification, bounded concurrent human UI conflict reconciliation, and stage-specific fallbacks.
+* `timeline`: Read-only `HttpGitHubTimelineClient` implementing `fabrica-core::telemetry_api::GitHubTimelineClient` with per-repo read-only GitHub App installation token caching (or validated fine-grained read-only token) and conditional `ETag`/`If-None-Match` polling.
 * `agent_adapter`: Concrete `GitHubAgentPort` and `BacklogPort` implementations bridging `GhClient`, `PrerequisiteResolver`, and `BacklogCoordinator` to `fabrica-core` contracts.

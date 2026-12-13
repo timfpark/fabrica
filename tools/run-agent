@@ -16,6 +16,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 readonly REPO_ROOT
 
 readonly UPDATE_AVAILABLE_EXIT_CODE=75
+readonly DUPLICATE_INSTANCE_EXIT_CODE=78
 readonly MAX_CACHED_BINS=5
 
 AGENT_NAME=""
@@ -563,6 +564,11 @@ main() {
     if [[ "$exit_code" -eq "$UPDATE_AVAILABLE_EXIT_CODE" ]]; then
       log "Detected update on ${REMOTE}/${BRANCH}; pulling, rebuilding if needed, and restarting..."
       continue
+    fi
+
+    if [[ "$exit_code" -eq "$DUPLICATE_INSTANCE_EXIT_CODE" ]]; then
+      err "Duplicate runner instance detected (exit code ${DUPLICATE_INSTANCE_EXIT_CODE}); exiting without retry."
+      exit "$exit_code"
     fi
 
     if [[ "$exit_code" -eq 0 ]]; then

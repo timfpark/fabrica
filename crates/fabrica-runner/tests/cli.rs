@@ -208,3 +208,93 @@ fn run_exit_on_main_update_flags_enforce_cli_constraints() {
         .expect("run fabrica run without --exit-on-main-update");
     assert!(!missing_enable.status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn tools_run_agent_exits_immediately_on_duplicate_instance_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = tempdir().unwrap();
+    let repo_dir = dir.path();
+    let scratch_dir = tempdir().unwrap();
+
+    // Initialize a minimal clean git repository with a copy of `tools/run-agent`.
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    let tools_dir = repo_dir.join("tools");
+    std::fs::create_dir_all(&tools_dir).unwrap();
+    let src_run_agent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/run-agent")
+        .canonicalize()
+        .expect("locate tools/run-agent");
+    let dst_run_agent = tools_dir.join("run-agent");
+    std::fs::copy(&src_run_agent, &dst_run_agent).unwrap();
+    std::fs::set_permissions(&dst_run_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    run_git(&["add", "tools/run-agent"]);
+    run_git(&["commit", "-m", "chore: seed run-agent"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+    let short_sha = &head_sha[..12];
+
+    // Stage a fake cached `fabrica` binary outside `repo_dir` (so `git status --porcelain`
+    // stays clean) that reports the matching commit SHA on `version` and exits with code 78
+    // (duplicate instance) on `run`.
+    let target_dir = scratch_dir.path().join("target-cache");
+    let bin_cache_dir = target_dir.join("fabrica-agent-bins");
+    std::fs::create_dir_all(&bin_cache_dir).unwrap();
+    let fake_bin = bin_cache_dir.join(format!("fabrica-{short_sha}"));
+    let runs_log = scratch_dir.path().join("invocations.log");
+    let script = format!(
+        "#!/usr/bin/env bash\nif [[ \"${{1:-}}\" == \"version\" ]]; then\n  echo \"fabrica 0.1.0 ({short_sha}, test)\"\n  exit 0\nfi\necho \"$*\" >> \"{}\"\necho \"fatal_config_error: duplicate runner instance\" >&2\nexit 78\n",
+        runs_log.display()
+    );
+    std::fs::write(&fake_bin, script).unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = Instant::now();
+    let output = Command::new(&dst_run_agent)
+        .args(["--no-pull", "--retry-delay", "60", "--max-runs", "3"])
+        .current_dir(repo_dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run tools/run-agent");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        output.status.code(),
+        Some(78),
+        "expected exit code 78, stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "tools/run-agent should fail fast without sleeping retry delay (elapsed: {elapsed:?})"
+    );
+    let invocations = std::fs::read_to_string(&runs_log).unwrap();
+    assert_eq!(
+        invocations.lines().count(),
+        1,
+        "fabrica run should only be invoked once before failing fast"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Duplicate runner instance detected"));
+}
