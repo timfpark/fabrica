@@ -66,7 +66,19 @@ pub fn parse_gh_api_include_output(
         for line in lines {
             let trimmed = line.trim_end_matches('\r');
             if let Some((name, val)) = trimmed.split_once(':') {
-                headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
+                let key = name.trim().to_ascii_lowercase();
+                let value = val.trim().to_string();
+                if key == "link" {
+                    headers
+                        .entry(key)
+                        .and_modify(|existing: &mut String| {
+                            existing.push_str(", ");
+                            existing.push_str(&value);
+                        })
+                        .or_insert(value);
+                } else {
+                    headers.insert(key, value);
+                }
             }
         }
 
@@ -263,6 +275,22 @@ X-RateLimit-Remaining: 4992\r\n\
         assert_eq!(parsed.etag.as_deref(), Some("\"v2\""));
         assert!(parsed.server_date.is_some());
         assert_eq!(parsed.body, "");
+    }
+
+    #[test]
+    fn combines_multiple_link_headers() {
+        let raw = "HTTP/2.0 200 OK\r\n\
+Link: <https://api.github.com/repos/o/r/issues?page=2>; rel=\"next\"\r\n\
+Link: <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\"\r\n\
+\r\n\
+[]";
+        let parsed = parse_gh_api_include_output(raw, None).unwrap();
+        assert_eq!(
+            parsed.headers.get("link").map(String::as_str),
+            Some(
+                "<https://api.github.com/repos/o/r/issues?page=2>; rel=\"next\", <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\""
+            )
+        );
     }
 
     #[test]
