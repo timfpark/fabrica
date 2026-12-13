@@ -281,6 +281,14 @@ struct MatchedReview {
     direct_queue_wait_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ItemReviewRef {
+    ts: DateTime<Utc>,
+    seq: i64,
+    is_approve: bool,
+    matched_idx: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 struct ReviewClaim {
     work_item: WorkItemKey,
@@ -376,51 +384,65 @@ pub fn compute_reviews_effectiveness(
     }
 
     let mut matched_reviews: Vec<MatchedReview> = Vec::new();
-    let mut reviews_by_item: HashMap<WorkItemKey, Vec<usize>> = HashMap::new();
+    let mut all_reviews_by_item: HashMap<WorkItemKey, Vec<ItemReviewRef>> = HashMap::new();
 
     for stored in &ordered {
         let rec = &stored.record;
         if rec.event != events::REVIEW_SUBMITTED {
             continue;
         }
-        if from.is_some_and(|start| rec.ts < start) || to.is_some_and(|end| rec.ts > end) {
+        if to.is_some_and(|end| rec.ts > end) {
             continue;
         }
-
-        let author_agent = author_ctx.resolve_author_agent(rec);
-        if let Some(target_agent) = agent_filter {
-            let matches_reviewer = rec.agent == target_agent;
-            let matches_author = author_agent == Some(target_agent);
-            if !matches_reviewer && !matches_author {
-                continue;
-            }
-        }
-
-        let author_model = author_ctx.resolve_author_model(rec);
-        let reviewer_model = field_str(rec, "reviewer_model")
-            .or_else(|| field_str(rec, "model"))
-            .unwrap_or(UNKNOWN_MODEL)
-            .to_string();
 
         let verdict = field_str(rec, event_fields::VERDICT).unwrap_or("");
         let is_approve = is_approve_verdict(verdict);
         let is_request_changes = is_request_changes_verdict(verdict);
         let item_key = work_item_key(rec);
 
-        let idx = matched_reviews.len();
-        matched_reviews.push(MatchedReview {
-            work_item: item_key.clone(),
-            group_key: (author_model, reviewer_model),
-            ts: rec.ts,
-            reviewer_agent: rec.agent.clone(),
-            blocking_count: field_u64(rec, "blocking_count").unwrap_or(0),
-            non_blocking_count: field_u64(rec, "non_blocking_count").unwrap_or(0),
-            is_approve,
-            is_request_changes,
-            direct_queue_wait_ms: field_u64(rec, "review_queue_wait_ms")
-                .or_else(|| field_u64(rec, event_fields::QUEUE_WAIT_MS)),
-        });
-        reviews_by_item.entry(item_key).or_default().push(idx);
+        let in_window = from.is_none_or(|start| rec.ts >= start);
+        let matches_agent = match agent_filter {
+            Some(target_agent) => {
+                let author_agent = author_ctx.resolve_author_agent(rec);
+                rec.agent == target_agent || author_agent == Some(target_agent)
+            }
+            None => true,
+        };
+
+        let matched_idx = if in_window && matches_agent {
+            let author_model = author_ctx.resolve_author_model(rec);
+            let reviewer_model = field_str(rec, "reviewer_model")
+                .or_else(|| field_str(rec, "model"))
+                .unwrap_or(UNKNOWN_MODEL)
+                .to_string();
+
+            let idx = matched_reviews.len();
+            matched_reviews.push(MatchedReview {
+                work_item: item_key.clone(),
+                group_key: (author_model, reviewer_model),
+                ts: rec.ts,
+                reviewer_agent: rec.agent.clone(),
+                blocking_count: field_u64(rec, "blocking_count").unwrap_or(0),
+                non_blocking_count: field_u64(rec, "non_blocking_count").unwrap_or(0),
+                is_approve,
+                is_request_changes,
+                direct_queue_wait_ms: field_u64(rec, "review_queue_wait_ms")
+                    .or_else(|| field_u64(rec, event_fields::QUEUE_WAIT_MS)),
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        all_reviews_by_item
+            .entry(item_key)
+            .or_default()
+            .push(ItemReviewRef {
+                ts: rec.ts,
+                seq: stored.seq,
+                is_approve,
+                matched_idx,
+            });
     }
 
     let mut groups: BTreeMap<(String, String), GroupAccumulator> = BTreeMap::new();
@@ -435,7 +457,11 @@ pub fn compute_reviews_effectiveness(
 
         let item_stats = acc.work_items.entry(review.work_item.clone()).or_default();
         if item_stats.first_pass_approved.is_none() {
-            item_stats.first_pass_approved = Some(review.is_approve);
+            let first_review_approved = all_reviews_by_item
+                .get(&review.work_item)
+                .and_then(|reviews| reviews.first())
+                .map_or(review.is_approve, |first| first.is_approve);
+            item_stats.first_pass_approved = Some(first_review_approved);
         }
         if review.is_request_changes {
             item_stats.rework_rounds = item_stats.rework_rounds.saturating_add(1);
@@ -463,7 +489,9 @@ pub fn compute_reviews_effectiveness(
         }
     }
 
-    // Attribute feedback dispositions to the most recent preceding matched review on the same item.
+    // Attribute feedback dispositions only when the immediately preceding review on the same
+    // work item is in the matched set, avoiding attribution to later reviews or across
+    // unmatched (pre-window or other-agent) reviews.
     for stored in &ordered {
         let rec = &stored.record;
         if rec.event != events::FEEDBACK_COMPLETED {
@@ -473,16 +501,15 @@ pub fn compute_reviews_effectiveness(
             continue;
         }
         let item_key = work_item_key(rec);
-        let Some(review_indices) = reviews_by_item.get(&item_key) else {
+        let Some(item_reviews) = all_reviews_by_item.get(&item_key) else {
             continue;
         };
-        let target_review_idx = review_indices
+        let Some(idx) = item_reviews
             .iter()
             .rev()
-            .copied()
-            .find(|&idx| matched_reviews[idx].ts <= rec.ts)
-            .or_else(|| review_indices.first().copied());
-        let Some(idx) = target_review_idx else {
+            .find(|review| (review.ts, review.seq) <= (rec.ts, stored.seq))
+            .and_then(|review| review.matched_idx)
+        else {
             continue;
         };
 
@@ -1051,5 +1078,246 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TelemetryStoreError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn window_from_between_rounds_excludes_prior_feedback_and_preserves_first_pass_status() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let service = ReviewEffectivenessService::new(store);
+
+        let events = vec![
+            copilot_completed(
+                "impl-10",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                Stage::Implementation,
+                10,
+                None,
+                "claude-sonnet-4",
+                dt("2026-12-11T09:55:00Z"),
+            ),
+            pr_opened(
+                "pr-100",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                10,
+                100,
+                dt("2026-12-11T10:00:00Z"),
+            ),
+            review_submitted(
+                "rev-100-1",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                10,
+                100,
+                "request_changes",
+                2,
+                1,
+                "gpt-5-codex",
+                dt("2026-12-11T10:10:00Z"),
+            ),
+            feedback_completed(
+                "fb-100-1",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                10,
+                100,
+                2,
+                1,
+                0,
+                dt("2026-12-11T10:20:00Z"),
+            ),
+            review_submitted(
+                "rev-100-2",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                10,
+                100,
+                "approve",
+                0,
+                1,
+                "gpt-5-codex",
+                dt("2026-12-11T10:30:00Z"),
+            ),
+        ];
+
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        // Window starts after fb-100-1 and before rev-100-2: neither pre-window feedback nor
+        // false first-pass approval should be attributed to rev-100-2.
+        let after_feedback = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                from: Some(dt("2026-12-11T10:25:00Z")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_feedback.groups.len(), 1);
+        let g = &after_feedback.groups[0];
+        assert_eq!(g.review_count, 1);
+        assert_eq!(g.blocking_findings, 0);
+        assert_eq!(g.non_blocking_findings, 1);
+        assert_eq!(g.fixed_count, 0);
+        assert_eq!(g.disputed_count, 0);
+        assert_eq!(g.deferred_count, 0);
+        assert!((g.first_pass_approval_rate - 0.0).abs() < 1e-9);
+        assert!((g.mean_rework_rounds - 0.0).abs() < 1e-9);
+
+        // Window starts between rev-100-1 and fb-100-1: fb-100-1 replied to pre-window rev-100-1
+        // and must not be credited to the later rev-100-2.
+        let before_feedback = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                from: Some(dt("2026-12-11T10:15:00Z")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(before_feedback.groups.len(), 1);
+        let g = &before_feedback.groups[0];
+        assert_eq!(g.review_count, 1);
+        assert_eq!(g.fixed_count, 0);
+        assert_eq!(g.disputed_count, 0);
+        assert_eq!(g.deferred_count, 0);
+        assert!((g.first_pass_approval_rate - 0.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn agent_filter_attributes_feedback_only_to_immediately_preceding_matched_review() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let service = ReviewEffectivenessService::new(store);
+
+        let events = vec![
+            copilot_completed(
+                "impl-30",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                Stage::Implementation,
+                30,
+                None,
+                "claude-sonnet-4",
+                dt("2026-12-11T09:55:00Z"),
+            ),
+            pr_opened(
+                "pr-300",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                30,
+                300,
+                dt("2026-12-11T10:00:00Z"),
+            ),
+            // Round 1: carlos requests changes -> fb-300-1 replies to carlos (not beatriz)
+            review_submitted(
+                "rev-300-1",
+                "octo/alpha",
+                "octo-agent-carlos[bot]",
+                30,
+                300,
+                "request_changes",
+                2,
+                0,
+                "gemini-2.5-pro",
+                dt("2026-12-11T10:10:00Z"),
+            ),
+            feedback_completed(
+                "fb-300-1",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                30,
+                300,
+                2,
+                1,
+                0,
+                dt("2026-12-11T10:15:00Z"),
+            ),
+            // Round 2: beatriz requests changes -> fb-300-2 replies to beatriz
+            review_submitted(
+                "rev-300-2",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                30,
+                300,
+                "request_changes",
+                1,
+                0,
+                "gpt-5-codex",
+                dt("2026-12-11T10:20:00Z"),
+            ),
+            feedback_completed(
+                "fb-300-2",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                30,
+                300,
+                1,
+                0,
+                1,
+                dt("2026-12-11T10:25:00Z"),
+            ),
+            // Round 3: carlos requests changes -> fb-300-3 replies to carlos (intervening unmatched review)
+            review_submitted(
+                "rev-300-3",
+                "octo/alpha",
+                "octo-agent-carlos[bot]",
+                30,
+                300,
+                "request_changes",
+                3,
+                0,
+                "gemini-2.5-pro",
+                dt("2026-12-11T10:30:00Z"),
+            ),
+            feedback_completed(
+                "fb-300-3",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                30,
+                300,
+                3,
+                2,
+                0,
+                dt("2026-12-11T10:35:00Z"),
+            ),
+            // Round 4: beatriz approves
+            review_submitted(
+                "rev-300-4",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                30,
+                300,
+                "approve",
+                0,
+                0,
+                "gpt-5-codex",
+                dt("2026-12-11T10:40:00Z"),
+            ),
+        ];
+
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        let beatriz_slice = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                agent: Some("octo-agent-beatriz[bot]".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(beatriz_slice.groups.len(), 1);
+        let g = &beatriz_slice.groups[0];
+        assert_eq!(g.author_model, "claude-sonnet-4");
+        assert_eq!(g.reviewer_model, "gpt-5-codex");
+        assert_eq!(g.review_count, 2);
+        assert_eq!(g.blocking_findings, 1);
+        assert_eq!(g.fixed_count, 1);
+        assert_eq!(g.disputed_count, 0);
+        assert_eq!(g.deferred_count, 1);
+        assert!((g.first_pass_approval_rate - 0.0).abs() < 1e-9);
     }
 }
