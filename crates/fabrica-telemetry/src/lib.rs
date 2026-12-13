@@ -10,6 +10,7 @@ pub mod openapi;
 pub mod reconciler;
 pub mod reviews;
 pub mod stream;
+pub mod ui;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -49,4 +50,8 @@ pub use stream::{
     SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED, SSE_EVENT_TELEMETRY_EVENT,
     StreamFilter, StreamHeartbeatEvent, StreamNotification, StreamResyncRequiredEvent,
     StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
+};
+pub use ui::{
+    UI_CACHE_CONTROL_IMMUTABLE, UI_CACHE_CONTROL_NO_CACHE, UI_CONTENT_SECURITY_POLICY,
+    UI_PERMISSIONS_POLICY, UI_REFERRER_POLICY, UI_X_CONTENT_TYPE_OPTIONS, UiAsset, UiAssetSource,
 };

@@ -13,6 +13,7 @@ use crate::stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, StreamFilter, StreamTopics,
     TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
 };
+use crate::ui::{UiAssetSource, is_v1_api_path, serve_ui_request, ui_disabled_not_found_response};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -187,12 +188,14 @@ fn constant_time_token_eq(expected: &[u8], provided: &[u8]) -> bool {
 
 /// Server configuration passed from the composition root (`fabrica-telemetry-api`) into
 /// [`build_telemetry_router`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelemetryServerConfig {
     pub auth: ResolvedAuthPolicy,
     /// Whether embedded web UI serving is enabled (`--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED`).
-    /// Reserved for `rust-embed` static asset serving wired in a follow-up slice.
     pub ui_enabled: bool,
+    /// Optional embedded UI asset source supplied by `fabrica-telemetry-api` when built with the
+    /// `embed-ui` feature. When `None`, non-`/v1/*` routes return `404 Not Found`.
+    pub ui_assets: Option<Arc<dyn UiAssetSource>>,
     /// Maximum number of missed events replayed on `Last-Event-ID` reconnect before emitting
     /// `stream.resync_required` (default: 1,000 per ADR 0007 Section 6).
     pub stream_replay_window: usize,
@@ -202,11 +205,25 @@ pub struct TelemetryServerConfig {
     pub event_hub: Option<TelemetryEventHub>,
 }
 
+impl std::fmt::Debug for TelemetryServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryServerConfig")
+            .field("auth", &self.auth)
+            .field("ui_enabled", &self.ui_enabled)
+            .field("ui_assets_present", &self.ui_assets.is_some())
+            .field("stream_replay_window", &self.stream_replay_window)
+            .field("stream_heartbeat_interval", &self.stream_heartbeat_interval)
+            .field("event_hub", &self.event_hub)
+            .finish()
+    }
+}
+
 impl Default for TelemetryServerConfig {
     fn default() -> Self {
         Self {
             auth: ResolvedAuthPolicy::default(),
             ui_enabled: true,
+            ui_assets: None,
             stream_replay_window: DEFAULT_REPLAY_WINDOW,
             stream_heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             event_hub: None,
@@ -256,6 +273,7 @@ pub(crate) struct ApiStateInner {
     auth: ResolvedAuthPolicy,
     redactor: SecretRedactor,
     ui_enabled: bool,
+    ui_assets: Option<Arc<dyn UiAssetSource>>,
 }
 
 pub(crate) type ApiState = Arc<ApiStateInner>;
@@ -515,6 +533,7 @@ pub fn build_telemetry_router(
         auth: config.auth,
         redactor,
         ui_enabled: config.ui_enabled,
+        ui_assets: config.ui_assets,
     });
 
     let ingest_routes = Router::new()
@@ -556,12 +575,27 @@ pub fn build_telemetry_router(
         .merge(read_routes)
         .fallback(v1_not_found_handler);
 
-    let _ = state.ui_enabled;
-
     Router::new()
         .nest("/v1", v1_routes)
-        .fallback(v1_not_found_handler)
+        .fallback(root_fallback_handler)
         .with_state(state)
+}
+
+async fn root_fallback_handler(State(state): State<ApiState>, request: Request) -> Response {
+    let raw_path = request.uri().path();
+    if is_v1_api_path(raw_path) {
+        return v1_not_found_handler().await.into_response();
+    }
+
+    if !state.ui_enabled {
+        return ui_disabled_not_found_response(request.method());
+    }
+
+    let Some(assets) = state.ui_assets.as_deref() else {
+        return ui_disabled_not_found_response(request.method());
+    };
+
+    serve_ui_request(request.method(), raw_path, assets)
 }
 
 async fn require_ingest_auth(
