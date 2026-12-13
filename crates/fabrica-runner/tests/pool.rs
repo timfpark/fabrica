@@ -212,10 +212,8 @@ fn pool_env_shell_round_trips_metacharacters_without_expansion_or_execution() {
     let dir = tempdir().unwrap();
     let sentinel = dir.path().join("injected.sentinel");
 
-    let agent_key_name =
-        "agent 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
-    let ro_key_name =
-        "ro 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
+    let agent_key_name = "agent 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
+    let ro_key_name = "ro 'quote' \"dq\" \\bs $VAR $(touch injected.sentinel) `touch injected.sentinel`\nline2.pem";
     let agent_key = dir.path().join(agent_key_name);
     let ro_key = dir.path().join(ro_key_name);
     std::fs::write(&agent_key, "dummy").unwrap();
@@ -315,7 +313,10 @@ printf '%s' "${GH_TOKEN-UNSET}" > "$OUT_DIR/gh_token"
         "sh single-agent eval failed: {}",
         String::from_utf8_lossy(&sh_single.stderr)
     );
-    assert!(!sentinel.exists(), "single-agent eval executed injected command");
+    assert!(
+        !sentinel.exists(),
+        "single-agent eval executed injected command"
+    );
     assert_eq!(
         std::fs::read_to_string(single_capture.join("repo")).unwrap(),
         "acme/demo"
@@ -390,7 +391,10 @@ eval "$EXPORTS"
         "sh full-pool eval failed: {}",
         String::from_utf8_lossy(&sh_full.stderr)
     );
-    assert!(!sentinel.exists(), "full-pool eval executed injected command");
+    assert!(
+        !sentinel.exists(),
+        "full-pool eval executed injected command"
+    );
     assert_eq!(
         std::fs::read_to_string(full_capture.join("subcmd")).unwrap(),
         "doctor"
