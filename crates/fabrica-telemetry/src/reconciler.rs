@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::secret::SecretRedactor;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{CorrelationContext, LogRecord, compute_issue_trace_id, events};
 use fabrica_core::telemetry_api::{
     ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
@@ -790,7 +790,8 @@ pub(crate) fn materialize_issue_lifecycle(
         .rev()
         .find(|e| {
             !e.agent.trim().is_empty()
-                && ((e.event == events::WORK_CLAIMED && e.stage != Some(Stage::Review))
+                && ((e.event == events::WORK_CLAIMED
+                    && e.stage.as_ref().and_then(StageId::as_known_stage) != Some(Stage::Review))
                     || matches!(
                         e.event.as_str(),
                         events::PR_OPENED
@@ -992,7 +993,9 @@ fn derive_lifecycle_status(
     }
     if let Some(opened_ts) = pr_opened_at {
         let later_author_work = sorted_runner.iter().any(|e| {
-            e.ts > opened_ts && e.event == events::WORK_CLAIMED && e.stage != Some(Stage::Review)
+            e.ts > opened_ts
+                && e.event == events::WORK_CLAIMED
+                && e.stage.as_ref().and_then(StageId::as_known_stage) != Some(Stage::Review)
         });
         if !later_author_work {
             return IssueLifecycleStatus::AwaitingReview;
@@ -1062,6 +1065,7 @@ fn build_human_merge_reconciled_events(
             agent: reconciler_agent.to_string(),
             repo: lifecycle.repo.clone(),
             run_id: "reconciler".to_string(),
+            workflow: None,
             stage: None,
             issue_number: Some(lifecycle.issue_number),
             issue_trace_id: Some(lifecycle.issue_trace_id.clone()),
@@ -1114,6 +1118,7 @@ fn build_human_merge_reconciled_events(
                 agent: reconciler_agent.to_string(),
                 repo: lifecycle.repo.clone(),
                 run_id: "reconciler".to_string(),
+                workflow: None,
                 stage: None,
                 issue_number: Some(lifecycle.issue_number),
                 issue_trace_id: Some(lifecycle.issue_trace_id.clone()),
@@ -1380,7 +1385,8 @@ mod tests {
             agent: agent.to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-1".to_string(),
-            stage,
+            workflow: None,
+            stage: stage.map(Into::into),
             issue_number: Some(issue_number),
             issue_trace_id: Some(compute_issue_trace_id("octo/demo", issue_number)),
             pr_number,

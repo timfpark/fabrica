@@ -14,7 +14,7 @@ use crate::query::{
 };
 use crate::watermark::acquire_ingest_seq_lock;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventsPageResponse, ExecutionBaselineRecord,
@@ -145,20 +145,21 @@ where
     sqlx_core::query::query(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
-            stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+            workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
             last_error, last_seen_at, stopped_at
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
-            $7, $8, $9, $10, $11, $12,
-            $13, $14, $15,
-            $16, $17, $18
+            $7, $8, $9, $10, $11, $12, $13,
+            $14, $15, $16,
+            $17, $18, $19
          )
          ON CONFLICT (repo, agent) DO UPDATE SET
             run_id = EXCLUDED.run_id,
             runner_version = EXCLUDED.runner_version,
             host_profile_json = EXCLUDED.host_profile_json,
             reported_state = EXCLUDED.reported_state,
+            workflow = EXCLUDED.workflow,
             stage = EXCLUDED.stage,
             stage_started_at = EXCLUDED.stage_started_at,
             issue_number = EXCLUDED.issue_number,
@@ -179,7 +180,8 @@ where
     .bind(&state.runner_version)
     .bind(host_profile_json)
     .bind(runner_state_as_str(state.reported_state))
-    .bind(state.stage.map(Stage::as_str))
+    .bind(state.workflow.as_str())
+    .bind(state.stage.as_ref().map(StageId::as_str))
     .bind(state.stage_started_at)
     .bind(issue_number)
     .bind(&state.issue_trace_id)
@@ -210,6 +212,7 @@ async fn upsert_fleet_projection(
             repo,
             agent,
             run_id,
+            workflow,
             stopped_at,
         } => {
             let placeholder_host = serde_json::to_value(unknown_host_profile()).map_err(|e| {
@@ -219,13 +222,14 @@ async fn upsert_fleet_projection(
             sqlx_core::query::query(
                 "INSERT INTO agent_fleet_state (
                     repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                    active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-                    last_seen_at, stopped_at
+                    workflow, active_issue_count, polling_interval_seconds,
+                    heartbeat_interval_seconds, last_seen_at, stopped_at
                  ) VALUES (
-                    $1, $2, $3, 'unknown', $4, 'idle', 0, 0, 0, $5, $5
+                    $1, $2, $3, 'unknown', $4, 'idle', $5, 0, 0, 0, $6, $6
                  )
                  ON CONFLICT (repo, agent) DO UPDATE SET
                     reported_state = 'idle',
+                    workflow = EXCLUDED.workflow,
                     stage = NULL,
                     stage_started_at = NULL,
                     active_issue_count = 0,
@@ -237,6 +241,7 @@ async fn upsert_fleet_projection(
             .bind(agent)
             .bind(run_id)
             .bind(placeholder_host)
+            .bind(workflow.as_str())
             .bind(stopped_at)
             .execute(&mut **tx)
             .await
@@ -389,12 +394,12 @@ impl TelemetryStore for PostgresTelemetryStore {
                 let inserted = sqlx_core::query::query(
                     "INSERT INTO telemetry_events (
                         event_id, telemetry_schema_version, ts, level, event, agent, repo,
-                        run_id, stage, issue_number, issue_trace_id, pr_number,
+                        run_id, workflow, stage, issue_number, issue_trace_id, pr_number,
                         base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
                      ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7,
-                        $8, $9, $10, $11, $12,
-                        $13, $14, $15, $16, $17
+                        $8, $9, $10, $11, $12, $13,
+                        $14, $15, $16, $17, $18
                      )
                      ON CONFLICT (event_id) DO NOTHING
                      RETURNING seq",
@@ -407,7 +412,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                 .bind(&record.agent)
                 .bind(&record.repo)
                 .bind(&record.run_id)
-                .bind(record.stage.map(Stage::as_str))
+                .bind(record.workflow.as_str())
+                .bind(record.stage.as_ref().map(StageId::as_str))
                 .bind(issue_number)
                 .bind(&record.issue_trace_id)
                 .bind(pr_number)
@@ -601,7 +607,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(async move {
             let row = sqlx_core::query::query(
                 "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, \
-                 stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, \
+                 workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, \
                  active_issue_count, polling_interval_seconds, heartbeat_interval_seconds, \
                  last_error, last_seen_at, stopped_at \
                  FROM agent_fleet_state \
@@ -708,7 +714,7 @@ impl TelemetryStore for PostgresTelemetryStore {
         Box::pin(async move {
             let rows = sqlx_core::query::query(
                 "SELECT seq, event_id, telemetry_schema_version, ts, level, event, agent, repo, \
-                 run_id, stage, issue_number, issue_trace_id, pr_number, base_sha, head_sha, \
+                 run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, head_sha, \
                  merge_commit_sha, copilot_session_id, fields_json \
                  FROM telemetry_events \
                  WHERE repo = $1 AND issue_trace_id = $2 \

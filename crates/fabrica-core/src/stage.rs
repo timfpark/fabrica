@@ -92,3 +92,175 @@ impl FromStr for Stage {
         }
     }
 }
+
+/// Validation error returned when constructing a [`StageId`] that does not match
+/// `^[a-z][a-z0-9_]*$`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid stage identifier '{0}': must match ^[a-z][a-z0-9_]*$")]
+pub struct InvalidStageIdError(pub String);
+
+/// Validated open-ended stage identifier for telemetry events, fleet state, and API DTOs.
+///
+/// Accepts lowercase `snake_case` identifiers matching `^[a-z][a-z0-9_]*$`, including all
+/// built-in [`Stage`] variants as well as future or custom workflow stages (for example,
+/// `security_scan` or `design_critique`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StageId(String);
+
+impl StageId {
+    /// Validates and constructs a [`StageId`] matching `^[a-z][a-z0-9_]*$`.
+    pub fn new(raw: impl Into<String>) -> Result<Self, InvalidStageIdError> {
+        let s = raw.into();
+        if Self::is_valid(&s) {
+            Ok(Self(s))
+        } else {
+            Err(InvalidStageIdError(s))
+        }
+    }
+
+    /// Returns `true` if `s` matches `^[a-z][a-z0-9_]*$`.
+    pub fn is_valid(s: &str) -> bool {
+        let mut bytes = s.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !first.is_ascii_lowercase() {
+            return false;
+        }
+        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Maps this identifier back to a built-in 7-stage [`Stage`] variant when it matches one.
+    pub fn as_known_stage(&self) -> Option<Stage> {
+        Stage::from_str(&self.0).ok()
+    }
+}
+
+impl From<Stage> for StageId {
+    fn from(stage: Stage) -> Self {
+        Self(stage.as_str().to_string())
+    }
+}
+
+impl From<StageId> for String {
+    fn from(id: StageId) -> Self {
+        id.0
+    }
+}
+
+impl TryFrom<String> for StageId {
+    type Error = InvalidStageIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for StageId {
+    type Error = InvalidStageIdError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl FromStr for StageId {
+    type Err = InvalidStageIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl AsRef<str> for StageId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for StageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<Stage> for StageId {
+    fn eq(&self, other: &Stage) -> bool {
+        self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<str> for StageId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for StageId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_id_accepts_all_builtin_stages_and_custom_stages() {
+        for stage in Stage::ALL {
+            let id = StageId::from(stage);
+            assert_eq!(id.as_str(), stage.as_str());
+            assert_eq!(id.as_known_stage(), Some(stage));
+            assert_eq!(id, stage);
+            let json = serde_json::to_string(&id).unwrap();
+            let parsed: StageId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, id);
+        }
+
+        for custom in ["security_scan", "design_critique", "soak_v2", "a", "a_0_b"] {
+            let id = StageId::new(custom).expect("valid custom stage id");
+            assert_eq!(id.as_str(), custom);
+            assert_eq!(id.as_known_stage(), None);
+            let json = serde_json::to_string(&id).unwrap();
+            assert_eq!(json, format!("\"{custom}\""));
+            let parsed: StageId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, id);
+        }
+    }
+
+    #[test]
+    fn stage_id_rejects_invalid_identifiers_and_bad_json() {
+        for invalid in [
+            "",
+            "Review",
+            "UPPER",
+            "1stage",
+            "_leading",
+            "design-critique",
+            "with space",
+            " trailing",
+            "trailing ",
+            "stage.name",
+        ] {
+            assert!(
+                StageId::new(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            assert!(
+                serde_json::from_str::<StageId>(&json).is_err(),
+                "expected JSON {json} to fail deserialization"
+            );
+        }
+    }
+}

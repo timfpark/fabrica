@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{
-    HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, compute_issue_trace_id,
+    HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, WorkflowId, compute_issue_trace_id,
     event_fields, events, sha256_hex,
 };
 use fabrica_core::telemetry_api::{
@@ -17,6 +17,7 @@ pub enum FleetProjection {
         repo: String,
         agent: String,
         run_id: String,
+        workflow: WorkflowId,
         stopped_at: DateTime<Utc>,
     },
 }
@@ -44,7 +45,8 @@ pub fn extract_fleet_projection(record: &LogRecord) -> Option<FleetProjection> {
                     runner_version: parsed.runner_version,
                     host_profile: parsed.host_profile,
                     reported_state: parsed.state,
-                    stage: record.stage,
+                    workflow: record.workflow.clone(),
+                    stage: record.stage.clone(),
                     stage_started_at: parsed.stage_started_at,
                     issue_number: record.issue_number,
                     issue_trace_id,
@@ -63,6 +65,7 @@ pub fn extract_fleet_projection(record: &LogRecord) -> Option<FleetProjection> {
             repo: record.repo.clone(),
             agent: record.agent.clone(),
             run_id: record.run_id.clone(),
+            workflow: record.workflow.clone(),
             stopped_at: record.ts,
         }),
         _ => None,
@@ -249,7 +252,7 @@ mod tests {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-42".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(Stage::Implementation.into()),
             issue_number: Some(49),
             pr_number: Some(101),
             ..Default::default()
@@ -284,7 +287,8 @@ mod tests {
         assert_eq!(state.repo, "octo/demo");
         assert_eq!(state.agent, "octo-agent-alejandro[bot]");
         assert_eq!(state.reported_state, RunnerState::Active);
-        assert_eq!(state.stage, Some(Stage::Implementation));
+        assert_eq!(state.workflow, WorkflowId::feature_delivery());
+        assert_eq!(state.stage, Some(Stage::Implementation.into()));
         assert_eq!(state.issue_number, Some(49));
         assert_eq!(state.pr_number, Some(101));
         assert_eq!(state.stopped_at, None);
@@ -315,7 +319,7 @@ mod tests {
             agent: "octo-agent-beatriz[bot]".to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-99".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(Stage::Implementation.into()),
             issue_number: Some(49),
             pr_number: Some(200),
             head_sha: Some("deadbeef".to_string()),

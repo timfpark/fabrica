@@ -1,7 +1,7 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::config::LogLevel;
-use fabrica_core::stage::Stage;
-use fabrica_core::telemetry::{MetricKind, RunnerState};
+use fabrica_core::stage::StageId;
+use fabrica_core::telemetry::{MetricKind, RunnerState, WorkflowId};
 use fabrica_core::telemetry_api::{AgentIssueRole, IssueLifecycleStatus, TelemetryStoreError};
 use std::str::FromStr;
 
@@ -73,9 +73,14 @@ pub fn str_to_log_level(raw: &str) -> Result<LogLevel, TelemetryStoreError> {
     }
 }
 
-pub fn str_to_stage(raw: &str) -> Result<Stage, TelemetryStoreError> {
-    Stage::from_str(raw)
+pub fn str_to_stage(raw: &str) -> Result<StageId, TelemetryStoreError> {
+    StageId::from_str(raw)
         .map_err(|err| TelemetryStoreError::Query(format!("invalid stage '{raw}': {err}")))
+}
+
+pub fn str_to_workflow(raw: &str) -> Result<WorkflowId, TelemetryStoreError> {
+    WorkflowId::from_str(raw)
+        .map_err(|err| TelemetryStoreError::Query(format!("invalid workflow '{raw}': {err}")))
 }
 
 pub fn str_to_runner_state(raw: &str) -> Result<RunnerState, TelemetryStoreError> {
