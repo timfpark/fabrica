@@ -1,15 +1,140 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
 use crate::secret::SecretRedactor;
-use crate::stage::Stage;
+use crate::stage::StageId;
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::LazyLock;
 use uuid::Uuid;
+
+/// Default workflow identifier applied when a producer omits `workflow`.
+pub const DEFAULT_WORKFLOW: &str = "feature_delivery";
+
+/// Validation error returned when constructing a [`WorkflowId`] that does not match
+/// `^[a-z][a-z0-9_-]*$`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid workflow identifier '{0}': must match ^[a-z][a-z0-9_-]*$")]
+pub struct InvalidWorkflowIdError(pub String);
+
+/// Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.
+///
+/// Accepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,
+/// `feature_delivery`, `security-review`, or `signal_synthesis`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WorkflowId(String);
+
+impl WorkflowId {
+    /// Validates and constructs a [`WorkflowId`] matching `^[a-z][a-z0-9_-]*$`.
+    pub fn new(raw: impl Into<String>) -> Result<Self, InvalidWorkflowIdError> {
+        let s = raw.into();
+        if Self::is_valid(&s) {
+            Ok(Self(s))
+        } else {
+            Err(InvalidWorkflowIdError(s))
+        }
+    }
+
+    /// Returns the default `feature_delivery` workflow identifier.
+    pub fn feature_delivery() -> Self {
+        Self(DEFAULT_WORKFLOW.to_string())
+    }
+
+    /// Returns `true` if `s` matches `^[a-z][a-z0-9_-]*$`.
+    pub fn is_valid(s: &str) -> bool {
+        let mut bytes = s.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !first.is_ascii_lowercase() {
+            return false;
+        }
+        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl Default for WorkflowId {
+    fn default() -> Self {
+        Self::feature_delivery()
+    }
+}
+
+impl From<WorkflowId> for String {
+    fn from(id: WorkflowId) -> Self {
+        id.0
+    }
+}
+
+impl TryFrom<String> for WorkflowId {
+    type Error = InvalidWorkflowIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for WorkflowId {
+    type Error = InvalidWorkflowIdError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl FromStr for WorkflowId {
+    type Err = InvalidWorkflowIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl AsRef<str> for WorkflowId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for WorkflowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for WorkflowId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for WorkflowId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Serde helper deserializing an optional/nullable `workflow` field with fallback to
+/// [`WorkflowId::feature_delivery`] while still validating non-null strings.
+pub fn deserialize_workflow_or_default<'de, D>(deserializer: D) -> Result<WorkflowId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<WorkflowId>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 // ---------- Canonical ADR 0003 metric names ----------
 
@@ -87,7 +212,8 @@ pub struct OtelCorrelationContext {
     pub agent: String,
     pub repo: String,
     pub run_id: String,
-    pub stage: Option<Stage>,
+    pub workflow: Option<WorkflowId>,
+    pub stage: Option<StageId>,
     pub issue_number: Option<u64>,
     pub issue_trace_id: Option<String>,
     pub pr_number: Option<u64>,
@@ -119,7 +245,13 @@ pub fn build_otel_resource_attributes(
     if !ctx.run_id.is_empty() {
         pairs.insert("fabrica.run_id".to_string(), ctx.run_id.clone());
     }
-    if let Some(stage) = ctx.stage {
+    if let Some(workflow) = &ctx.workflow {
+        pairs.insert(
+            "fabrica.workflow".to_string(),
+            workflow.as_str().to_string(),
+        );
+    }
+    if let Some(stage) = &ctx.stage {
         pairs.insert("fabrica.stage".to_string(), stage.as_str().to_string());
     }
     if let Some(issue) = ctx.issue_number {
@@ -373,8 +505,10 @@ pub struct CorrelationContext {
     pub agent: String,
     pub repo: String,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowId>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>,
+    pub stage: Option<StageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -402,8 +536,10 @@ pub struct LogRecord {
     pub agent: String,
     pub repo: String,
     pub run_id: String,
+    #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
+    pub workflow: WorkflowId,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>,
+    pub stage: Option<StageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,7 +581,8 @@ impl LogRecord {
             agent: ctx.agent.clone(),
             repo: ctx.repo.clone(),
             run_id: ctx.run_id.clone(),
-            stage: ctx.stage,
+            workflow: ctx.workflow.clone().unwrap_or_default(),
+            stage: ctx.stage.clone(),
             issue_number: ctx.issue_number,
             issue_trace_id,
             pr_number: ctx.pr_number,
@@ -472,8 +609,14 @@ impl LogRecord {
             LogLevel::Error => "ERROR",
         };
         let ts_str = self.ts.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let workflow_part = if self.workflow.as_str() == DEFAULT_WORKFLOW {
+            String::new()
+        } else {
+            format!(" workflow={}", self.workflow.as_str())
+        };
         let stage_part = self
             .stage
+            .as_ref()
             .map_or_default(|s| format!(" stage={}", s.as_str()));
         let issue_part = self.issue_number.map_or_default(|n| format!(" issue=#{n}"));
         let pr_part = self.pr_number.map_or_default(|n| format!(" pr=#{n}"));
@@ -492,7 +635,7 @@ impl LogRecord {
         };
 
         let raw = format!(
-            "{ts_str} [{level_str}] {}{stage_part}{issue_part}{pr_part}{fields_summary}",
+            "{ts_str} [{level_str}] {}{workflow_part}{stage_part}{issue_part}{pr_part}{fields_summary}",
             self.event
         );
         redactor.redact(&raw)
@@ -661,7 +804,8 @@ pub struct RunnerStoppedFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerLiveSnapshot {
     pub state: RunnerState,
-    pub stage: Option<Stage>,
+    pub workflow: Option<WorkflowId>,
+    pub stage: Option<StageId>,
     pub stage_started_at: Option<DateTime<Utc>>,
     pub issue_number: Option<u64>,
     pub issue_trace_id: Option<String>,
@@ -675,6 +819,7 @@ impl Default for RunnerLiveSnapshot {
     fn default() -> Self {
         Self {
             state: RunnerState::Idle,
+            workflow: None,
             stage: None,
             stage_started_at: None,
             issue_number: None,
@@ -734,7 +879,8 @@ pub fn redact_log_record(record: &LogRecord, redactor: &SecretRedactor) -> LogRe
         agent: redactor.redact(&record.agent),
         repo: redactor.redact(&record.repo),
         run_id: redactor.redact(&record.run_id),
-        stage: record.stage,
+        workflow: record.workflow.clone(),
+        stage: record.stage.clone(),
         issue_number: record.issue_number,
         issue_trace_id: record.issue_trace_id.as_deref().map(|s| redactor.redact(s)),
         pr_number: record.pr_number,
@@ -859,6 +1005,7 @@ impl MetricsSinkPort for NoopMetricsSinkPort {
 mod tests {
     use super::*;
     use crate::secret::SecretString;
+    use crate::stage::Stage;
 
     #[test]
     fn issue_trace_id_is_deterministic_case_insensitive_and_32_hex() {
@@ -878,7 +1025,8 @@ mod tests {
             agent: "agent-a".to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-1".to_string(),
-            stage: Some(Stage::Review),
+            workflow: Some(WorkflowId::new("security-review").unwrap()),
+            stage: Some(StageId::from(Stage::Review)),
             issue_number: Some(10),
             issue_trace_id: Some("4d8f2a1c9b7e3051a6c4e2d8f0193b7a".to_string()),
             pr_number: Some(25),
@@ -886,6 +1034,7 @@ mod tests {
         let merged = build_otel_resource_attributes(Some("service.name=fabrica,env=dev"), &ctx);
         assert!(merged.contains("service.name=fabrica"));
         assert!(merged.contains("fabrica.agent=agent-a"));
+        assert!(merged.contains("fabrica.workflow=security-review"));
         assert!(merged.contains("fabrica.stage=review"));
         assert!(merged.contains("fabrica.issue=10"));
         assert!(merged.contains("fabrica.pr=25"));
@@ -895,6 +1044,91 @@ mod tests {
             tp,
             "00-4d8f2a1c9b7e3051a6c4e2d8f0193b7a-0123456789abcdef-01"
         );
+    }
+
+    #[test]
+    fn workflow_id_validates_format_and_defaults_to_feature_delivery() {
+        assert_eq!(WorkflowId::default().as_str(), DEFAULT_WORKFLOW);
+        for valid in [
+            "feature_delivery",
+            "security-review",
+            "signal_synthesis",
+            "soak-v2",
+            "a",
+        ] {
+            let wf = WorkflowId::new(valid).expect("valid workflow id");
+            assert_eq!(wf.as_str(), valid);
+            let json = serde_json::to_string(&wf).unwrap();
+            let parsed: WorkflowId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, wf);
+        }
+        for invalid in [
+            "",
+            "FeatureDelivery",
+            "1workflow",
+            "_leading",
+            "-leading",
+            "with space",
+            "dot.name",
+        ] {
+            assert!(
+                WorkflowId::new(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            assert!(serde_json::from_str::<WorkflowId>(&json).is_err());
+        }
+    }
+
+    #[test]
+    fn log_record_deserializes_legacy_payload_without_workflow_and_custom_stages() {
+        let legacy_json = r#"{
+            "telemetry_schema_version": 1,
+            "event_id": "evt-legacy-1",
+            "ts": "2026-12-12T12:00:00Z",
+            "level": "info",
+            "event": "copilot.completed",
+            "agent": "octo-agent-alejandro[bot]",
+            "repo": "octo/demo",
+            "run_id": "run-1",
+            "stage": "implementation"
+        }"#;
+        let legacy: LogRecord = serde_json::from_str(legacy_json).expect("legacy log record");
+        assert_eq!(legacy.workflow, WorkflowId::feature_delivery());
+        assert_eq!(legacy.stage, Some(StageId::from(Stage::Implementation)));
+
+        let custom_json = r#"{
+            "telemetry_schema_version": 1,
+            "event_id": "evt-custom-1",
+            "ts": "2026-12-12T12:05:00Z",
+            "level": "info",
+            "event": "copilot.completed",
+            "agent": "octo-agent-alejandro[bot]",
+            "repo": "octo/demo",
+            "run_id": "run-2",
+            "workflow": "security-review",
+            "stage": "security_scan"
+        }"#;
+        let custom: LogRecord = serde_json::from_str(custom_json).expect("custom log record");
+        assert_eq!(custom.workflow.as_str(), "security-review");
+        assert_eq!(
+            custom.stage.as_ref().map(StageId::as_str),
+            Some("security_scan")
+        );
+
+        let null_workflow_json = r#"{
+            "telemetry_schema_version": 1,
+            "event_id": "evt-null-wf",
+            "ts": "2026-12-12T12:06:00Z",
+            "level": "info",
+            "event": "runner.started",
+            "agent": "octo-agent-alejandro[bot]",
+            "repo": "octo/demo",
+            "run_id": "run-3",
+            "workflow": null
+        }"#;
+        let null_wf: LogRecord = serde_json::from_str(null_workflow_json).expect("null workflow");
+        assert_eq!(null_wf.workflow, WorkflowId::feature_delivery());
     }
 
     #[test]
@@ -947,7 +1181,7 @@ mod tests {
             agent: "adam".to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-123".to_string(),
-            stage: Some(Stage::Readiness),
+            stage: Some(StageId::from(Stage::Readiness)),
             issue_number: Some(10),
             ..Default::default()
         };

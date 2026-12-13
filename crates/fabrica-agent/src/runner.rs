@@ -377,6 +377,7 @@ impl IssueAgentRunner {
         let prev = self.heartbeat.snapshot();
         self.heartbeat.update(RunnerLiveSnapshot {
             state,
+            workflow: prev.workflow,
             stage: None,
             stage_started_at: None,
             issue_number: None,
@@ -2271,7 +2272,7 @@ impl IssueAgentRunner {
             agent: self.ctx.agent_login.clone(),
             repo: self.ctx.repo.clone(),
             run_id: self.ctx.run_id.clone(),
-            stage,
+            stage: stage.map(Into::into),
             issue_number: Some(issue_number),
             issue_trace_id: Some(compute_issue_trace_id(&self.ctx.repo, issue_number)),
             ..Default::default()
@@ -2310,7 +2311,8 @@ impl IssueAgentRunner {
         let prev = self.heartbeat.snapshot();
         self.heartbeat.update(RunnerLiveSnapshot {
             state: RunnerState::Active,
-            stage: Some(to),
+            workflow: corr.workflow.clone().or(prev.workflow),
+            stage: Some(to.into()),
             stage_started_at: Some(now),
             issue_number: corr.issue_number,
             issue_trace_id: corr.issue_trace_id.clone(),
@@ -2472,7 +2474,7 @@ impl IssueAgentRunner {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
         labels.insert("agent".to_string(), corr.agent.clone());
-        if let Some(stage) = corr.stage {
+        if let Some(stage) = &corr.stage {
             labels.insert("stage".to_string(), stage.as_str().to_string());
         }
         labels.insert("source".to_string(), "runner_gate".to_string());
@@ -4044,12 +4046,12 @@ mod tests {
         let hb_snaps = hb.0.lock().unwrap();
         assert!(hb_snaps.iter().any(|s| {
             s.state == RunnerState::Active
-                && s.stage == Some(Stage::Readiness)
+                && s.stage == Some(Stage::Readiness.into())
                 && s.issue_number == Some(11)
         }));
         assert!(hb_snaps.iter().any(|s| {
             s.state == RunnerState::Active
-                && s.stage == Some(Stage::Implementation)
+                && s.stage == Some(Stage::Implementation.into())
                 && s.issue_number == Some(11)
         }));
         assert_eq!(hb_snaps.last().unwrap().state, RunnerState::Idle);

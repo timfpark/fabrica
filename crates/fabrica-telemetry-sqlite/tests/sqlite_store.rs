@@ -1,10 +1,10 @@
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::config::LogLevel;
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
-    RunnerStopReason, RunnerStoppedFields, compute_issue_trace_id, event_fields, events,
-    fields_from_serialize,
+    RunnerStopReason, RunnerStoppedFields, WorkflowId, compute_issue_trace_id, event_fields,
+    events, fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
@@ -59,7 +59,7 @@ fn make_heartbeat_event(
         agent: agent.to_string(),
         repo: repo.to_string(),
         run_id: run_id.to_string(),
-        stage: active_stage,
+        stage: active_stage.map(Into::into),
         issue_number,
         ..Default::default()
     };
@@ -160,8 +160,8 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
     assert_eq!(store.schema_version().await.expect("version 0"), 0);
 
     let applied_first = store.run_migrations().expect("run migrations");
-    assert_eq!(applied_first, 1);
-    assert_eq!(store.schema_version().await.expect("version 1"), 1);
+    assert_eq!(applied_first, 2);
+    assert_eq!(store.schema_version().await.expect("version 2"), 2);
 
     // Re-running migrations on the same handle is a no-op.
     let applied_second = store.run_migrations().expect("idempotent rerun");
@@ -178,7 +178,7 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
 
     // Reopening existing DB with auto_migrate=true stays idempotent and keeps WAL.
     let reopened = SqliteTelemetryStore::open(&db_path).expect("reopen existing db");
-    assert_eq!(reopened.schema_version().await.expect("version 1"), 1);
+    assert_eq!(reopened.schema_version().await.expect("version 2"), 2);
     let reopened_pragmas = reopened.pragma_state().expect("reopened pragmas");
     assert_eq!(reopened_pragmas.journal_mode, "wal");
     assert!(reopened_pragmas.foreign_keys);
@@ -194,7 +194,7 @@ async fn ingest_events_and_metrics_suppress_duplicates_and_reject_invalid_rows()
         agent: "agent-alpha[bot]".to_string(),
         repo: "octo/alpha".to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::Implementation),
+        stage: Some(Stage::Implementation.into()),
         issue_number: Some(48),
         ..Default::default()
     };
@@ -405,7 +405,7 @@ async fn issue_participants_and_lifecycle_queries_support_all_repo_and_role_filt
         agent: "agent-a[bot]".to_string(),
         repo: "octo/alpha".to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::Implementation),
+        stage: Some(Stage::Implementation.into()),
         issue_number: Some(1),
         ..Default::default()
     };
@@ -422,7 +422,7 @@ async fn issue_participants_and_lifecycle_queries_support_all_repo_and_role_filt
         agent: "agent-a[bot]".to_string(),
         repo: "octo/beta".to_string(),
         run_id: "run-2".to_string(),
-        stage: Some(Stage::Review),
+        stage: Some(Stage::Review.into()),
         issue_number: Some(10),
         pr_number: Some(101),
         ..Default::default()
@@ -983,7 +983,8 @@ async fn get_and_upsert_fleet_state_enforce_monotonic_last_seen_at() {
         runner_version: "0.1.0".to_string(),
         host_profile: sample_host_profile(),
         reported_state: RunnerState::Active,
-        stage: Some(Stage::Implementation),
+        workflow: WorkflowId::feature_delivery(),
+        stage: Some(Stage::Implementation.into()),
         stage_started_at: Some(t0 - Duration::seconds(15)),
         issue_number: Some(48),
         issue_trace_id: Some(compute_issue_trace_id("octo/alpha", 48)),
@@ -1090,4 +1091,150 @@ async fn insert_execution_baselines_deduplicates_by_event_id() {
         .await
         .expect("query inserted baseline");
     assert_eq!(rows, vec![rec]);
+}
+
+#[tokio::test]
+async fn custom_stage_and_workflow_roundtrip_across_events_and_fleet_state() {
+    let store = SqliteTelemetryStore::open_in_memory().expect("in-memory");
+    let t0 = dt("2026-12-11T17:00:00Z");
+
+    let custom_wf = WorkflowId::new("security_audit").expect("valid workflow");
+    let custom_stage = StageId::new("security_scan").expect("valid stage");
+    let corr = CorrelationContext {
+        agent: "agent-sec[bot]".to_string(),
+        repo: "octo/alpha".to_string(),
+        run_id: "run-sec-1".to_string(),
+        workflow: Some(custom_wf.clone()),
+        stage: Some(custom_stage.clone()),
+        issue_number: Some(127),
+        ..Default::default()
+    };
+
+    let hb = RunnerHeartbeatFields {
+        state: RunnerState::Active,
+        runner_version: "0.2.0".to_string(),
+        host_profile: sample_host_profile(),
+        stage_started_at: Some(t0 - Duration::seconds(5)),
+        model: Some("gemini-4-neon".to_string()),
+        active_issue_count: 1,
+        polling_interval_seconds: 60,
+        heartbeat_interval_seconds: 30,
+        last_error: None,
+    };
+    let mut hb_rec = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_HEARTBEAT,
+        &corr,
+        t0,
+        fields_from_serialize(&hb),
+    );
+    hb_rec.event_id = "sec-hb-1".to_string();
+
+    let mut stage_rec = LogRecord::new(
+        LogLevel::Info,
+        events::WORK_CLAIMED,
+        &corr,
+        t0 + Duration::seconds(1),
+        Map::new(),
+    );
+    stage_rec.event_id = "sec-stage-1".to_string();
+    stage_rec.stage = Some(StageId::new("design_critique").expect("valid stage"));
+
+    let outcome = store
+        .ingest_events(&[hb_rec.clone(), stage_rec.clone()])
+        .await
+        .expect("ingest custom stage/workflow");
+    assert_eq!(outcome.response.accepted, 2);
+
+    let stored = store
+        .list_events_after_seq(Some("octo/alpha"), Some("agent-sec[bot]"), 0, 10)
+        .await
+        .expect("list events");
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].record.workflow, custom_wf);
+    assert_eq!(stored[0].record.stage, Some(custom_stage.clone()));
+    assert_eq!(stored[1].record.workflow, custom_wf);
+    assert_eq!(
+        stored[1].record.stage.as_ref().map(StageId::as_str),
+        Some("design_critique")
+    );
+
+    let fleet = store
+        .get_fleet_state("octo/alpha", "agent-sec[bot]")
+        .await
+        .expect("get fleet")
+        .expect("fleet row present");
+    assert_eq!(fleet.workflow, custom_wf);
+    assert_eq!(fleet.stage, Some(custom_stage));
+}
+
+#[tokio::test]
+async fn migration_0002_workflow_backfills_legacy_rows_to_feature_delivery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v1.db");
+
+    // Seed a database at schema version 1 with pre-existing telemetry_events & agent_fleet_state rows.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .expect("create schema_migrations");
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .expect("apply 0001_init");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-10T00:00:00.000000000Z')",
+            [],
+        )
+        .expect("record v1");
+        conn.execute(
+            "INSERT INTO telemetry_events (
+                event_id, telemetry_schema_version, ts, level, event, agent, repo,
+                run_id, stage, issue_number, issue_trace_id, pr_number,
+                base_sha, head_sha, merge_commit_sha, copilot_session_id, fields_json
+            ) VALUES (
+                'legacy-ev-1', 1, '2026-12-10T10:00:00.000000000Z', 'info', 'work.claimed',
+                'agent-legacy[bot]', 'octo/alpha', 'run-legacy', 'implementation',
+                42, 'trace-42', NULL, NULL, NULL, NULL, NULL, '{}'
+            )",
+            [],
+        )
+        .expect("insert legacy event");
+        conn.execute(
+            "INSERT INTO agent_fleet_state (
+                repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                last_error, last_seen_at, stopped_at
+            ) VALUES (
+                'octo/alpha', 'agent-legacy[bot]', 'run-legacy', '0.1.0',
+                '{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_count\":4,\"containerized\":true}',
+                'active', 'implementation', '2026-12-10T10:00:00.000000000Z',
+                42, 'trace-42', NULL, 'gemini-4-neon', 1, 60, 30, NULL,
+                '2026-12-10T10:00:00.000000000Z', NULL
+            )",
+            [],
+        )
+        .expect("insert legacy fleet row");
+    }
+
+    // Reopen through SqliteTelemetryStore to auto-apply 0002_workflow.sql.
+    let store = SqliteTelemetryStore::open(&db_path).expect("upgrade legacy db");
+    assert_eq!(store.schema_version().await.expect("version 2"), 2);
+
+    let events = store
+        .list_events_after_seq(Some("octo/alpha"), Some("agent-legacy[bot]"), 0, 10)
+        .await
+        .expect("read legacy event");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].record.workflow, WorkflowId::feature_delivery());
+    assert_eq!(events[0].record.stage, Some(Stage::Implementation.into()));
+
+    let fleet = store
+        .get_fleet_state("octo/alpha", "agent-legacy[bot]")
+        .await
+        .expect("read legacy fleet")
+        .expect("legacy fleet present");
+    assert_eq!(fleet.workflow, WorkflowId::feature_delivery());
+    assert_eq!(fleet.stage, Some(Stage::Implementation.into()));
 }
