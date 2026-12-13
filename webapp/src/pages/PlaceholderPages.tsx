@@ -1,12 +1,4 @@
-import { Link, useParams } from "react-router";
-import {
-  ExternalGitHubLink,
-  KeyValueList,
-  Panel,
-  RepoBadge,
-  StateNotice,
-} from "../components";
-import { buildTabHref } from "../lib/routes";
+import { KeyValueList, Panel, RepoBadge, StateNotice } from "../components";
 import { useShell } from "../shell/ShellContext";
 import styles from "./PlaceholderPages.module.css";
 
@@ -65,91 +57,6 @@ function ViewPlaceholder({
             {
               label: "Data source",
               value: endpointHint,
-              mono: true,
-            },
-          ]}
-        />
-      </Panel>
-    </div>
-  );
-}
-
-export function IssuesPage() {
-  return (
-    <ViewPlaceholder
-      heading="Issues"
-      description="Paginated issue lifecycles across repositories with status and role slicing."
-      endpointHint="GET /v1/issues"
-    />
-  );
-}
-
-export function IssueDetailPage() {
-  const { issueNumber = "" } = useParams();
-  const { filters, searchParams } = useShell();
-
-  const parsedNumber = /^\d+$/.test(issueNumber) ? Number(issueNumber) : NaN;
-  const isValidNumber = Number.isSafeInteger(parsedNumber) && parsedNumber > 0;
-
-  return (
-    <div className={styles["page"]}>
-      <header className={styles["header"]}>
-        <div>
-          <h1 className={styles["title"]}>
-            {isValidNumber ? `Issue #${parsedNumber}` : "Issue trace"}
-          </h1>
-          <p className={styles["description"]}>
-            Chronological runner stages, phase spans, and reconciled GitHub
-            milestones.
-          </p>
-        </div>
-        <Link
-          to={buildTabHref("/issues", searchParams)}
-          className={styles["inlineLink"]}
-        >
-          Back to Issues
-        </Link>
-      </header>
-
-      <Panel title="Issue trace context">
-        <KeyValueList
-          items={[
-            {
-              label: "Issue",
-              value: isValidNumber ? `#${parsedNumber}` : issueNumber,
-              mono: true,
-            },
-            {
-              label: "Repository",
-              value:
-                filters.repo !== null ? (
-                  <RepoBadge repo={filters.repo} />
-                ) : (
-                  "Not specified"
-                ),
-            },
-            {
-              label: "GitHub",
-              value:
-                filters.repo !== null && isValidNumber ? (
-                  <ExternalGitHubLink
-                    target={{
-                      kind: "issue",
-                      repo: filters.repo,
-                      number: parsedNumber,
-                    }}
-                  >
-                    {`${filters.repo}#${parsedNumber}`}
-                  </ExternalGitHubLink>
-                ) : (
-                  "Select a repository to open on GitHub"
-                ),
-            },
-            {
-              label: "Data source",
-              value: isValidNumber
-                ? `GET /v1/issues/${parsedNumber}/timeline`
-                : "GET /v1/issues",
               mono: true,
             },
           ]}

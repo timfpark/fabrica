@@ -271,6 +271,59 @@ function stubTelemetryFetch(
         );
       }
 
+      if (url.includes("/v1/issues/") && url.includes("/timeline")) {
+        const timelinePayload: components["schemas"]["IssueTimelineResponse"] =
+          {
+            summary: {
+              repo: "timfpark/fabrica",
+              issue_number: 42,
+              issue_trace_id: "trace-timfpark-fabrica-42",
+              status: "in_progress",
+              owner_agent: "octo-agent-alejandro[bot]",
+              pr_number: 108,
+              lead_time_ms: 900_000,
+              cycle_time_ms: 600_000,
+              pre_claim_triage_wait_ms: 60_000,
+              pre_claim_backlog_wait_ms: 240_000,
+              active_agent_execution_ms: 300_000,
+              remote_ci_wait_ms: 120_000,
+              peer_review_queue_wait_ms: 120_000,
+              human_wait_ms: 60_000,
+              unattributed_gap_ms: 0,
+              rework_ms: 0,
+              review_rounds: 1,
+              rework_rounds: 0,
+              escalation_count: 0,
+              total_ai_credits: 1.25,
+              total_input_tokens: 8_000,
+              total_output_tokens: 2_000,
+              updated_at: new Date().toISOString(),
+            },
+            phase_spans: [],
+            stage_breakdown: [],
+            entries: [],
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(timelinePayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/issues")) {
+        const issuesPayload: components["schemas"]["IssuesListResponse"] = {
+          issues: [],
+          next_cursor: null,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(issuesPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
       if (url.includes("/v1/locks/health")) {
         const emptyDist: components["schemas"]["DurationDistribution"] = {
           count: 0,
