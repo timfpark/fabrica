@@ -1,0 +1,86 @@
+# syntax=docker/dockerfile:1.7
+
+# Multi-stage build for `ghcr.io/<owner>/fabrica-telemetry-api` (ADRs 0007, 0008, 0009).
+#
+# Stage 1 (`webapp-builder`): Builds the static Observability Web UI bundle (`webapp/dist/`)
+# using the exact Node.js LTS version pinned in `webapp/package.json` and `.devcontainer/devcontainer.json`.
+# Stage 2 (`builder`): Copies `webapp/dist/` into the Rust workspace and compiles the release
+# `fabrica-telemetry-api` binary (embedding `webapp/dist/` via `rust-embed`) using the exact
+# Rust toolchain pinned in `rust-toolchain.toml` on Ubuntu 24.04 so libc matches the runtime stage.
+# Stage 3 (`runtime`): Minimal non-root Ubuntu 24.04 image with only `ca-certificates`,
+# UID 10001 user `fabrica`, `/var/lib/fabrica` for SQLite WAL persistence, and the stripped
+# `fabrica-telemetry-api` binary (no Node.js, npm, git, gh, copilot, curl, or wget).
+
+FROM node:26.13.1-slim AS webapp-builder
+
+WORKDIR /src/webapp
+
+COPY webapp/package.json webapp/package-lock.json webapp/.npmrc ./
+RUN npm ci
+
+COPY webapp ./
+RUN npm run build
+
+
+FROM ubuntu:24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH \
+    CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Install rustup and the exact pinned toolchain from rust-toolchain.toml.
+COPY rust-toolchain.toml ./
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain none \
+    && rustc --version \
+    && cargo --version
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY --from=webapp-builder /src/webapp/dist ./webapp/dist
+
+RUN cargo build --release --locked -p fabrica-telemetry-api \
+    && strip /src/target/release/fabrica-telemetry-api
+
+
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    FABRICA_TELEMETRY_DATABASE_URL=/var/lib/fabrica/telemetry.db
+
+# Install only CA certificates for outbound HTTPS (GitHub timeline reconciliation).
+# Explicitly omit Node.js, npm, git, gh, copilot, curl, and wget.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/fabrica-telemetry-api /usr/local/bin/fabrica-telemetry-api
+
+RUN groupadd --system --gid 10001 fabrica \
+    && useradd --system --uid 10001 --gid fabrica --no-create-home --home-dir /var/lib/fabrica --shell /usr/sbin/nologin fabrica \
+    && mkdir -p /var/lib/fabrica \
+    && chown -R fabrica:fabrica /var/lib/fabrica
+
+USER fabrica
+WORKDIR /var/lib/fabrica
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/fabrica-telemetry-api", "healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/fabrica-telemetry-api"]
+CMD ["--bind", "0.0.0.0:8080", "--database-url", "/var/lib/fabrica/telemetry.db"]

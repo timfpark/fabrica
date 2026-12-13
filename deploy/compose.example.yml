@@ -1,4 +1,4 @@
-# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006).
+# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006, 0008).
 #
 # Pool sizing guidance:
 # - Minimum distinct actor identities: review.required_approvals + 1 (2 when required_approvals=1).
@@ -17,8 +17,14 @@
 #      or comment out fabrica_ro_app_key below if you ran provision with --skip-readonly.)
 #   2. Prepare a clean repo clone inside each agent's /work/repo or mount/entrypoint-clone
 #      your target repository (HTTPS origin remote) before running `fabrica run`.
-#   3. Start the pool:
+#   3. Start the stateless agent pool (default):
 #        docker compose --env-file deploy/.env -f deploy/compose.example.yml up -d
+#   4. Optional observability dashboard + SQLite telemetry API (ADR 0008):
+#      Add to deploy/.env:
+#        FABRICA_TELEMETRY_API_URL=http://telemetry-api:8080
+#        FABRICA_TELEMETRY_INGEST_TOKEN=<openssl rand -hex 32>
+#      Then start with the observability profile (dashboard bound only to host 127.0.0.1:8080):
+#        docker compose --env-file deploy/.env -f deploy/compose.example.yml --profile observability up -d
 #
 # Language toolchains:
 #   For repositories whose `checks.local_command` requires project SDKs (Rust, .NET, Python,
@@ -46,6 +52,9 @@ x-fabrica-agent: &fabrica-agent
     # Optional read-only GitHub App credentials (ADR 0003 & ADR 0005):
     FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
     FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
+    # Optional telemetry shipping (ADR 0007 & ADR 0008; leave unset for stateless default pools):
+    FABRICA_TELEMETRY_API_URL: ${FABRICA_TELEMETRY_API_URL:-}
+    FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:-}
     # When nested Copilot --sandbox is unsupported by the container runtime, set
     # FABRICA_COPILOT_SANDBOX=false explicitly and enforce egress firewall / NetworkPolicy
     # restricting outbound traffic to GitHub APIs, Copilot APIs, and approved package feeds
@@ -58,8 +67,57 @@ x-fabrica-agent: &fabrica-agent
     - /work/worktrees
   networks:
     - fabrica_egress
+    - fabrica_telemetry
 
 services:
+  telemetry-api:
+    profiles:
+      - observability
+    image: ${FABRICA_TELEMETRY_IMAGE:-ghcr.io/timfpark/fabrica-telemetry-api:v0.1.0}
+    container_name: fabrica-telemetry-api
+    restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
+    ports:
+      # Publish exclusively to host loopback; place a reverse proxy with server-side
+      # FABRICA_TELEMETRY_READ_TOKEN injection in front for shared/non-loopback access.
+      - "127.0.0.1:${FABRICA_TELEMETRY_PORT:-8080}:8080"
+    environment:
+      FABRICA_TELEMETRY_DATABASE_URL: ${FABRICA_TELEMETRY_DATABASE_URL:-/var/lib/fabrica/telemetry.db}
+      FABRICA_TELEMETRY_INGEST_TOKEN: ${FABRICA_TELEMETRY_INGEST_TOKEN:-}
+      FABRICA_TELEMETRY_READ_TOKEN: ${FABRICA_TELEMETRY_READ_TOKEN:-}
+      FABRICA_TELEMETRY_UI_ENABLED: ${FABRICA_TELEMETRY_UI_ENABLED:-true}
+      FABRICA_TELEMETRY_REPOS: ${FABRICA_TELEMETRY_REPOS:-}
+      FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
+      FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
+    command:
+      - --bind
+      - 0.0.0.0:8080
+      - --database-url
+      - /var/lib/fabrica/telemetry.db
+      - --allow-insecure-no-auth
+    secrets:
+      - source: fabrica_ro_app_key
+        target: /run/secrets/fabrica-ro-app.pem
+        mode: 0400
+    volumes:
+      - telemetry_data:/var/lib/fabrica
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/fabrica-telemetry-api", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - fabrica_egress
+      - fabrica_telemetry
+
   agent-alejandro:
     <<: *fabrica-agent
     container_name: fabrica-agent-alejandro
@@ -112,6 +170,7 @@ volumes:
   alejandro_work:
   beatriz_work:
   carlos_work:
+  telemetry_data:
 
 secrets:
   alejandro_app_key:
@@ -130,3 +189,7 @@ networks:
     # For production pools, pair this network with an egress proxy or host firewall
     # allowing only github.com, api.github.com, api.githubcopilot.com, and approved
     # package registries while denying 169.254.169.254 and internal RFC1918 ranges.
+  fabrica_telemetry:
+    driver: bridge
+    internal: true
+    # Private agent-to-telemetry bridge network for /v1/ingest/* traffic.
