@@ -166,6 +166,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/kpis/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket
+         *     phase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and
+         *     backlog anomaly counts) across one or all repositories and optionally sliced by agent.
+         */
+        get: operations["get_kpis_summary_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/locks/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns Backlog lock health metrics (acquisitions, contention rate, stale lock deletions,
+         *     exhaustion count, conflict retries, and wait/hold duration distributions) across one or
+         *     all repositories.
+         */
+        get: operations["get_locks_health_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/stream/events": {
         parameters: {
             query?: never;
@@ -292,6 +334,18 @@ export interface components {
         ApiErrorResponse: {
             error: string;
             message: string;
+        };
+        DurationDistribution: {
+            /** Format: int64 */
+            count: number;
+            /** Format: double */
+            mean_ms?: number | null;
+            /** Format: double */
+            p50_ms?: number | null;
+            /** Format: double */
+            p90_ms?: number | null;
+            /** Format: double */
+            p95_ms?: number | null;
         };
         /** @enum {string} */
         FleetAgentStatus: "active" | "idle" | "stale" | "offline" | "unmonitored";
@@ -423,12 +477,52 @@ export interface components {
             issues: components["schemas"]["IssueLifecycleSummary"][];
             next_cursor?: string | null;
         };
+        KpisSummaryResponse: {
+            /** Format: int64 */
+            active_conwip: number;
+            /** Format: int64 */
+            backlog_prerequisite_anomaly_count: number;
+            /** Format: int64 */
+            backlog_row_malformed_count: number;
+            /** Format: double */
+            credits_per_merge?: number | null;
+            cycle_time_ms: components["schemas"]["DurationDistribution"];
+            escalations_by_reason: {
+                [key: string]: number;
+            };
+            /** Format: int64 */
+            human_merged_prs: number;
+            lead_time_ms: components["schemas"]["DurationDistribution"];
+            /** Format: int64 */
+            merged_prs: number;
+            phase_breakdown: components["schemas"]["PhaseBreakdownSummary"];
+            /** Format: double */
+            tokens_per_merge?: number | null;
+            /** Format: double */
+            total_ai_credits: number;
+        };
         /**
          * @description SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes
          *     or updates an issue lifecycle.
          */
         LifecycleUpdatedEvent: {
             lifecycle: components["schemas"]["IssueLifecycleSummary"];
+        };
+        LocksHealthResponse: {
+            /** Format: int64 */
+            acquire_exhausted_count: number;
+            /** Format: int64 */
+            acquisitions: number;
+            /** Format: int64 */
+            conflict_retries: number;
+            /** Format: int64 */
+            contention_events: number;
+            /** Format: double */
+            contention_rate: number;
+            lock_hold_ms: components["schemas"]["DurationDistribution"];
+            lock_wait_ms: components["schemas"]["DurationDistribution"];
+            /** Format: int64 */
+            stale_locks_deleted: number;
         };
         /** @enum {string} */
         LogLevel: "debug" | "info" | "warn" | "error";
@@ -473,6 +567,16 @@ export interface components {
             ts: string;
             /** Format: double */
             value: number;
+        };
+        PhaseBreakdownSummary: {
+            active_agent_execution_ms: components["schemas"]["DurationDistribution"];
+            human_wait_ms: components["schemas"]["DurationDistribution"];
+            peer_review_queue_wait_ms: components["schemas"]["DurationDistribution"];
+            pre_claim_backlog_wait_ms: components["schemas"]["DurationDistribution"];
+            pre_claim_triage_wait_ms: components["schemas"]["DurationDistribution"];
+            remote_ci_wait_ms: components["schemas"]["DurationDistribution"];
+            rework_ms: components["schemas"]["DurationDistribution"];
+            unattributed_gap_ms: components["schemas"]["DurationDistribution"];
         };
         /** @enum {string} */
         PhaseBucket: "pre_claim_triage_wait" | "pre_claim_backlog_wait" | "active_agent_execution" | "remote_ci_wait" | "peer_review_queue_wait" | "human_wait" | "unattributed_gap";
@@ -1045,6 +1149,137 @@ export interface operations {
             };
             /** @description Issue not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_kpis_summary_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @example octo-agent-alejandro[bot]
+                 */
+                agent?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound timestamp.
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound timestamp.
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Engineering system KPI summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KpisSummaryResponse"];
+                };
+            };
+            /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_locks_health_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound timestamp.
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound timestamp.
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backlog lock health summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocksHealthResponse"];
+                };
+            };
+            /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
