@@ -177,7 +177,7 @@ function DeltaCell({
 }
 
 export function CommandBaselinesPanel() {
-  const { filters, timeBounds, subscribeToRefresh } = useShell();
+  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
   const [response, setResponse] = useState<CommandBaselinesResponse | null>(
     null,
@@ -191,23 +191,21 @@ export function CommandBaselinesPanel() {
   const loadData = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const { from, to } = getTimeBounds();
 
-    return fetchCommandBaselines(
-      filters.repo,
-      filters.agent,
-      timeBounds.from,
-      timeBounds.to,
-    ).then((result) => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      if (result.data !== null) {
-        setResponse(result.data);
-      }
-      setError(result.error);
-      setIsLoading(false);
-    });
-  }, [filters.repo, filters.agent, timeBounds.from, timeBounds.to]);
+    return fetchCommandBaselines(filters.repo, filters.agent, from, to).then(
+      (result) => {
+        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
+          return;
+        }
+        if (result.data !== null) {
+          setResponse(result.data);
+        }
+        setError(result.error);
+        setIsLoading(false);
+      },
+    );
+  }, [filters.repo, filters.agent, getTimeBounds]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -373,7 +371,7 @@ export function CommandBaselinesPanel() {
 }
 
 export function CiBaselinesPanel() {
-  const { filters, timeBounds, subscribeToRefresh } = useShell();
+  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
   const [response, setResponse] = useState<CiBaselinesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -385,23 +383,21 @@ export function CiBaselinesPanel() {
   const loadData = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const { from, to } = getTimeBounds();
 
-    return fetchCiBaselines(
-      filters.repo,
-      filters.agent,
-      timeBounds.from,
-      timeBounds.to,
-    ).then((result) => {
-      if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-        return;
-      }
-      if (result.data !== null) {
-        setResponse(result.data);
-      }
-      setError(result.error);
-      setIsLoading(false);
-    });
-  }, [filters.repo, filters.agent, timeBounds.from, timeBounds.to]);
+    return fetchCiBaselines(filters.repo, filters.agent, from, to).then(
+      (result) => {
+        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
+          return;
+        }
+        if (result.data !== null) {
+          setResponse(result.data);
+        }
+        setError(result.error);
+        setIsLoading(false);
+      },
+    );
+  }, [filters.repo, filters.agent, getTimeBounds]);
 
   useEffect(() => {
     activeRef.current = true;

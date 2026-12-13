@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -315,6 +316,8 @@ function stubBacklogFetch(fixtures: MockBacklogFixtures = {}) {
 
 describe("BacklogPage (/backlog)", () => {
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -625,5 +628,127 @@ describe("BacklogPage (/backlog)", () => {
       await screen.findByText("Unable to load backlog telemetry"),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("recomputes rolling preset timeBounds across all Backlog endpoints on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { requestedUrls } = stubBacklogFetch();
+
+    render(
+      <MemoryRouter initialEntries={["/backlog?window=24h"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Slow poll interval on /backlog is 60s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    for (const endpoint of ["/v1/kpis/summary", "/v1/locks/health"]) {
+      const bounds = requestedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([
+        {
+          from: "2026-12-12T10:00:00.000Z",
+          to: "2026-12-13T10:00:00.000Z",
+        },
+        {
+          from: "2026-12-12T10:01:00.000Z",
+          to: "2026-12-13T10:01:00.000Z",
+        },
+      ]);
+    }
+
+    // All 4 status-sliced /v1/issues calls advance from 10:00:00Z on mount to 10:01:00Z on poll.
+    const issueBounds = requestedUrls
+      .filter((url) => url.includes("/v1/issues"))
+      .map((url) => {
+        const parsed = new URL(url);
+        return {
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+        };
+      });
+    expect(issueBounds).toHaveLength(8);
+    expect(issueBounds.slice(0, 4)).toEqual(
+      Array(4).fill({
+        from: "2026-12-12T10:00:00.000Z",
+        to: "2026-12-13T10:00:00.000Z",
+      }),
+    );
+    expect(issueBounds.slice(4, 8)).toEqual(
+      Array(4).fill({
+        from: "2026-12-12T10:01:00.000Z",
+        to: "2026-12-13T10:01:00.000Z",
+      }),
+    );
+  });
+
+  it("keeps explicit custom timeBounds fixed across all Backlog endpoints on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { requestedUrls } = stubBacklogFetch();
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/backlog?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    const expected = {
+      from: "2026-12-10T00:00:00Z",
+      to: "2026-12-12T00:00:00Z",
+    };
+
+    for (const endpoint of ["/v1/kpis/summary", "/v1/locks/health"]) {
+      const bounds = requestedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([expected, expected]);
+    }
+
+    const issueBounds = requestedUrls
+      .filter((url) => url.includes("/v1/issues"))
+      .map((url) => {
+        const parsed = new URL(url);
+        return {
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+        };
+      });
+    expect(issueBounds).toEqual(Array(8).fill(expected));
   });
 });

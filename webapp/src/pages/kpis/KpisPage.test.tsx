@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
@@ -406,6 +412,8 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
 
 describe("KpisPage (/kpis)", () => {
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -734,5 +742,110 @@ describe("KpisPage (/kpis)", () => {
     expect(container.querySelectorAll("script")).toHaveLength(0);
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("recomputes rolling preset timeBounds across all KPIs and baseline panels on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Slow poll interval on /kpis is 60s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    const endpoints = [
+      "/v1/kpis/summary",
+      "/v1/locks/health",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ];
+    for (const endpoint of endpoints) {
+      const bounds = recordedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([
+        {
+          from: "2026-12-06T10:00:00.000Z",
+          to: "2026-12-13T10:00:00.000Z",
+        },
+        {
+          from: "2026-12-06T10:01:00.000Z",
+          to: "2026-12-13T10:01:00.000Z",
+        },
+      ]);
+    }
+  });
+
+  it("keeps explicit custom timeBounds fixed across all KPIs and baseline panels on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    const endpoints = [
+      "/v1/kpis/summary",
+      "/v1/locks/health",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ];
+    for (const endpoint of endpoints) {
+      const bounds = recordedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([
+        {
+          from: "2026-12-10T00:00:00Z",
+          to: "2026-12-12T00:00:00Z",
+        },
+        {
+          from: "2026-12-10T00:00:00Z",
+          to: "2026-12-12T00:00:00Z",
+        },
+      ]);
+    }
   });
 });
