@@ -57,6 +57,20 @@ interface TimelineFetchResult {
   readonly errorMessage: string | null;
 }
 
+interface IssueDetailState {
+  readonly key: string;
+  readonly summary: IssueLifecycleSummary | null;
+  readonly stageBreakdown: ReadonlyArray<StageBreakdownItem>;
+  readonly phaseSpans: ReadonlyArray<PhaseSpan>;
+  readonly entries: ReadonlyArray<TimelineEntry>;
+  readonly notFound: boolean;
+  readonly errorMessage: string | null;
+}
+
+const EMPTY_STAGE_BREAKDOWN: ReadonlyArray<StageBreakdownItem> = [];
+const EMPTY_PHASE_SPANS: ReadonlyArray<PhaseSpan> = [];
+const EMPTY_ENTRIES: ReadonlyArray<TimelineEntry> = [];
+
 const STATUS_BADGE_CLASSES: Readonly<
   Record<IssueLifecycleStatus, string | undefined>
 > = {
@@ -115,29 +129,21 @@ export function IssueDetailPage() {
   const currentIssueKey =
     issueNumber !== null && repo !== null ? `${repo}#${issueNumber}` : null;
 
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const [summary, setSummary] = useState<IssueLifecycleSummary | null>(null);
-  const [stageBreakdown, setStageBreakdown] = useState<
-    ReadonlyArray<StageBreakdownItem>
-  >([]);
-  const [phaseSpans, setPhaseSpans] = useState<ReadonlyArray<PhaseSpan>>([]);
-  const [entries, setEntries] = useState<ReadonlyArray<TimelineEntry>>([]);
+  const [detailState, setDetailState] = useState<IssueDetailState | null>(null);
   const [sourceFilter, setSourceFilter] = useState<TraceSourceFilter>("all");
 
-  const [notFound, setNotFound] = useState<boolean>(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
   const isCurrentLoaded =
-    currentIssueKey !== null && loadedKey === currentIssueKey;
-  const activeSummary = isCurrentLoaded ? summary : null;
-  const activeStageBreakdown = isCurrentLoaded ? stageBreakdown : [];
-  const activePhaseSpans = isCurrentLoaded ? phaseSpans : [];
-  const activeEntries = useMemo(
-    () => (isCurrentLoaded ? entries : []),
-    [isCurrentLoaded, entries],
-  );
-  const activeNotFound = isCurrentLoaded ? notFound : false;
-  const activeErrorMessage = isCurrentLoaded ? errorMessage : null;
+    currentIssueKey !== null && detailState?.key === currentIssueKey;
+  const activeSummary = isCurrentLoaded ? detailState.summary : null;
+  const activeStageBreakdown = isCurrentLoaded
+    ? detailState.stageBreakdown
+    : EMPTY_STAGE_BREAKDOWN;
+  const activePhaseSpans = isCurrentLoaded
+    ? detailState.phaseSpans
+    : EMPTY_PHASE_SPANS;
+  const activeEntries = isCurrentLoaded ? detailState.entries : EMPTY_ENTRIES;
+  const activeNotFound = isCurrentLoaded ? detailState.notFound : false;
+  const activeErrorMessage = isCurrentLoaded ? detailState.errorMessage : null;
   const isLoading = currentIssueKey !== null && !isCurrentLoaded;
 
   const activeRef = useRef<boolean>(true);
@@ -157,18 +163,42 @@ export function IssueDetailPage() {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      setLoadedKey(targetKey);
-      if (result.data !== null) {
-        setSummary(result.data.summary);
-        setStageBreakdown(result.data.stage_breakdown);
-        setPhaseSpans(result.data.phase_spans);
-        setEntries(result.data.entries);
-        setNotFound(false);
-        setErrorMessage(null);
-      } else {
-        setNotFound(result.notFound);
-        setErrorMessage(result.errorMessage);
-      }
+      setDetailState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            summary: result.data.summary,
+            stageBreakdown: result.data.stage_breakdown,
+            phaseSpans: result.data.phase_spans,
+            entries: result.data.entries,
+            notFound: false,
+            errorMessage: null,
+          };
+        }
+        if (result.notFound) {
+          return {
+            key: targetKey,
+            summary: null,
+            stageBreakdown: EMPTY_STAGE_BREAKDOWN,
+            phaseSpans: EMPTY_PHASE_SPANS,
+            entries: EMPTY_ENTRIES,
+            notFound: true,
+            errorMessage: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          summary: isSameKey ? prev.summary : null,
+          stageBreakdown: isSameKey
+            ? prev.stageBreakdown
+            : EMPTY_STAGE_BREAKDOWN,
+          phaseSpans: isSameKey ? prev.phaseSpans : EMPTY_PHASE_SPANS,
+          entries: isSameKey ? prev.entries : EMPTY_ENTRIES,
+          notFound: false,
+          errorMessage: result.errorMessage,
+        };
+      });
     },
     [],
   );
@@ -227,17 +257,24 @@ export function IssueDetailPage() {
         summaryStatusRef.current === null ||
         isActiveIssueStatus(summaryStatusRef.current);
       const isNowActive = isActiveIssueStatus(updated.status);
-      setSummary(updated);
+      setDetailState((prev) => {
+        if (prev !== null && prev.key === currentIssueKey) {
+          return {
+            ...prev,
+            summary: updated,
+            notFound: false,
+          };
+        }
+        return prev;
+      });
       if (wasActive || isNowActive) {
         void loadTimeline();
       }
     });
-  }, [issueNumber, repo, subscribeToStream, loadTimeline]);
+  }, [issueNumber, repo, currentIssueKey, subscribeToStream, loadTimeline]);
 
   const handleRetry = useCallback(() => {
-    setLoadedKey(null);
-    setNotFound(false);
-    setErrorMessage(null);
+    setDetailState(null);
     void loadTimeline();
     void telemetry.refresh();
   }, [loadTimeline, telemetry]);

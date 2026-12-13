@@ -102,7 +102,10 @@ function makeFreshHealth(): HealthResponse {
     status: "ok",
     storage_backend: "sqlite",
     schema_version: 1,
-    repo_sync: [{ repo: "timfpark/fabrica", last_synced_at: recentIso }],
+    repo_sync: [
+      { repo: "timfpark/fabrica", last_synced_at: recentIso },
+      { repo: "timfpark/other", last_synced_at: recentIso },
+    ],
   };
 }
 
@@ -396,6 +399,113 @@ describe("IssueDetailPage (/issues/:issueNumber)", () => {
     expect(
       await screen.findByText("Issue trace not found"),
     ).toBeInTheDocument();
+  });
+
+  it("clears previously loaded issue state when switching to a repo/issue returning 404 or error", async () => {
+    stubTimelineFetch((url) => {
+      const requestedRepo = url.searchParams.get("repo");
+      if (requestedRepo === "timfpark/fabrica") {
+        return new Response(JSON.stringify(makeTimeline()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ code: "not_found", message: "missing" }),
+        {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    // Issue A loads successfully with its summary, stage breakdown, and trace.
+    expect(
+      await screen.findAllByText("trace-timfpark-fabrica-150"),
+    ).not.toHaveLength(0);
+    expect(screen.getByText("stage.completed")).toBeInTheDocument();
+
+    // Wait for health response to populate the Repository filter with timfpark/other.
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await waitFor(() => {
+      expect(
+        within(repoSelect).getByRole("option", { name: "timfpark/other" }),
+      ).toBeInTheDocument();
+    });
+
+    // Switch Repository filter to timfpark/other where #150 returns 404.
+    fireEvent.change(repoSelect, { target: { value: "timfpark/other" } });
+
+    expect(
+      await screen.findByText("Issue trace not found"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "No telemetry trace was recorded for timfpark/other#150.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("trace-timfpark-fabrica-150"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("stage.completed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("table", { name: "Per-stage execution breakdown" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears previously loaded issue state when switching to a repo/issue returning an HTTP error", async () => {
+    stubTimelineFetch((url) => {
+      const requestedRepo = url.searchParams.get("repo");
+      if (requestedRepo === "timfpark/fabrica") {
+        return new Response(JSON.stringify(makeTimeline()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ code: "internal", message: "boom" }),
+        {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues/150?repo=timfpark%2Ffabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findAllByText("trace-timfpark-fabrica-150"),
+    ).not.toHaveLength(0);
+
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await waitFor(() => {
+      expect(
+        within(repoSelect).getByRole("option", { name: "timfpark/other" }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(repoSelect, { target: { value: "timfpark/other" } });
+
+    expect(
+      await screen.findByText("Unable to load issue trace"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issue timeline (HTTP 500)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("trace-timfpark-fabrica-150"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("stage.completed")).not.toBeInTheDocument();
   });
 
   it("refreshes active issue traces on matching lifecycle.updated SSE events and ignores unrelated issues", async () => {
