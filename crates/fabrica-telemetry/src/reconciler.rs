@@ -12,7 +12,7 @@ use fabrica_core::telemetry_api::{
     decompose_issue_timeline,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -30,6 +30,9 @@ pub const DEFAULT_SWEEP_LOOKBACK_SECONDS: u64 = 3600;
 /// Default synthetic agent identifier recorded on reconciled milestone events.
 pub const DEFAULT_RECONCILER_AGENT: &str = "github-reconciler";
 
+/// Default label identifying the central Backlog Issue excluded from `issue_lifecycles`.
+pub const DEFAULT_BACKLOG_LABEL: &str = fabrica_core::init::BACKLOG_ISSUE_LABEL;
+
 const MAX_LIST_PAGES: usize = 200;
 const LIST_PAGE_SIZE: usize = 100;
 const SWEEP_OVERLAP_SECONDS: i64 = 30;
@@ -42,6 +45,7 @@ pub struct ReconcilerConfig {
     pub sweep_interval: Duration,
     pub sweep_lookback: Duration,
     pub reconciler_agent: String,
+    pub backlog_label: String,
 }
 
 impl Default for ReconcilerConfig {
@@ -52,6 +56,7 @@ impl Default for ReconcilerConfig {
             sweep_interval: Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECONDS),
             sweep_lookback: Duration::from_secs(DEFAULT_SWEEP_LOOKBACK_SECONDS),
             reconciler_agent: DEFAULT_RECONCILER_AGENT.to_string(),
+            backlog_label: DEFAULT_BACKLOG_LABEL.to_string(),
         }
     }
 }
@@ -110,6 +115,7 @@ pub struct GitHubTimelineReconciler<S: TelemetryStore + ?Sized, C: GitHubTimelin
     redactor: SecretRedactor,
     event_hub: Option<TelemetryEventHub>,
     etags: RwLock<HashMap<EtagKey, String>>,
+    excluded_backlog_issues: RwLock<HashSet<(String, u64)>>,
     last_synced_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
     last_sweep_at: RwLock<BTreeMap<String, DateTime<Utc>>>,
 }
@@ -123,6 +129,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             redactor: SecretRedactor::new(),
             event_hub: None,
             etags: RwLock::new(HashMap::new()),
+            excluded_backlog_issues: RwLock::new(HashSet::new()),
             last_synced_at: RwLock::new(BTreeMap::new()),
             last_sweep_at: RwLock::new(BTreeMap::new()),
         }
@@ -281,6 +288,37 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .insert(repo.to_string(), now);
     }
 
+    fn is_backlog_issue_snapshot(&self, snapshot: &GitHubIssueSnapshot) -> bool {
+        let target = self.config.backlog_label.trim();
+        if target.is_empty() {
+            return false;
+        }
+        snapshot
+            .labels
+            .iter()
+            .any(|label| label.trim().eq_ignore_ascii_case(target))
+    }
+
+    fn mark_backlog_issue_excluded(&self, repo: &str, issue_number: u64, excluded: bool) {
+        let mut set = self
+            .excluded_backlog_issues
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (repo.to_string(), issue_number);
+        if excluded {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+
+    fn is_excluded_backlog_issue(&self, repo: &str, issue_number: u64) -> bool {
+        self.excluded_backlog_issues
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(repo.to_string(), issue_number))
+    }
+
     async fn list_all_lifecycles_for_repo(
         &self,
         repo: &str,
@@ -366,11 +404,12 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 .reconcile_issue_with_existing(repo, issue_number, None, existing, now)
                 .await
             {
-                Ok(outcome) => {
+                Ok(Some(outcome)) => {
                     summary.issues_reconciled += 1;
                     summary.inserted_github_events += outcome.inserted_github_events;
                     summary.emitted_reconciled_events += outcome.emitted_reconciled_events.len();
                 }
+                Ok(None) => {}
                 Err(err) if is_pass_abort_error(&err) => {
                     return Err(err);
                 }
@@ -418,6 +457,10 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                     .collect();
 
                 for snapshot in value {
+                    if self.is_backlog_issue_snapshot(&snapshot) {
+                        self.mark_backlog_issue_excluded(repo, snapshot.number, true);
+                        continue;
+                    }
                     let existing = lifecycle_by_issue.get(&snapshot.number);
                     match self
                         .reconcile_issue_with_existing(
@@ -429,12 +472,13 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                         )
                         .await
                     {
-                        Ok(outcome) => {
+                        Ok(Some(outcome)) => {
                             summary.issues_reconciled += 1;
                             summary.inserted_github_events += outcome.inserted_github_events;
                             summary.emitted_reconciled_events +=
                                 outcome.emitted_reconciled_events.len();
                         }
+                        Ok(None) => {}
                         Err(err) if is_pass_abort_error(&err) => {
                             return Err(err);
                         }
@@ -468,13 +512,16 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
     /// snapshots, deduplicates milestones into `github_timeline_events`, emits synthetic
     /// `pr.merged_reconciled` / `issue.completed_reconciled` events when a human merges a
     /// `pr.handoff_human_merge` PR, and materializes `issue_lifecycles`.
+    ///
+    /// Returns `Ok(None)` without materializing `issue_lifecycles` when the issue carries the
+    /// configured central Backlog Issue label (`config.backlog_label`, default `fabrica:backlog`).
     pub async fn reconcile_issue(
         &self,
         repo: &str,
         issue_number: u64,
         prefetched_snapshot: Option<&GitHubIssueSnapshot>,
         now: DateTime<Utc>,
-    ) -> Result<ReconcileIssueOutcome, ReconcilerError> {
+    ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
         let lifecycles = self.list_all_lifecycles_for_repo(repo).await?;
         let existing = lifecycles
             .into_iter()
@@ -496,7 +543,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
         prefetched_snapshot: Option<&GitHubIssueSnapshot>,
         existing: Option<&IssueLifecycleSummary>,
         now: DateTime<Utc>,
-    ) -> Result<ReconcileIssueOutcome, ReconcilerError> {
+    ) -> Result<Option<ReconcileIssueOutcome>, ReconcilerError> {
         let mut to_upsert: Vec<StoredGitHubTimelineEvent> = Vec::new();
         let mut pending_etags: Vec<(EtagKey, Option<String>)> = Vec::new();
 
@@ -518,6 +565,19 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 }
             }
         };
+
+        if let Some(snap) = fetched_snapshot.as_ref() {
+            if self.is_backlog_issue_snapshot(snap) {
+                self.mark_backlog_issue_excluded(repo, issue_number, true);
+                for (key, etag) in pending_etags {
+                    self.set_etag(key, etag);
+                }
+                return Ok(None);
+            }
+            self.mark_backlog_issue_excluded(repo, issue_number, false);
+        } else if self.is_excluded_backlog_issue(repo, issue_number) {
+            return Ok(None);
+        }
 
         if let Some(snap) = fetched_snapshot.as_ref() {
             to_upsert.push(StoredGitHubTimelineEvent {
@@ -582,7 +642,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             .get_issue_github_timeline(repo, issue_number)
             .await?;
 
-        let pr_number = resolve_pr_number(&runner_events, &github_events, existing);
+        let pr_number = resolve_pr_number(&runner_events, &github_events);
 
         // 4. Fetch linked PR snapshot for authoritative merged_at / merged_by / merge_commit_sha
         let mut pr_snapshot: Option<GitHubPrSnapshot> = None;
@@ -682,11 +742,11 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             self.set_etag(key, etag);
         }
 
-        Ok(ReconcileIssueOutcome {
+        Ok(Some(ReconcileIssueOutcome {
             lifecycle,
             inserted_github_events,
             emitted_reconciled_events,
-        })
+        }))
     }
 
     /// Runs the background polling loop (default 60s active/handoff poll, 300s sweep)
@@ -808,17 +868,25 @@ fn is_pass_abort_error(err: &ReconcilerError) -> bool {
     )
 }
 
+fn is_authoritative_pr_link_event(ev: &StoredGitHubTimelineEvent) -> bool {
+    ev.pr_number.is_some() && ev.event_type.eq_ignore_ascii_case("connected")
+}
+
 fn resolve_pr_number(
     runner_events: &[LogRecord],
     github_events: &[StoredGitHubTimelineEvent],
-    existing: Option<&IssueLifecycleSummary>,
 ) -> Option<u64> {
     runner_events
         .iter()
         .rev()
         .find_map(|ev| ev.pr_number)
-        .or_else(|| existing.and_then(|lc| lc.pr_number))
-        .or_else(|| github_events.iter().rev().find_map(|ev| ev.pr_number))
+        .or_else(|| {
+            github_events
+                .iter()
+                .rev()
+                .filter(|ev| is_authoritative_pr_link_event(ev))
+                .find_map(|ev| ev.pr_number)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,7 +907,9 @@ pub(crate) fn materialize_issue_lifecycle(
     let mut sorted_github = github_events.to_vec();
     sorted_github.sort_by_key(|e| e.occurred_at);
 
-    let pr_number = resolve_pr_number(&sorted_runner, &sorted_github, existing);
+    let pr_number = resolve_pr_number(&sorted_runner, &sorted_github);
+    let existing_matches_pr =
+        pr_number.is_some() && existing.and_then(|lc| lc.pr_number) == pr_number;
 
     let issue_created_at = issue_snapshot
         .map(|s| s.created_at)
@@ -875,7 +945,11 @@ pub(crate) fn materialize_issue_lifecycle(
         .find(|e| e.event == events::PR_OPENED)
         .map(|e| e.ts)
         .or_else(|| pr_snapshot.map(|pr| pr.created_at))
-        .or_else(|| existing.and_then(|lc| lc.pr_opened_at));
+        .or_else(|| {
+            existing_matches_pr
+                .then(|| existing.and_then(|lc| lc.pr_opened_at))
+                .flatten()
+        });
 
     let handoff_at = sorted_runner
         .iter()
@@ -884,15 +958,15 @@ pub(crate) fn materialize_issue_lifecycle(
         .map(|e| e.ts)
         .or_else(|| existing.and_then(|lc| lc.handoff_at));
 
+    let matching_github_merged = sorted_github.iter().rev().find(|ev| {
+        ev.event_type.eq_ignore_ascii_case("merged")
+            && pr_number.is_some()
+            && ev.pr_number == pr_number
+    });
+
     let merged_at = pr_snapshot
         .and_then(|pr| pr.merged_at)
-        .or_else(|| {
-            sorted_github
-                .iter()
-                .rev()
-                .find(|ev| ev.event_type.eq_ignore_ascii_case("merged"))
-                .map(|ev| ev.occurred_at)
-        })
+        .or_else(|| matching_github_merged.map(|ev| ev.occurred_at))
         .or_else(|| {
             sorted_runner
                 .iter()
@@ -905,19 +979,17 @@ pub(crate) fn materialize_issue_lifecycle(
                 })
                 .map(|e| e.ts)
         })
-        .or_else(|| existing.and_then(|lc| lc.merged_at));
+        .or_else(|| {
+            existing_matches_pr
+                .then(|| existing.and_then(|lc| lc.merged_at))
+                .flatten()
+        });
 
     let closed_at = resolve_closed_at(issue_snapshot, &sorted_github, &sorted_runner, existing);
 
     let merged_by = pr_snapshot
         .and_then(|pr| pr.merged_by.clone())
-        .or_else(|| {
-            sorted_github
-                .iter()
-                .rev()
-                .find(|ev| ev.event_type.eq_ignore_ascii_case("merged"))
-                .and_then(|ev| ev.actor.clone())
-        })
+        .or_else(|| matching_github_merged.and_then(|ev| ev.actor.clone()))
         .or_else(|| {
             sorted_runner
                 .iter()
@@ -939,7 +1011,11 @@ pub(crate) fn materialize_issue_lifecycle(
                         })
                 })
         })
-        .or_else(|| existing.and_then(|lc| lc.merged_by.clone()));
+        .or_else(|| {
+            existing_matches_pr
+                .then(|| existing.and_then(|lc| lc.merged_by.clone()))
+                .flatten()
+        });
 
     let owner_agent = sorted_runner
         .iter()
@@ -1662,7 +1738,8 @@ mod tests {
         let before_merge = reconciler
             .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T10:50:00Z"))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         assert_eq!(
             before_merge.lifecycle.status,
             IssueLifecycleStatus::AwaitingHumanMerge
@@ -1702,7 +1779,8 @@ mod tests {
         let after_merge = reconciler
             .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T11:01:00Z"))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         assert_eq!(after_merge.lifecycle.status, IssueLifecycleStatus::Merged);
         assert_eq!(
             after_merge.lifecycle.merged_by.as_deref(),
@@ -1736,7 +1814,8 @@ mod tests {
         let repeat = reconciler
             .reconcile_issue("octo/demo", 45, None, dt("2026-12-11T11:02:00Z"))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         assert_eq!(repeat.inserted_github_events, 0);
         assert_eq!(repeat.emitted_reconciled_events, Vec::<String>::new());
         assert_eq!(repeat.lifecycle.status, IssueLifecycleStatus::Merged);
@@ -1876,7 +1955,8 @@ mod tests {
         let outcome = reconciler
             .reconcile_issue("octo/demo", 50, None, dt("2026-12-11T10:46:00Z"))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         let lc = outcome.lifecycle;
 
         assert_eq!(lc.status, IssueLifecycleStatus::Merged);
@@ -2184,7 +2264,8 @@ mod tests {
         let outcome = reconciler
             .reconcile_issue("octo/demo", 77, None, t1)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         assert_eq!(outcome.lifecycle.issue_number, 77);
 
         let notif = rx.try_recv().expect("lifecycle.updated notification");
@@ -2272,7 +2353,8 @@ mod tests {
         let before = reconciler
             .reconcile_issue("octo/demo", 75, None, dt("2026-12-11T10:35:00Z"))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("non-backlog issue reconciled");
         assert_eq!(
             before.lifecycle.status,
             IssueLifecycleStatus::AwaitingHumanMerge
@@ -2523,5 +2605,346 @@ mod tests {
         );
         let allowed = allow_reconciler.discover_target_repos().await.unwrap();
         assert_eq!(allowed, vec!["octo/pinned".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn excludes_backlog_issue_from_sweep_active_and_direct_reconciliation() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+
+        let backlog_snap = GitHubIssueSnapshot {
+            number: 1,
+            state: "open".to_string(),
+            state_reason: None,
+            labels: vec!["fabrica:backlog".to_string()],
+            created_at: dt("2026-12-01T00:00:00Z"),
+            closed_at: None,
+            updated_at: dt("2026-12-11T10:00:00Z"),
+        };
+        let work_snap = GitHubIssueSnapshot {
+            number: 42,
+            state: "open".to_string(),
+            state_reason: None,
+            labels: vec![],
+            created_at: dt("2026-12-11T09:00:00Z"),
+            closed_at: None,
+            updated_at: dt("2026-12-11T10:00:00Z"),
+        };
+
+        client.set_issue_snapshot("octo/demo", backlog_snap.clone(), "\"backlog-v1\"");
+        client.set_issue_snapshot("octo/demo", work_snap.clone(), "\"iss-42-v1\"");
+        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
+        client.set_recent_issues(
+            "octo/demo",
+            vec![backlog_snap.clone(), work_snap],
+            "\"sweep-backlog\"",
+        );
+
+        // Even if a participant record exists for #1, active reconciliation must skip it.
+        let ev = make_runner_event(
+            events::WORK_CLAIMED,
+            "agent-a[bot]",
+            Some(Stage::Implementation),
+            1,
+            None,
+            dt("2026-12-11T09:30:00Z"),
+            Map::new(),
+        );
+        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
+        store.ingest_events(&[ev]).await.unwrap();
+        store
+            .upsert_issue_participants(&[participant])
+            .await
+            .unwrap();
+
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        );
+
+        // 1. Direct reconcile_issue skips #1 (both with prefetched snapshot and fetched snapshot).
+        assert_eq!(
+            reconciler
+                .reconcile_issue(
+                    "octo/demo",
+                    1,
+                    Some(&backlog_snap),
+                    dt("2026-12-11T10:01:00Z")
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reconciler
+                .reconcile_issue("octo/demo", 1, None, dt("2026-12-11T10:02:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        // Repeat direct call hitting 304 Not Modified on snapshot still skips #1.
+        assert_eq!(
+            reconciler
+                .reconcile_issue("octo/demo", 1, None, dt("2026-12-11T10:03:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 2. Sweep reconciles #42 and skips #1.
+        let sweep = reconciler
+            .reconcile_sweep(
+                "octo/demo",
+                dt("2026-12-11T08:00:00Z"),
+                dt("2026-12-11T10:04:00Z"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sweep.issues_reconciled, 1);
+        assert_eq!(sweep.failed_issues, 0);
+
+        // 3. Active pass skips #1 and reconciles only #42.
+        let active = reconciler
+            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:05:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(active.issues_reconciled, 1);
+        assert_eq!(active.failed_issues, 0);
+
+        let lifecycles = store
+            .list_issue_lifecycles(&IssuesQuery::default(), &PaginationQuery::default())
+            .await
+            .unwrap();
+        let issue_numbers: Vec<u64> = lifecycles.issues.iter().map(|i| i.issue_number).collect();
+        assert_eq!(issue_numbers, vec![42]);
+    }
+
+    #[tokio::test]
+    async fn cross_referenced_pr_mentions_do_not_link_unrelated_open_issues_or_poison_re_reconciliation()
+     {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+
+        // PR #223 implements #21 and incidentally mentions #157 and #158.
+        client.set_pr_snapshot(
+            "octo/demo",
+            GitHubPrSnapshot {
+                number: 223,
+                state: "closed".to_string(),
+                created_at: dt("2026-12-11T10:00:00Z"),
+                merged_at: Some(dt("2026-12-11T11:00:00Z")),
+                merged_by: Some("maintainer".to_string()),
+                merge_commit_sha: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
+                closed_at: Some(dt("2026-12-11T11:00:00Z")),
+                updated_at: dt("2026-12-11T11:00:00Z"),
+            },
+            "\"pr-223\"",
+        );
+
+        for issue_num in [157u64, 158u64] {
+            client.set_issue_snapshot(
+                "octo/demo",
+                GitHubIssueSnapshot {
+                    number: issue_num,
+                    state: "open".to_string(),
+                    state_reason: None,
+                    labels: vec![],
+                    created_at: dt("2026-12-11T09:00:00Z"),
+                    closed_at: None,
+                    updated_at: dt("2026-12-11T10:30:00Z"),
+                },
+                &format!("\"iss-{issue_num}\""),
+            );
+            // Simulate even legacy/unfiltered `cross-referenced` rows carrying `pr_number: Some(223)`.
+            client.set_timeline(
+                "octo/demo",
+                issue_num,
+                vec![StoredGitHubTimelineEvent {
+                    repo: "octo/demo".to_string(),
+                    entity_type: "issue".to_string(),
+                    entity_number: issue_num,
+                    github_event_id: format!("xref-{issue_num}-223"),
+                    event_type: "cross-referenced".to_string(),
+                    actor: Some("agent-a[bot]".to_string()),
+                    label_name: None,
+                    pr_number: Some(223),
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: dt("2026-12-11T10:00:00Z"),
+                }],
+                &format!("\"tl-{issue_num}\""),
+            );
+        }
+
+        // Pre-seed #158 with a previously poisoned lifecycle row and stale synthesized merge row
+        // to verify re-reconciliation heals existing poisoned fields.
+        store
+            .upsert_github_timeline_events(&[StoredGitHubTimelineEvent {
+                repo: "octo/demo".to_string(),
+                entity_type: "issue".to_string(),
+                entity_number: 158,
+                github_event_id: "snapshot:pr:223:merged".to_string(),
+                event_type: "merged".to_string(),
+                actor: Some("maintainer".to_string()),
+                label_name: None,
+                pr_number: Some(223),
+                merge_commit_sha: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
+                state_reason: None,
+                occurred_at: dt("2026-12-11T11:00:00Z"),
+            }])
+            .await
+            .unwrap();
+        store
+            .upsert_issue_lifecycle(&IssueLifecycleSummary {
+                repo: "octo/demo".to_string(),
+                issue_number: 158,
+                issue_trace_id: compute_issue_trace_id("octo/demo", 158),
+                status: IssueLifecycleStatus::AwaitingReview,
+                owner_agent: None,
+                pr_number: Some(223),
+                issue_created_at: Some(dt("2026-12-11T09:00:00Z")),
+                triage_completed_at: None,
+                first_claimed_at: None,
+                pr_opened_at: Some(dt("2026-12-11T10:00:00Z")),
+                handoff_at: None,
+                merged_at: Some(dt("2026-12-11T11:00:00Z")),
+                closed_at: None,
+                merged_by: Some("maintainer".to_string()),
+                lead_time_ms: Some(7_200_000),
+                cycle_time_ms: None,
+                pre_claim_triage_wait_ms: 0,
+                pre_claim_backlog_wait_ms: 0,
+                active_agent_execution_ms: 0,
+                remote_ci_wait_ms: 0,
+                peer_review_queue_wait_ms: 0,
+                human_wait_ms: 0,
+                unattributed_gap_ms: 0,
+                rework_ms: 0,
+                rework_rounds: 0,
+                review_rounds: 0,
+                escalation_count: 0,
+                total_ai_credits: 0.0,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                updated_at: dt("2026-12-11T11:01:00Z"),
+            })
+            .await
+            .unwrap();
+
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        );
+
+        let out_157 = reconciler
+            .reconcile_issue("octo/demo", 157, None, dt("2026-12-11T11:05:00Z"))
+            .await
+            .unwrap()
+            .expect("issue 157 reconciled");
+        assert_eq!(out_157.lifecycle.status, IssueLifecycleStatus::Open);
+        assert_eq!(out_157.lifecycle.pr_number, None);
+        assert_eq!(out_157.lifecycle.pr_opened_at, None);
+        assert_eq!(out_157.lifecycle.merged_at, None);
+        assert_eq!(out_157.lifecycle.merged_by, None);
+
+        let out_158 = reconciler
+            .reconcile_issue("octo/demo", 158, None, dt("2026-12-11T11:05:00Z"))
+            .await
+            .unwrap()
+            .expect("issue 158 reconciled");
+        assert_eq!(out_158.lifecycle.status, IssueLifecycleStatus::Open);
+        assert_eq!(out_158.lifecycle.pr_number, None);
+        assert_eq!(out_158.lifecycle.pr_opened_at, None);
+        assert_eq!(out_158.lifecycle.merged_at, None);
+        assert_eq!(out_158.lifecycle.merged_by, None);
+    }
+
+    #[tokio::test]
+    async fn authoritative_connected_pr_reconciles_merge_without_runner_events() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+
+        client.set_issue_snapshot(
+            "octo/demo",
+            GitHubIssueSnapshot {
+                number: 21,
+                state: "closed".to_string(),
+                state_reason: Some("completed".to_string()),
+                labels: vec![],
+                created_at: dt("2026-12-11T09:00:00Z"),
+                closed_at: Some(dt("2026-12-11T11:00:00Z")),
+                updated_at: dt("2026-12-11T11:00:00Z"),
+            },
+            "\"iss-21\"",
+        );
+        client.set_timeline(
+            "octo/demo",
+            21,
+            vec![StoredGitHubTimelineEvent {
+                repo: "octo/demo".to_string(),
+                entity_type: "issue".to_string(),
+                entity_number: 21,
+                github_event_id: "conn-21-223".to_string(),
+                event_type: "connected".to_string(),
+                actor: Some("agent-a[bot]".to_string()),
+                label_name: None,
+                pr_number: Some(223),
+                merge_commit_sha: None,
+                state_reason: None,
+                occurred_at: dt("2026-12-11T10:00:00Z"),
+            }],
+            "\"tl-21\"",
+        );
+        client.set_pr_snapshot(
+            "octo/demo",
+            GitHubPrSnapshot {
+                number: 223,
+                state: "closed".to_string(),
+                created_at: dt("2026-12-11T10:00:00Z"),
+                merged_at: Some(dt("2026-12-11T11:00:00Z")),
+                merged_by: Some("maintainer".to_string()),
+                merge_commit_sha: Some("ffffffffffffffffffffffffffffffffffffffff".to_string()),
+                closed_at: Some(dt("2026-12-11T11:00:00Z")),
+                updated_at: dt("2026-12-11T11:00:00Z"),
+            },
+            "\"pr-223\"",
+        );
+
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        );
+
+        let first = reconciler
+            .reconcile_issue("octo/demo", 21, None, dt("2026-12-11T11:05:00Z"))
+            .await
+            .unwrap()
+            .expect("issue 21 reconciled");
+        assert_eq!(first.lifecycle.status, IssueLifecycleStatus::Merged);
+        assert_eq!(first.lifecycle.pr_number, Some(223));
+        assert_eq!(
+            first.lifecycle.pr_opened_at,
+            Some(dt("2026-12-11T10:00:00Z"))
+        );
+        assert_eq!(first.lifecycle.merged_at, Some(dt("2026-12-11T11:00:00Z")));
+        assert_eq!(first.lifecycle.merged_by.as_deref(), Some("maintainer"));
+
+        // Subsequent 304 Not Modified poll preserves reconciled PR fields.
+        let second = reconciler
+            .reconcile_issue("octo/demo", 21, None, dt("2026-12-11T11:06:00Z"))
+            .await
+            .unwrap()
+            .expect("issue 21 re-reconciled");
+        assert_eq!(second.lifecycle.status, IssueLifecycleStatus::Merged);
+        assert_eq!(second.lifecycle.pr_number, Some(223));
+        assert_eq!(
+            second.lifecycle.pr_opened_at,
+            Some(dt("2026-12-11T10:00:00Z"))
+        );
+        assert_eq!(second.lifecycle.merged_at, Some(dt("2026-12-11T11:00:00Z")));
+        assert_eq!(second.lifecycle.merged_by.as_deref(), Some("maintainer"));
     }
 }
