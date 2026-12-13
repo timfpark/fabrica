@@ -24,6 +24,7 @@ export type StreamConnectionStatus =
 export type HydrationReason =
   | "initial"
   | "scope_change"
+  | "reconnect"
   | "resync_required"
   | "watchdog_timeout"
   | "poll"
@@ -603,8 +604,7 @@ export function createLiveStreamController(
     // Allow a single failed probe from polling to return cleanly to polling.
     consecutiveFailures = maxConsecutiveFailures - 1;
     backoffAttempt = 0;
-    setStatus("reconnecting");
-    connectEventSource(gen);
+    hydrateAndConnect("reconnect");
   }
 
   function armWatchdog(gen: number): void {
@@ -658,12 +658,16 @@ export function createLiveStreamController(
 
     activeSource = source;
 
+    const markConnectionHealthy = (): void => {
+      consecutiveFailures = 0;
+      backoffAttempt = 0;
+      setStatus("live");
+    };
+
     const handleOpen = (): void => {
       if (stopped || gen !== generation || activeSource !== source) {
         return;
       }
-      consecutiveFailures = 0;
-      backoffAttempt = 0;
       setStatus("live");
       armWatchdog(gen);
     };
@@ -695,6 +699,8 @@ export function createLiveStreamController(
           return;
         }
 
+        markConnectionHealthy();
+
         if (frame.eventId !== null) {
           recordEventId(frame.eventId);
         }
@@ -711,6 +717,7 @@ export function createLiveStreamController(
       if (stopped || gen !== generation || activeSource !== source) {
         return;
       }
+      markConnectionHealthy();
       armWatchdog(gen);
       if (isMessageEvent(event)) {
         recordEventId(event.lastEventId);
@@ -763,7 +770,7 @@ export function createLiveStreamController(
       if (stopped || gen !== generation) {
         return;
       }
-      connectEventSource(gen);
+      hydrateAndConnect("reconnect");
     }, delayMs);
   }
 

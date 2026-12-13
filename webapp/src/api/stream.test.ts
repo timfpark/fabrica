@@ -503,19 +503,35 @@ describe("createLiveStreamController", () => {
     // Poll fires at 15s on `/`
     await vi.advanceTimersByTimeAsync(FAST_POLL_INTERVAL_MS);
     await flushMicrotasks();
-    expect(hydrateReasons).toEqual(["initial", "poll"]);
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "reconnect",
+      "reconnect",
+      "poll",
+    ]);
 
     // Navigate to `/kpis` -> poll interval switches to 60s
     controller.updateRoute("/kpis");
     await vi.advanceTimersByTimeAsync(FAST_POLL_INTERVAL_MS);
     await flushMicrotasks();
-    expect(hydrateReasons).toEqual(["initial", "poll"]);
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "reconnect",
+      "reconnect",
+      "poll",
+    ]);
 
     await vi.advanceTimersByTimeAsync(
       SLOW_POLL_INTERVAL_MS - FAST_POLL_INTERVAL_MS,
     );
     await flushMicrotasks();
-    expect(hydrateReasons).toEqual(["initial", "poll", "poll"]);
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "reconnect",
+      "reconnect",
+      "poll",
+      "poll",
+    ]);
 
     // Advance remaining time to hit 5-minute periodic SSE retry (already elapsed 75s of 300s)
     await vi.advanceTimersByTimeAsync(
@@ -523,6 +539,8 @@ describe("createLiveStreamController", () => {
         FAST_POLL_INTERVAL_MS -
         SLOW_POLL_INTERVAL_MS,
     );
+    await flushMicrotasks();
+    expect(hydrateReasons[hydrateReasons.length - 1]).toBe("reconnect");
     expect(sources).toHaveLength(4);
     expect(controller.getStatus()).toBe("reconnecting");
 
@@ -591,6 +609,128 @@ describe("createLiveStreamController", () => {
     await vi.advanceTimersByTimeAsync(FAST_POLL_INTERVAL_MS);
     await flushMicrotasks();
     expect(hydrateReasons).toEqual(["initial", "visibility_resume", "poll"]);
+
+    controller.stop();
+  });
+
+  it("hydrates state before opening a replacement EventSource after a CLOSED error backoff reconnect", async () => {
+    const sources: MockEventSource[] = [];
+    const hydrateReasons: HydrationReason[] = [];
+
+    const controller = createLiveStreamController({
+      scope: { repo: "timfpark/fabrica" },
+      pathname: "/",
+      hydrate: (reason) => {
+        hydrateReasons.push(reason);
+      },
+      random: () => 1,
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+      documentTarget: new MockVisibilityDocument(),
+    });
+
+    controller.start();
+    await flushMicrotasks();
+    expect(sources).toHaveLength(1);
+
+    sources[0]!.emitOpen();
+    sources[0]!.emitNamedEvent(
+      SSE_EVENT_TELEMETRY_EVENT,
+      { seq: 50, record: { event: "stage.started" } },
+      "50",
+    );
+    expect(controller.getLastEventId()).toBe("50");
+
+    // CLOSED error destroys the EventSource; backoff reconnect must re-hydrate before opening a fresh one.
+    sources[0]!.emitError(EVENT_SOURCE_CLOSED);
+    expect(sources[0]!.closed).toBe(true);
+    expect(controller.getStatus()).toBe("reconnecting");
+    expect(hydrateReasons).toEqual(["initial"]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+
+    expect(hydrateReasons).toEqual(["initial", "reconnect"]);
+    expect(sources).toHaveLength(2);
+
+    controller.stop();
+  });
+
+  it("degrades to polling when open fires without any frames for three watchdog periods (buffering proxy)", async () => {
+    const sources: MockEventSource[] = [];
+    const hydrateReasons: HydrationReason[] = [];
+
+    const controller = createLiveStreamController({
+      scope: {},
+      pathname: "/",
+      hydrate: (reason) => {
+        hydrateReasons.push(reason);
+      },
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+      documentTarget: new MockVisibilityDocument(),
+    });
+
+    controller.start();
+    await flushMicrotasks();
+    expect(sources).toHaveLength(1);
+
+    // Period 1: proxy forwards headers (open fires), but buffers all frames.
+    sources[0]!.emitOpen();
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_WATCHDOG_MS);
+    await flushMicrotasks();
+    expect(controller.getConsecutiveFailures()).toBe(1);
+    expect(controller.getStatus()).toBe("reconnecting");
+    expect(sources).toHaveLength(2);
+
+    // Period 2: open fires again without frames; consecutiveFailures must NOT reset.
+    sources[1]!.emitOpen();
+    expect(controller.getConsecutiveFailures()).toBe(1);
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_WATCHDOG_MS);
+    await flushMicrotasks();
+    expect(controller.getConsecutiveFailures()).toBe(2);
+    expect(controller.getStatus()).toBe("reconnecting");
+    expect(sources).toHaveLength(3);
+
+    // Period 3: open fires again without frames; watchdog degrades to polling.
+    sources[2]!.emitOpen();
+    expect(controller.getConsecutiveFailures()).toBe(2);
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_WATCHDOG_MS);
+    await flushMicrotasks();
+    expect(controller.getConsecutiveFailures()).toBe(3);
+    expect(controller.getStatus()).toBe("polling");
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "watchdog_timeout",
+    ]);
+
+    // Periodic 5-minute SSE probe also returns to polling if open fires without frames.
+    await vi.advanceTimersByTimeAsync(POLLING_SSE_RETRY_INTERVAL_MS);
+    await flushMicrotasks();
+    expect(sources).toHaveLength(4);
+    sources[3]!.emitOpen();
+    expect(controller.getConsecutiveFailures()).toBe(2);
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_WATCHDOG_MS);
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("polling");
+
+    // Once a real frame arrives on a later probe, consecutiveFailures resets to 0.
+    await vi.advanceTimersByTimeAsync(POLLING_SSE_RETRY_INTERVAL_MS);
+    await flushMicrotasks();
+    expect(sources).toHaveLength(5);
+    sources[4]!.emitOpen();
+    sources[4]!.emitNamedEvent(SSE_EVENT_STREAM_HEARTBEAT, {
+      server_time: "2026-12-13T00:15:00Z",
+    });
+    expect(controller.getConsecutiveFailures()).toBe(0);
+    expect(controller.getStatus()).toBe("live");
 
     controller.stop();
   });
