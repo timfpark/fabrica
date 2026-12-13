@@ -11,11 +11,23 @@
   white-space: nowrap;
 }
 
-.dot {
-  width: 0.4375rem;
-  height: 0.4375rem;
-  border-radius: var(--radius-pill);
+.icon {
+  width: 0.75rem;
+  height: 0.75rem;
   flex-shrink: 0;
+  display: block;
+}
+
+.iconFill {
+  fill: currentColor;
+}
+
+.iconStroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .active {
@@ -24,8 +36,8 @@
   border-color: var(--color-status-active-border);
 }
 
-.active .dot {
-  background-color: var(--color-status-active-dot);
+.active .icon {
+  color: var(--color-status-active-dot);
 }
 
 .idle {
@@ -34,8 +46,8 @@
   border-color: var(--color-status-idle-border);
 }
 
-.idle .dot {
-  background-color: var(--color-status-idle-dot);
+.idle .icon {
+  color: var(--color-status-idle-dot);
 }
 
 .stale {
@@ -44,8 +56,8 @@
   border-color: var(--color-status-stale-border);
 }
 
-.stale .dot {
-  background-color: var(--color-status-stale-dot);
+.stale .icon {
+  color: var(--color-status-stale-dot);
 }
 
 .offline {
@@ -54,8 +66,8 @@
   border-color: var(--color-status-offline-border);
 }
 
-.offline .dot {
-  background-color: var(--color-status-offline-dot);
+.offline .icon {
+  color: var(--color-status-offline-dot);
 }
 
 .unmonitored {
@@ -64,6 +76,6 @@
   border-color: var(--color-status-unmonitored-border);
 }
 
-.unmonitored .dot {
-  background-color: var(--color-status-unmonitored-dot);
+.unmonitored .icon {
+  color: var(--color-status-unmonitored-dot);
 }
