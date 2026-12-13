@@ -1,11 +1,12 @@
 import { Route, Routes } from "react-router";
 import { AgentDetailPage } from "./pages/agents/AgentDetailPage";
 import { AgentsPage } from "./pages/agents/AgentsPage";
+import { BacklogPage } from "./pages/backlog/BacklogPage";
 import { FleetPage } from "./pages/fleet/FleetPage";
 import { IssueDetailPage } from "./pages/issues/IssueDetailPage";
 import { IssuesPage } from "./pages/issues/IssuesPage";
 import { KpisPage } from "./pages/kpis/KpisPage";
-import { BacklogPage, NotFoundPage } from "./pages/PlaceholderPages";
+import { NotFoundPage } from "./pages/PlaceholderPages";
 import { AppShell } from "./shell/AppShell";
 import { ShellProvider } from "./shell/ShellContext";
 import type { StreamConnectionStatus } from "./shell/ShellContext";
