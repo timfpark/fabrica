@@ -1,0 +1,721 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { components } from "../../api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+  SSE_EVENT_FLEET_UPDATED,
+  SSE_EVENT_STREAM_RESYNC_REQUIRED,
+  SSE_EVENT_TELEMETRY_EVENT,
+} from "../../api/stream";
+import { App } from "../../App";
+import { MAX_LIVE_TAIL_EVENTS } from "./fleetHelpers";
+
+type HealthResponse = components["schemas"]["HealthResponse"];
+type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
+type FleetAgentView = components["schemas"]["FleetAgentView"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    queueMicrotask(() => {
+      if (!this.closed) {
+        this.emitOpen();
+      }
+    });
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    this.dispatch("open", new Event("open"));
+  }
+
+  emitNamedEvent(
+    type: string,
+    payload: unknown,
+    lastEventId: string = "",
+  ): void {
+    const event = new MessageEvent(type, {
+      data: JSON.stringify(payload),
+      lastEventId,
+    });
+    this.dispatch(type, event);
+  }
+
+  private dispatch(type: string, event: Event): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
+
+function makeFreshHealth(
+  overrides: Partial<HealthResponse> = {},
+): HealthResponse {
+  const recentIso = new Date(Date.now() - 15_000).toISOString();
+  return {
+    status: "ok",
+    storage_backend: "sqlite",
+    schema_version: 1,
+    repo_sync: [
+      { repo: "timfpark/fabrica", last_synced_at: recentIso },
+      { repo: "octo/demo", last_synced_at: recentIso },
+    ],
+    ...overrides,
+  };
+}
+
+function makeAgent(overrides: Partial<FleetAgentView> = {}): FleetAgentView {
+  return {
+    repo: "timfpark/fabrica",
+    agent: "octo-agent-alejandro[bot]",
+    run_id: "run-1",
+    runner_version: "0.1.0",
+    status: "active",
+    stage: "implementation",
+    stage_started_at: new Date(Date.now() - 65_000).toISOString(),
+    issue_number: 164,
+    pr_number: 210,
+    model: "gpt-5.3-codex",
+    active_issue_count: 1,
+    last_seen_at: new Date(Date.now() - 5_000).toISOString(),
+    host_profile: {
+      os: "linux",
+      arch: "x86_64",
+      cpu_count: 8,
+      containerized: true,
+    },
+    ...overrides,
+  };
+}
+
+interface TestLogRecordInput {
+  readonly event_id?: string;
+  readonly ts?: string;
+  readonly level?: components["schemas"]["LogLevel"];
+  readonly event?: string;
+  readonly repo?: string;
+  readonly agent?: string;
+  readonly run_id?: string;
+  readonly stage?: string | null;
+  readonly issue_number?: number | null;
+  readonly pr_number?: number | null;
+}
+
+function makeLogRecord(overrides: TestLogRecordInput = {}) {
+  return {
+    telemetry_schema_version: 1,
+    event_id: "evt-1",
+    ts: "2026-12-13T08:00:00Z",
+    level: "info" as const,
+    event: "stage.started",
+    repo: "timfpark/fabrica",
+    agent: "octo-agent-alejandro[bot]",
+    run_id: "run-1",
+    stage: "implementation",
+    issue_number: 164,
+    pr_number: null,
+    ...overrides,
+  };
+}
+
+function stubFetch(
+  fleetHandler: (url: URL) => FleetAgentsResponse | Response | Error,
+  healthPayload: HealthResponse = makeFreshHealth(),
+) {
+  const fleetUrls: string[] = [];
+  const spy = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation((input: string | URL | Request) => {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const parsed = new URL(rawUrl, "http://127.0.0.1:5180");
+
+      if (parsed.pathname === "/v1/health") {
+        return Promise.resolve(
+          new Response(JSON.stringify(healthPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (parsed.pathname === "/v1/fleet/agents") {
+        fleetUrls.push(`${parsed.pathname}${parsed.search}`);
+        const outcome = fleetHandler(parsed);
+        if (outcome instanceof Error) {
+          return Promise.reject(outcome);
+        }
+        if (outcome instanceof Response) {
+          return Promise.resolve(outcome);
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(outcome), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+  return { spy, fleetUrls };
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location-probe">
+      {`${location.pathname}${location.search}`}
+    </output>
+  );
+}
+
+describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
+  beforeEach(() => {
+    StubEventSource.instances = [];
+    vi.stubGlobal("EventSource", StubEventSource);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("renders fleet liveness summary strip, per-(repo, agent) cards, repo badges, links, and redacted errors with zero inline styles", async () => {
+    const agents: FleetAgentView[] = [
+      makeAgent({
+        repo: "timfpark/fabrica",
+        agent: "octo-agent-alejandro[bot]",
+        status: "active",
+        stage: "implementation",
+        issue_number: 164,
+        pr_number: 210,
+        model: "gpt-5.3-codex",
+        active_issue_count: 2,
+        last_error: "<img src=x onerror=alert(1)> check failed (redacted)",
+      }),
+      makeAgent({
+        repo: "octo/demo",
+        agent: "octo-agent-beatriz[bot]",
+        status: "idle",
+        stage: null,
+        stage_started_at: null,
+        issue_number: null,
+        pr_number: null,
+        model: null,
+        active_issue_count: 0,
+        host_profile: {
+          os: "darwin",
+          arch: "aarch64",
+          cpu_count: 10,
+          containerized: false,
+        },
+      }),
+      makeAgent({
+        repo: "octo/demo",
+        agent: "octo-agent-carlos[bot]",
+        status: "unmonitored",
+        stage: "draining",
+        stage_started_at: null,
+        issue_number: null,
+        pr_number: null,
+        active_issue_count: 0,
+      }),
+    ];
+
+    stubFetch(() => ({ agents }));
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    const activeCard = await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+
+    // Summary strip counts across all five liveness statuses
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-offline")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-unmonitored")).toHaveTextContent(
+      "1",
+    );
+
+    // Percent-encoded [bot] agent link, in-app issue link, validated external PR link
+    const agentLink = within(activeCard).getByRole("link", {
+      name: "octo-agent-alejandro[bot]",
+    });
+    expect(agentLink).toHaveAttribute(
+      "href",
+      "/agents/octo-agent-alejandro%5Bbot%5D",
+    );
+
+    const issueLink = within(activeCard).getByRole("link", { name: "#164" });
+    expect(issueLink).toHaveAttribute(
+      "href",
+      "/issues/164?repo=timfpark%2Ffabrica",
+    );
+
+    const prLink = within(activeCard).getByRole("link", { name: "PR #210" });
+    expect(prLink).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/210",
+    );
+    expect(prLink).toHaveAttribute("target", "_blank");
+    expect(prLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // Stage, model, active_issue_count, host profile, accessible icon + label
+    expect(activeCard).toHaveTextContent("Stage 3 · Implementation");
+    expect(activeCard).toHaveTextContent("gpt-5.3-codex");
+    expect(activeCard).toHaveTextContent("linux/x86_64 · container (8 CPU)");
+    expect(activeCard.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+
+    // Redacted last_error rendered strictly as text (no injected <img>)
+    expect(activeCard).toHaveTextContent(
+      "<img src=x onerror=alert(1)> check failed (redacted)",
+    );
+    expect(activeCard.querySelector("img")).toBeNull();
+
+    // Idle and Draining cards render properly
+    const idleCard = screen.getByRole("article", {
+      name: "octo-agent-beatriz[bot] on octo/demo",
+    });
+    expect(idleCard).toHaveTextContent("darwin/aarch64 · host (10 CPU)");
+
+    const drainingCard = screen.getByRole("article", {
+      name: "octo-agent-carlos[bot] on octo/demo",
+    });
+    expect(drainingCard).toHaveTextContent("Draining");
+
+    // Click-to-scope repo badge updates URL and hides repo badges inside cards
+    const repoBadgeButton = within(activeCard).getByRole("button", {
+      name: "timfpark/fabrica",
+    });
+    fireEvent.click(repoBadgeButton);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=timfpark%2Ffabrica",
+      );
+    });
+
+    // Zero inline style attributes across View 1
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("passes ?repo= and ?agent= query parameters to GET /v1/fleet/agents", async () => {
+    const { fleetUrls } = stubFetch(() => ({
+      agents: [makeAgent()],
+    }));
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+
+    expect(
+      fleetUrls.some(
+        (url) =>
+          url.includes("repo=timfpark%2Ffabrica") &&
+          url.includes("agent=octo-agent-alejandro%5Bbot%5D"),
+      ),
+    ).toBe(true);
+  });
+
+  it("applies live fleet.updated SSE frames and triggers the shell staleness banner when an agent becomes stale or offline", async () => {
+    stubFetch(() => ({
+      agents: [makeAgent({ status: "active", stage: "readiness" })],
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const card = await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    expect(card).toHaveTextContent("Stage 2 · Readiness");
+    expect(screen.queryByText(/Telemetry attention:/)).not.toBeInTheDocument();
+
+    const sse = StubEventSource.instances[0];
+    expect(sse).toBeDefined();
+
+    // Transition agent to stale via live fleet.updated frame
+    act(() => {
+      sse?.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: makeAgent({
+            status: "stale",
+            stage: "ci_fix",
+            last_error: "Heartbeat delayed > 90s",
+          }),
+        },
+        "42",
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("1");
+      expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    });
+
+    expect(card).toHaveTextContent("Stage 5 · CI Fix");
+    expect(card).toHaveTextContent("Heartbeat delayed > 90s");
+
+    // Shell staleness banner triggers automatically on stale/offline agents
+    const bannerLead = await screen.findByText(/Telemetry attention:/);
+    const banner = bannerLead.closest("[role='status']");
+    expect(banner).not.toBeNull();
+    expect(banner).toHaveTextContent(/1 stale agent/);
+
+    // Transition to offline triggers alert-role danger banner
+    act(() => {
+      sse?.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: makeAgent({
+            status: "offline",
+            stage: null,
+          }),
+        },
+        "43",
+      );
+    });
+
+    const alertBanner = await screen.findByRole("alert");
+    expect(alertBanner).toHaveTextContent(/1 offline agent/);
+  });
+
+  it("ticks the live elapsed stage timer every second and pauses while the tab is hidden", async () => {
+    vi.useFakeTimers({
+      shouldAdvanceTime: false,
+      toFake: ["setInterval", "clearInterval", "Date"],
+    });
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+
+    let visibilityState: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+
+    stubFetch(() => ({
+      agents: [
+        makeAgent({
+          stage_started_at: "2026-12-13T09:59:50.000Z",
+          last_seen_at: "2026-12-13T09:59:58.000Z",
+        }),
+      ],
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const timerEl = await screen.findByTestId("elapsed-stage-timer");
+    expect(timerEl).toHaveTextContent("10s");
+
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(timerEl).toHaveTextContent("15s");
+
+    // Hide tab -> timer pauses
+    act(() => {
+      visibilityState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(timerEl).toHaveTextContent("15s");
+
+    // Show tab -> timer immediately catches up to 25s
+    act(() => {
+      visibilityState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(timerEl).toHaveTextContent("25s");
+  });
+
+  it("recovers fleet state via REST snapshot on stream.resync_required", async () => {
+    let callCount = 0;
+    stubFetch(() => {
+      callCount += 1;
+      if (callCount <= 2) {
+        return {
+          agents: [makeAgent({ stage: "readiness" })],
+        };
+      }
+      return {
+        agents: [makeAgent({ stage: "review", pr_number: 305 })],
+      };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const card = await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    expect(card).toHaveTextContent("Stage 2 · Readiness");
+
+    const sse = StubEventSource.instances[0];
+    act(() => {
+      sse?.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+        reason: "lagged",
+        replay_window: 256,
+        last_event_id: 10,
+      });
+    });
+
+    await waitFor(() => {
+      expect(card).toHaveTextContent("Stage 4 · Review");
+      expect(
+        within(card).getByRole("link", { name: "PR #305" }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("bounds the collapsible Live Event Tail to 100 events and filters by repository, agent, stage, and level", async () => {
+    stubFetch(() => ({
+      agents: [
+        makeAgent({
+          repo: "timfpark/fabrica",
+          agent: "octo-agent-alejandro[bot]",
+        }),
+        makeAgent({
+          repo: "octo/demo",
+          agent: "octo-agent-beatriz[bot]",
+        }),
+      ],
+    }));
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+
+    const sse = StubEventSource.instances[0];
+    expect(sse).toBeDefined();
+
+    // Emit 115 events -> memory buffer must stay bounded at 100 (newest 100 retained)
+    act(() => {
+      for (let seq = 1; seq <= MAX_LIVE_TAIL_EVENTS + 15; seq += 1) {
+        const isSecondRepo = seq % 2 === 0;
+        const level =
+          seq === MAX_LIVE_TAIL_EVENTS + 15
+            ? "error"
+            : seq % 5 === 0
+              ? "warn"
+              : "info";
+        const stage = seq % 3 === 0 ? "review" : "implementation";
+        sse?.emitNamedEvent(
+          SSE_EVENT_TELEMETRY_EVENT,
+          {
+            seq,
+            record: makeLogRecord({
+              event_id: `evt-${seq}`,
+              event:
+                seq === MAX_LIVE_TAIL_EVENTS + 15
+                  ? "issue.escalated"
+                  : `stage.tick.${seq}`,
+              repo: isSecondRepo ? "octo/demo" : "timfpark/fabrica",
+              agent: isSecondRepo
+                ? "octo-agent-beatriz[bot]"
+                : "octo-agent-alejandro[bot]",
+              stage,
+              level,
+            }),
+          },
+          String(seq),
+        );
+      }
+    });
+
+    const countBadge = screen.getByTestId("live-tail-count");
+    expect(countBadge).toHaveTextContent("100 / 100 (max 100)");
+
+    const eventList = screen.getByRole("list", {
+      name: "Live telemetry events",
+    });
+    expect(within(eventList).getAllByRole("listitem")).toHaveLength(100);
+    // Newest event retained, oldest dropped
+    expect(within(eventList).getByText("issue.escalated")).toBeInTheDocument();
+    expect(
+      within(eventList).queryByText("stage.tick.1"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(eventList).queryByText("stage.tick.15"),
+    ).not.toBeInTheDocument();
+    expect(within(eventList).getByText("stage.tick.16")).toBeInTheDocument();
+
+    // Recent escalation callout shown on agent card
+    const alejandroCard = screen.getByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    expect(alejandroCard).toHaveTextContent("Recent escalation");
+    expect(alejandroCard).toHaveTextContent("issue.escalated");
+
+    // Repository badges visible inside event rows in All repositories mode
+    expect(
+      within(eventList).getAllByRole("button", { name: "octo/demo" }).length,
+    ).toBeGreaterThan(0);
+
+    // Filter by level = error -> only seq 115 matches
+    fireEvent.change(screen.getByLabelText("Event level"), {
+      target: { value: "error" },
+    });
+    expect(within(eventList).getAllByRole("listitem")).toHaveLength(1);
+    expect(countBadge).toHaveTextContent("1 / 100 (max 100)");
+
+    // Reset filters -> back to 100
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(within(eventList).getAllByRole("listitem")).toHaveLength(100);
+
+    // Filter by repo + agent + stage
+    fireEvent.change(screen.getByLabelText("Event repo"), {
+      target: { value: "octo/demo" },
+    });
+    fireEvent.change(screen.getByLabelText("Event agent"), {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+    fireEvent.change(screen.getByLabelText("Event stage"), {
+      target: { value: "review" },
+    });
+
+    const filteredRows = within(eventList).getAllByRole("listitem");
+    expect(filteredRows.length).toBeGreaterThan(0);
+    expect(filteredRows.length).toBeLessThan(100);
+    for (const row of filteredRows) {
+      expect(row).toHaveTextContent("octo/demo");
+      expect(row).toHaveTextContent("octo-agent-beatriz[bot]");
+      expect(row).toHaveTextContent("Stage 4 · Review");
+    }
+
+    // Collapsible toggle hides and restores body
+    const collapseButton = screen.getByRole("button", { name: "Collapse" });
+    expect(collapseButton).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(collapseButton);
+    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(
+      screen.queryByRole("list", { name: "Live telemetry events" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(
+      screen.getByRole("list", { name: "Live telemetry events" }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders error state with retry recovery and empty state cleanly", async () => {
+    let fail = true;
+    stubFetch(() => {
+      if (fail) {
+        return new Error("connection refused");
+      }
+      return { agents: [] };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const errorAlert = await screen.findByRole("alert");
+    expect(errorAlert).toHaveTextContent(/Unable to load live agent fleet/);
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("No agents reporting for this scope"),
+      ).toBeInTheDocument();
+    });
+  });
+});

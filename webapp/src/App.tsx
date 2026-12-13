@@ -1,14 +1,12 @@
 import { Route, Routes } from "react-router";
-import {
-  AgentDetailPage,
-  AgentsPage,
-  BacklogPage,
-  FleetPage,
-  IssueDetailPage,
-  IssuesPage,
-  KpisPage,
-  NotFoundPage,
-} from "./pages/PlaceholderPages";
+import { AgentDetailPage } from "./pages/agents/AgentDetailPage";
+import { AgentsPage } from "./pages/agents/AgentsPage";
+import { BacklogPage } from "./pages/backlog/BacklogPage";
+import { FleetPage } from "./pages/fleet/FleetPage";
+import { IssueDetailPage } from "./pages/issues/IssueDetailPage";
+import { IssuesPage } from "./pages/issues/IssuesPage";
+import { KpisPage } from "./pages/kpis/KpisPage";
+import { NotFoundPage } from "./pages/PlaceholderPages";
 import { AppShell } from "./shell/AppShell";
 import { ShellProvider } from "./shell/ShellContext";
 import type { StreamConnectionStatus } from "./shell/ShellContext";

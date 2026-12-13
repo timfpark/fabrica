@@ -29,7 +29,8 @@ export interface ShellTelemetryState {
   readonly availableRepos: ReadonlyArray<string>;
   readonly availableAgents: ReadonlyArray<string>;
   readonly staleness: StalenessSummary;
-  readonly refresh: () => void;
+  readonly refresh: () => Promise<void>;
+  readonly applyFleetUpdate: (updated: FleetAgentView) => void;
 }
 
 export function evaluateStaleness(
@@ -139,7 +140,9 @@ async function fetchShellSnapshot(): Promise<ShellSnapshotResult> {
 export function useShellTelemetry(
   selectedRepo: string | null,
   selectedAgent: string | null,
+  options?: { readonly skipInitialFetch?: boolean },
 ): ShellTelemetryState {
+  const skipInitialFetch = options?.skipInitialFetch ?? false;
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [isLoadingHealth, setIsLoadingHealth] = useState<boolean>(true);
@@ -164,28 +167,44 @@ export function useShellTelemetry(
     [],
   );
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
     setIsLoadingHealth(true);
-    void fetchShellSnapshot().then((snapshot) => {
+    return fetchShellSnapshot().then((snapshot) => {
       applySnapshot(requestSeq, snapshot);
     });
   }, [applySnapshot]);
 
+  const applyFleetUpdate = useCallback((updated: FleetAgentView): void => {
+    setFleetAgents((previous) => {
+      const idx = previous.findIndex(
+        (entry) => entry.repo === updated.repo && entry.agent === updated.agent,
+      );
+      if (idx === -1) {
+        return [...previous, updated];
+      }
+      const next = previous.slice();
+      next[idx] = updated;
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     activeRef.current = true;
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
+    if (!skipInitialFetch) {
+      const requestSeq = requestSeqRef.current + 1;
+      requestSeqRef.current = requestSeq;
 
-    void fetchShellSnapshot().then((snapshot) => {
-      applySnapshot(requestSeq, snapshot);
-    });
+      void fetchShellSnapshot().then((snapshot) => {
+        applySnapshot(requestSeq, snapshot);
+      });
+    }
 
     return () => {
       activeRef.current = false;
     };
-  }, [applySnapshot]);
+  }, [applySnapshot, skipInitialFetch]);
 
   const availableRepos = useMemo(() => {
     const repoSet = new Set<string>();
@@ -236,5 +255,6 @@ export function useShellTelemetry(
     availableAgents,
     staleness,
     refresh,
+    applyFleetUpdate,
   };
 }

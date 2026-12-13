@@ -1,0 +1,387 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import {
+  computePhaseGanttLayout,
+  DEFAULT_GANTT_MIN_SPAN_WIDTH,
+  DEFAULT_GANTT_VIEWBOX_WIDTH,
+} from "./phaseGanttGeometry";
+import type { PhaseSpan, TimelineEntry } from "./phaseGanttGeometry";
+import { PhaseGanttTimeline } from "./PhaseGanttTimeline";
+
+function makeFullLifecycleSpans(): PhaseSpan[] {
+  return [
+    {
+      bucket: "pre_claim_triage_wait",
+      start_at: "2026-12-10T08:00:00Z",
+      end_at: "2026-12-10T09:00:00Z",
+      duration_ms: 3_600_000,
+    },
+    {
+      bucket: "active_agent_execution",
+      start_at: "2026-12-10T09:00:00Z",
+      end_at: "2026-12-10T09:20:00Z",
+      duration_ms: 1_200_000,
+    },
+    {
+      bucket: "remote_ci_wait",
+      start_at: "2026-12-10T09:20:00Z",
+      end_at: "2026-12-10T09:20:05Z",
+      duration_ms: 5_000,
+    },
+    {
+      bucket: "peer_review_queue_wait",
+      start_at: "2026-12-10T09:20:05Z",
+      end_at: "2026-12-10T09:35:05Z",
+      duration_ms: 900_000,
+    },
+    {
+      bucket: "human_wait",
+      start_at: "2026-12-10T09:35:05Z",
+      end_at: "2026-12-12T09:35:05Z",
+      duration_ms: 172_800_000,
+    },
+  ];
+}
+
+function makeFullLifecycleEntries(): TimelineEntry[] {
+  return [
+    {
+      ts: "2026-12-10T09:00:00Z",
+      source: "git_hub",
+      event: "unlabeled",
+      agent_or_actor: "timfpark",
+      details: { label_name: "needs-triage" },
+    },
+    {
+      ts: "2026-12-10T09:00:05Z",
+      source: "runner",
+      event: "work.claimed",
+      stage: "implementation",
+      agent_or_actor: "octo-agent-alejandro[bot]",
+      details: {},
+    },
+    {
+      ts: "2026-12-10T09:25:00Z",
+      source: "runner",
+      event: "review.claimed",
+      stage: "review",
+      agent_or_actor: "octo-agent-beatriz[bot]",
+      details: {},
+    },
+    {
+      ts: "2026-12-10T09:34:00Z",
+      source: "runner",
+      event: "stage.completed",
+      stage: "feedback",
+      agent_or_actor: "octo-agent-alejandro[bot]",
+      details: {},
+    },
+    {
+      ts: "2026-12-10T09:35:05Z",
+      source: "runner",
+      event: "pr.handoff_human_merge",
+      stage: "merge",
+      agent_or_actor: "octo-agent-alejandro[bot]",
+      details: {},
+    },
+  ];
+}
+
+describe("computePhaseGanttLayout", () => {
+  it("returns an empty layout for 0 spans or invalid timestamps", () => {
+    const empty = computePhaseGanttLayout([]);
+    expect(empty.bars).toHaveLength(0);
+    expect(empty.handoffs).toHaveLength(0);
+    expect(empty.ticks).toHaveLength(0);
+    expect(empty.domainStartMs).toBeNull();
+    expect(empty.domainEndMs).toBeNull();
+
+    const invalid = computePhaseGanttLayout([
+      {
+        bucket: "active_agent_execution",
+        start_at: "not-a-timestamp",
+        end_at: "2026-12-10T09:00:00Z",
+        duration_ms: 1000,
+      },
+    ]);
+    expect(invalid.bars).toHaveLength(0);
+  });
+
+  it("handles single-span timelines by spanning the full viewBoxWidth even at zero duration", () => {
+    const single: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        start_at: "2026-12-10T09:00:00Z",
+        end_at: "2026-12-10T09:00:00Z",
+        duration_ms: 0,
+      },
+    ];
+    const layout = computePhaseGanttLayout(single);
+
+    expect(layout.bars).toHaveLength(1);
+    expect(layout.bars[0]!.x).toBe(0);
+    expect(layout.bars[0]!.width).toBe(DEFAULT_GANTT_VIEWBOX_WIDTH);
+    expect(layout.bars[0]!.compressed).toBe(false);
+    expect(layout.ticks).toHaveLength(2);
+  });
+
+  it("enforces minimum bar width under extreme dynamic-range compression without overlap or overflow", () => {
+    const spans = makeFullLifecycleSpans();
+    const layout = computePhaseGanttLayout(spans, makeFullLifecycleEntries(), {
+      viewBoxWidth: 800,
+      minSpanWidth: 14,
+    });
+
+    expect(layout.bars).toHaveLength(5);
+    expect(layout.hasDynamicRangeCompression).toBe(true);
+
+    // 5-second CI wait next to a 2-day human_wait must still be clamped to >= 14px.
+    const ciBar = layout.bars.find((bar) => bar.bucket === "remote_ci_wait");
+    expect(ciBar).toBeDefined();
+    expect(ciBar!.width).toBeGreaterThanOrEqual(14);
+    expect(ciBar!.compressed).toBe(true);
+
+    // 2-day human_wait dominates width and is not compressed.
+    const humanBar = layout.bars.find((bar) => bar.bucket === "human_wait");
+    expect(humanBar).toBeDefined();
+    expect(humanBar!.width).toBeGreaterThan(600);
+    expect(humanBar!.compressed).toBe(false);
+
+    // Bars are strictly ordered, non-overlapping, and cover [0, 800].
+    let expectedX = 0;
+    for (const bar of layout.bars) {
+      expect(bar.x).toBeCloseTo(expectedX, 6);
+      expect(bar.width).toBeGreaterThanOrEqual(14 - 1e-6);
+      expectedX += bar.width;
+    }
+    expect(expectedX).toBeCloseTo(800, 6);
+  });
+
+  it("sorts out-of-order spans chronologically and enriches human pauses and multi-agent handoffs", () => {
+    const spans = makeFullLifecycleSpans().reverse();
+    const layout = computePhaseGanttLayout(spans, makeFullLifecycleEntries());
+
+    expect(layout.bars.map((bar) => bar.bucket)).toEqual([
+      "pre_claim_triage_wait",
+      "active_agent_execution",
+      "remote_ci_wait",
+      "peer_review_queue_wait",
+      "human_wait",
+    ]);
+
+    expect(layout.humanPauseCount).toBe(2);
+    expect(layout.bars[0]!.isHumanPause).toBe(true);
+    expect(layout.bars[0]!.pauseReasons).toEqual(["needs-triage"]);
+    expect(layout.bars[4]!.isHumanPause).toBe(true);
+    expect(layout.bars[4]!.pauseReasons).toContain("pr.handoff_human_merge");
+
+    // Author -> Peer Reviewer -> Author handoffs.
+    expect(layout.handoffs).toHaveLength(2);
+    expect(layout.handoffs[0]!.direction).toBe("author_to_reviewer");
+    expect(layout.handoffs[0]!.fromAgent).toBe("octo-agent-alejandro[bot]");
+    expect(layout.handoffs[0]!.toAgent).toBe("octo-agent-beatriz[bot]");
+    expect(layout.handoffs[0]!.x).toBeGreaterThanOrEqual(0);
+    expect(layout.handoffs[0]!.x).toBeLessThanOrEqual(
+      DEFAULT_GANTT_VIEWBOX_WIDTH,
+    );
+
+    expect(layout.handoffs[1]!.direction).toBe("reviewer_to_author");
+    expect(layout.handoffs[1]!.fromAgent).toBe("octo-agent-beatriz[bot]");
+    expect(layout.handoffs[1]!.toAgent).toBe("octo-agent-alejandro[bot]");
+  });
+
+  it("detects needs-clarification and needs-human label pauses on human_wait spans", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "human_wait",
+        start_at: "2026-12-10T10:00:00Z",
+        end_at: "2026-12-10T12:00:00Z",
+        duration_ms: 7_200_000,
+      },
+      {
+        bucket: "human_wait",
+        start_at: "2026-12-10T14:00:00Z",
+        end_at: "2026-12-10T15:00:00Z",
+        duration_ms: 3_600_000,
+      },
+    ];
+    const entries: TimelineEntry[] = [
+      {
+        ts: "2026-12-10T10:00:00Z",
+        source: "git_hub",
+        event: "labeled",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: { label_name: "needs-clarification" },
+      },
+      {
+        ts: "2026-12-10T12:00:00Z",
+        source: "git_hub",
+        event: "unlabeled",
+        agent_or_actor: "timfpark",
+        details: { label_name: "needs-clarification" },
+      },
+      {
+        ts: "2026-12-10T14:00:00Z",
+        source: "git_hub",
+        event: "labeled",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: { label_name: "needs-human" },
+      },
+    ];
+
+    const layout = computePhaseGanttLayout(spans, entries);
+    expect(layout.bars[0]!.pauseReasons).toEqual(["needs-clarification"]);
+    expect(layout.bars[1]!.pauseReasons).toEqual(["needs-human"]);
+    expect(layout.bars[0]!.width).toBeGreaterThanOrEqual(
+      DEFAULT_GANTT_MIN_SPAN_WIDTH,
+    );
+  });
+});
+
+describe("PhaseGanttTimeline component", () => {
+  it("renders strictly geometric SVG with zero inline styles, human-pause highlights, handoff markers, and companion table", () => {
+    const { container } = render(
+      <PhaseGanttTimeline
+        phaseSpans={makeFullLifecycleSpans()}
+        entries={makeFullLifecycleEntries()}
+        traceId="trace-timfpark-fabrica-166"
+      />,
+    );
+
+    const svg = screen.getByRole("img", {
+      name: /Horizontal wall-clock phase-span timeline with 5 spans/,
+    });
+    expect(svg.tagName.toLowerCase()).toBe("svg");
+
+    // Strictly geometric SVG: zero <text> elements inside <svg>.
+    expect(svg.querySelectorAll("text")).toHaveLength(0);
+    // 1 track + 2 human pause highlight bands + 5 span bars = 8 rects.
+    expect(svg.querySelectorAll("rect")).toHaveLength(8);
+    // 5 bar titles + 2 handoff diamond titles = 7 native <title> elements.
+    expect(svg.querySelectorAll("title")).toHaveLength(7);
+    // 2 handoff diamond markers.
+    expect(svg.querySelectorAll("polygon")).toHaveLength(2);
+
+    // Strict CSP invariant: zero inline style attributes anywhere in the rendered tree.
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+
+    // Human pause bands exist for triage (0) and human_wait (4).
+    expect(screen.getByTestId("gantt-human-pause-band-0")).toBeInTheDocument();
+    expect(screen.getByTestId("gantt-human-pause-band-4")).toBeInTheDocument();
+
+    // Multi-agent handoff summary strip rendered in HTML.
+    const handoffStrip = screen.getByTestId("phase-gantt-handoffs");
+    expect(handoffStrip).toHaveTextContent("Multi-agent handoffs (2)");
+    expect(handoffStrip).toHaveTextContent(
+      "octo-agent-alejandro[bot] → octo-agent-beatriz[bot]",
+    );
+
+    // Compression indicator shown in HTML axis summary.
+    expect(screen.getByTestId("phase-gantt-axis")).toHaveTextContent(
+      "Short spans expanded for inspectability",
+    );
+
+    // Companion span table lists all 5 spans.
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    expect(within(table).getAllByRole("row")).toHaveLength(6); // 1 header + 5 data rows
+  });
+
+  it("synchronizes docked span inspector on SVG hover, keyboard Enter/Space, and companion table click/focus", () => {
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={makeFullLifecycleSpans()}
+        entries={makeFullLifecycleEntries()}
+        traceId="trace-timfpark-fabrica-166"
+      />,
+    );
+
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    expect(inspector).toHaveTextContent("5 phase spans");
+    expect(inspector).toHaveTextContent("trace-timfpark-fabrica-166");
+
+    // Hovering the tiny 5s CI bar updates the docked inspector.
+    const ciBar = screen.getByTestId("gantt-bar-2");
+    fireEvent.mouseEnter(ciBar);
+    expect(inspector).toHaveTextContent("Span #3 · Remote CI wait");
+    expect(inspector).toHaveTextContent("Duration 5.0s");
+    expect(inspector).toHaveTextContent(
+      "Bar expanded to minimum clickable width",
+    );
+
+    fireEvent.mouseLeave(ciBar);
+    expect(inspector).toHaveTextContent("5 phase spans");
+
+    // Keyboard Enter on the human_wait SVG bar pins it in the inspector.
+    const humanBar = screen.getByTestId("gantt-bar-4");
+    fireEvent.keyDown(humanBar, { key: "Enter" });
+    expect(inspector).toHaveTextContent("Span #5 · Human wait");
+    expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
+
+    // Clicking the companion table button for Span #1 switches pin to Span #1.
+    const triageButton = screen.getByRole("button", {
+      name: "Inspect span #1: Pre-claim triage wait",
+    });
+    fireEvent.click(triageButton);
+    expect(triageButton).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("Span #1 · Pre-claim triage wait");
+    expect(inspector).toHaveTextContent("Human pause: needs-triage");
+
+    // Clicking Clear selection unpins and restores summary view.
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(triageButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("5 phase spans");
+  });
+
+  it("renders a clean empty state when no spans exist", () => {
+    const { container } = render(<PhaseGanttTimeline phaseSpans={[]} />);
+    expect(screen.getByText("No phase spans computed yet")).toBeInTheDocument();
+    expect(container.querySelector("svg")).toBeNull();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("renders untrusted actor and label payloads strictly as text without XSS injection", () => {
+    const maliciousAgent = "<script>window.__xss=1</script>bot[bot]";
+    const maliciousLabel = '<img src=x onerror="alert(1)">';
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        start_at: "2026-12-10T09:00:00Z",
+        end_at: "2026-12-10T09:10:00Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:10:00Z",
+        end_at: "2026-12-10T09:20:00Z",
+        duration_ms: 600_000,
+      },
+    ];
+    const entries: TimelineEntry[] = [
+      {
+        ts: "2026-12-10T09:01:00Z",
+        source: "runner",
+        event: "work.claimed",
+        stage: "implementation",
+        agent_or_actor: maliciousAgent,
+        details: { label_name: maliciousLabel },
+      },
+      {
+        ts: "2026-12-10T09:12:00Z",
+        source: "runner",
+        event: "review.claimed",
+        stage: "review",
+        agent_or_actor: "octo-agent-beatriz[bot]",
+        details: {},
+      },
+    ];
+
+    const { container } = render(
+      <PhaseGanttTimeline phaseSpans={spans} entries={entries} />,
+    );
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+    expect(screen.getAllByText(maliciousAgent).length).toBeGreaterThan(0);
+  });
+});

@@ -1,11 +1,105 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "./api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+  SSE_EVENT_FLEET_UPDATED,
+} from "./api/stream";
 import { App } from "./App";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+  static autoOpen = true;
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    if (StubEventSource.autoOpen) {
+      queueMicrotask(() => {
+        if (!this.closed) {
+          this.emitOpen();
+        }
+      });
+    }
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    this.dispatch("open", new Event("open"));
+  }
+
+  emitError(nextReadyState: number = EVENT_SOURCE_CLOSED): void {
+    this.readyState = nextReadyState;
+    this.dispatch("error", new Event("error"));
+  }
+
+  emitNamedEvent(
+    type: string,
+    payload: unknown,
+    lastEventId: string = "",
+  ): void {
+    const event = new MessageEvent(type, {
+      data: JSON.stringify(payload),
+      lastEventId,
+    });
+    this.dispatch(type, event);
+  }
+
+  private dispatch(type: string, event: Event): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
 
 function makeFreshHealth(
   overrides: Partial<HealthResponse> = {},
@@ -85,6 +179,177 @@ function stubTelemetryFetch(
         );
       }
 
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const firstAgent = fleetPayload.agents[0] ?? makeAgentEntry();
+        const activityPayload: components["schemas"]["AgentActivityResponse"] =
+          {
+            agent: firstAgent.agent,
+            overall_status: firstAgent.status,
+            fleet_states: [firstAgent],
+            totals: {
+              authored_issues: 2,
+              merged_prs: 2,
+              reviews_submitted: 3,
+              escalations: 0,
+              active_execution_ms: 120_000,
+              total_ai_credits: 1.5,
+              total_input_tokens: 10_000,
+              total_output_tokens: 2_500,
+            },
+            repos: [],
+            recent_issues: [],
+            recent_events: [],
+            next_cursor: null,
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(activityPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/agents")) {
+        const rosterPayload: components["schemas"]["AgentsSummaryResponse"] = {
+          agents: fleetPayload.agents.map((entry) => ({
+            agent: entry.agent,
+            overall_status: entry.status,
+            repos: [entry.repo],
+            active_issue_count: entry.active_issue_count,
+            authored_issues: 2,
+            merged_prs: 2,
+            reviews_submitted: 3,
+            escalations: 0,
+            total_ai_credits: 1.5,
+            last_seen_at: entry.last_seen_at,
+          })),
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(rosterPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/kpis/summary")) {
+        const emptyDist: components["schemas"]["DurationDistribution"] = {
+          count: 0,
+          mean_ms: null,
+          p50_ms: null,
+          p90_ms: null,
+          p95_ms: null,
+        };
+        const kpisPayload: components["schemas"]["KpisSummaryResponse"] = {
+          merged_prs: 0,
+          human_merged_prs: 0,
+          active_conwip: 0,
+          lead_time_ms: emptyDist,
+          cycle_time_ms: emptyDist,
+          phase_breakdown: {
+            pre_claim_triage_wait_ms: emptyDist,
+            pre_claim_backlog_wait_ms: emptyDist,
+            active_agent_execution_ms: emptyDist,
+            remote_ci_wait_ms: emptyDist,
+            peer_review_queue_wait_ms: emptyDist,
+            human_wait_ms: emptyDist,
+            unattributed_gap_ms: emptyDist,
+            rework_ms: emptyDist,
+          },
+          escalations_by_reason: {},
+          total_ai_credits: 0,
+          credits_per_merge: null,
+          tokens_per_merge: null,
+          backlog_row_malformed_count: 0,
+          backlog_prerequisite_anomaly_count: 0,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(kpisPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/issues/") && url.includes("/timeline")) {
+        const timelinePayload: components["schemas"]["IssueTimelineResponse"] =
+          {
+            summary: {
+              repo: "timfpark/fabrica",
+              issue_number: 42,
+              issue_trace_id: "trace-timfpark-fabrica-42",
+              status: "in_progress",
+              owner_agent: "octo-agent-alejandro[bot]",
+              pr_number: 108,
+              lead_time_ms: 900_000,
+              cycle_time_ms: 600_000,
+              pre_claim_triage_wait_ms: 60_000,
+              pre_claim_backlog_wait_ms: 240_000,
+              active_agent_execution_ms: 300_000,
+              remote_ci_wait_ms: 120_000,
+              peer_review_queue_wait_ms: 120_000,
+              human_wait_ms: 60_000,
+              unattributed_gap_ms: 0,
+              rework_ms: 0,
+              review_rounds: 1,
+              rework_rounds: 0,
+              escalation_count: 0,
+              total_ai_credits: 1.25,
+              total_input_tokens: 8_000,
+              total_output_tokens: 2_000,
+              updated_at: new Date().toISOString(),
+            },
+            phase_spans: [],
+            stage_breakdown: [],
+            entries: [],
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(timelinePayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/issues")) {
+        const issuesPayload: components["schemas"]["IssuesListResponse"] = {
+          issues: [],
+          next_cursor: null,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(issuesPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/locks/health")) {
+        const emptyDist: components["schemas"]["DurationDistribution"] = {
+          count: 0,
+          mean_ms: null,
+          p50_ms: null,
+          p90_ms: null,
+          p95_ms: null,
+        };
+        const locksPayload: components["schemas"]["LocksHealthResponse"] = {
+          acquisitions: 0,
+          contention_events: 0,
+          contention_rate: 0,
+          stale_locks_deleted: 0,
+          acquire_exhausted_count: 0,
+          conflict_retries: 0,
+          lock_wait_ms: emptyDist,
+          lock_hold_ms: emptyDist,
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(locksPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
       return Promise.resolve(new Response("{}", { status: 404 }));
     });
 }
@@ -99,7 +364,15 @@ function LocationProbe() {
 }
 
 describe("Observability App shell", () => {
+  beforeEach(() => {
+    StubEventSource.instances = [];
+    StubEventSource.autoOpen = true;
+    vi.stubGlobal("EventSource", StubEventSource);
+  });
+
   afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -128,8 +401,8 @@ describe("Observability App shell", () => {
 
     await waitFor(() => {
       expect(screen.getByText("sqlite")).toBeInTheDocument();
+      expect(screen.getByText("Live")).toBeInTheDocument();
     });
-    expect(screen.getByText("Live")).toBeInTheDocument();
     expect(screen.queryByText(/Telemetry attention:/)).not.toBeInTheDocument();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
@@ -321,5 +594,73 @@ describe("Observability App shell", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Unable to reach \/v1\/health/);
     expect(screen.getByText("Offline")).toBeInTheDocument();
+  });
+
+  it("wires live SSE status degradation, manual retry, and incremental fleet.updated frames into the shell header", async () => {
+    StubEventSource.autoOpen = false;
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+    expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+
+    act(() => {
+      StubEventSource.instances[0]!.emitOpen();
+    });
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+
+    // Incoming fleet.updated frame transitions agent to stale and surfaces the staleness banner.
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: makeAgentEntry({ status: "stale" }),
+      });
+    });
+    expect(await screen.findByText(/1 stale agent/)).toBeInTheDocument();
+
+    // Three consecutive transient errors degrade the header badge to Polling and expose Retry.
+    act(() => {
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+      StubEventSource.instances[0]!.emitError(EVENT_SOURCE_CONNECTING);
+    });
+    expect(screen.getByText("Polling")).toBeInTheDocument();
+    expect(screen.getByTitle("Polling (SSE unavailable)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(2);
+    });
+
+    act(() => {
+      StubEventSource.instances[1]!.emitOpen();
+    });
+    expect(screen.getByText("Live")).toBeInTheDocument();
+  });
+
+  it("scopes the SSE URL to the route agent on /agents/:agent without query tokens", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+    const sseUrl = StubEventSource.instances[0]!.url;
+    expect(sseUrl).toContain("agent=octo-agent-alejandro%5Bbot%5D");
+    expect(sseUrl).not.toMatch(/token|auth|secret|bearer/i);
   });
 });
