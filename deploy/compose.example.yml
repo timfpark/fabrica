@@ -99,8 +99,6 @@ services:
     command:
       - --bind
       - 0.0.0.0:8080
-      - --database-url
-      - /var/lib/fabrica/telemetry.db
       - --allow-insecure-no-auth
     secrets:
       - source: fabrica_ro_app_key

@@ -228,10 +228,12 @@ The `telemetry_data` named volume mounts at `/var/lib/fabrica` (owned by UID `10
 * **Consistent online backups:** Avoid copying raw `.db` files directly while writers are active without including WAL state. Take a point-in-time snapshot using SQLite's online backup API (or pause `telemetry-api` briefly before archiving the volume):
 
   ```bash
-  # Option A: Stop telemetry-api briefly and archive the named volume
+  # Option A: Stop telemetry-api briefly and archive the Compose project-scoped volume
+  # (Compose prefixes named volumes with the project name: `deploy` by default for
+  # `-f deploy/compose.example.yml`, or the value of `-p` / `COMPOSE_PROJECT_NAME`.)
   docker compose --env-file deploy/.env -f deploy/compose.example.yml stop telemetry-api
   docker run --rm \
-    -v telemetry_data:/data:ro \
+    -v "${COMPOSE_PROJECT_NAME:-deploy}_telemetry_data:/data:ro" \
     -v "$PWD/backups:/backup" \
     ubuntu:24.04 tar czf "/backup/fabrica-telemetry-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /data .
   docker compose --env-file deploy/.env -f deploy/compose.example.yml --profile observability up -d telemetry-api

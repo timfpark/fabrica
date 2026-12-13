@@ -83,4 +83,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/fabrica-telemetry-api", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/fabrica-telemetry-api"]
-CMD ["--bind", "0.0.0.0:8080", "--database-url", "/var/lib/fabrica/telemetry.db"]
+CMD ["--bind", "0.0.0.0:8080"]
