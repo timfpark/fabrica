@@ -33,6 +33,12 @@ pub const SSE_EVENT_TELEMETRY_EVENT: &str = "telemetry.event";
 pub const SSE_EVENT_STREAM_HEARTBEAT: &str = "stream.heartbeat";
 pub const SSE_EVENT_STREAM_RESYNC_REQUIRED: &str = "stream.resync_required";
 
+pub const RESYNC_REASON_INVALID_LAST_EVENT_ID: &str = "invalid_last_event_id";
+pub const RESYNC_REASON_REPLAY_WINDOW_EXCEEDED: &str = "replay_window_exceeded";
+pub const RESYNC_REASON_REPLAY_STORE_ERROR: &str = "replay_store_error";
+pub const RESYNC_REASON_STREAM_LAGGED: &str = "stream_lagged";
+pub const RESYNC_REASON_PROJECTION_TOPIC_RECONNECT: &str = "projection_topic_reconnect";
+
 /// SSE `fleet.updated` payload emitted when an agent's live fleet snapshot changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct FleetUpdatedEvent {
@@ -63,10 +69,14 @@ pub struct StreamHeartbeatEvent {
     pub last_seq: Option<i64>,
 }
 
-/// SSE `stream.resync_required` payload signaling that a client fell behind the bounded replay
-/// or live broadcast window and must execute a full REST snapshot refresh.
+/// SSE `stream.resync_required` payload signaling that the client must execute a full REST
+/// snapshot refresh because it fell behind the bounded replay/live broadcast window, supplied an
+/// invalid `Last-Event-ID`, or reconnected with `Last-Event-ID` while subscribed to live
+/// projection topics (`fleet` or `lifecycle`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StreamResyncRequiredEvent {
+    /// Machine-readable resync trigger (`invalid_last_event_id`, `replay_window_exceeded`,
+    /// `replay_store_error`, `stream_lagged`, or `projection_topic_reconnect`).
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<i64>,
@@ -94,6 +104,11 @@ impl StreamTopics {
             lifecycle: true,
             events: true,
         }
+    }
+
+    /// Returns `true` when any live projection topic (`fleet` or `lifecycle`) is subscribed.
+    pub const fn has_projection_topics(&self) -> bool {
+        self.fleet || self.lifecycle
     }
 
     /// Parses an optional comma-separated `topics` query value (`fleet,lifecycle,events`).
@@ -282,7 +297,12 @@ pub(crate) fn spawn_sse_stream(
         match last_event_id {
             ParsedLastEventId::None => {}
             ParsedLastEventId::Invalid => {
-                let frame = build_resync_event("invalid_last_event_id", None, replay_window, None);
+                let frame = build_resync_event(
+                    RESYNC_REASON_INVALID_LAST_EVENT_ID,
+                    None,
+                    replay_window,
+                    None,
+                );
                 if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                     return;
                 }
@@ -305,7 +325,7 @@ pub(crate) fn spawn_sse_stream(
                         replay_cutoff_seq = Some(latest_seen);
                         last_emitted_seq = Some(latest_seen);
                         let frame = build_resync_event(
-                            "replay_window_exceeded",
+                            RESYNC_REASON_REPLAY_WINDOW_EXCEEDED,
                             Some(after_seq),
                             replay_window,
                             Some(latest_seen),
@@ -329,12 +349,23 @@ pub(crate) fn spawn_sse_stream(
                         }
                         replay_cutoff_seq = Some(max_seq);
                         last_emitted_seq = Some(max_seq);
+                        if filter.topics.has_projection_topics() {
+                            let frame = build_resync_event(
+                                RESYNC_REASON_PROJECTION_TOPIC_RECONNECT,
+                                Some(after_seq),
+                                replay_window,
+                                Some(max_seq),
+                            );
+                            if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
+                                return;
+                            }
+                        }
                     }
                     Err(_) => {
                         replay_cutoff_seq = Some(after_seq);
                         last_emitted_seq = Some(after_seq);
                         let frame = build_resync_event(
-                            "replay_store_error",
+                            RESYNC_REASON_REPLAY_STORE_ERROR,
                             Some(after_seq),
                             replay_window,
                             Some(after_seq),
@@ -378,7 +409,7 @@ pub(crate) fn spawn_sse_stream(
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let frame = build_resync_event(
-                                "stream_lagged",
+                                RESYNC_REASON_STREAM_LAGGED,
                                 last_emitted_seq,
                                 replay_window,
                                 last_emitted_seq,
@@ -573,6 +604,22 @@ mod tests {
                 lifecycle: true,
                 events: false,
             }
+        );
+        assert!(StreamTopics::all().has_projection_topics());
+        assert!(
+            StreamTopics::parse(Some("fleet"))
+                .unwrap()
+                .has_projection_topics()
+        );
+        assert!(
+            StreamTopics::parse(Some("lifecycle"))
+                .unwrap()
+                .has_projection_topics()
+        );
+        assert!(
+            !StreamTopics::parse(Some("events"))
+                .unwrap()
+                .has_projection_topics()
         );
         let err = StreamTopics::parse(Some("fleet,unknown")).unwrap_err();
         assert!(err.contains("unknown"));
@@ -1079,6 +1126,20 @@ mod tests {
         // Also publish a FleetUpdated with seq < cutoff (2) to verify frame id stays monotonic.
         hub.publish_fleet_updated(Some(2), view);
 
+        let resync_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("resync frame timeout")
+            .expect("resync frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("3"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+        assert_eq!(resync.last_event_id, Some(1));
+        assert_eq!(resync.replay_window, 10);
+
         let f1 = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
             .await
             .expect("fleet.updated frame at cutoff timeout")
@@ -1095,6 +1156,355 @@ mod tests {
             .expect("fleet.updated frame below cutoff");
         assert_eq!(f2.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
         assert_eq!(f2.id.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_emits_resync_required_on_last_event_id_reconnect_for_fleet_topic() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let now = Utc::now();
+        let ingest_one = |app: axum::Router, id: &'static str, stage: Stage, offset_secs: i64| async move {
+            let ev = sample_heartbeat_event(
+                id,
+                "octo/demo",
+                "agent-a[bot]",
+                "run-1",
+                RunnerState::Active,
+                Some(stage),
+                Some(now),
+                30,
+                now + chrono::Duration::seconds(offset_secs),
+            );
+            let body = serde_json::to_vec(&IngestEventsRequest { events: vec![ev] }).unwrap();
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/ingest/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        };
+
+        // Initial connection receives live fleet.updated (id: 1), then disconnects.
+        let initial_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_resp.status(), StatusCode::OK);
+        let mut initial_reader = SseFrameReader::new(initial_resp.into_body());
+
+        ingest_one(app.clone(), "hb-1", Stage::Readiness, 1).await;
+        let live1 = tokio::time::timeout(Duration::from_secs(2), initial_reader.next_frame())
+            .await
+            .expect("initial fleet frame timeout")
+            .expect("initial fleet frame");
+        assert_eq!(live1.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(live1.id.as_deref(), Some("1"));
+        drop(initial_reader);
+
+        // Fleet update occurs while disconnected (within replay_window).
+        ingest_one(app.clone(), "hb-2", Stage::Implementation, 2).await;
+
+        // Reconnect with Last-Event-ID: 1 -> must emit stream.resync_required.
+        let reconnect_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconnect_resp.status(), StatusCode::OK);
+        let mut reconnect_reader = SseFrameReader::new(reconnect_resp.into_body());
+
+        let resync_frame =
+            tokio::time::timeout(Duration::from_secs(2), reconnect_reader.next_frame())
+                .await
+                .expect("resync frame timeout")
+                .expect("resync frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("2"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+        assert_eq!(resync.last_event_id, Some(1));
+        assert_eq!(resync.replay_window, 10);
+
+        // Subsequent live fleet updates continue to stream normally after resync.
+        ingest_one(app, "hb-3", Stage::Review, 3).await;
+        let live3 = tokio::time::timeout(Duration::from_secs(2), reconnect_reader.next_frame())
+            .await
+            .expect("post-reconnect fleet frame timeout")
+            .expect("post-reconnect fleet frame");
+        assert_eq!(live3.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(live3.id.as_deref(), Some("3"));
+        let parsed3: FleetUpdatedEvent = serde_json::from_str(&live3.data).unwrap();
+        assert_eq!(
+            parsed3
+                .agent
+                .stage
+                .as_ref()
+                .map(fabrica_core::stage::StageId::as_str),
+            Some("review")
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_emits_resync_required_on_last_event_id_reconnect_for_lifecycle_without_new_events()
+     {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::InMemoryTelemetryStore;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        // Simulate a reconciler lifecycle update (seq: None, no new telemetry_events row) while disconnected.
+        hub.publish_lifecycle_updated(
+            None,
+            sample_lifecycle("octo/demo", 42, Some("agent-a[bot]")),
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=lifecycle&repo=octo/demo")
+                    .header("Last-Event-ID", "5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        let resync_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("lifecycle resync frame timeout")
+            .expect("lifecycle resync frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("5"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+        assert_eq!(resync.last_event_id, Some(5));
+        assert_eq!(resync.replay_window, 10);
+
+        // Subsequent live lifecycle update with seq: None still streams with monotonic id.
+        hub.publish_lifecycle_updated(
+            None,
+            sample_lifecycle("octo/demo", 43, Some("agent-a[bot]")),
+        );
+        let live_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("live lifecycle frame timeout")
+            .expect("live lifecycle frame");
+        assert_eq!(
+            live_frame.event.as_deref(),
+            Some(SSE_EVENT_LIFECYCLE_UPDATED)
+        );
+        assert_eq!(live_frame.id.as_deref(), Some("5"));
+        let parsed: LifecycleUpdatedEvent = serde_json::from_str(&live_frame.data).unwrap();
+        assert_eq!(parsed.lifecycle.issue_number, 43);
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_replays_events_and_emits_resync_required_for_combined_topics() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 10,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=3)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=fleet,lifecycle,events")
+                    .header("Last-Event-ID", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Publish a duplicate live telemetry.event for seq 2 into the broadcast buffer before
+        // reading replay frames; it must be suppressed by replay_cutoff_seq.
+        hub.publish_telemetry_event(StoredTelemetryEvent {
+            seq: 2,
+            record: initial[1].clone(),
+        });
+
+        // 1 & 2: replayed telemetry.event frames (seq 2, seq 3)
+        for expected_seq in [2_i64, 3_i64] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+                .await
+                .expect("replayed telemetry frame timeout")
+                .expect("replayed telemetry frame");
+            assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+            assert_eq!(frame.id.as_deref(), Some(expected_seq.to_string().as_str()));
+            let parsed: TelemetryStreamEvent = serde_json::from_str(&frame.data).unwrap();
+            assert_eq!(parsed.seq, expected_seq);
+        }
+
+        // 3: stream.resync_required for projection topics at max_seq (id: 3)
+        let resync_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("combined resync frame timeout")
+            .expect("combined resync frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("3"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+        assert_eq!(resync.last_event_id, Some(1));
+        assert_eq!(resync.replay_window, 10);
+
+        // Ingest a new live event (seq 4); the earlier duplicate seq 2 must remain suppressed.
+        let live_ev = sample_heartbeat_event(
+            "ev-4",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Review),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(4),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest {
+            events: vec![live_ev],
+        })
+        .unwrap();
+        let ingest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        // 4 & 5: live telemetry.event (seq 4) and fleet.updated (id: 4)
+        let live_tel = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("live telemetry frame timeout")
+            .expect("live telemetry frame");
+        assert_eq!(live_tel.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        assert_eq!(live_tel.id.as_deref(), Some("4"));
+        let parsed_tel: TelemetryStreamEvent = serde_json::from_str(&live_tel.data).unwrap();
+        assert_eq!(parsed_tel.seq, 4);
+
+        let live_fleet = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("live fleet frame timeout")
+            .expect("live fleet frame");
+        assert_eq!(live_fleet.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+        assert_eq!(live_fleet.id.as_deref(), Some("4"));
     }
 
     #[tokio::test]

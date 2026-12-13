@@ -46,10 +46,12 @@ pub use reconciler::{
 pub use reviews::{ReviewEffectivenessService, compute_reviews_effectiveness};
 pub use stream::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW, DEFAULT_STREAM_CHANNEL_CAPACITY,
-    FleetUpdatedEvent, LifecycleUpdatedEvent, SSE_EVENT_FLEET_UPDATED, SSE_EVENT_LIFECYCLE_UPDATED,
-    SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED, SSE_EVENT_TELEMETRY_EVENT,
-    StreamFilter, StreamHeartbeatEvent, StreamNotification, StreamResyncRequiredEvent,
-    StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
+    FleetUpdatedEvent, LifecycleUpdatedEvent, RESYNC_REASON_INVALID_LAST_EVENT_ID,
+    RESYNC_REASON_PROJECTION_TOPIC_RECONNECT, RESYNC_REASON_REPLAY_STORE_ERROR,
+    RESYNC_REASON_REPLAY_WINDOW_EXCEEDED, RESYNC_REASON_STREAM_LAGGED, SSE_EVENT_FLEET_UPDATED,
+    SSE_EVENT_LIFECYCLE_UPDATED, SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED,
+    SSE_EVENT_TELEMETRY_EVENT, StreamFilter, StreamHeartbeatEvent, StreamNotification,
+    StreamResyncRequiredEvent, StreamTopics, TelemetryEventHub, TelemetryStreamEvent,
 };
 pub use ui::{
     UI_CACHE_CONTROL_IMMUTABLE, UI_CACHE_CONTROL_NO_CACHE, UI_CONTENT_SECURITY_POLICY,

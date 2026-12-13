@@ -14,11 +14,11 @@ use fabrica_core::telemetry_api::{
 };
 use fabrica_telemetry::{
     ApiErrorResponse, FleetUpdatedEvent, GitHubTimelineReconciler, LifecycleUpdatedEvent,
-    NoopRepoSyncStatusProvider, ReconcilerConfig, SSE_EVENT_FLEET_UPDATED,
-    SSE_EVENT_LIFECYCLE_UPDATED, SSE_EVENT_STREAM_HEARTBEAT, SSE_EVENT_STREAM_RESYNC_REQUIRED,
-    SSE_EVENT_TELEMETRY_EVENT, StreamHeartbeatEvent, StreamResyncRequiredEvent, TelemetryEventHub,
-    TelemetryIngestionService, TelemetryServerConfig, TelemetryStreamEvent, build_telemetry_router,
-    openapi_json,
+    NoopRepoSyncStatusProvider, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT, ReconcilerConfig,
+    SSE_EVENT_FLEET_UPDATED, SSE_EVENT_LIFECYCLE_UPDATED, SSE_EVENT_STREAM_HEARTBEAT,
+    SSE_EVENT_STREAM_RESYNC_REQUIRED, SSE_EVENT_TELEMETRY_EVENT, StreamHeartbeatEvent,
+    StreamResyncRequiredEvent, TelemetryEventHub, TelemetryIngestionService, TelemetryServerConfig,
+    TelemetryStreamEvent, build_telemetry_router, openapi_json,
 };
 use fabrica_telemetry_sqlite::SqliteTelemetryStore;
 use std::collections::BTreeMap;
@@ -947,6 +947,323 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
     let parsed: LifecycleUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
     assert_eq!(parsed.lifecycle.repo, "octo/demo");
     assert_eq!(parsed.lifecycle.issue_number, 118);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn sse_stream_reconnect_with_last_event_id_emits_resync_required_for_projection_topics_over_sqlite()
+ {
+    struct StaticIssueClient;
+
+    impl GitHubTimelineClient for StaticIssueClient {
+        fn fetch_issue_timeline<'a>(
+            &'a self,
+            _repo: &'a str,
+            _issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async {
+                Ok(ConditionalResponse::Modified {
+                    value: vec![],
+                    etag: Some("\"tl-reconnect\"".to_string()),
+                })
+            })
+        }
+
+        fn fetch_issue_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            issue_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async move {
+                let now = Utc::now();
+                Ok(ConditionalResponse::Modified {
+                    value: GitHubIssueSnapshot {
+                        number: issue_number,
+                        state: "open".to_string(),
+                        state_reason: None,
+                        labels: vec![],
+                        created_at: now - ChronoDuration::minutes(5),
+                        closed_at: None,
+                        updated_at: now,
+                    },
+                    etag: Some(format!("\"iss-{issue_number}\"")),
+                })
+            })
+        }
+
+        fn fetch_pr_snapshot<'a>(
+            &'a self,
+            _repo: &'a str,
+            _pr_number: u64,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
+        {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+
+        fn list_recently_updated_issues<'a>(
+            &'a self,
+            _repo: &'a str,
+            _since: DateTime<Utc>,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<
+            'a,
+            Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+        > {
+            Box::pin(async { Ok(ConditionalResponse::NotModified) })
+        }
+    }
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+    let hub = TelemetryEventHub::new();
+    let reconciler = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::new(StaticIssueClient),
+        ReconcilerConfig::for_repos(["octo/demo"]),
+    )
+    .with_event_hub(hub.clone());
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        fabrica_core::secret::SecretRedactor::new(),
+        TelemetryServerConfig {
+            event_hub: Some(hub),
+            stream_replay_window: 10,
+            stream_heartbeat_interval: Duration::from_secs(60),
+            ..TelemetryServerConfig::default()
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now = Utc::now();
+
+    // 1. topics=fleet: connect, receive seq 1, disconnect, miss seq 2, reconnect with Last-Event-ID=1
+    let fleet_resp = client
+        .get(format!("{base_url}/v1/stream/events?topics=fleet"))
+        .send()
+        .await
+        .expect("connect fleet SSE");
+    assert_eq!(fleet_resp.status(), reqwest::StatusCode::OK);
+    let mut fleet_reader = ReqwestSseReader::new(fleet_resp);
+
+    let r1 = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![sample_heartbeat(
+                "rc-1",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-1",
+                now,
+            )],
+        })
+        .send()
+        .await
+        .expect("ingest rc-1");
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+
+    let first_fleet = tokio::time::timeout(Duration::from_secs(3), fleet_reader.next_frame())
+        .await
+        .expect("initial fleet frame timeout")
+        .expect("initial fleet frame");
+    assert_eq!(first_fleet.event.as_deref(), Some(SSE_EVENT_FLEET_UPDATED));
+    assert_eq!(first_fleet.id.as_deref(), Some("1"));
+    drop(fleet_reader);
+
+    // Missed fleet update during disconnect (seq 2)
+    let r2 = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![sample_heartbeat(
+                "rc-2",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-1",
+                now + ChronoDuration::seconds(1),
+            )],
+        })
+        .send()
+        .await
+        .expect("ingest rc-2");
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+
+    let fleet_reconnect = client
+        .get(format!("{base_url}/v1/stream/events?topics=fleet"))
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .expect("reconnect fleet SSE");
+    assert_eq!(fleet_reconnect.status(), reqwest::StatusCode::OK);
+    let mut fleet_reconnect_reader = ReqwestSseReader::new(fleet_reconnect);
+
+    let fleet_resync_frame =
+        tokio::time::timeout(Duration::from_secs(3), fleet_reconnect_reader.next_frame())
+            .await
+            .expect("fleet resync timeout")
+            .expect("fleet resync frame");
+    assert_eq!(
+        fleet_resync_frame.event.as_deref(),
+        Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+    );
+    assert_eq!(fleet_resync_frame.id.as_deref(), Some("2"));
+    let fleet_resync: StreamResyncRequiredEvent =
+        serde_json::from_str(&fleet_resync_frame.data).unwrap();
+    assert_eq!(
+        fleet_resync.reason,
+        RESYNC_REASON_PROJECTION_TOPIC_RECONNECT
+    );
+    assert_eq!(fleet_resync.last_event_id, Some(1));
+    assert_eq!(fleet_resync.replay_window, 10);
+    drop(fleet_reconnect_reader);
+
+    // 2. topics=lifecycle: reconciler emits seq: None lifecycle update while disconnected (0 new telemetry_events)
+    reconciler
+        .reconcile_issue("octo/demo", 175, None, Utc::now())
+        .await
+        .expect("reconcile issue 175");
+
+    let lifecycle_reconnect = client
+        .get(format!(
+            "{base_url}/v1/stream/events?topics=lifecycle&repo=octo/demo"
+        ))
+        .header("Last-Event-ID", "2")
+        .send()
+        .await
+        .expect("reconnect lifecycle SSE");
+    assert_eq!(lifecycle_reconnect.status(), reqwest::StatusCode::OK);
+    let mut lifecycle_reader = ReqwestSseReader::new(lifecycle_reconnect);
+
+    let lc_resync_frame =
+        tokio::time::timeout(Duration::from_secs(3), lifecycle_reader.next_frame())
+            .await
+            .expect("lifecycle resync timeout")
+            .expect("lifecycle resync frame");
+    assert_eq!(
+        lc_resync_frame.event.as_deref(),
+        Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+    );
+    assert_eq!(lc_resync_frame.id.as_deref(), Some("2"));
+    let lc_resync: StreamResyncRequiredEvent = serde_json::from_str(&lc_resync_frame.data).unwrap();
+    assert_eq!(lc_resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+    assert_eq!(lc_resync.last_event_id, Some(2));
+
+    // Subsequent live reconciler update streams normally after resync.
+    reconciler
+        .reconcile_issue("octo/demo", 176, None, Utc::now())
+        .await
+        .expect("reconcile issue 176");
+    let lc_live = tokio::time::timeout(Duration::from_secs(3), lifecycle_reader.next_frame())
+        .await
+        .expect("live lifecycle timeout")
+        .expect("live lifecycle frame");
+    assert_eq!(lc_live.event.as_deref(), Some(SSE_EVENT_LIFECYCLE_UPDATED));
+    assert_eq!(lc_live.id.as_deref(), Some("2"));
+    let lc_live_parsed: LifecycleUpdatedEvent = serde_json::from_str(&lc_live.data).unwrap();
+    assert_eq!(lc_live_parsed.lifecycle.issue_number, 176);
+    drop(lifecycle_reader);
+
+    // 3. topics=fleet,lifecycle,events (combined): replays seq 2, then emits stream.resync_required
+    let combined_reconnect = client
+        .get(format!(
+            "{base_url}/v1/stream/events?topics=fleet,lifecycle,events"
+        ))
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .expect("reconnect combined SSE");
+    assert_eq!(combined_reconnect.status(), reqwest::StatusCode::OK);
+    let mut combined_reader = ReqwestSseReader::new(combined_reconnect);
+
+    let combined_replayed =
+        tokio::time::timeout(Duration::from_secs(3), combined_reader.next_frame())
+            .await
+            .expect("combined replay timeout")
+            .expect("combined replay frame");
+    assert_eq!(
+        combined_replayed.event.as_deref(),
+        Some(SSE_EVENT_TELEMETRY_EVENT)
+    );
+    assert_eq!(combined_replayed.id.as_deref(), Some("2"));
+
+    let combined_resync_frame =
+        tokio::time::timeout(Duration::from_secs(3), combined_reader.next_frame())
+            .await
+            .expect("combined resync timeout")
+            .expect("combined resync frame");
+    assert_eq!(
+        combined_resync_frame.event.as_deref(),
+        Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+    );
+    assert_eq!(combined_resync_frame.id.as_deref(), Some("2"));
+    let combined_resync: StreamResyncRequiredEvent =
+        serde_json::from_str(&combined_resync_frame.data).unwrap();
+    assert_eq!(
+        combined_resync.reason,
+        RESYNC_REASON_PROJECTION_TOPIC_RECONNECT
+    );
+    assert_eq!(combined_resync.last_event_id, Some(1));
+    drop(combined_reader);
+
+    // 4. topics=events only: replays seq 2 and continues directly to live seq 3 without resync
+    let events_reconnect = client
+        .get(format!("{base_url}/v1/stream/events?topics=events"))
+        .header("Last-Event-ID", "1")
+        .send()
+        .await
+        .expect("reconnect events-only SSE");
+    assert_eq!(events_reconnect.status(), reqwest::StatusCode::OK);
+    let mut events_reader = ReqwestSseReader::new(events_reconnect);
+
+    let ev_replayed = tokio::time::timeout(Duration::from_secs(3), events_reader.next_frame())
+        .await
+        .expect("events-only replay timeout")
+        .expect("events-only replay frame");
+    assert_eq!(
+        ev_replayed.event.as_deref(),
+        Some(SSE_EVENT_TELEMETRY_EVENT)
+    );
+    assert_eq!(ev_replayed.id.as_deref(), Some("2"));
+
+    let r3 = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![sample_heartbeat(
+                "rc-3",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-1",
+                now + ChronoDuration::seconds(2),
+            )],
+        })
+        .send()
+        .await
+        .expect("ingest rc-3");
+    assert_eq!(r3.status(), reqwest::StatusCode::OK);
+
+    let ev_live = tokio::time::timeout(Duration::from_secs(3), events_reader.next_frame())
+        .await
+        .expect("events-only live timeout")
+        .expect("events-only live frame");
+    assert_eq!(ev_live.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+    assert_eq!(ev_live.id.as_deref(), Some("3"));
 
     server_handle.abort();
 }

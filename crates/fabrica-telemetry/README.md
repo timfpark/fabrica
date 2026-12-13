@@ -32,8 +32,16 @@ estimated_reading_time: 1
 * `reviews`: Read-only analytical query service for `GET /v1/reviews/effectiveness` aggregating peer review findings, dispositions (`fixed`, `disputed`, `deferred`), first-pass approval rate, mean rework rounds, and `review_queue_wait_ms` distributions grouped by `(author_model, reviewer_model)`.
 * `http`: Axum HTTP router and bearer-token authentication middleware implementing `/v1/health`, `/v1/ingest/*`, `/v1/fleet/agents`, `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{issue_number}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, `/v1/reviews/effectiveness`, `/v1/baselines/commands`, `/v1/baselines/ci`, and `/v1/stream/events` per ADRs 0007 and 0008.
 * `ui`: Embedded web UI static asset and SPA fallback handler (`UiAssetSource`) enforcing immutable `/assets/*` caching, `no-cache` SPA fallback preserving percent-encoded `[bot]` and dotted routes, missing-asset / static-extension 404s, `/v1/*` JSON 404 isolation, and ADR 0008 security headers.
-* `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay (`stream.resync_required` on overflow or lag), and periodic `stream.heartbeat` keep-alives.
+* `stream`: Lightweight in-process `TelemetryEventHub` broadcast channel and Server-Sent Events (SSE) stream engine supporting topic (`fleet`, `lifecycle`, `events`), `repo`, and `agent` filtering, race-free bounded `Last-Event-ID` replay, deterministic `stream.resync_required` emission (`invalid_last_event_id`, `replay_window_exceeded`, `replay_store_error`, `stream_lagged`, and `projection_topic_reconnect` whenever `fleet` or `lifecycle` is subscribed on `Last-Event-ID` reconnect), and periodic `stream.heartbeat` keep-alives.
 * `openapi`: Deterministic OpenAPI 3.1.0 specification builder (`utoipa`) covering the shipped `/v1/*` routes and SSE component schemas per ADR 0009.
+
+## SSE Reconnect and Resync Semantics
+
+`GET /v1/stream/events` supports `Last-Event-ID` reconnection with bounded `telemetry.event` replay (`--stream-replay-window`, default `1,000`):
+
+* **`topics=events` only:** Replays missed persisted `telemetry.event` frames within the replay window without emitting `stream.resync_required`, suppressing duplicate live broadcasts at or below `replay_cutoff_seq`.
+* **`fleet` or `lifecycle` subscribed (alone or combined with `events`):** Because `fleet.updated` and `lifecycle.updated` are live projection notifications (including `GitHubTimelineReconciler` updates carrying `seq: None` without a corresponding `telemetry_events` row), any valid `Last-Event-ID` reconnect within the replay window replays any subscribed `telemetry.event` frames up to `max_seq` and then emits `stream.resync_required` (`reason: "projection_topic_reconnect"`, `last_event_id: <after_seq>`, `id: <max_seq>`) so clients refresh their REST projections without silently missing state changes across short disconnects.
+* **Canonical `stream.resync_required` reasons:** `invalid_last_event_id`, `replay_window_exceeded`, `replay_store_error`, `stream_lagged`, and `projection_topic_reconnect`.
 
 ## Analytical Query Strategy and Performance Revisit Trigger
 
