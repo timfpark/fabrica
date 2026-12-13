@@ -143,6 +143,8 @@ pub fn build_app_jwt(app_id: &str, key_file: &Path) -> Result<String, GitHubAppE
 fn build_http_client(redactor: &SecretRedactor) -> Result<reqwest::Client, GitHubAppError> {
     reqwest::Client::builder()
         .user_agent(format!("fabrica-github/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| GitHubAppError::Http(redactor.redact(&e.to_string())))
 }

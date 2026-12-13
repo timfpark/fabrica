@@ -12,13 +12,32 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration as StdDuration;
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
+
+/// Default TCP connect timeout for [`HttpGitHubTimelineClient`].
+pub const DEFAULT_TIMELINE_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+/// Default per-request timeout for [`HttpGitHubTimelineClient`].
+pub const DEFAULT_TIMELINE_REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const MAX_PAGINATION_PAGES: usize = 20;
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
+
+fn build_timeline_http_client(
+    connect_timeout: StdDuration,
+    request_timeout: StdDuration,
+    redactor: &SecretRedactor,
+) -> Result<Client, GitHubTimelineClientError> {
+    Client::builder()
+        .user_agent(format!("fabrica-github/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))
+}
 
 /// Configured read-only GitHub credential source for [`HttpGitHubTimelineClient`] (ADR 0007).
 #[derive(Debug, Clone)]
@@ -72,10 +91,11 @@ impl HttpGitHubTimelineClient {
             }
         }
 
-        let http = Client::builder()
-            .user_agent(format!("fabrica-github/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+        let http = build_timeline_http_client(
+            DEFAULT_TIMELINE_CONNECT_TIMEOUT,
+            DEFAULT_TIMELINE_REQUEST_TIMEOUT,
+            &redactor,
+        )?;
 
         Ok(Self {
             credential_source,
@@ -148,6 +168,32 @@ impl HttpGitHubTimelineClient {
         self
     }
 
+    /// Overrides the HTTP connect and per-request timeouts (primarily for tests or deployments).
+    pub fn with_timeouts(
+        mut self,
+        connect_timeout: StdDuration,
+        request_timeout: StdDuration,
+    ) -> Result<Self, GitHubTimelineClientError> {
+        let redactor = self.redactor_snapshot();
+        self.http = build_timeline_http_client(connect_timeout, request_timeout, &redactor)?;
+        Ok(self)
+    }
+
+    async fn evict_cached_token(&self, repo: &str, failed_token: &SecretString) {
+        if !matches!(
+            self.credential_source,
+            TimelineCredentialSource::GitHubApp { .. }
+        ) {
+            return;
+        }
+        let mut cache = self.cached_tokens.lock().await;
+        if let Some(cached) = cache.get(repo)
+            && cached.token.expose() == failed_token.expose()
+        {
+            cache.remove(repo);
+        }
+    }
+
     fn redactor_snapshot(&self) -> SecretRedactor {
         self.redactor
             .read()
@@ -204,83 +250,99 @@ impl HttpGitHubTimelineClient {
         url: &str,
         etag: Option<&str>,
     ) -> Result<ConditionalResponse<RawPage>, GitHubTimelineClientError> {
-        let token = self.resolve_token(repo).await?;
-        let redactor = self.redactor_snapshot();
+        let can_retry_auth = matches!(
+            self.credential_source,
+            TimelineCredentialSource::GitHubApp { .. }
+        );
+        let max_attempts = if can_retry_auth { 2 } else { 1 };
 
-        let mut req = self
-            .http
-            .get(url)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
-            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+        for attempt in 0..max_attempts {
+            let token = self.resolve_token(repo).await?;
+            let redactor = self.redactor_snapshot();
 
-        if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
-            req = req.header(IF_NONE_MATCH, tag);
-        }
+            let mut req = self
+                .http
+                .get(url)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
-
-        let status = resp.status();
-        if status == StatusCode::NOT_MODIFIED {
-            return Ok(ConditionalResponse::NotModified);
-        }
-
-        let response_etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let next_url = resp
-            .headers()
-            .get(LINK)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|link| parse_next_link(link, &self.api_base_url));
-        let rate_limit_remaining = resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let retry_after = resp
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
-
-        if !status.is_success() {
-            let redacted_body = redactor.redact(body.trim());
-            let detail = format!("GET {url} returned HTTP {status}: {redacted_body}");
-
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(GitHubTimelineClientError::RateLimited(detail));
+            if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
+                req = req.header(IF_NONE_MATCH, tag);
             }
-            if status == StatusCode::FORBIDDEN {
-                let lower = redacted_body.to_ascii_lowercase();
-                if rate_limit_remaining.as_deref() == Some("0")
-                    || retry_after.is_some()
-                    || lower.contains("rate limit")
-                {
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+
+            let status = resp.status();
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(ConditionalResponse::NotModified);
+            }
+
+            let response_etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let next_url = resp
+                .headers()
+                .get(LINK)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|link| parse_next_link(link, &self.api_base_url));
+            let rate_limit_remaining = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let retry_after = resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+
+            if !status.is_success() {
+                let redacted_body = redactor.redact(body.trim());
+                let detail = format!("GET {url} returned HTTP {status}: {redacted_body}");
+
+                if status == StatusCode::TOO_MANY_REQUESTS {
                     return Err(GitHubTimelineClientError::RateLimited(detail));
                 }
-                return Err(GitHubTimelineClientError::Auth(detail));
+                if status == StatusCode::FORBIDDEN {
+                    let lower = redacted_body.to_ascii_lowercase();
+                    if rate_limit_remaining.as_deref() == Some("0")
+                        || retry_after.is_some()
+                        || lower.contains("rate limit")
+                    {
+                        return Err(GitHubTimelineClientError::RateLimited(detail));
+                    }
+                    return Err(GitHubTimelineClientError::Auth(detail));
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    if can_retry_auth {
+                        self.evict_cached_token(repo, &token).await;
+                        if attempt + 1 < max_attempts {
+                            continue;
+                        }
+                    }
+                    return Err(GitHubTimelineClientError::Auth(detail));
+                }
+                return Err(GitHubTimelineClientError::Request(detail));
             }
-            if status == StatusCode::UNAUTHORIZED {
-                return Err(GitHubTimelineClientError::Auth(detail));
-            }
-            return Err(GitHubTimelineClientError::Request(detail));
+
+            return Ok(ConditionalResponse::Modified {
+                value: RawPage { body, next_url },
+                etag: response_etag,
+            });
         }
 
-        Ok(ConditionalResponse::Modified {
-            value: RawPage { body, next_url },
-            etag: response_etag,
-        })
+        unreachable!("max_attempts is always >= 1")
     }
 
     async fn get_paginated<T>(
@@ -950,5 +1012,176 @@ mod tests {
 
         let auth = client.fetch_issue_snapshot("octo/demo", 2, None).await;
         assert!(matches!(auth, Err(GitHubTimelineClientError::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn github_app_evicts_cached_token_on_401_and_retries_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("test-timeline-app.pem");
+        let keygen = std::process::Command::new("openssl")
+            .args(["genrsa", "-out", &key_path.display().to_string(), "2048"])
+            .output()
+            .expect("openssl genrsa should run");
+        assert!(keygen.status.success(), "openssl genrsa failed");
+
+        let mint_calls = Arc::new(AtomicUsize::new(0));
+        let issue45_v1_calls = Arc::new(AtomicUsize::new(0));
+        let issue46_calls = Arc::new(AtomicUsize::new(0));
+
+        let mint_calls_srv = Arc::clone(&mint_calls);
+        let issue45_v1_srv = Arc::clone(&issue45_v1_calls);
+        let issue46_srv = Arc::clone(&issue46_calls);
+
+        let base_url = spawn_mock_server(move |req| {
+            let first_line = req.lines().next().unwrap_or("");
+
+            if first_line.starts_with("GET /repos/octo/demo/installation ") {
+                let body = r#"{"id":777,"permissions":{"metadata":"read","issues":"read","pull_requests":"read","contents":"read"}}"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            if first_line.starts_with("POST /app/installations/777/access_tokens ") {
+                let n = mint_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let expires_at = (Utc::now() + Duration::hours(1)).to_rfc3339();
+                let body = format!(
+                    r#"{{"token":"ghs_timeline_token_v{n}","expires_at":"{expires_at}","permissions":{{"metadata":"read","issues":"read","pull_requests":"read","contents":"read"}}}}"#
+                );
+                return format!(
+                    "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            if first_line.starts_with("GET /repos/octo/demo/issues/45 ") {
+                if req.contains("authorization: Bearer ghs_timeline_token_v1") {
+                    let prev = issue45_v1_srv.fetch_add(1, Ordering::SeqCst);
+                    if prev >= 1 {
+                        let body = r#"{"message":"Bad credentials"}"#;
+                        return format!(
+                            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+                let body = r#"{
+                    "number": 45,
+                    "state": "open",
+                    "state_reason": null,
+                    "labels": [],
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "closed_at": null,
+                    "updated_at": "2026-12-11T10:05:00Z"
+                }"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            if first_line.starts_with("GET /repos/octo/demo/issues/46 ") {
+                issue46_srv.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"message":"Bad credentials"}"#;
+                return format!(
+                    "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+        })
+        .await;
+
+        let client =
+            HttpGitHubTimelineClient::from_read_only_app("12345", &key_path, SecretRedactor::new())
+                .unwrap()
+                .with_api_base_url(base_url);
+
+        // First call mints v1 and caches it.
+        let first = client
+            .fetch_issue_snapshot("octo/demo", 45, None)
+            .await
+            .unwrap();
+        assert!(matches!(first, ConditionalResponse::Modified { .. }));
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 1);
+
+        // Second call uses cached v1 -> server returns 401 -> client evicts v1, mints v2, and retries once.
+        let second = client
+            .fetch_issue_snapshot("octo/demo", 45, None)
+            .await
+            .unwrap();
+        assert!(matches!(second, ConditionalResponse::Modified { .. }));
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 2);
+
+        // Persistent 401 retries only once (minting v3) and then returns Auth error.
+        let persistent_401 = client.fetch_issue_snapshot("octo/demo", 46, None).await;
+        assert!(matches!(
+            persistent_401,
+            Err(GitHubTimelineClientError::Auth(_))
+        ));
+        assert_eq!(issue46_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn static_read_only_token_does_not_retry_on_401() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let base_url = spawn_mock_server(move |_req| {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"message":"Bad credentials"}"#;
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_static_401"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let err = client.fetch_issue_snapshot("octo/demo", 99, None).await;
+        assert!(matches!(err, Err(GitHubTimelineClientError::Auth(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_returns_request_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _stalled_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                // Hold the socket open without responding so the client's request timeout fires.
+                tokio::time::sleep(StdDuration::from_secs(30)).await;
+            }
+        });
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_timeout_test"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(format!("http://{addr}"))
+        .with_timeouts(StdDuration::from_secs(1), StdDuration::from_millis(100))
+        .unwrap();
+
+        let result = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            client.fetch_issue_snapshot("octo/demo", 1, None),
+        )
+        .await
+        .expect("client request timeout should fire well before outer timeout");
+
+        assert!(matches!(result, Err(GitHubTimelineClientError::Request(_))));
     }
 }

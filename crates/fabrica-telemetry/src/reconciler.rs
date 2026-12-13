@@ -600,26 +600,43 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
 
         loop {
             tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => {
+                    break;
                 }
                 _ = active_tick.tick() => {
-                    let now = Utc::now();
-                    for repo in &self.config.repos {
-                        if let Err(err) = self.reconcile_active_issues(repo, now).await {
-                            self.log_reconcile_error("active_pass", repo, None, &err);
+                    let pass = async {
+                        let now = Utc::now();
+                        for repo in &self.config.repos {
+                            if let Err(err) = self.reconcile_active_issues(repo, now).await {
+                                self.log_reconcile_error("active_pass", repo, None, &err);
+                            }
                         }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut shutdown) => {
+                            break;
+                        }
+                        () = pass => {}
                     }
                 }
                 _ = sweep_tick.tick() => {
-                    let now = Utc::now();
-                    for repo in &self.config.repos {
-                        let since = self.compute_sweep_since(repo, now);
-                        if let Err(err) = self.reconcile_sweep(repo, since, now).await {
-                            self.log_reconcile_error("sweep_pass", repo, None, &err);
+                    let pass = async {
+                        let now = Utc::now();
+                        for repo in &self.config.repos {
+                            let since = self.compute_sweep_since(repo, now);
+                            if let Err(err) = self.reconcile_sweep(repo, since, now).await {
+                                self.log_reconcile_error("sweep_pass", repo, None, &err);
+                            }
                         }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut shutdown) => {
+                            break;
+                        }
+                        () = pass => {}
                     }
                 }
             }
@@ -639,6 +656,17 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             let lookback = ChronoDuration::from_std(self.config.sweep_lookback)
                 .unwrap_or_else(|_| ChronoDuration::seconds(3600));
             now - lookback
+        }
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -2159,5 +2187,123 @@ mod tests {
             .collect();
         assert!(stored_event_names.contains(&events::PR_MERGED_RECONCILED.to_string()));
         assert!(stored_event_names.contains(&events::ISSUE_COMPLETED_RECONCILED.to_string()));
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_cancels_in_flight_pass_promptly() {
+        struct HangingGitHubTimelineClient {
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        impl GitHubTimelineClient for HangingGitHubTimelineClient {
+            fn fetch_issue_timeline<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_number: u64,
+                _etag: Option<&'a str>,
+            ) -> BoxFuture<
+                'a,
+                Result<
+                    ConditionalResponse<Vec<StoredGitHubTimelineEvent>>,
+                    GitHubTimelineClientError,
+                >,
+            > {
+                Box::pin(async move {
+                    self.entered.notify_waiters();
+                    std::future::pending().await
+                })
+            }
+
+            fn fetch_issue_snapshot<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_number: u64,
+                _etag: Option<&'a str>,
+            ) -> BoxFuture<
+                'a,
+                Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>,
+            > {
+                Box::pin(async move {
+                    self.entered.notify_waiters();
+                    std::future::pending().await
+                })
+            }
+
+            fn fetch_pr_snapshot<'a>(
+                &'a self,
+                _repo: &'a str,
+                _pr_number: u64,
+                _etag: Option<&'a str>,
+            ) -> BoxFuture<
+                'a,
+                Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>,
+            > {
+                Box::pin(async move {
+                    self.entered.notify_waiters();
+                    std::future::pending().await
+                })
+            }
+
+            fn list_recently_updated_issues<'a>(
+                &'a self,
+                _repo: &'a str,
+                _since: DateTime<Utc>,
+                _etag: Option<&'a str>,
+            ) -> BoxFuture<
+                'a,
+                Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+            > {
+                Box::pin(async move {
+                    self.entered.notify_waiters();
+                    std::future::pending().await
+                })
+            }
+        }
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let client = Arc::new(HangingGitHubTimelineClient {
+            entered: Arc::clone(&entered),
+        });
+
+        // Seed an active issue so the active pass immediately invokes the hanging client.
+        let ev = make_runner_event(
+            events::WORK_CLAIMED,
+            "agent-a[bot]",
+            Some(Stage::Implementation),
+            42,
+            None,
+            dt("2026-12-11T10:05:00Z"),
+            Map::new(),
+        );
+        let participant = fabrica_core::telemetry_api::derive_issue_participant(&ev).unwrap();
+        store.ingest_events(&[ev]).await.unwrap();
+        store
+            .upsert_issue_participants(&[participant])
+            .await
+            .unwrap();
+
+        let mut config = ReconcilerConfig::for_repos(["octo/demo"]);
+        config.active_poll_interval = Duration::from_millis(20);
+        config.sweep_interval = Duration::from_secs(3600);
+
+        let reconciler = Arc::new(GitHubTimelineReconciler::new(store, client, config));
+        let (tx, rx) = watch::channel(false);
+
+        let notified = entered.notified();
+        let handle = tokio::spawn(Arc::clone(&reconciler).run_until_shutdown(rx));
+
+        // Wait until the reconciler pass is blocked inside the hanging client call.
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("reconciler should enter hanging client call");
+
+        tx.send(true).unwrap();
+
+        // Shutdown must cancel the in-flight pass and exit promptly.
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("run_until_shutdown must exit promptly on shutdown")
+            .expect("reconciler task should not panic");
     }
 }
