@@ -27,9 +27,9 @@ estimated_reading_time: 14
 * Subsystems: `agent`, `config`, `observability`, `backlog`
 * **Concrete N=2 workflow topology (`security-review`):** Implements periodic security review as Fabrica's second workflow topology (alongside `feature_delivery`), reusing existing read-only Copilot CLI sandboxing (`fabrica-copilot`), worktree-as-cattle (`fabrica-git`), GitHub App identities (`fabrica-github`), and open-ended `WorkflowId` / `StageId` telemetry (`#127`) without prematurely committing to a generic workflow DSL (`#129`). Opt-in via `security_review.enabled: false` by default.
 * **Four triggers with single-flight pool coordination:** Supports periodic interval schedules, commit-delta thresholds since `last_audited_sha`, SemVer release-tag hooks, and on-demand CLI runs (`fabrica run --workflow security-review`). Pool agents evaluate triggers opportunistically at idle Tier 4 (strictly below feature-delivery Tiers 1–3) and coordinate exclusively through an atomic, renewable Git-ref lock (`refs/fabrica/locks/security-review`) reusing [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md)'s server-clock expiry protocol.
-* **Dual-mode watermark persistence (`WorkflowWatermarkStore`):** In stateless GitHub-native mode (`ledger.mode: github`), audit cursors (`last_audited_sha`, `last_completed_at`, `last_audited_tag`, `subsystem_cursor`) live on an orphan-rooted Git ref (`refs/fabrica/watermarks/security-review`) updated atomically under lock only on clean completion, leaving `main` untouched. In optional Phase 2 ledger mode (`ledger.mode: api`), the same trait is backed by `workflow_watermarks` in the Telemetry API ([ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)).
+* **Dual-mode watermark persistence (`WorkflowWatermarkStore`):** In stateless GitHub-native mode (`ledger.mode: github`), audit cursors (`last_audited_sha`, `last_completed_at`, `last_attempt_at`, `last_audited_tag`, `subsystem_cursor`) live on an orphan-rooted Git ref (`refs/fabrica/watermarks/security-review`), advancing `last_audited_sha` and `subsystem_cursor` atomically under lock only when all required findings are filed or deduplicated (never storing unfiled vulnerability payloads in a public Git ref), leaving `main` untouched. In optional Phase 2 ledger mode (`ledger.mode: api`), the same trait is backed by `workflow_watermarks` in the Telemetry API ([ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)).
 * **Read-only `security_scan` + in-run cross-model `security_verify`:** Both stages run strictly read-only against a clean `target_sha` worktree with `copilot.sandbox: true`, `--no-custom-instructions`, read-only `gh` credentials, and `<untrusted_*>` XML framing ([ADR 0003](./0003-stage-prompts-contracts-observability.md)). The outer runner deterministically validates candidate file/line locations before invoking an adversarial cross-model `security_verify` stage (`models.security_verify`, inheriting `models.review`) inside the same run—preventing public leaks of unverified vulnerability drafts while filtering false positives.
-* **Fail-closed disclosure, resilient fingerprinting, and rate limits:** On public repositories under `disclosure_mode: auto`, confirmed `critical`/`high` findings (and all findings by default) are filed exclusively as **private GitHub Repository Security Advisory drafts** and **never** fall back to public issues if advisory creation fails. Findings are deduplicated across issues, advisories, and optional `.fabrica/security-ignore.yml` using line-drift-resilient `(category, path, normalized_sink)` fingerprints, and bounded by `max_findings_per_run` and `max_open_findings`.
+* **Fail-closed disclosure, resilient fingerprinting, and rate limits:** On public repositories under `disclosure_mode: auto`, confirmed `critical`/`high` findings (and all findings by default) are filed exclusively as **private GitHub Repository Security Advisory drafts** and **never** fall back to public issues if advisory creation fails. Findings are deduplicated across issues, advisories, and optional `.fabrica/security-ignore.yml` using runner-derived, line-drift-resilient `(category, canonical_path, canonical_symbol)` fingerprints, and bounded by `max_findings_per_run` and `max_open_findings` (blocking watermark advancement when confirmed findings are rate-limited).
 * **First-class non-issue observability (`#127`):** Emits `workflow: "security-review"` and `stage: "security_scan" | "security_verify"` across live fleet heartbeats, OTel correlation, and canonical `security_review.*` NDJSON events—including `verification_precision` to measure cross-model false-positive filtering over time.
 
 ## Context
@@ -54,12 +54,12 @@ Designing a general workflow engine from a single example (`N=1`) risks over-abs
 
 All automated triggers evaluate through a single deterministic runner predicate (`should_run_security_review`) against the current `origin/main` tip, GitHub server clock, and persisted watermark:
 
-| Trigger        | Config knob                                                    | Eligibility rule                                                                                                                                  |
-|----------------|----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
-| Interval timer | `security_review.schedule.interval_hours` (default `168`)      | Eligible when `server_now - last_completed_at >= interval_hours` (or no prior watermark exists). Set `null` to disable.                           |
-| Commit delta   | `security_review.schedule.min_commits_since_last_audit` (`25`) | Eligible when `rev-list --count <last_audited_sha>..origin/main >= min_commits` **and** `min_interval_hours` cooldown (default `24`) elapsed.     |
-| Release tag    | `security_review.schedule.on_release_tag` (default `false`)    | Eligible when a SemVer tag on `origin/main` matching `release_tag_pattern` (default `^v[0-9]+\.[0-9]+\.[0-9]+$`) differs from `last_audited_tag`. |
-| On-demand CLI  | `fabrica run --workflow security-review [--once]`              | Bypasses schedule/delta gates for operator runs, CI cron jobs, or targeted sweeps (`--scope diff\|subsystem\|full`, `--since <sha>`).             |
+| Trigger        | Config knob                                                    | Eligibility rule                                                                                                                                                                              |
+|----------------|----------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Interval timer | `security_review.schedule.interval_hours` (default `168`)      | Eligible when `server_now - last_completed_at >= interval_hours` (or no prior watermark exists) **and** `min_interval_hours` cooldown since `last_attempt_at` elapsed.                        |
+| Commit delta   | `security_review.schedule.min_commits_since_last_audit` (`25`) | Eligible when `rev-list --count <last_audited_sha>..origin/main >= min_commits` **and** `min_interval_hours` cooldown (default `24`) since `max(last_completed_at, last_attempt_at)` elapsed. |
+| Release tag    | `security_review.schedule.on_release_tag` (default `false`)    | Eligible when a SemVer tag on `origin/main` matching `release_tag_pattern` (default `^v[0-9]+\.[0-9]+\.[0-9]+$`) differs from `last_audited_tag`.                                             |
+| On-demand CLI  | `fabrica run --workflow security-review [--once]`              | Bypasses schedule/delta gates for operator runs, CI cron jobs, or targeted sweeps (`--scope diff\|subsystem\|full`, `--since <sha>`).                                                         |
 
 #### Pool coordination and single-flight locking
 
@@ -72,7 +72,7 @@ To prevent duplicate sweeps across concurrent pool agents or overlapping cron ru
 
 * **Single-flight Git-ref lock (`refs/fabrica/locks/security-review`):** Generalizes [ADR 0004](./0004-backlog-schema-parser-and-lock-protocol.md)'s atomic orphan-commit Git-ref lock (`purpose: security_review`, server-clock expiry via `committer.date` + HTTP `Date` header, jittered backoff, SHA-checked release).
 * **Long-running lease renewal:** Because a scan + verify sweep can run for 10–30 minutes (unlike sub-minute Backlog edits), `security_review.lock_ttl_seconds` defaults to `900` (15 minutes) and the outer runner renews the lock commit every `ttl / 3` while active. If an agent crashes, the lease expires deterministically via server clock so another peer can safely recover on the next poll.
-* **Re-check under lock:** After acquiring `refs/fabrica/locks/security-review`, the runner re-reads the watermark and re-evaluates `should_run_security_review` before starting `security_scan`, aborting cleanly (`security_review.skipped`, `reason_code: "already_satisfied"`) if a peer just completed a sweep.
+* **Re-check under lock:** After acquiring `refs/fabrica/locks/security-review`, the runner re-reads the watermark, re-evaluates `should_run_security_review`, and checks the current open Fabrica-filed finding count against `max_open_findings` before starting `security_scan`, aborting cleanly (`security_review.skipped`, `reason_code: "already_satisfied"` or `"open_findings_saturated"`) without spending AI credits if a peer just completed a sweep or the open-findings cap is already saturated.
 
 ### 2. State and watermark persistence
 
@@ -88,6 +88,7 @@ Watermark payload schema (`schema_version: 1`):
   "workflow": "security-review",
   "last_audited_sha": "0123456789abcdef0123456789abcdef01234567",
   "last_completed_at": "2026-12-12T18:00:00Z",
+  "last_attempt_at": "2026-12-12T18:00:00Z",
   "last_audited_tag": "v0.4.0",
   "subsystem_cursor": 2,
   "last_run_id": "8c2d5e10-4b3a-4f88-9a2e-6d1f0c3b9e21",
@@ -108,7 +109,7 @@ Watermark payload schema (`schema_version: 1`):
 
 #### Advancement and edge-case invariants
 
-* **Advance only on clean completion:** `last_audited_sha` and `subsystem_cursor` advance **only** after `security_scan`, `security_verify`, and all filing actions succeed (including clean zero-finding runs). Any stage timeout, schema failure, credit exhaustion, or fail-closed advisory API failure leaves the watermark unadvanced so no commit range is silently skipped.
+* **Advance only on clean completion:** `last_audited_sha`, `last_completed_at`, and `subsystem_cursor` advance **only** after `security_scan`, `security_verify`, and all required filing actions succeed (including clean zero-finding runs). Any stage timeout, schema failure, credit exhaustion, fail-closed advisory API failure, or rate-limited finding (`max_findings_per_run` or `max_open_findings` for confirmed findings—and for `needs_human_investigation` findings when `file_uncertain_as_advisory: true`) leaves `last_audited_sha`, `last_completed_at`, and `subsystem_cursor` unadvanced so no commit range is silently skipped. Unfiled vulnerability payloads are **never** written to the Git watermark ref (which is publicly readable on public repositories); instead, partial rate-limited runs update only `last_attempt_at` so automated triggers respect `min_interval_hours` cooldown without tight-looping, while already-filed findings deduplicate by fingerprint on the next run. Under the default `file_uncertain_as_advisory: false`, `needs_human_investigation` verdicts are intentionally telemetry-only and do **not** block watermark advancement (preventing `last_audited_sha` from wedging indefinitely when no GitHub artifact exists to triage).
 * **First run (no watermark):** Runs a bounded subsystem sweep of `origin/main` (starting at `subsystem_cursor: 0`, never attempting to diff full repository history) and initializes `last_audited_sha = target_sha`.
 * **Non-ancestor `last_audited_sha` (history rewrite):** If `last_audited_sha` is not an ancestor of `origin/main`, the runner emits `security_review.watermark_reset` (`warn`) and falls back to a bounded subsystem sweep at `target_sha`.
 
@@ -193,8 +194,7 @@ To suppress LLM false positives **without** posting unverified vulnerability dra
       "verified_severity": "critical | high | medium | low",
       "verification_rationale": "Traced caller in stage4_review.rs:88; headRefName is passed directly without `--` or ref validation.",
       "exploit_preconditions": "Attacker opens a PR from a fork with a flag-prefixed branch name.",
-      "recommended_disclosure": "advisory_draft | issue",
-      "normalized_sink": "crates/fabrica-git/src/worktree.rs::create_worktree"
+      "recommended_disclosure": "advisory_draft | issue"
     }
   ]
 }
@@ -203,9 +203,9 @@ To suppress LLM false positives **without** posting unverified vulnerability dra
 Runner-side verdict enforcement:
 
 * Every candidate `finding_id` passed to `security_verify` must have exactly one verdict (missing IDs trigger [ADR 0003](./0003-stage-prompts-contracts-observability.md)'s single non-mutating repair pass).
-* Only `verdict == "confirmed"` with `verified_severity >= security_review.min_severity` proceeds to deduplication and filing.
+* Only `verdict == "confirmed"` with `verified_severity >= security_review.min_severity` proceeds to deduplication and filing (plus `needs_human_investigation` when `security_review.file_uncertain_as_advisory: true`).
 * `false_positive` and sub-threshold `downgraded` findings are suppressed and recorded in telemetry.
-* `needs_human_investigation` findings are **never** filed as public issues; by default (`security_review.file_uncertain_as_advisory: false`) they are recorded in telemetry only, or optionally drafted as private advisories when enabled.
+* `needs_human_investigation` findings are **never** filed as public issues. Under the default `security_review.file_uncertain_as_advisory: false`, they are intentionally recorded in telemetry only (`uncertain_count`) and do **not** block watermark advancement (avoiding a permanently wedged `last_audited_sha` when no GitHub artifact exists for human triage). When `security_review.file_uncertain_as_advisory: true`, they are drafted as private advisories under the same fail-closed and rate-limit watermark-blocking rules as confirmed findings.
 
 ### 4. Disclosure posture, deduplication, and rate limiting
 
@@ -226,10 +226,14 @@ Publishing an exploitable vulnerability directly to a public GitHub Issue create
 
 #### Deterministic fingerprinting and deduplication
 
-To survive unrelated line-number shifts across commits, each confirmed finding is fingerprinted from its normalized semantic location rather than line numbers:
+To survive unrelated line-number shifts across commits and avoid LLM formatting drift across models or runs, the **outer runner** (never LLM free text) derives each finding's fingerprint deterministically from runner-validated fields at `target_sha`:
+
+* `category`: lowercase closed-enum category from `security_scan`.
+* `canonical_path`: normalized repo-relative POSIX `primary_location.path` verified to exist at `target_sha`.
+* `canonical_symbol`: derived deterministically by the runner from `primary_location.symbol` (trimmed, stripped of any leading file/module path prefix, and verified to appear within the validated `[start_line..=end_line]` span at `target_sha`; if absent or unmatched in the span, falls back to the whitespace-normalized enclosing declaration line at `target_sha`).
 
 ```text
-fp = sha256("v1:" + category + ":" + canonical_path + ":" + normalized_sink)[0..16]
+fp = sha256("v1:" + category + ":" + canonical_path + ":" + canonical_symbol)[0..16]
 ```
 
 Every filed issue or advisory draft includes canonical footer markers (reusing [ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)'s idempotency marker):
@@ -250,7 +254,8 @@ Deduplicated findings emit `security_review.finding_deduplicated` with `reason_c
 #### Blast-radius rate limiting
 
 * `security_review.max_findings_per_run` (default `5`, hard ceiling `10`): caps newly filed advisories/issues per run, ordered by `verified_severity` (`critical` > `high` > `medium` > `low`).
-* `security_review.max_open_findings` (default `15`): caps total open Fabrica-filed `security` issues + draft advisories so an untriaged repository never accumulates alert fatigue. Excess findings emit `security_review.finding_rate_limited` and are not filed.
+* `security_review.max_open_findings` (default `15`): caps total open Fabrica-filed `security` issues + draft advisories so an untriaged repository never accumulates alert fatigue. The runner checks this count under lock before invoking `security_scan` and skips immediately (`security_review.skipped`, `reason_code: "open_findings_saturated"`) if already at capacity.
+* Excess findings that hit either cap during filing emit `security_review.finding_rate_limited`, are not filed in that run, and **block advancement** of `last_audited_sha`, `last_completed_at`, and `subsystem_cursor` (updating only `last_attempt_at` for `min_interval_hours` cooldown and reporting `rate_limited_count > 0`, `watermark_advanced: false` in `security_review.completed`) so remaining confirmed findings are surfaced on the next run after earlier findings deduplicate or humans triage open items.
 
 ### 5. Configuration, telemetry, and fleet observability
 
@@ -307,20 +312,20 @@ security_review:
 * **Baseline isolation:** Security review stages do not execute `checks.local_command` and never write to `execution_baselines` ([ADR 0007](./0007-telemetry-database-state-ledger-and-outbox.md)).
 * **Canonical NDJSON events (amendment to [ADR 0003](./0003-stage-prompts-contracts-observability.md)):**
 
-| Event name                             | Level  | Required event-specific fields                                                                                                                                                                      |
-|----------------------------------------|--------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `security_review.started`              | `info` | `workflow_run_id`, `trigger`, `scope_mode`, `base_sha`, `target_sha`, `subsystems`, `scan_model`, `verify_model`                                                                                    |
-| `security_review.scan_completed`       | `info` | `workflow_run_id`, `candidate_count`, `filtered_invalid_location_count`, `duration_ms`, `ai_credits`                                                                                                |
-| `security_review.verify_completed`     | `info` | `workflow_run_id`, `verified_count`, `confirmed_count`, `false_positive_count`, `downgraded_count`, `uncertain_count`, `verification_precision`, `duration_ms`, `ai_credits`                        |
-| `security_review.finding_filed`        | `info` | `workflow_run_id`, `fingerprint`, `target_kind` (`advisory_draft` \| `issue`), `target_ref`, `severity`, `category`                                                                                 |
-| `security_review.finding_deduplicated` | `info` | `workflow_run_id`, `fingerprint`, `reason_code` (`existing_advisory` \| `existing_issue` \| `dismissed_wontfix` \| `ignore_list`)                                                                   |
-| `security_review.finding_rate_limited` | `warn` | `workflow_run_id`, `fingerprint`, `severity`, `cap_kind` (`max_findings_per_run` \| `max_open_findings`)                                                                                            |
-| `security_review.filing_blocked`       | `warn` | `workflow_run_id`, `fingerprint`, `severity`, `reason_code` (`advisory_api_unavailable`)                                                                                                            |
-| `security_review.watermark_updated`    | `info` | `workflow_run_id`, `previous_sha`, `new_sha`, `subsystem_cursor`, `backend` (`git_ref` \| `ledger_api`)                                                                                             |
-| `security_review.watermark_reset`      | `warn` | `workflow_run_id`, `previous_sha`, `new_sha`, `reason`                                                                                                                                              |
-| `security_review.skipped`              | `info` | `reason_code` (`disabled` \| `not_due` \| `lock_busy` \| `already_satisfied`)                                                                                                                       |
-| `security_review.completed`            | `info` | `workflow_run_id`, `trigger`, `candidate_count`, `confirmed_count`, `false_positive_count`, `filed_count`, `deduplicated_count`, `verification_precision`, `total_duration_ms`, `total_ai_credits`  |
-| `security_review.failed`               | `warn` | `workflow_run_id`, `stage`, `reason_code` (`schema_invalid` \| `timeout` \| `credit_exceeded` \| `filing_blocked` \| `lock_lost` \| `watermark_error`), `details`                                   |
+| Event name                             | Level  | Required event-specific fields                                                                                                                                                                                                                 |
+|----------------------------------------|--------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `security_review.started`              | `info` | `workflow_run_id`, `trigger`, `scope_mode`, `base_sha`, `target_sha`, `subsystems`, `scan_model`, `verify_model`                                                                                                                               |
+| `security_review.scan_completed`       | `info` | `workflow_run_id`, `candidate_count`, `filtered_invalid_location_count`, `duration_ms`, `ai_credits`                                                                                                                                           |
+| `security_review.verify_completed`     | `info` | `workflow_run_id`, `verified_count`, `confirmed_count`, `false_positive_count`, `downgraded_count`, `uncertain_count`, `verification_precision`, `duration_ms`, `ai_credits`                                                                   |
+| `security_review.finding_filed`        | `info` | `workflow_run_id`, `fingerprint`, `target_kind` (`advisory_draft` \| `issue`), `target_ref`, `severity`, `category`                                                                                                                            |
+| `security_review.finding_deduplicated` | `info` | `workflow_run_id`, `fingerprint`, `reason_code` (`existing_advisory` \| `existing_issue` \| `dismissed_wontfix` \| `ignore_list`)                                                                                                              |
+| `security_review.finding_rate_limited` | `warn` | `workflow_run_id`, `fingerprint`, `severity`, `cap_kind` (`max_findings_per_run` \| `max_open_findings`)                                                                                                                                       |
+| `security_review.filing_blocked`       | `warn` | `workflow_run_id`, `fingerprint`, `severity`, `reason_code` (`advisory_api_unavailable`)                                                                                                                                                       |
+| `security_review.watermark_updated`    | `info` | `workflow_run_id`, `previous_sha`, `new_sha`, `subsystem_cursor`, `backend` (`git_ref` \| `ledger_api`)                                                                                                                                        |
+| `security_review.watermark_reset`      | `warn` | `workflow_run_id`, `previous_sha`, `new_sha`, `reason`                                                                                                                                                                                         |
+| `security_review.skipped`              | `info` | `reason_code` (`disabled` \| `not_due` \| `lock_busy` \| `already_satisfied` \| `open_findings_saturated`)                                                                                                                                     |
+| `security_review.completed`            | `info` | `workflow_run_id`, `trigger`, `candidate_count`, `confirmed_count`, `false_positive_count`, `filed_count`, `deduplicated_count`, `rate_limited_count`, `watermark_advanced`, `verification_precision`, `total_duration_ms`, `total_ai_credits` |
+| `security_review.failed`               | `warn` | `workflow_run_id`, `stage`, `reason_code` (`schema_invalid` \| `timeout` \| `credit_exceeded` \| `filing_blocked` \| `lock_lost` \| `watermark_error`), `details`                                                                              |
 
 `verification_precision` is computed as `confirmed_count / (confirmed_count + false_positive_count + downgraded_count)` (or `null` when the denominator is `0`), enabling longitudinal tracking of scanner signal quality and model-pair effectiveness.
 
