@@ -179,6 +179,59 @@ function stubTelemetryFetch(
         );
       }
 
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const firstAgent = fleetPayload.agents[0] ?? makeAgentEntry();
+        const activityPayload: components["schemas"]["AgentActivityResponse"] =
+          {
+            agent: firstAgent.agent,
+            overall_status: firstAgent.status,
+            fleet_states: [firstAgent],
+            totals: {
+              authored_issues: 2,
+              merged_prs: 2,
+              reviews_submitted: 3,
+              escalations: 0,
+              active_execution_ms: 120_000,
+              total_ai_credits: 1.5,
+              total_input_tokens: 10_000,
+              total_output_tokens: 2_500,
+            },
+            repos: [],
+            recent_issues: [],
+            recent_events: [],
+            next_cursor: null,
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(activityPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/agents")) {
+        const rosterPayload: components["schemas"]["AgentsSummaryResponse"] = {
+          agents: fleetPayload.agents.map((entry) => ({
+            agent: entry.agent,
+            overall_status: entry.status,
+            repos: [entry.repo],
+            active_issue_count: entry.active_issue_count,
+            authored_issues: 2,
+            merged_prs: 2,
+            reviews_submitted: 3,
+            escalations: 0,
+            total_ai_credits: 1.5,
+            last_seen_at: entry.last_seen_at,
+          })),
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(rosterPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
       return Promise.resolve(new Response("{}", { status: 404 }));
     });
 }

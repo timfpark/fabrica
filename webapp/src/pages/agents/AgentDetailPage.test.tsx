@@ -1,0 +1,761 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { components } from "../../api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+  SSE_EVENT_FLEET_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
+} from "../../api/stream";
+import { App } from "../../App";
+
+type HealthResponse = components["schemas"]["HealthResponse"];
+type FleetAgentView = components["schemas"]["FleetAgentView"];
+type AgentActivityResponse = components["schemas"]["AgentActivityResponse"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    queueMicrotask(() => {
+      if (!this.closed) {
+        this.emitOpen();
+      }
+    });
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    this.dispatch("open", new Event("open"));
+  }
+
+  emitNamedEvent(
+    type: string,
+    payload: unknown,
+    lastEventId: string = "",
+  ): void {
+    const event = new MessageEvent(type, {
+      data: JSON.stringify(payload),
+      lastEventId,
+    });
+    this.dispatch(type, event);
+  }
+
+  private dispatch(type: string, event: Event): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
+
+function makeFreshHealth(): HealthResponse {
+  const recentIso = new Date(Date.now() - 15_000).toISOString();
+  return {
+    status: "ok",
+    storage_backend: "sqlite",
+    schema_version: 1,
+    repo_sync: [
+      { repo: "timfpark/fabrica", last_synced_at: recentIso },
+      { repo: "octo/demo", last_synced_at: recentIso },
+    ],
+  };
+}
+
+function makeFleetState(
+  overrides: Partial<FleetAgentView> = {},
+): FleetAgentView {
+  return {
+    repo: "timfpark/fabrica",
+    agent: "octo-agent-alejandro[bot]",
+    run_id: "run-fabrica-1",
+    runner_version: "0.1.0",
+    status: "active",
+    stage: "implementation",
+    stage_started_at: new Date(Date.now() - 95_000).toISOString(),
+    issue_number: 148,
+    pr_number: 221,
+    model: "gpt-5.3-codex",
+    active_issue_count: 1,
+    last_seen_at: new Date(Date.now() - 5_000).toISOString(),
+    host_profile: {
+      os: "linux",
+      arch: "x86_64",
+      cpu_count: 8,
+      containerized: true,
+    },
+    ...overrides,
+  };
+}
+
+function makeStoredEvent(
+  seq: number,
+  overrides: {
+    readonly event_id?: string;
+    readonly ts?: string;
+    readonly level?: components["schemas"]["LogLevel"];
+    readonly event?: string;
+    readonly repo?: string;
+    readonly agent?: string;
+    readonly stage?: string | null;
+    readonly issue_number?: number | null;
+    readonly pr_number?: number | null;
+  } = {},
+) {
+  return {
+    seq,
+    record: {
+      telemetry_schema_version: 1,
+      event_id: overrides.event_id ?? `evt-${seq}`,
+      ts: overrides.ts ?? "2026-12-13T08:00:00Z",
+      level: overrides.level ?? ("info" as const),
+      event: overrides.event ?? "stage.started",
+      repo: overrides.repo ?? "timfpark/fabrica",
+      agent: overrides.agent ?? "octo-agent-alejandro[bot]",
+      run_id: "run-fabrica-1",
+      stage: overrides.stage ?? "implementation",
+      issue_number: overrides.issue_number ?? 148,
+      pr_number: overrides.pr_number ?? 221,
+    },
+  };
+}
+
+type TestActivityPayload = Omit<AgentActivityResponse, "recent_events"> & {
+  recent_events: Array<ReturnType<typeof makeStoredEvent>>;
+};
+
+function makeActivityResponse(
+  overrides: Partial<TestActivityPayload> = {},
+): TestActivityPayload {
+  return {
+    agent: "octo-agent-alejandro[bot]",
+    overall_status: "active",
+    fleet_states: [
+      makeFleetState(),
+      makeFleetState({
+        repo: "octo/demo",
+        run_id: "run-demo-2",
+        status: "idle",
+        stage: "idle",
+        stage_started_at: null,
+        issue_number: null,
+        pr_number: null,
+        model: null,
+        active_issue_count: 0,
+      }),
+    ],
+    totals: {
+      authored_issues: 5,
+      merged_prs: 4,
+      reviews_submitted: 9,
+      escalations: 1,
+      active_execution_ms: 3_660_000,
+      total_ai_credits: 18.25,
+      total_input_tokens: 1_250_000,
+      total_output_tokens: 45_200,
+    },
+    repos: [
+      {
+        repo: "timfpark/fabrica",
+        authored_issues: 3,
+        merged_prs: 3,
+        reviews_submitted: 5,
+        escalations: 1,
+        active_execution_ms: 2_400_000,
+        total_ai_credits: 12.0,
+        total_input_tokens: 900_000,
+        total_output_tokens: 30_000,
+        last_seen_at: new Date(Date.now() - 5_000).toISOString(),
+      },
+      {
+        repo: "octo/demo",
+        authored_issues: 2,
+        merged_prs: 1,
+        reviews_submitted: 4,
+        escalations: 0,
+        active_execution_ms: 1_260_000,
+        total_ai_credits: 6.25,
+        total_input_tokens: 350_000,
+        total_output_tokens: 15_200,
+        last_seen_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ],
+    recent_issues: [
+      {
+        repo: "timfpark/fabrica",
+        issue_number: 148,
+        issue_trace_id: "trace-148",
+        pr_number: 221,
+        roles: ["author"],
+        status: "in_progress",
+        updated_at: "2026-12-13T08:10:00Z",
+      },
+      {
+        repo: "octo/demo",
+        issue_number: 77,
+        issue_trace_id: "trace-77",
+        pr_number: 89,
+        roles: ["reviewer"],
+        status: "awaiting_review",
+        updated_at: "2026-12-13T07:50:00Z",
+      },
+      {
+        repo: "timfpark/fabrica",
+        issue_number: 120,
+        issue_trace_id: "trace-120",
+        pr_number: 199,
+        roles: ["author", "reviewer"],
+        status: "merged",
+        updated_at: "2026-12-12T22:00:00Z",
+      },
+    ],
+    recent_events: [
+      makeStoredEvent(102, {
+        event: "stage.completed",
+        ts: "2026-12-13T08:05:00Z",
+      }),
+      makeStoredEvent(101, {
+        event: "stage.started",
+        ts: "2026-12-13T08:00:00Z",
+      }),
+    ],
+    next_cursor: "cursor-page-2",
+    ...overrides,
+  };
+}
+
+describe("AgentDetailPage (/agents/{agent})", () => {
+  beforeEach(() => {
+    StubEventSource.instances = [];
+    vi.stubGlobal("EventSource", StubEventSource);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("round-trips percent-encoded [bot] routes, renders live strips, metrics, work history roles, and validated links", async () => {
+    const requestedUrls: string[] = [];
+    const activity = makeActivityResponse();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      requestedUrls.push(url);
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: activity.fleet_states }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/octo-agent-alejandro%5Bbot%5D/activity")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(activity), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "octo-agent-alejandro[bot]",
+      }),
+    ).toBeInTheDocument();
+
+    // Live status strips for both repositories
+    const fabricaStrip = await screen.findByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    expect(fabricaStrip).toHaveTextContent("Stage 3 · Implementation");
+    expect(fabricaStrip).toHaveTextContent("gpt-5.3-codex");
+    expect(
+      within(fabricaStrip).getByTestId("elapsed-stage-timer"),
+    ).toHaveTextContent(/1m 3\ds/);
+    expect(
+      within(fabricaStrip).getByRole("link", { name: "#148" }),
+    ).toHaveAttribute("href", "/issues/148?repo=timfpark%2Ffabrica");
+    const prLink = within(fabricaStrip).getByRole("link", { name: "PR #221" });
+    expect(prLink).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/pull/221",
+    );
+    expect(prLink).toHaveAttribute("target", "_blank");
+    expect(prLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    const demoStrip = screen.getByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on octo/demo",
+    });
+    expect(demoStrip).toHaveTextContent("Idle");
+
+    // Aggregate metrics
+    const metricsRegion = screen.getByRole("region", {
+      name: "Aggregate agent metrics",
+    });
+    expect(metricsRegion).toHaveTextContent("18.25");
+    expect(metricsRegion).toHaveTextContent("1.3M in / 45.2k out");
+    expect(metricsRegion).toHaveTextContent("1h 01m");
+
+    // Unified cross-repo work history with author / reviewer / both badges
+    const workHistoryTable = screen.getByRole("table", {
+      name: "Unified cross-repository work history",
+    });
+    const historyRows = within(workHistoryTable).getAllByRole("row");
+    expect(historyRows).toHaveLength(4);
+    expect(historyRows[1]).toHaveTextContent("author");
+    expect(historyRows[1]).toHaveTextContent("In Progress");
+    expect(historyRows[2]).toHaveTextContent("reviewer");
+    expect(historyRows[2]).toHaveTextContent("Awaiting Review");
+    expect(historyRows[3]).toHaveTextContent("both");
+    expect(historyRows[3]).toHaveTextContent("Merged");
+
+    // Validated external GitHub issue link in work history
+    const externalIssueLink = within(historyRows[1]!).getByRole("link", {
+      name: "GitHub",
+    });
+    expect(externalIssueLink).toHaveAttribute(
+      "href",
+      "https://github.com/timfpark/fabrica/issues/148",
+    );
+    expect(externalIssueLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // API request encoded [bot] and SSE subscribed to agent scope
+    const activityUrl = requestedUrls.find((u) => u.includes("/activity"));
+    expect(activityUrl).toContain(
+      "/v1/agents/octo-agent-alejandro%5Bbot%5D/activity",
+    );
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+    expect(StubEventSource.instances[0]!.url).toContain(
+      "agent=octo-agent-alejandro%5Bbot%5D",
+    );
+
+    // Zero inline styles (CSP style-src 'self')
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("applies live agent-filtered SSE frames and loads older events via cursor pagination", async () => {
+    const requestedCursors: Array<string | null> = [];
+    const page1 = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(102, { event: "stage.completed" }),
+        makeStoredEvent(101, { event: "stage.started" }),
+      ],
+      next_cursor: "cursor-older-1",
+    });
+    const page2 = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(101, { event: "stage.started" }),
+        makeStoredEvent(100, { event: "issue.claimed" }),
+      ],
+      next_cursor: null,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: page1.fleet_states }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        requestedCursors.push(cursor);
+        const payload = cursor === "cursor-older-1" ? page2 : page1;
+        return Promise.resolve(
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("stage.completed")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "2 events",
+    );
+
+    await waitFor(() => {
+      expect(StubEventSource.instances).toHaveLength(1);
+    });
+
+    // Live fleet.updated transitions the octo/demo instance to active/review
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: makeFleetState({
+          repo: "octo/demo",
+          run_id: "run-demo-2",
+          status: "active",
+          stage: "review",
+          issue_number: 77,
+          pr_number: 89,
+          model: "claude-sonnet-4.6",
+        }),
+      });
+    });
+
+    const demoStrip = screen.getByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on octo/demo",
+    });
+    expect(demoStrip).toHaveTextContent("Stage 4 · Review");
+    expect(demoStrip).toHaveTextContent("claude-sonnet-4.6");
+
+    // Live telemetry.event for this agent is prepended; another agent's event is ignored.
+    act(() => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        makeStoredEvent(103, {
+          event: "review.submitted",
+          repo: "octo/demo",
+          stage: "review",
+          level: "info",
+        }),
+      );
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        makeStoredEvent(104, {
+          agent: "octo-agent-beatriz[bot]",
+          event: "other.agent.event",
+        }),
+      );
+    });
+
+    expect(screen.getByText("review.submitted")).toBeInTheDocument();
+    expect(screen.queryByText("other.agent.event")).not.toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "3 events",
+    );
+
+    // Cursor pagination loads older events and deduplicates overlapping seq 101.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+
+    expect(await screen.findByText("issue.claimed")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "4 events",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+    expect(requestedCursors).toContain("cursor-older-1");
+  });
+
+  it("renders untrusted error strings as plain text without HTML injection", async () => {
+    const xssPayload = "<img src=x onerror=alert(1)>";
+    const activity = makeActivityResponse({
+      fleet_states: [
+        makeFleetState({
+          last_error: xssPayload,
+        }),
+      ],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: activity.fleet_states }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(activity), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(xssPayload)).toBeInTheDocument();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("re-enables cursor pagination when a snapshot reload supersedes an in-flight load-more request", async () => {
+    let resolveStaleLoadMore: ((response: Response) => void) | null = null;
+
+    const initialAllRepoPage = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(202, {
+          event: "all.repo.initial",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-all-repo-2",
+    });
+
+    const staleAllRepoPage2 = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(201, {
+          event: "stale.page.event",
+          repo: "octo/demo",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    const fabricaSnapshot = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(302, {
+          event: "fabrica.snapshot.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-fabrica-2",
+    });
+
+    const fabricaPage2 = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(301, {
+          event: "fabrica.older.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ agents: initialAllRepoPage.fleet_states }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const repo = parsed.searchParams.get("repo");
+        const cursor = parsed.searchParams.get("cursor");
+
+        if (repo === null && cursor === "cursor-all-repo-2") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleLoadMore = resolve;
+          });
+        }
+        if (repo === "timfpark/fabrica" && cursor === null) {
+          return Promise.resolve(
+            new Response(JSON.stringify(fabricaSnapshot), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (repo === "timfpark/fabrica" && cursor === "cursor-fabrica-2") {
+          return Promise.resolve(
+            new Response(JSON.stringify(fabricaPage2), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(initialAllRepoPage), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("all.repo.initial")).toBeInTheDocument();
+
+    // Start load-more; its fetch remains pending.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(
+      screen.getByRole("button", { name: "Loading older events…" }),
+    ).toBeDisabled();
+
+    // Trigger a snapshot reload via RepoBadge while load-more is still in flight.
+    const fabricaStrip = screen.getByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    fireEvent.click(
+      within(fabricaStrip).getByRole("button", {
+        name: "timfpark/fabrica",
+      }),
+    );
+
+    expect(
+      await screen.findByText("fabrica.snapshot.event"),
+    ).toBeInTheDocument();
+
+    // The load-more button must be re-enabled by the fresh snapshot.
+    const loadMoreButton = screen.getByRole("button", {
+      name: "Load older events",
+    });
+    expect(loadMoreButton).toBeEnabled();
+
+    // Resolving the stale load-more must not append stale events or break the button.
+    expect(resolveStaleLoadMore).not.toBeNull();
+    await act(async () => {
+      resolveStaleLoadMore!(
+        new Response(JSON.stringify(staleAllRepoPage2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("stale.page.event")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeEnabled();
+
+    // Subsequent cursor pagination on the new snapshot works normally.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(await screen.findByText("fabrica.older.event")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+  });
+});
