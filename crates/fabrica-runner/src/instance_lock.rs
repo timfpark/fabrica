@@ -75,16 +75,24 @@ fn format_already_running(
 /// RAII guard holding an exclusive OS advisory file lock (`File::try_lock()`) for a single
 /// `(repo, agent)` runner instance on this host.
 ///
-/// The OS kernel automatically releases the lock when the guard is dropped, on clean exit, or on
-/// abrupt termination (`SIGKILL` / `OOMKill`). The lock file itself is intentionally left on disk
-/// on drop to avoid the Unix `flock(2)` unlink race between concurrent starters.
+/// `Drop` calls `File::unlock()` explicitly so the lock is released immediately even if a
+/// concurrently spawned subprocess briefly holds a duplicate open file description before
+/// `O_CLOEXEC` completes. On abrupt termination (`SIGKILL` / `OOMKill`), the OS kernel releases
+/// the lock when the process exits. The lock file itself is intentionally left on disk on drop to
+/// avoid the Unix `flock(2)` unlink race between concurrent starters.
 #[derive(Debug)]
 pub struct InstanceLockGuard {
-    _file: File,
+    file: File,
     #[cfg_attr(not(test), allow(dead_code))]
     path: PathBuf,
     #[cfg_attr(not(test), allow(dead_code))]
     metadata: InstanceLockMetadata,
+}
+
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl InstanceLockGuard {
@@ -229,7 +237,7 @@ pub fn acquire_in_dir(
                 source,
             })?;
             Ok(InstanceLockGuard {
-                _file: file,
+                file,
                 path: lock_path,
                 metadata,
             })
@@ -441,6 +449,10 @@ mod tests {
             sample_metadata("acme/demo", "acme-agent-alpha[bot]", "run-first", "/demo"),
         )
         .expect("first lock succeeds");
+        // Duplicate the open file description (matching a concurrent subprocess spawn window
+        // before O_CLOEXEC closes inherited fds) to verify Drop explicitly unlocks rather than
+        // relying solely on closing the last fd.
+        let _duplicated_fd = guard.file.try_clone().expect("clone lock fd");
         drop(guard);
 
         let second = acquire_in_dir(
