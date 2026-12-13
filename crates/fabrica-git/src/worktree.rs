@@ -561,7 +561,7 @@ impl WorktreeManager {
                 if !agent_logins_match(&meta.agent, &holder.agent_login) {
                     continue;
                 }
-                if let Some(reason) = self.classify_reap_reason(meta.pid, &meta.worktree_path)
+                if let Some(reason) = self.classify_reap_reason(&meta)
                     && let Ok(entry) = self.reap_worktree_entry(Some(&meta_path), &meta, reason)
                 {
                     reaped.push(entry);
@@ -755,10 +755,29 @@ impl WorktreeManager {
         records
     }
 
-    fn classify_reap_reason(&self, pid: u32, worktree_path: &Path) -> Option<WorktreeReapReason> {
-        if !(self.pid_liveness)(pid) {
+    /// Classifies whether an existing Fabrica-owned worktree record is dead or orphaned and
+    /// eligible for cattle reaping.
+    ///
+    /// Relies on two invariants:
+    /// 1. Each OS process running `fabrica run` mints exactly one `run_id` per start
+    ///    (`handle_run`), so a same-agent record with `meta.pid == holder.pid` and
+    ///    `meta.run_id != holder.run_id` proves the previous process that held this PID has
+    ///    exited (e.g., container restarts where `fabrica` is PID 1 on every start).
+    /// 2. PID-based liveness is only meaningful within a single PID namespace per clone
+    ///    (never share mutable `/work` volumes across containers). Restricting the same-PID
+    ///    shortcut to matching `agent_login` preserves fail-safe behavior for different-agent
+    ///    records if a clone is accidentally shared across PID namespaces.
+    fn classify_reap_reason(&self, meta: &WorktreeOwnerMetadata) -> Option<WorktreeReapReason> {
+        if let Some(holder) = &self.holder
+            && agent_logins_match(&meta.agent, &holder.agent_login)
+            && meta.pid == holder.pid
+            && meta.run_id != holder.run_id
+        {
+            return Some(WorktreeReapReason::DeadPid);
+        }
+        if !(self.pid_liveness)(meta.pid) {
             Some(WorktreeReapReason::DeadPid)
-        } else if !worktree_path.exists() {
+        } else if !meta.worktree_path.exists() {
             Some(WorktreeReapReason::MissingDirectory)
         } else {
             None
@@ -866,7 +885,7 @@ impl WorktreeManager {
                 .or_else(|| fallback_meta.map(|m| (None, m)));
 
             if let Some((meta_file, meta)) = owner_record {
-                if let Some(reason) = self.classify_reap_reason(meta.pid, &existing_path) {
+                if let Some(reason) = self.classify_reap_reason(&meta) {
                     let entry = self.reap_worktree_entry(meta_file.as_deref(), &meta, reason)?;
                     reaped.push(entry);
                 } else {
@@ -904,7 +923,7 @@ impl WorktreeManager {
                 .find(|(_, meta)| meta.branch.as_deref() == Some(branch));
 
             if let Some((meta_file, meta)) = matched {
-                if let Some(reason) = self.classify_reap_reason(meta.pid, &meta.worktree_path) {
+                if let Some(reason) = self.classify_reap_reason(&meta) {
                     let entry = self.reap_worktree_entry(Some(&meta_file), &meta, reason)?;
                     reaped.push(entry);
                 } else {
@@ -1787,5 +1806,273 @@ mod tests {
             human_sha,
             "human local branch must remain untouched after failed reconstruct_remote_pr_worktree"
         );
+    }
+
+    #[test]
+    fn same_pid_different_run_id_reaps_on_startup_and_preserves_current_run() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+        let shared_pid = std::process::id();
+
+        let crashed_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "run-a".to_string(),
+            pid: shared_pid,
+        });
+
+        let crashed_feature = crashed_mgr
+            .create_feature_worktree(97, "Container restart feature")
+            .unwrap();
+        let crashed_feature_path = crashed_feature.path().to_path_buf();
+        let crashed_feature_branch = crashed_feature.branch().unwrap().to_string();
+        std::mem::forget(crashed_feature);
+
+        let crashed_detached = crashed_mgr
+            .create_detached_at_origin_main("stage2")
+            .unwrap();
+        let crashed_detached_path = crashed_detached.path().to_path_buf();
+        std::mem::forget(crashed_detached);
+
+        let restarted_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "run-b".to_string(),
+            pid: shared_pid,
+        });
+
+        let live_current = restarted_mgr
+            .create_feature_worktree(98, "Live current run")
+            .unwrap();
+        let live_current_path = live_current.path().to_path_buf();
+
+        // Startup reap uses the default PID liveness probe and must reap both Run A orphans
+        // while preserving Run B's own live worktree.
+        let reaped = restarted_mgr.reap_stale_own_worktrees().unwrap();
+        assert_eq!(reaped.len(), 2);
+        assert!(
+            reaped
+                .iter()
+                .all(|entry| entry.reason == WorktreeReapReason::DeadPid
+                    && entry.owner_pid == shared_pid
+                    && entry.owner_run_id == "run-a")
+        );
+        assert!(
+            reaped
+                .iter()
+                .any(|entry| entry.worktree_path == crashed_feature_path)
+        );
+        assert!(
+            reaped
+                .iter()
+                .any(|entry| entry.worktree_path == crashed_detached_path)
+        );
+        assert!(!crashed_feature_path.exists());
+        assert!(!crashed_detached_path.exists());
+        assert_eq!(
+            git(&clone, &["branch", "--list", &crashed_feature_branch]),
+            ""
+        );
+        assert!(
+            live_current_path.exists(),
+            "same-PID, same-run_id worktree must survive startup reaping"
+        );
+
+        // Same PID and same run_id must also never be reaped on conflict.
+        let err = restarted_mgr
+            .create_feature_worktree(98, "Live current run")
+            .unwrap_err();
+        assert!(matches!(err, WorktreeError::AlreadyExists(_)));
+        assert!(live_current_path.exists());
+        live_current.cleanup().unwrap();
+    }
+
+    #[test]
+    fn same_pid_different_run_id_reaps_on_setup_reconstruct_and_holder_fallback() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+        let shared_pid = std::process::id();
+
+        let crashed_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "run-a".to_string(),
+            pid: shared_pid,
+        });
+
+        let restarted_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "run-b".to_string(),
+            pid: shared_pid,
+        });
+
+        // 1. create_feature_worktree reaps Run A's JSON-backed orphan on conflict.
+        let orphaned_feat = crashed_mgr
+            .create_feature_worktree(97, "Container restart setup")
+            .unwrap();
+        let orphaned_feat_path = orphaned_feat.path().to_path_buf();
+        std::mem::forget(orphaned_feat);
+
+        let recovered_feat = restarted_mgr
+            .create_feature_worktree(97, "Container restart setup")
+            .unwrap();
+        assert!(!orphaned_feat_path.exists());
+        assert_eq!(recovered_feat.reaped_worktrees().len(), 1);
+        assert_eq!(
+            recovered_feat.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        assert_eq!(recovered_feat.reaped_worktrees()[0].owner_run_id, "run-a");
+        assert_eq!(recovered_feat.reaped_worktrees()[0].owner_pid, shared_pid);
+        recovered_feat.cleanup().unwrap();
+
+        // 2. reconstruct_remote_pr_worktree reaps Run A's JSON-backed orphan on conflict.
+        let orphaned_pr = crashed_mgr
+            .create_feature_worktree(99, "Container restart pr")
+            .unwrap();
+        let pr_branch = orphaned_pr.branch().unwrap().to_string();
+        std::fs::write(orphaned_pr.path().join("pr.txt"), "pushed\n").unwrap();
+        git(orphaned_pr.path(), &["add", "pr.txt"]);
+        git(orphaned_pr.path(), &["commit", "-m", "feat: pushed pr"]);
+        git(orphaned_pr.path(), &["push", "-u", "origin", &pr_branch]);
+        let orphaned_pr_path = orphaned_pr.path().to_path_buf();
+        std::mem::forget(orphaned_pr);
+
+        let recovered_pr = restarted_mgr
+            .reconstruct_remote_pr_worktree(&pr_branch)
+            .unwrap();
+        assert!(!orphaned_pr_path.exists());
+        assert_eq!(recovered_pr.reaped_worktrees().len(), 1);
+        assert_eq!(
+            recovered_pr.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        assert_eq!(recovered_pr.reaped_worktrees()[0].owner_run_id, "run-a");
+        recovered_pr.cleanup().unwrap();
+
+        // 3. <git-dir>/fabrica-holder fallback path when JSON owner metadata is absent.
+        let fallback_orphan = crashed_mgr
+            .create_feature_worktree(100, "Holder fallback reap")
+            .unwrap();
+        let fallback_orphan_path = fallback_orphan.path().to_path_buf();
+        std::mem::forget(fallback_orphan);
+
+        let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
+        for entry in std::fs::read_dir(&meta_dir).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+
+        let recovered_fallback = restarted_mgr
+            .create_feature_worktree(100, "Holder fallback reap")
+            .unwrap();
+        assert!(!fallback_orphan_path.exists());
+        assert_eq!(recovered_fallback.reaped_worktrees().len(), 1);
+        assert_eq!(
+            recovered_fallback.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        assert_eq!(
+            recovered_fallback.reaped_worktrees()[0].owner_run_id,
+            "run-a"
+        );
+        recovered_fallback.cleanup().unwrap();
+    }
+
+    #[test]
+    fn same_pid_different_run_id_from_different_agent_is_not_reaped() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+        let shared_pid = std::process::id();
+
+        let alpha_holder = WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-run".to_string(),
+            pid: shared_pid,
+        };
+        let beta_holder = WorktreeHolder {
+            agent_login: "agent-beta[bot]".to_string(),
+            run_id: "beta-run".to_string(),
+            pid: shared_pid,
+        };
+
+        let alpha_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(
+                wt_root.path(),
+                &alpha_holder.agent_login,
+            ),
+            &[],
+        )
+        .unwrap()
+        .with_holder(alpha_holder.clone());
+        let beta_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(
+                wt_root.path(),
+                &beta_holder.agent_login,
+            ),
+            &[],
+        )
+        .unwrap()
+        .with_holder(beta_holder);
+
+        let alpha_wt = alpha_mgr
+            .create_feature_worktree(101, "Different agent same pid")
+            .unwrap();
+        let alpha_path = alpha_wt.path().to_path_buf();
+        let alpha_branch = alpha_wt.branch().unwrap().to_string();
+
+        // Startup reap for beta must not touch alpha's same-PID worktree.
+        assert_eq!(beta_mgr.reap_stale_own_worktrees().unwrap(), Vec::new());
+        assert!(alpha_path.exists());
+
+        // Branch conflict with JSON metadata must fail safe and preserve alpha's worktree.
+        let err = beta_mgr
+            .create_feature_worktree(101, "Different agent same pid")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WorktreeError::AlreadyExists(ref conflict)
+                if conflict.owner.as_ref() == Some(&alpha_holder)
+                    && conflict.branch.as_deref() == Some(alpha_branch.as_str())
+        ));
+        assert!(alpha_path.exists());
+
+        // Removing JSON metadata so only <git-dir>/fabrica-holder remains must also fail safe.
+        let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
+        for entry in std::fs::read_dir(&meta_dir).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        let fallback_err = beta_mgr
+            .create_feature_worktree(101, "Different agent same pid")
+            .unwrap_err();
+        assert!(matches!(
+            fallback_err,
+            WorktreeError::AlreadyExists(ref conflict)
+                if conflict.owner.as_ref() == Some(&alpha_holder)
+        ));
+        assert!(alpha_path.exists());
+        alpha_wt.cleanup().unwrap();
     }
 }
