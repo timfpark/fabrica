@@ -247,6 +247,7 @@ pub enum AgentIssueRole {
 
 /// Query filter for `/v1/issues?agent=<actor>&role=...`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRoleFilter {
     #[default]
@@ -644,6 +645,7 @@ pub struct IssueLifecycleSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IssuesListResponse {
     pub issues: Vec<IssueLifecycleSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -651,6 +653,7 @@ pub struct IssuesListResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PhaseBucket {
     PreClaimTriageWait,
@@ -663,6 +666,7 @@ pub enum PhaseBucket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PhaseSpan {
     pub bucket: PhaseBucket,
     pub start_at: DateTime<Utc>,
@@ -671,6 +675,7 @@ pub struct PhaseSpan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineEntrySource {
     Runner,
@@ -678,6 +683,7 @@ pub enum TimelineEntrySource {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TimelineEntry {
     pub source: TimelineEntrySource,
     pub ts: DateTime<Utc>,
@@ -694,6 +700,7 @@ pub struct TimelineEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StageBreakdownItem {
     pub stage: StageId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -706,6 +713,7 @@ pub struct StageBreakdownItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IssueTimelineResponse {
     pub summary: IssueLifecycleSummary,
     pub entries: Vec<TimelineEntry>,

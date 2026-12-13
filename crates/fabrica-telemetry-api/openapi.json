@@ -277,6 +277,233 @@
         ]
       }
     },
+    "/v1/issues": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Lists tracked issue lifecycles across one or all repositories with optional status,\nagent/role, time-range, and cursor pagination filters.",
+        "operationId": "list_issues_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Optional issue lifecycle status filter.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/IssueLifecycleStatus"
+            }
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "description": "Optional agent participation role filter (`any`, `author`, or `reviewer`; defaults to `any` when `agent` is set).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AgentRoleFilter"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound on `updated_at`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound on `updated_at`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of issue summaries to return per page (default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 50
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque pagination cursor returned in `next_cursor` by a previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of tracked issue lifecycles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuesListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters or pagination cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/issues/{issue_number}/timeline": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Returns the unified chronological runner + GitHub timeline, computed wall-clock phase spans,\nand per-stage breakdown for a single repository-scoped issue.",
+        "operationId": "get_issue_timeline_handler",
+        "parameters": [
+          {
+            "name": "issue_number",
+            "in": "path",
+            "description": "GitHub issue number within the specified repository",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Required `owner/name` repository slug (issue numbers are repository-scoped).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unified issue timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueTimelineResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/blank `repo` query parameter or invalid issue number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Issue not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/stream/events": {
       "get": {
         "tags": [
@@ -371,6 +598,15 @@
   },
   "components": {
     "schemas": {
+      "AgentRoleFilter": {
+        "type": "string",
+        "description": "Query filter for `/v1/issues?agent=<actor>&role=...`.",
+        "enum": [
+          "any",
+          "author",
+          "reviewer"
+        ]
+      },
       "ApiErrorResponse": {
         "type": "object",
         "description": "Structured JSON error payload returned by `/v1/*` endpoints on 4xx/5xx responses.",
@@ -840,6 +1076,58 @@
           }
         }
       },
+      "IssueTimelineResponse": {
+        "type": "object",
+        "required": [
+          "summary",
+          "entries",
+          "phase_spans",
+          "stage_breakdown"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineEntry"
+            }
+          },
+          "phase_spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PhaseSpan"
+            }
+          },
+          "stage_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StageBreakdownItem"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/IssueLifecycleSummary"
+          }
+        }
+      },
+      "IssuesListResponse": {
+        "type": "object",
+        "required": [
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IssueLifecycleSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "LifecycleUpdatedEvent": {
         "type": "object",
         "description": "SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes\nor updates an issue lifecycle.",
@@ -1018,6 +1306,45 @@
           }
         }
       },
+      "PhaseBucket": {
+        "type": "string",
+        "enum": [
+          "pre_claim_triage_wait",
+          "pre_claim_backlog_wait",
+          "active_agent_execution",
+          "remote_ci_wait",
+          "peer_review_queue_wait",
+          "human_wait",
+          "unattributed_gap"
+        ]
+      },
+      "PhaseSpan": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "start_at",
+          "end_at",
+          "duration_ms"
+        ],
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/PhaseBucket"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "RepoSyncStatus": {
         "type": "object",
         "required": [
@@ -1033,6 +1360,52 @@
           },
           "repo": {
             "type": "string"
+          }
+        }
+      },
+      "StageBreakdownItem": {
+        "type": "object",
+        "required": [
+          "stage",
+          "invocations",
+          "total_duration_ms",
+          "total_ai_credits",
+          "total_input_tokens",
+          "total_output_tokens"
+        ],
+        "properties": {
+          "invocations": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "$ref": "#/components/schemas/StageId"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -1118,6 +1491,69 @@
           }
         }
       },
+      "TimelineEntry": {
+        "type": "object",
+        "required": [
+          "source",
+          "ts",
+          "event",
+          "details"
+        ],
+        "properties": {
+          "agent_or_actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {},
+          "event": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "source": {
+            "$ref": "#/components/schemas/TimelineEntrySource"
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "workflow": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkflowId"
+              }
+            ]
+          }
+        }
+      },
+      "TimelineEntrySource": {
+        "type": "string",
+        "enum": [
+          "runner",
+          "git_hub"
+        ]
+      },
       "WorkflowId": {
         "type": "string",
         "description": "Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.\n\nAccepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,\n`feature_delivery`, `security-review`, or `signal_synthesis`).",
@@ -1144,6 +1580,10 @@
     {
       "name": "fleet",
       "description": "Live agent fleet liveness views"
+    },
+    {
+      "name": "issues",
+      "description": "Tracked issue lifecycles and unified runner + GitHub timelines"
     },
     {
       "name": "stream",

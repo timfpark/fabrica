@@ -1,7 +1,7 @@
 use crate::http::{
-    __path_health_handler, __path_ingest_events_handler, __path_ingest_metrics_handler,
-    __path_ingest_ndjson_handler, __path_list_fleet_agents_handler, __path_stream_events_handler,
-    ApiErrorResponse,
+    __path_get_issue_timeline_handler, __path_health_handler, __path_ingest_events_handler,
+    __path_ingest_metrics_handler, __path_ingest_ndjson_handler, __path_list_fleet_agents_handler,
+    __path_list_issues_handler, __path_stream_events_handler, ApiErrorResponse,
 };
 use crate::stream::{
     FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
@@ -11,9 +11,10 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
-    FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest,
-    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
-    RepoSyncStatus, StoredTelemetryEvent,
+    AgentRoleFilter, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssueTimelineResponse, IssuesListResponse, PhaseBucket, PhaseSpan,
+    RepoSyncStatus, StageBreakdownItem, StoredTelemetryEvent, TimelineEntry, TimelineEntrySource,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -52,10 +53,13 @@ impl Modify for SecurityAddon {
         ingest_metrics_handler,
         ingest_ndjson_handler,
         list_fleet_agents_handler,
+        list_issues_handler,
+        get_issue_timeline_handler,
         stream_events_handler,
     ),
     components(
         schemas(
+            AgentRoleFilter,
             ApiErrorResponse,
             FleetAgentStatus,
             FleetAgentView,
@@ -68,17 +72,24 @@ impl Modify for SecurityAddon {
             IngestResponse,
             IssueLifecycleStatus,
             IssueLifecycleSummary,
+            IssueTimelineResponse,
+            IssuesListResponse,
             LifecycleUpdatedEvent,
             LogLevel,
             LogRecord,
             MetricKind,
             MetricRecord,
+            PhaseBucket,
+            PhaseSpan,
             RepoSyncStatus,
+            StageBreakdownItem,
             StageId,
             StoredTelemetryEvent,
             StreamHeartbeatEvent,
             StreamResyncRequiredEvent,
             TelemetryStreamEvent,
+            TimelineEntry,
+            TimelineEntrySource,
             WorkflowId,
         )
     ),
@@ -87,6 +98,7 @@ impl Modify for SecurityAddon {
         (name = "health", description = "Service liveness and storage/reconciler status"),
         (name = "ingestion", description = "Idempotent telemetry event and metric ingestion"),
         (name = "fleet", description = "Live agent fleet liveness views"),
+        (name = "issues", description = "Tracked issue lifecycles and unified runner + GitHub timelines"),
         (name = "stream", description = "Live Server-Sent Events (SSE) stream with Last-Event-ID replay")
     )
 )]
@@ -122,6 +134,8 @@ mod tests {
         assert!(parsed["paths"]["/v1/ingest/metrics"]["post"].is_object());
         assert!(parsed["paths"]["/v1/ingest/ndjson"]["post"].is_object());
         assert!(parsed["paths"]["/v1/fleet/agents"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/issues"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/issues/{issue_number}/timeline"]["get"].is_object());
         assert!(parsed["paths"]["/v1/stream/events"]["get"].is_object());
         assert!(parsed["components"]["schemas"]["FleetUpdatedEvent"].is_object());
         assert!(parsed["components"]["schemas"]["LifecycleUpdatedEvent"].is_object());
