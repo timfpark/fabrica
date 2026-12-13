@@ -27,6 +27,8 @@ import { formatIssueLifecycleStatus } from "../issues/issueHelpers";
 import { formatInteger } from "../kpis/kpiHelpers";
 import {
   BACKLOG_ISSUES_LIMIT_PER_STATUS,
+  BACKLOG_ISSUES_MAX_ITEMS_PER_STATUS,
+  BACKLOG_ISSUES_MAX_PAGES_PER_STATUS,
   BACKLOG_QUEUE_STATUSES,
   buildAgentSlotBreakdown,
   computeIssueWaitInfo,
@@ -35,6 +37,7 @@ import {
   isBacklogQueueStatus,
   mergeQueueIssuePages,
   sumActiveAgentSlots,
+  summarizeQueueTruncation,
   upsertFleetAgent,
   upsertQueueIssue,
 } from "./backlogHelpers";
@@ -55,6 +58,7 @@ interface BacklogSnapshotResult {
   readonly locksHealth: LocksHealthResponse | null;
   readonly locksError: string | null;
   readonly queueIssues: ReadonlyArray<IssueLifecycleSummary> | null;
+  readonly queueTruncatedStatuses: ReadonlyArray<BacklogQueueStatus>;
   readonly issuesError: string | null;
 }
 
@@ -159,58 +163,84 @@ async function fetchLocksHealth(
   }
 }
 
-async function fetchQueueIssues(
-  repo: string | null,
-  from: string,
-  to: string,
-): Promise<{
+async function fetchQueueIssues(repo: string | null): Promise<{
   readonly data: ReadonlyArray<IssueLifecycleSummary> | null;
   readonly error: string | null;
+  readonly truncatedStatuses: ReadonlyArray<BacklogQueueStatus>;
 }> {
   const statusResults = await Promise.all(
     BACKLOG_QUEUE_STATUSES.map(async (status) => {
-      const query: {
-        repo?: string;
-        status: BacklogQueueStatus;
-        from?: string;
-        to?: string;
-        limit: number;
-      } = {
-        status,
-        from,
-        to,
-        limit: BACKLOG_ISSUES_LIMIT_PER_STATUS,
-      };
-      if (repo !== null) {
-        query.repo = repo;
+      const pages: ReadonlyArray<IssueLifecycleSummary>[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+      let truncated = false;
+      let error: string | null = null;
+
+      for (
+        let pageIndex = 0;
+        pageIndex < BACKLOG_ISSUES_MAX_PAGES_PER_STATUS;
+        pageIndex += 1
+      ) {
+        const query: {
+          repo?: string;
+          status: BacklogQueueStatus;
+          limit: number;
+          cursor?: string;
+        } = {
+          status,
+          limit: BACKLOG_ISSUES_LIMIT_PER_STATUS,
+        };
+        if (repo !== null) {
+          query.repo = repo;
+        }
+        if (cursor !== null) {
+          query.cursor = cursor;
+        }
+
+        try {
+          const result = await apiClient.GET("/v1/issues", {
+            params: { query },
+          });
+          if (result.data !== undefined) {
+            pages.push(result.data.issues);
+            const nextCursor = result.data.next_cursor ?? null;
+            if (nextCursor === null || nextCursor.length === 0) {
+              break;
+            }
+            if (
+              pageIndex + 1 >= BACKLOG_ISSUES_MAX_PAGES_PER_STATUS ||
+              seenCursors.has(nextCursor)
+            ) {
+              truncated = true;
+              break;
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+          } else {
+            error = `Unable to load ${status} issues (HTTP ${result.response.status})`;
+            break;
+          }
+        } catch {
+          error = "Unable to reach /v1/issues telemetry endpoint";
+          break;
+        }
       }
 
-      try {
-        const result = await apiClient.GET("/v1/issues", {
-          params: { query },
-        });
-        if (result.data !== undefined) {
-          return { issues: result.data.issues, error: null };
-        }
-        return {
-          issues: null,
-          error: `Unable to load ${status} issues (HTTP ${result.response.status})`,
-        };
-      } catch {
-        return {
-          issues: null,
-          error: "Unable to reach /v1/issues telemetry endpoint",
-        };
-      }
+      return { status, pages, truncated, error };
     }),
   );
 
   const succeededPages: ReadonlyArray<IssueLifecycleSummary>[] = [];
+  const truncatedStatuses: BacklogQueueStatus[] = [];
   let firstError: string | null = null;
   for (const res of statusResults) {
-    if (res.issues !== null) {
-      succeededPages.push(res.issues);
-    } else if (firstError === null && res.error !== null) {
+    if (res.pages.length > 0) {
+      succeededPages.push(...res.pages);
+    }
+    if (res.truncated) {
+      truncatedStatuses.push(res.status);
+    }
+    if (firstError === null && res.error !== null) {
       firstError = res.error;
     }
   }
@@ -219,12 +249,14 @@ async function fetchQueueIssues(
     return {
       data: null,
       error: firstError ?? "Unable to load in-flight issue queue",
+      truncatedStatuses: [],
     };
   }
 
   return {
     data: mergeQueueIssuePages(succeededPages),
     error: firstError,
+    truncatedStatuses,
   };
 }
 
@@ -238,7 +270,7 @@ async function fetchBacklogSnapshot(
       fetchKpisSummary(repo, from, to),
       fetchFleetAgents(repo),
       fetchLocksHealth(repo, from, to),
-      fetchQueueIssues(repo, from, to),
+      fetchQueueIssues(repo),
     ]);
 
   return {
@@ -249,6 +281,7 @@ async function fetchBacklogSnapshot(
     locksHealth: locksResult.data,
     locksError: locksResult.error,
     queueIssues: issuesResult.data,
+    queueTruncatedStatuses: issuesResult.truncatedStatuses,
     issuesError: issuesResult.error,
   };
 }
@@ -274,6 +307,9 @@ export function BacklogPage() {
   const [locksError, setLocksError] = useState<string | null>(null);
   const [queueIssues, setQueueIssues] =
     useState<ReadonlyArray<IssueLifecycleSummary> | null>(null);
+  const [queueTruncatedStatuses, setQueueTruncatedStatuses] = useState<
+    ReadonlyArray<BacklogQueueStatus>
+  >([]);
   const [issuesError, setIssuesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [snapshotNowMs, setSnapshotNowMs] = useState<number>(() => Date.now());
@@ -300,6 +336,7 @@ export function BacklogPage() {
       setLocksError(snapshot.locksError);
       if (snapshot.queueIssues !== null) {
         setQueueIssues(snapshot.queueIssues);
+        setQueueTruncatedStatuses(snapshot.queueTruncatedStatuses);
       }
       setIssuesError(snapshot.issuesError);
       setSnapshotNowMs(Date.now());
@@ -406,6 +443,35 @@ export function BacklogPage() {
     [safeQueueIssues],
   );
 
+  const queueTruncation = useMemo(
+    () => summarizeQueueTruncation(queueTruncatedStatuses),
+    [queueTruncatedStatuses],
+  );
+
+  const truncatedStatusLabels = useMemo(
+    () =>
+      queueTruncation.truncatedStatuses
+        .map((status) => formatIssueLifecycleStatus(status))
+        .join(", "),
+    [queueTruncation.truncatedStatuses],
+  );
+
+  const affectedConwipColumnsLabel = useMemo(() => {
+    if (
+      queueTruncation.isInFlightTruncated &&
+      queueTruncation.isHumanHandoffTruncated
+    ) {
+      return "In Flight and Human Handoff";
+    }
+    if (queueTruncation.isInFlightTruncated) {
+      return "In Flight";
+    }
+    return "Human Handoff";
+  }, [
+    queueTruncation.isInFlightTruncated,
+    queueTruncation.isHumanHandoffTruncated,
+  ]);
+
   const totalAnomalies =
     summary !== null
       ? summary.backlog_row_malformed_count +
@@ -494,28 +560,44 @@ export function BacklogPage() {
             </div>
 
             <div
-              className={styles["metricCard"]}
+              className={cx(
+                styles["metricCard"],
+                queueTruncation.isInFlightTruncated &&
+                  styles["metricCardAlert"],
+              )}
               data-testid="backlog-in-flight-count"
             >
               <span className={styles["metricLabel"]}>In-Flight Issues</span>
               <span className={styles["metricValue"]}>
-                {queueIssues !== null ? formatInteger(inFlightCount) : "—"}
+                {queueIssues !== null
+                  ? `${formatInteger(inFlightCount)}${queueTruncation.isInFlightTruncated ? "+" : ""}`
+                  : "—"}
               </span>
               <span className={styles["metricSubtext"]}>
-                in progress & review
+                {queueTruncation.isInFlightTruncated
+                  ? "in progress & review · truncated"
+                  : "in progress & review"}
               </span>
             </div>
 
             <div
-              className={styles["metricCard"]}
+              className={cx(
+                styles["metricCard"],
+                queueTruncation.isHumanHandoffTruncated &&
+                  styles["metricCardAlert"],
+              )}
               data-testid="backlog-handoff-count"
             >
               <span className={styles["metricLabel"]}>Human Handoff</span>
               <span className={styles["metricValue"]}>
-                {queueIssues !== null ? formatInteger(humanHandoffCount) : "—"}
+                {queueIssues !== null
+                  ? `${formatInteger(humanHandoffCount)}${queueTruncation.isHumanHandoffTruncated ? "+" : ""}`
+                  : "—"}
               </span>
               <span className={styles["metricSubtext"]}>
-                merge wait & escalated
+                {queueTruncation.isHumanHandoffTruncated
+                  ? "merge wait & escalated · truncated"
+                  : "merge wait & escalated"}
               </span>
             </div>
 
@@ -582,11 +664,28 @@ export function BacklogPage() {
                   <StateNotice
                     kind="empty"
                     title="No active repository CONWIP data"
-                    description="No active fleet agents or in-flight issues were recorded for the selected scope and time window."
+                    description="No active fleet agents or in-flight issues are currently recorded for the selected repository scope."
                   />
                 </div>
               ) : (
                 <>
+                  {queueTruncation.isTruncated ? (
+                    <div className={styles["errorBannerWrap"]}>
+                      <div
+                        role="note"
+                        aria-live="polite"
+                        className={styles["truncationBanner"]}
+                        data-testid="backlog-conwip-truncation-banner"
+                      >
+                        <p className={styles["truncationTitle"]}>
+                          Derived repository queue counts are truncated
+                        </p>
+                        <p className={styles["truncationDescription"]}>
+                          {`Per-repository ${affectedConwipColumnsLabel} counts are lower bounds because /v1/issues exceeded ${formatInteger(BACKLOG_ISSUES_MAX_ITEMS_PER_STATUS)} items (${BACKLOG_ISSUES_MAX_PAGES_PER_STATUS} pages) for ${truncatedStatusLabels}. Active Slots from /v1/fleet/agents are unaffected.`}
+                        </p>
+                      </div>
+                    </div>
+                  ) : null}
                   <DataTable caption="Active CONWIP counts grouped by repository">
                     <thead>
                       <tr>
@@ -761,8 +860,14 @@ export function BacklogPage() {
             title="In-Flight & Human-Handoff Queue"
             subtitle="Active work items (in progress, awaiting review) and human-handoff items (awaiting human merge, escalated)"
             actions={
-              <span className={styles["countBadge"]}>
-                {`${formatInteger(safeQueueIssues.length)} ${safeQueueIssues.length === 1 ? "item" : "items"}`}
+              <span
+                className={cx(
+                  styles["countBadge"],
+                  queueTruncation.isTruncated && styles["countBadgeWarning"],
+                )}
+                data-testid="backlog-queue-count-badge"
+              >
+                {`${formatInteger(safeQueueIssues.length)}${queueTruncation.isTruncated ? "+" : ""} ${safeQueueIssues.length === 1 && !queueTruncation.isTruncated ? "item" : "items"}${queueTruncation.isTruncated ? " (truncated)" : ""}`}
               </span>
             }
             flush
@@ -789,12 +894,30 @@ export function BacklogPage() {
                   </div>
                 ) : null}
 
+                {queueTruncation.isTruncated ? (
+                  <div className={styles["errorBannerWrap"]}>
+                    <div
+                      role="note"
+                      aria-live="polite"
+                      className={styles["truncationBanner"]}
+                      data-testid="backlog-queue-truncation-banner"
+                    >
+                      <p className={styles["truncationTitle"]}>
+                        Issue queue truncated at pagination cap
+                      </p>
+                      <p className={styles["truncationDescription"]}>
+                        {`Loaded up to ${formatInteger(BACKLOG_ISSUES_MAX_ITEMS_PER_STATUS)} items (${BACKLOG_ISSUES_MAX_PAGES_PER_STATUS} pages) per status, but additional open items remain for ${truncatedStatusLabels}. Shown queue rows and affected summary and repository counts are lower bounds.`}
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+
                 {safeQueueIssues.length === 0 ? (
                   <div className={styles["errorBannerWrap"]}>
                     <StateNotice
                       kind="empty"
                       title="Queue is clear"
-                      description="No in-progress, awaiting-review, awaiting-human-merge, or escalated issues match the current scope and time window."
+                      description="No in-progress, awaiting-review, awaiting-human-merge, or escalated issues are currently open in the selected scope."
                     />
                   </div>
                 ) : (
