@@ -47,7 +47,7 @@ release binary, and restarts the agent without interrupting in-flight work. Mult
 concurrent agents may run from the same checkout safely.
 
 Wrapper options:
-  --agent <name>         Load pooled agent env via `fabrica pool env --name <name>`
+  --agent <name>         Load pooled agent env via the staged fabrica binary (`pool env`)
   --remote <name>        Git remote to pull from (default: origin)
   --branch <name>        Git branch to pull (default: default branch, usually `main`)
   --no-pull              Skip `git pull` and disable automatic restart on `main` updates
@@ -486,22 +486,6 @@ main() {
     BRANCH="$(resolve_default_branch)"
   fi
 
-  if [[ -n "$AGENT_NAME" ]]; then
-    local env_cmd
-    if command -v fabrica >/dev/null 2>&1; then
-      env_cmd=(fabrica pool env --name "$AGENT_NAME")
-    else
-      env_cmd=("${REPO_ROOT}/tools/cli" pool env --name "$AGENT_NAME")
-    fi
-    if [[ -n "$FORWARDED_REPO" ]]; then
-      env_cmd+=(--repo "$FORWARDED_REPO")
-    fi
-    local exports
-    exports="$("${env_cmd[@]}")"
-    eval "$exports"
-    log "Loaded pooled credentials for agent '${AGENT_NAME}'."
-  fi
-
   trap cleanup EXIT
   trap 'handle_signal INT' INT
   trap 'handle_signal TERM' TERM
@@ -515,6 +499,19 @@ main() {
       log "Binary preparation failed; retrying in ${RETRY_DELAY}s..."
       sleep_interruptible "$RETRY_DELAY"
       continue
+    fi
+
+    local agent_exports=""
+    if [[ -n "$AGENT_NAME" ]]; then
+      local env_cmd=("$STAGED_BIN" pool env --name "$AGENT_NAME")
+      if [[ -n "$FORWARDED_REPO" ]]; then
+        env_cmd+=(--repo "$FORWARDED_REPO")
+      fi
+      if ! agent_exports="$("${env_cmd[@]}")"; then
+        err "Failed to load pooled credentials for agent '${AGENT_NAME}' via $(basename "$STAGED_BIN")."
+        exit 1
+      fi
+      log "Loaded pooled credentials for agent '${AGENT_NAME}' via $(basename "$STAGED_BIN")."
     fi
 
     local cmd=("$STAGED_BIN" run)
@@ -532,7 +529,15 @@ main() {
     runs=$((runs + 1))
     log "Starting agent run #${runs} ($(basename "$STAGED_BIN"))..."
 
-    "${cmd[@]}" &
+    if [[ -n "$AGENT_NAME" ]]; then
+      (
+        trap - EXIT INT TERM
+        eval "$agent_exports"
+        exec "${cmd[@]}"
+      ) &
+    else
+      "${cmd[@]}" &
+    fi
     CHILD_PID=$!
 
     local exit_code=0
