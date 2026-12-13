@@ -1972,4 +1972,33 @@ mod tests {
             assert_eq!(err.error, "invalid_query");
         }
     }
+
+    #[tokio::test]
+    async fn store_error_response_redacts_database_url_credentials() {
+        let mut redactor = SecretRedactor::new();
+        redactor.register_url_credentials(
+            "postgres://admin:http500-secret-pw@db.example.internal:5432/telemetry",
+        );
+
+        let err = TelemetryStoreError::Connection(
+            "failed to connect to postgres://admin:http500-secret-pw@db.example.internal:5432/telemetry (password http500-secret-pw rejected)"
+                .to_string(),
+        );
+        let resp = store_error_response(&redactor, &err);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let parsed: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.error, "storage_error");
+        assert!(
+            !parsed.message.contains("http500-secret-pw"),
+            "HTTP 500 store_error_response leaked database password: {}",
+            parsed.message
+        );
+        assert!(
+            parsed
+                .message
+                .contains("postgres://admin:[REDACTED]@db.example.internal:5432/telemetry")
+        );
+    }
 }
