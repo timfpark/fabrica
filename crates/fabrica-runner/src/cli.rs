@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[command(
     name = "fabrica",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Deterministic outer Issue Agent runner for Fabrica (ADRs 0002-0005)"
+    about = "Deterministic outer Issue Agent runner and pool CLI for Fabrica"
 )]
 pub struct Cli {
     #[command(subcommand)]

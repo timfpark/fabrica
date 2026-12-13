@@ -2,7 +2,7 @@
 title: fabrica-core
 description: Pure, I/O-free Contract crate owning Fabrica configuration, domain types, secret redaction, routing, and diagnostic calculations
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ms.topic: reference
 keywords:
   - rust
@@ -16,7 +16,7 @@ estimated_reading_time: 1
 * **Crate kind:** Contract (library only)
 * **Workspace dependencies:** None
 
-`fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and future telemetry services:
+`fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and telemetry services:
 
 * `config`: `.fabrica/config.yml` (`version: 1`) schema, strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
 * `stage`: Exhaustive seven-stage lifecycle enum (`readiness` through `followup`) and workspace mode metadata.
@@ -24,11 +24,14 @@ estimated_reading_time: 1
 * `output`: Sentinel and narrow trailing fenced-JSON extraction plus versioned (`schema_version: 1`) per-stage schema and semantic invariant validation.
 * `agent`: Issue Agent lifecycle DTOs, Stage 1 Tier 1/Tier 3 eligibility and CONWIP rules, assignment-timeline sole-ownership verification, ADR decision-summary filtering, structured GitHub comment and runner-verified PR body formatters, and outbound port traits (`GitHubAgentPort`, `BacklogPort`, `GitWorkspacePort`, `StageRunnerPort`, `LocalCheckRunnerPort`, `AgentRuntimePort`).
 * `convergence`: Pure Stage 1 Tier 1/Tier 2 PR selection and claim-timeout rules, unified diff commentable-line parsing and `commit_id`-pinned review submission building with out-of-diff/`422` `## Findings` folding, distinct peer approval and `CHANGES_REQUESTED` round counting, CI check summarization and deterministic failure attribution (`pr_regression`, `inherited_from_main`, `infra_flake`, `unknown`), and Stage 4/5 comment formatters.
+* `completion`: Stage 6 human reserved-path and `require-human-merge` gate evaluation (`HumanMergeGateDecision`), merge-readiness handoff formatting, and Stage 7 follow-up issue formatting.
 * `attempt`: Canonical single-line `fabrica:attempt` PR marker and `fabrica:trace` anchor parser/writer with code-fence stripping, author filtering, SHA deduplication, and `needs-human` reset windowing.
 * `backlog`: ADR 0004 Backlog Issue Markdown table parser (fence/comment/marker handling, escaped pipes, CRLF/LF, malformed/duplicate row classification, CONWIP counter), prerequisite parser, three-color DFS cycle detector, surgical line/cell row patcher with pre-write invariant self-check, and semantic post-write verification/precondition evaluators.
 * `backlog_lock`: Canonical `refs/fabrica/locks/backlog` commit metadata parser/formatter, TTL clamping, server-clock expiry + grace math, pre-write ownership/TTL fencing, equal-jitter backoff, and stale-delete jitter calculations.
 * `telemetry`: Deterministic `issue_trace_id`, W3C `TRACEPARENT` and `OTEL_RESOURCE_ATTRIBUTES` builders, command classification and fingerprinting, `--usage-output-file` parsing, canonical NDJSON log records, and telemetry/metrics port traits.
+* `telemetry_api`: ADR 0007 telemetry ingestion/query DTOs, `TelemetryStore` and `GitHubTimelineClient` outbound port traits, live fleet liveness/baseline projection types, and SSE stream envelopes.
 * `copilot`: Deterministic `copilot` CLI flag and scrubbed child-environment builders, JSONL stream and tool-thrashing tracker, seven exit classifications, cumulative credit budget, and outbound port traits.
+* `pool`: ADR 0006 Spanish A–Z agent roster, GitHub App manifest builders, `pool.json` schema, and `fabrica pool` env/dry-run formatting.
 * `secret`: `SecretString` (redacted `Debug`, zeroized on drop) and `SecretRedactor`.
 * `routing`: Deterministic ADR 0002 human-owner fallback resolver.
 * `diagnostics`: Tool version parsing, `copilot --help` capability probing, `settings.json` sandbox checks, read-only token/App permission validation, and Backlog Issue discovery rules.

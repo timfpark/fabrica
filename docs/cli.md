@@ -1,0 +1,194 @@
+---
+title: Fabrica CLI Reference
+description: Canonical reference for the fabrica CLI subcommands, configuration precedence, environment overrides, and exit codes
+author: Tim Park
+ms.date: 2026-12-12
+ms.topic: reference
+keywords:
+  - cli
+  - fabrica
+  - subcommands
+  - environment variables
+  - exit codes
+  - pool
+estimated_reading_time: 6
+---
+
+## Overview
+
+`fabrica` (built from `crates/fabrica-runner`) is the deterministic outer Issue Agent runner and pool management CLI. When working directly from a local source checkout without installing `fabrica` globally, substitute `./tools/cli` for `fabrica` (see [tools/README.md](../tools/README.md)).
+
+For end-to-end deployment, identity setup, and multi-agent pool operations, see the [Operations and Multi-Agent Pool Runbook](./operations.md).
+
+## Configuration precedence
+
+Runtime settings resolve strictly in the following order (highest to lowest):
+
+1. **CLI flags** (for example `--repo`, `--model`, `--max-credits-per-issue`, `--log-format`)
+2. **Environment variables** (`FABRICA_*`)
+3. **`.fabrica/config.yml`** read from `origin/main` (or the explicit `--config <path>` file)
+4. **Built-in defaults**
+
+Stage-specific model and reasoning-effort settings follow the per-stage precedence chain from [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md):
+
+* `CLI --model` > `FABRICA_MODEL_<STAGE>` > `FABRICA_MODEL` > `models.<stage>` > `models.default`
+* `CLI --reasoning-effort` > `FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`
+
+Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`.
+
+## Shared override flags
+
+The `run`, `doctor`, and `render-prompt` subcommands accept the following shared flags:
+
+| Flag                          | Description                                                                               |
+|-------------------------------|-------------------------------------------------------------------------------------------|
+| `--repo <owner>/<name>`       | Target GitHub repository (overrides `FABRICA_REPO` and `.fabrica/config.yml`)             |
+| `--config <path>`             | Explicit `.fabrica/config.yml` path (bypasses `origin/main` lookup)                       |
+| `--model <model>`             | Override Copilot model for all stages (highest precedence)                                |
+| `--reasoning-effort <level>`  | Override reasoning effort for all stages (`none\|minimal\|low\|medium\|high\|xhigh\|max`) |
+| `--max-ai-credits <n>`        | Override per-session Copilot credit ceiling (`--max-ai-credits`)                          |
+| `--max-credits-per-issue <n>` | Override cumulative per-issue Copilot credit ceiling                                      |
+| `--log-format <json\|pretty>` | Override structured log output format on `stderr` (default: `json`)                       |
+
+## Subcommands
+
+### `fabrica run`
+
+Runs startup preflight checks, acquires a same-host `(repo, agent)` OS advisory instance lock (exiting with code `78` if another runner holds it), reaps stale dead-PID Fabrica worktrees under `<workdir>/<sanitized-agent-login>/`, wires `SIGTERM`/`SIGINT` shutdown, and executes the deterministic Stages 1–7 Issue Agent loop.
+
+```bash
+# Execute a single Stage 1-7 poll/execution cycle and exit
+fabrica run --once --log-format pretty
+
+# Run continuously (polls on polling.interval_seconds; stops cleanly on SIGTERM/SIGINT)
+fabrica run --log-format pretty
+```
+
+| Flag                      | Description                                                                                                          |
+|---------------------------|----------------------------------------------------------------------------------------------------------------------|
+| `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                          |
+| `--once`                  | Execute a single poll/execution cycle and exit                                                                       |
+| `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)            |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+
+### `fabrica init`
+
+Idempotently provisions all seven [ADR 0002](./adrs/0002-issue-agent-lifecycle.md) coordination labels, the pinned central Backlog Issue (`fabrica:backlog`), `.github/ISSUE_TEMPLATE/` forms, and a starter `.fabrica/config.yml` without overwriting existing files or labels.
+
+```bash
+fabrica init --repo <owner>/<repo> --dry-run
+fabrica init --repo <owner>/<repo>
+```
+
+| Flag                    | Description                                                                        |
+|-------------------------|------------------------------------------------------------------------------------|
+| `--repo <owner>/<name>` | Target GitHub repository (overrides `FABRICA_REPO` and git `origin`)               |
+| `--dir <path>`          | Local directory for starter repository files (defaults to git root or current dir) |
+| `--dry-run`             | Preview planned GitHub and local file actions without mutating GitHub or disk      |
+| `--skip-github`         | Scaffold local starter files only; skip GitHub label and Backlog Issue creation    |
+| `--json`                | Emit machine-readable JSON output                                                  |
+
+### `fabrica doctor`
+
+Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, and central Backlog Issue discovery.
+
+```bash
+fabrica doctor --log-format pretty
+fabrica doctor --json
+```
+
+| Flag                      | Description                                                                                                          |
+|---------------------------|----------------------------------------------------------------------------------------------------------------------|
+| `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                    |
+| `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                             |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+
+### `fabrica render-prompt`
+
+Dry-run renders and validates a stage prompt template using `origin/main` `.fabrica/prompts/` overrides and (for `review`) `scoped_guides` assembled from `origin/main`.
+
+```bash
+fabrica render-prompt --stage readiness --issue 42
+fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fabrica-core/src/config.rs
+```
+
+| Flag                      | Description                                                                                                                     |
+|---------------------------|---------------------------------------------------------------------------------------------------------------------------------|
+| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`) |
+| `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                          |
+| `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                               |
+| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                        |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`            |
+
+### `fabrica pool`
+
+Manages per-agent GitHub App identity pools and the shared strictly read-only context App using GitHub's App Manifest flow and a deterministic Spanish alternating male/female A–Z roster (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, ...) per [ADR 0006](./adrs/0006-github-app-agent-identities.md).
+
+By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/pools/shared/` (mode-`0600` `pool.json` and mode-`0400` `*.pem` keys) with App prefix `<owner>-agent`. Pass `--per-repo` for isolated per-repository pools in `~/.config/fabrica/pools/<owner>-<repo>/`, or override with `--prefix` and `--pool-dir`.
+
+| Subcommand  | Purpose                                                                                                     | Key flags                                                                                                                                                                                                              |
+|-------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `roster`    | List Spanish A–Z agent identities and derived GitHub App names                                              | `--repo`, `--org`, `--per-repo`, `--prefix`, `--count <1-26>` (default `3`), `--name <name>`, `--json`                                                                                                                 |
+| `provision` | Register/install per-agent write Apps plus one shared read-only App (`<prefix>-readonly`) via Manifest flow | `--repo`, `--count <1-26>` (default `3`), `--name <name>`, `--readonly-only`, `--skip-readonly`, `--org`, `--per-repo`, `--prefix`, `--pool-dir`, `--dry-run`, `--open-browser`, `--no-browser`, `--skip-install-wait` |
+| `status`    | Verify write Apps and the shared read-only App via `GET /app` and repository installation permissions       | `--repo`, `--per-repo`, `--pool-dir`, `--json`                                                                                                                                                                         |
+| `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                             |
+| `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent and shared read-only App credentials   | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                    |
+
+```bash
+# Preview and provision 4 agents plus the shared read-only context App
+fabrica pool roster --count 4
+fabrica pool provision --count 4 --dry-run
+fabrica pool provision --count 4
+
+# Add only the shared read-only App to an existing pool, or reuse the pool on another repo
+fabrica pool provision --readonly-only
+fabrica pool provision --repo <owner>/<other-repo> --count 4
+
+# Verify installations and load credentials for a single agent or Compose pool
+fabrica pool status
+eval "$(fabrica pool env --name alejandro)"
+fabrica pool env --format dotenv > deploy/.env
+GH_TOKEN="$(fabrica pool mint --name alejandro)" gh api repos/:owner/:repo
+```
+
+### `fabrica version`
+
+Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/telemetry schema versions.
+
+| Flag     | Description                       |
+|----------|-----------------------------------|
+| `--json` | Emit machine-readable JSON output |
+
+## Environment variables
+
+| Variable                           | Description                                                                                                     |
+|------------------------------------|-----------------------------------------------------------------------------------------------------------------|
+| `FABRICA_REPO`                     | Target GitHub repository in `<owner>/<name>` form                                                               |
+| `FABRICA_MODEL`                    | Global Copilot model override across all stages                                                                 |
+| `FABRICA_MODEL_<STAGE>`            | Per-stage Copilot model override (overrides `FABRICA_MODEL` and YAML)                                           |
+| `FABRICA_REASONING_EFFORT`         | Global reasoning-effort override across all stages                                                              |
+| `FABRICA_REASONING_EFFORT_<STAGE>` | Per-stage reasoning-effort override                                                                             |
+| `FABRICA_MAX_AI_CREDITS`           | Per-session Copilot credit ceiling override                                                                     |
+| `FABRICA_MAX_CREDITS_PER_ISSUE`    | Cumulative per-issue Copilot credit ceiling override                                                            |
+| `FABRICA_LOG_FORMAT`               | Structured log format (`json` or `pretty`)                                                                      |
+| `FABRICA_AGENT_APP_ID`             | Per-agent GitHub App ID (must be paired with `FABRICA_AGENT_APP_KEY_FILE`)                                      |
+| `FABRICA_AGENT_APP_KEY_FILE`       | Path to mode-`0400` per-agent GitHub App PEM private key                                                        |
+| `GH_TOKEN`                         | Per-agent machine-user PAT fallback when GitHub App identity is not configured (never passed to Copilot stages) |
+| `FABRICA_GITHUB_READ_APP_ID`       | Shared read-only GitHub App ID for live read-only `gh` queries inside Copilot stages                            |
+| `FABRICA_GITHUB_READ_APP_KEY_FILE` | Path to mode-`0400` shared read-only GitHub App PEM private key                                                 |
+| `FABRICA_GITHUB_READ_TOKEN`        | Read-only fine-grained PAT (`github_pat_...`) fallback; classic (`ghp_`) and OAuth (`gho_`) tokens are rejected |
+| `COPILOT_HOME`                     | Isolated Copilot CLI state directory (must not be `~/.copilot`; requires `settings.json` sandbox auth disabled) |
+| `COPILOT_GITHUB_TOKEN`             | Headless Copilot Requests PAT decoupled from `GH_TOKEN` (provisions an ephemeral per-stage `COPILOT_HOME`)      |
+| `FABRICA_TELEMETRY_API_URL`        | Base URL of `fabrica-telemetry-api` for batched HTTP event/metric shipping and live runner heartbeats           |
+| `FABRICA_TELEMETRY_INGEST_TOKEN`   | Bearer token authenticating runner telemetry ingestion requests to `FABRICA_TELEMETRY_API_URL`                  |
+| `FABRICA_INSTANCE_LOCK_DIR`        | Override directory for same-host `(repo, agent)` advisory instance lock files                                   |
+| `FABRICA_GITHUB_API_BASE_URL`      | Override GitHub REST API base URL used by `fabrica pool` (default: `https://api.github.com`)                    |
+
+## Exit codes
+
+| Code | Meaning                                                                                                                 |
+|------|-------------------------------------------------------------------------------------------------------------------------|
+| `0`  | Command succeeded or `fabrica run` shut down cleanly on `SIGTERM`/`SIGINT`                                              |
+| `1`  | Preflight failure, invalid arguments/configuration, or unrecoverable runtime error                                      |
+| `75` | `--exit-on-main-update`: `origin/main` advanced ahead of the runner's baseline commit (consumed by `./tools/run-agent`) |
+| `78` | Same-host `(repo, agent)` duplicate runner instance lock conflict; another live `fabrica run` holds the advisory lock   |

@@ -2,7 +2,7 @@
 title: Operations and Multi-Agent Pool Runbook
 description: Operational guide for onboarding repositories with fabrica init, sizing and deploying decoupled multi-agent pools, configuring read-only GitHub App context, enforcing container egress controls, and verifying end-to-end Stages 1-7 execution
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ms.topic: how-to
 keywords:
   - operations
@@ -17,7 +17,7 @@ estimated_reading_time: 8
 
 ## Overview
 
-This runbook documents how to onboard a repository onto Fabrica, deploy a decoupled multi-agent Issue Agent pool across Stages 1–7 ([ADR 0002](./adrs/0002-issue-agent-lifecycle.md), [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md), [ADR 0004](./adrs/0004-backlog-schema-parser-and-lock-protocol.md), and [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md)), and run end-to-end two-agent verification.
+This runbook documents how to onboard a repository onto Fabrica, deploy a decoupled multi-agent Issue Agent pool across Stages 1–7 ([ADR 0002](./adrs/0002-issue-agent-lifecycle.md), [ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md), [ADR 0004](./adrs/0004-backlog-schema-parser-and-lock-protocol.md), [ADR 0005](./adrs/0005-outer-runner-runtime-packaging-and-adoption.md), and [ADR 0006](./adrs/0006-github-app-agent-identities.md)), and run end-to-end two-agent verification. For full CLI flags, environment overrides, and exit codes, see the [Fabrica CLI Reference](./cli.md).
 
 ## 1. Repository onboarding (`fabrica init`)
 
@@ -45,9 +45,55 @@ Because GitHub forbids pull request self-approval, autonomous peer code review (
 
 Fabrica enforces a hard credential boundary between the outer runner and Copilot CLI child processes ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md) and [ADR 0006](./adrs/0006-github-app-agent-identities.md)):
 
-* **Per-agent repository identity (`FABRICA_AGENT_APP_ID` + `FABRICA_AGENT_APP_KEY_FILE`, or `GH_TOKEN`):** Provision one private GitHub App per agent via `fabrica pool provision --count 3` (recommended; Fabrica auto-refreshes 1-hour repo-scoped installation tokens and resolves `<slug>[bot]`) or supply a dedicated `GH_TOKEN` machine-user PAT with `Contents: write`, `Issues: write`, `Pull requests: write`, and `Actions: write`. The runner scrubs repository credentials before spawning `copilot`.
-* **Decoupled Copilot CLI authentication:** Provide `COPILOT_GITHUB_TOKEN` (distinct from every agent's `GH_TOKEN`) or an isolated `COPILOT_HOME` directory whose `settings.json` disables sandbox token forwarding (`"sandbox": { "auth": { "gh": false, "git": false } }`).
-* **Cross-model family diversity:** Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: claude-opus-5.5`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
+### Decoupled Copilot CLI authentication
+
+Fabrica never reads or modifies your personal `~/.copilot` directory so unattended agent runs stay isolated from your interactive sessions, trusted folders, and sandbox auth preferences.
+
+* **Interactive host setup (one-time per dedicated `COPILOT_HOME`):** Create an isolated `COPILOT_HOME`, disable sandbox token forwarding in `$COPILOT_HOME/settings.json` (required when `copilot.sandbox: true`, the default in [.fabrica/config.yml](../.fabrica/config.yml)), and authenticate with `/login`:
+
+  ```bash
+  export COPILOT_HOME="$HOME/.copilot-fabrica"
+  mkdir -p "$COPILOT_HOME" && chmod 700 "$COPILOT_HOME"
+  cat > "$COPILOT_HOME/settings.json" <<'EOF'
+  {
+    "sandbox": {
+      "auth": {
+        "gh": false,
+        "git": false
+      }
+    }
+  }
+  EOF
+  chmod 600 "$COPILOT_HOME/settings.json"
+  env -u COPILOT_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN copilot
+  ```
+
+  Inside the Copilot session, run `/login` to authenticate the GitHub account holding Copilot access, then exit (`/exit`). Keep `export COPILOT_HOME="$HOME/.copilot-fabrica"` set whenever you run `fabrica doctor` or `fabrica run`.
+* **Headless / container alternative:** Skip `COPILOT_HOME` and export a fine-grained PAT with **Copilot Requests** permission (distinct from every agent's `GH_TOKEN`):
+
+  ```bash
+  export COPILOT_GITHUB_TOKEN="<copilot-requests-token>"
+  ```
+
+  In token mode without `COPILOT_HOME`, Fabrica automatically provisions an ephemeral per-stage `COPILOT_HOME` with sandbox auth forwarding disabled.
+
+### Per-agent repository identity
+
+* **Automated centralized GitHub App pool (recommended):** `fabrica pool provision` creates one reusable shared pool in `~/.config/fabrica/pools/shared/` (App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent Apps plus one shared strictly read-only context App, stores mode-`0400` private keys outside Git, and auto-refreshes 1-hour repo-scoped installation tokens (`<slug>[bot]`). Open each printed URL in a browser signed into the GitHub account with **admin access to your target repository**:
+
+  ```bash
+  fabrica pool provision --count 4 --dry-run
+  fabrica pool provision --count 4
+  fabrica pool status
+  eval "$(fabrica pool env --name alejandro)"
+  ```
+
+  To reuse the same centralized pool on another repository later (adding the new repository to each existing App's installation), run `fabrica pool provision --repo <owner>/<other-repo> --count 4`. Use `--per-repo` for strict per-repository key and App isolation (`~/.config/fabrica/pools/<owner>-<repo>/`), `--name <name>` to add a single agent, or see [`fabrica pool` in the CLI Reference](./cli.md#fabrica-pool) for all flags.
+* **Manual machine-user PAT alternative:** Supply a dedicated per-agent fine-grained `GH_TOKEN` (never exposed to `copilot` subprocesses) with repository write permissions for `Contents`, `Issues`, `Pull requests`, and `Actions`. Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
+
+### Cross-model family diversity
+
+Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: claude-opus-5.5`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
 
 ## 4. Shared read-only GitHub App provisioning
 

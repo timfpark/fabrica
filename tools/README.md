@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ms.topic: reference
 keywords:
   - tools
@@ -17,23 +17,23 @@ estimated_reading_time: 4
 
 ## Overview
 
-The `tools/` directory contains standalone shell scripts for provisioning, validating, and administering GitHub repositories managed by Fabrica. Repository interactions run through the `gh` CLI in accordance with [ADR 0001](../docs/adrs/0001-monorepo-structure.md) and [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md).
+The `tools/` directory contains standalone shell scripts for local development, validation, and administering GitHub repositories managed by Fabrica. Repository interactions run through the `gh` CLI in accordance with [ADR 0001](../docs/adrs/0001-monorepo-structure.md) and [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md). For the canonical `fabrica` CLI reference, see [docs/cli.md](../docs/cli.md).
 
 ## Available tools
 
-| Tool                           | Purpose                                                                           |
-|--------------------------------|-----------------------------------------------------------------------------------|
-| [setup](./setup)               | Provisions the target GitHub repository (`origin` by default) for Fabrica usage   |
-| [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           |
-| [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
-| [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
-| [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances  |
-| [check](./check)               | Runs deterministic validation checks across the repository                        |
-| [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
+| Role             | Tool                           | Purpose                                                                           |
+|------------------|--------------------------------|-----------------------------------------------------------------------------------|
+| Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments   |
+| Development      | [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances  |
+| Development      | [check](./check)               | Runs deterministic validation checks across the repository                        |
+| Development      | [pr](./pr)                     | Runs checks, creates a Conventional Commit, pushes the branch, and opens a PR     |
+| Admin / fallback | [backlog-lock](./backlog-lock) | Acquires, verifies, inspects, and releases the `refs/fabrica/locks/backlog` lease |
+| Admin / fallback | [setup](./setup)               | Zero-binary shell fallback to `fabrica init` for labels and Backlog Issue setup   |
+| Deprecated       | [agent-pool](./agent-pool)     | Deprecated wrapper delegating to `fabrica pool` (or `./tools/cli pool`)           |
 
 ## `tools/setup`
 
-`tools/setup` idempotently provisions a GitHub repository resolved from the `origin` Git remote (staying aligned with the future `fabrica init` contract in [ADR 0005](../docs/adrs/0005-outer-runner-runtime-packaging-and-adoption.md)):
+`tools/setup` is the zero-binary shell fallback to [`fabrica init`](../docs/cli.md#fabrica-init). It idempotently provisions a GitHub repository resolved from the `origin` Git remote when the `fabrica` binary is unavailable:
 
 1. Ensures all seven [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md) coordination labels exist in the repository without overwriting existing labels.
 2. Creates a pinned central `Backlog` issue with an empty prioritized work-item table matching the schema defined in [ADR 0001](../docs/adrs/0001-monorepo-structure.md), [ADR 0002](../docs/adrs/0002-issue-agent-lifecycle.md), and [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md).
@@ -74,35 +74,7 @@ If a single open `fabrica:backlog` issue already exists, the script leaves its c
 
 ## `tools/agent-pool` (deprecated)
 
-`tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Prefer invoking `fabrica pool` (or `./tools/cli pool` during local development) directly per [ADR 0006](../docs/adrs/0006-github-app-agent-identities.md):
-
-* `roster`: lists the Spanish A–Z agent identities and derived GitHub App names for the target repository.
-* `provision`: registers a pool (`--count <n>`, default `3`) or single identity (`--name <name>`) **plus one shared strictly read-only context App** (`<prefix>-readonly`, stored as `readonly.pem`; opt out with `--skip-readonly` or upgrade an existing pool with `--readonly-only`) via a temporary `127.0.0.1` loopback manifest callback and an unauthenticated `POST https://api.github.com/app-manifests/{code}/conversions` request, writes mode-`0400` private keys and `pool.json` (`0600`) outside Git (centralized shared pool at `~/.config/fabrica/pools/shared/` with prefix `<org-or-owner>-agent` by default, or pass `--per-repo` for a dedicated `~/.config/fabrica/pools/<owner>-<repo>/` pool), prints each URL in the terminal with repository-admin identity guidance (pass `--open-browser` to auto-launch), redirects the callback tab directly to the repository installation page, and verifies required write permissions (`contents`, `issues`, `pull_requests`, `actions`) and strictly read-only permissions (`metadata`, `contents`, `issues`, `pull_requests`, `actions`, `checks`).
-* `status`: verifies every provisioned write App and the shared read-only App in `pool.json` via `GET /app` and `GET /repos/{owner}/{repo}/installation`.
-* `mint`: mints a fresh short-lived repository-scoped installation access token (`ghs_...`) for one agent or `--name readonly`.
-* `env`: emits shell exports (`FABRICA_AGENT_APP_ID`, `FABRICA_AGENT_APP_KEY_FILE`, and—when configured—`FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) for one agent or `.env` variables (including `FABRICA_RO_APP_KEY_PATH`) for Compose pools.
-
-### Agent pool prerequisites
-
-* Installed `fabrica` binary on `PATH` (or Rust toolchain via `./tools/cli`)
-* `git` (for default remote discovery; or pass `--repo <owner/repo>`)
-
-### Agent pool usage
-
-```bash
-fabrica pool roster --count 4
-fabrica pool provision --count 4 --dry-run
-fabrica pool provision --count 4
-fabrica pool provision --readonly-only
-fabrica pool provision --repo owner/other-repo --count 4
-fabrica pool provision --per-repo --count 3
-fabrica pool provision --name eduardo
-fabrica pool status
-eval "$(fabrica pool env --name alejandro)"
-fabrica pool env --format dotenv > deploy/.env
-GH_TOKEN="$(fabrica pool mint --name alejandro)" gh api repos/:owner/:repo
-GH_TOKEN="$(fabrica pool mint --name readonly)" gh api repos/:owner/:repo
-```
+`tools/agent-pool` is a deprecated compatibility wrapper that prints a deprecation notice to `stderr` and delegates all arguments directly to `fabrica pool` (falling back to `./tools/cli pool` in a local checkout when `fabrica` is not on `PATH`). Invoke `fabrica pool` (or `./tools/cli pool`) directly instead; see the [`fabrica pool` CLI reference](../docs/cli.md#fabrica-pool) for all subcommands, flags, and examples.
 
 ## `tools/backlog-lock`
 
