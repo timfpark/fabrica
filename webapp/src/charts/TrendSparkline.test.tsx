@@ -170,6 +170,158 @@ describe("TrendSparkline component", () => {
     expect(screen.getByText("latest 4.0s")).toBeInTheDocument();
   });
 
+  it("supports single tab-stop keyboard focus and arrow navigation outside a non-focusable SVG", () => {
+    const { container } = render(
+      <TrendSparkline
+        samples={NEWEST_FIRST_SAMPLES}
+        label="cargo test PR trend"
+        tone="pr"
+        seriesLabel="PR"
+      />,
+    );
+
+    const svg = screen.getByRole("img", {
+      name: /cargo test PR trend: 3 samples chronologically from 1\.0s to 4\.0s/,
+    });
+
+    // Option A invariant: <svg role="img"> and its descendants stay non-focusable.
+    expect(svg).not.toHaveAttribute("tabindex");
+    expect(svg.querySelectorAll("[tabindex]")).toHaveLength(0);
+
+    // Exactly one keyboard tab stop exists in the component, outside <svg>.
+    const focusables = container.querySelectorAll(
+      "button, a[href], input, select, textarea, [tabindex]:not([tabindex='-1'])",
+    );
+    expect(focusables).toHaveLength(1);
+    const control = screen.getByRole("button", {
+      name: /Inspect cargo test PR trend samples/,
+    });
+    expect(svg.contains(control)).toBe(false);
+    expect(control).toHaveTextContent("Inspect");
+
+    const circles = svg.querySelectorAll("circle");
+
+    // Focusing the companion control activates the latest sample in the docked readout.
+    fireEvent.focus(control);
+    expect(control).toHaveTextContent("‹ 3/3 ›");
+    expect(screen.getByText("4.0s")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-12 12:00:00 UTC")).toBeInTheDocument();
+    expect(screen.getByText("exit 0")).toBeInTheDocument();
+    expect(circles[2]).toHaveAttribute("r", "3.5");
+
+    // Left arrow steps chronologically backward across samples and clamps at index 0.
+    fireEvent.keyDown(control, { key: "ArrowLeft" });
+    expect(control).toHaveTextContent("‹ 2/3 ›");
+    expect(screen.getByText("2.0s")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-12 11:00:00 UTC")).toBeInTheDocument();
+    expect(screen.getByText("exit 1")).toBeInTheDocument();
+    expect(circles[1]).toHaveAttribute("r", "3.5");
+
+    fireEvent.keyDown(control, { key: "ArrowLeft" });
+    expect(control).toHaveTextContent("‹ 1/3 ›");
+    expect(screen.getByText("1.0s")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-12 10:00:00 UTC")).toBeInTheDocument();
+    expect(screen.getByText("exit 0")).toBeInTheDocument();
+    expect(circles[0]).toHaveAttribute("r", "3.5");
+
+    // Clamps at oldest sample on extra ArrowLeft.
+    fireEvent.keyDown(control, { key: "ArrowLeft" });
+    expect(control).toHaveTextContent("‹ 1/3 ›");
+    expect(screen.getByText("1.0s")).toBeInTheDocument();
+
+    // Right arrow steps forward, End jumps to latest, Home jumps to oldest.
+    fireEvent.keyDown(control, { key: "ArrowRight" });
+    expect(control).toHaveTextContent("‹ 2/3 ›");
+    expect(screen.getByText("2.0s")).toBeInTheDocument();
+
+    fireEvent.keyDown(control, { key: "End" });
+    expect(control).toHaveTextContent("‹ 3/3 ›");
+    expect(screen.getByText("4.0s")).toBeInTheDocument();
+
+    fireEvent.keyDown(control, { key: "Home" });
+    expect(control).toHaveTextContent("‹ 1/3 ›");
+    expect(screen.getByText("1.0s")).toBeInTheDocument();
+
+    // Clearing focus restores the default latest/range summary readout.
+    fireEvent.blur(control);
+    expect(control).toHaveTextContent("Inspect");
+    expect(screen.getByText("latest 4.0s")).toBeInTheDocument();
+    expect(screen.getByText("1.0s–4.0s · n=3")).toBeInTheDocument();
+    expect(circles[0]).toHaveAttribute("r", "2");
+
+    // Strict CSP invariant: still zero inline styles.
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("restores summary on Escape while focused and clamps safely when samples shrink", () => {
+    const { rerender } = render(
+      <TrendSparkline
+        samples={NEWEST_FIRST_SAMPLES}
+        label="cargo test PR trend"
+      />,
+    );
+
+    const control = screen.getByRole("button", {
+      name: /Inspect cargo test PR trend samples/,
+    });
+
+    fireEvent.focus(control);
+    expect(screen.getByText("4.0s")).toBeInTheDocument();
+
+    // Escape clears active sample inspection back to the summary readout.
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(control).toHaveTextContent("Inspect");
+    expect(screen.getByText("latest 4.0s")).toBeInTheDocument();
+    expect(screen.getByText("1.0s–4.0s · n=3")).toBeInTheDocument();
+
+    // ArrowLeft re-activates inspection starting at the latest sample.
+    fireEvent.keyDown(control, { key: "ArrowLeft" });
+    expect(control).toHaveTextContent("‹ 3/3 ›");
+    expect(screen.getByText("4.0s")).toBeInTheDocument();
+
+    // If samples shrink while focused, the active index clamps to the new latest sample.
+    rerender(
+      <TrendSparkline
+        samples={[
+          {
+            ts: "2026-12-12T10:00:00Z",
+            duration_ms: 850,
+            status: "ok",
+            detail: "exit 0",
+          },
+        ]}
+        label="cargo test PR trend"
+      />,
+    );
+
+    expect(control).toHaveTextContent("1/1");
+    expect(screen.getByText("850ms")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-12 10:00:00 UTC")).toBeInTheDocument();
+
+    fireEvent.blur(control);
+    expect(control).toHaveTextContent("Inspect");
+    expect(screen.getByText("latest 850ms")).toBeInTheDocument();
+    expect(screen.getByText("1 sample")).toBeInTheDocument();
+
+    // Emptying samples while focused clears stale active state when samples return.
+    fireEvent.focus(control);
+    expect(control).toHaveTextContent("1/1");
+    rerender(<TrendSparkline samples={[]} label="cargo test PR trend" />);
+    expect(screen.getByText("No samples")).toBeInTheDocument();
+    rerender(
+      <TrendSparkline
+        samples={NEWEST_FIRST_SAMPLES}
+        label="cargo test PR trend"
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /Inspect cargo test PR trend samples/,
+      }),
+    ).toHaveTextContent("Inspect");
+    expect(screen.getByText("latest 4.0s")).toBeInTheDocument();
+  });
+
   it("renders empty placeholder without SVG when given 0 samples", () => {
     const { container } = render(
       <TrendSparkline
@@ -182,6 +334,7 @@ describe("TrendSparkline component", () => {
 
     expect(screen.getByText("No samples")).toBeInTheDocument();
     expect(container.querySelector("svg")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
