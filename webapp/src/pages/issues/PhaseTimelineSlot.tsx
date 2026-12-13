@@ -1,26 +1,27 @@
-import { Panel, StateNotice } from "../../components";
-import { formatDurationMs } from "../../lib/format";
-import type { IssueLifecycleSummary, PhaseSpan } from "./issueHelpers";
+import { PhaseGanttTimeline } from "../../charts/PhaseGanttTimeline";
+import { Panel } from "../../components";
+import type {
+  IssueLifecycleSummary,
+  PhaseSpan,
+  TimelineEntry,
+} from "./issueHelpers";
 import styles from "./PhaseTimelineSlot.module.css";
 
 export interface PhaseTimelineSlotProps {
   readonly phaseSpans: ReadonlyArray<PhaseSpan>;
+  readonly entries?: ReadonlyArray<TimelineEntry>;
   readonly summary: IssueLifecycleSummary;
 }
 
 /**
- * Extension slot on `/issues/{n}` reserved for the horizontal wall-clock SVG Gantt
- * phase-span timeline and docked inspector delivered in Issue #166.
+ * Wall-clock phase-span Gantt timeline, docked span detail inspector, and
+ * companion span table on `/issues/{n}`.
  */
 export function PhaseTimelineSlot({
   phaseSpans,
+  entries = [],
   summary,
 }: PhaseTimelineSlotProps) {
-  const totalSpanMs = phaseSpans.reduce(
-    (sum, span) => sum + Math.max(0, span.duration_ms),
-    0,
-  );
-
   return (
     <section
       aria-label="Wall-clock phase timeline"
@@ -35,23 +36,11 @@ export function PhaseTimelineSlot({
           </span>
         }
       >
-        {phaseSpans.length === 0 ? (
-          <StateNotice
-            kind="empty"
-            title="No phase spans computed yet"
-            description="Wall-clock phase spans will appear as runner stages and reconciled GitHub milestones accumulate."
-          />
-        ) : (
-          <div className={styles["summaryRow"]}>
-            <p className={styles["summaryText"]}>
-              {`${phaseSpans.length} phase ${phaseSpans.length === 1 ? "span" : "spans"} recorded (${formatDurationMs(totalSpanMs)} total span coverage) for trace `}
-              <span className={styles["traceId"]}>
-                {summary.issue_trace_id}
-              </span>
-              .
-            </p>
-          </div>
-        )}
+        <PhaseGanttTimeline
+          phaseSpans={phaseSpans}
+          entries={entries}
+          traceId={summary.issue_trace_id}
+        />
       </Panel>
     </section>
   );

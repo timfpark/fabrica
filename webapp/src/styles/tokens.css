@@ -67,6 +67,10 @@
   --color-phase-human: #ef4444;
   --color-phase-gap: #94a3b8;
 
+  /* Semantic Gantt timeline highlight tokens */
+  --color-gantt-human-band: rgba(239, 68, 68, 0.12);
+  --color-gantt-handoff: #4f46e5;
+
   /* Semantic sparkline chart tokens (pre-merge PR vs post-merge main) */
   --color-sparkline-pr: #4f46e5;
   --color-sparkline-main: #059669;
@@ -177,6 +181,10 @@
     --color-phase-review: #fbbf24;
     --color-phase-human: #f87171;
     --color-phase-gap: #64748b;
+
+    /* Semantic Gantt timeline highlight tokens (dark mode) */
+    --color-gantt-human-band: rgba(248, 113, 113, 0.16);
+    --color-gantt-handoff: #8b8ef8;
 
     /* Semantic sparkline chart tokens (dark mode) */
     --color-sparkline-pr: #818cf8;
