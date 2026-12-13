@@ -1,0 +1,951 @@
+//! Shared cross-backend `TelemetryStore` conformance test suite.
+//!
+//! Exercises every `TelemetryStore` method identically against both
+//! `SqliteTelemetryStore` (always executed) and `PostgresTelemetryStore`
+//! (automatically enabled when `FABRICA_TEST_POSTGRES_URL` is set, such as in CI).
+
+use chrono::{DateTime, Duration, Utc};
+use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::config::LogLevel;
+use fabrica_core::stage::Stage;
+use fabrica_core::telemetry::{
+    CorrelationContext, HostProfile, LogRecord, MetricKind, MetricRecord, RunnerState, WorkflowId,
+    compute_issue_trace_id, events,
+};
+use fabrica_core::telemetry_api::{
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, TelemetryStore, TimeRangeQuery,
+};
+use fabrica_telemetry_postgres::{
+    LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
+    acquire_ingest_seq_lock,
+};
+use fabrica_telemetry_sqlite::SqliteTelemetryStore;
+use serde_json::{Map, json};
+use sqlx_core::executor::Executor;
+use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::sync::Arc;
+use uuid::Uuid;
+
+const TEST_POSTGRES_URL_ENV: &str = "FABRICA_TEST_POSTGRES_URL";
+
+fn dt(rfc3339: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn sample_host_profile() -> HostProfile {
+    HostProfile {
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        cpu_count: 8,
+        containerized: true,
+    }
+}
+
+fn make_event(
+    event_id: &str,
+    event: &str,
+    repo: &str,
+    agent: &str,
+    ts: DateTime<Utc>,
+    issue_number: Option<u64>,
+    stage: Option<Stage>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: "run-conformance-1".to_string(),
+        stage: stage.map(Into::into),
+        issue_number,
+        issue_trace_id: issue_number.map(|n| compute_issue_trace_id(repo, n)),
+        ..Default::default()
+    };
+    let mut fields = Map::new();
+    fields.insert("synthetic".to_string(), json!(true));
+    let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, fields);
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+fn make_metric(
+    event_id: &str,
+    name: &str,
+    value: f64,
+    repo: &str,
+    agent: &str,
+    ts: DateTime<Utc>,
+) -> MetricRecord {
+    let mut labels = BTreeMap::new();
+    labels.insert("repo".to_string(), repo.to_string());
+    labels.insert("agent".to_string(), agent.to_string());
+    MetricRecord {
+        telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
+        event_id: event_id.to_string(),
+        ts,
+        name: name.to_string(),
+        kind: MetricKind::Histogram,
+        value,
+        labels,
+    }
+}
+
+fn make_fleet_state(
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    reported_state: RunnerState,
+    stage: Option<Stage>,
+    last_seen_at: DateTime<Utc>,
+) -> AgentFleetStateRecord {
+    AgentFleetStateRecord {
+        repo: repo.to_string(),
+        agent: agent.to_string(),
+        run_id: run_id.to_string(),
+        runner_version: "0.1.0".to_string(),
+        host_profile: sample_host_profile(),
+        reported_state,
+        workflow: WorkflowId::default(),
+        stage: stage.map(Into::into),
+        stage_started_at: stage.map(|_| last_seen_at),
+        issue_number: Some(10),
+        issue_trace_id: Some(compute_issue_trace_id(repo, 10)),
+        pr_number: None,
+        model: Some("gemini-4-neon".to_string()),
+        active_issue_count: u32::from(reported_state == RunnerState::Active),
+        polling_interval_seconds: 60,
+        heartbeat_interval_seconds: 30,
+        last_error: None,
+        last_seen_at,
+        stopped_at: None,
+    }
+}
+
+fn make_lifecycle(
+    repo: &str,
+    issue_number: u64,
+    status: IssueLifecycleStatus,
+    owner_agent: Option<&str>,
+    updated_at: DateTime<Utc>,
+) -> IssueLifecycleSummary {
+    IssueLifecycleSummary {
+        repo: repo.to_string(),
+        issue_number,
+        issue_trace_id: compute_issue_trace_id(repo, issue_number),
+        status,
+        owner_agent: owner_agent.map(ToString::to_string),
+        pr_number: Some(issue_number + 100),
+        issue_created_at: Some(updated_at - Duration::hours(2)),
+        triage_completed_at: Some(updated_at - Duration::hours(1)),
+        first_claimed_at: Some(updated_at - Duration::minutes(45)),
+        pr_opened_at: Some(updated_at - Duration::minutes(20)),
+        handoff_at: None,
+        merged_at: (status == IssueLifecycleStatus::Merged).then_some(updated_at),
+        closed_at: (status == IssueLifecycleStatus::Merged).then_some(updated_at),
+        merged_by: (status == IssueLifecycleStatus::Merged)
+            .then(|| "octo-agent-alejandro[bot]".to_string()),
+        lead_time_ms: Some(7_200_000),
+        cycle_time_ms: Some(2_700_000),
+        pre_claim_triage_wait_ms: 3_600_000,
+        pre_claim_backlog_wait_ms: 900_000,
+        active_agent_execution_ms: 1_500_000,
+        remote_ci_wait_ms: 600_000,
+        peer_review_queue_wait_ms: 400_000,
+        human_wait_ms: 0,
+        unattributed_gap_ms: 200_000,
+        rework_ms: 0,
+        rework_rounds: 0,
+        review_rounds: 1,
+        escalation_count: 0,
+        total_ai_credits: 1.5,
+        total_input_tokens: 12_000,
+        total_output_tokens: 3_000,
+        updated_at,
+    }
+}
+
+/// Runs the full cross-backend `TelemetryStore` conformance contract against `store`.
+async fn run_conformance_suite<S: TelemetryStore>(store: &S, expected_backend: &str) {
+    assert_eq!(store.backend_name(), expected_backend);
+    assert!(store.schema_version().await.unwrap() >= 1);
+
+    let t0 = dt("2026-12-12T10:00:00Z");
+    let t1 = t0 + Duration::minutes(1);
+    let t2 = t0 + Duration::minutes(2);
+    let t3 = t0 + Duration::minutes(3);
+    let t4 = t0 + Duration::minutes(4);
+    let t5 = t0 + Duration::minutes(5);
+
+    let repo_a = "octo/alpha";
+    let repo_b = "octo/beta";
+    let repo_c = "octo/gamma";
+    let repo_d = "octo/delta";
+    let agent_a = "octo-agent-alejandro[bot]";
+    let agent_b = "octo-agent-beatriz[bot]";
+
+    // -------------------------------------------------------------------------
+    // 1. Idempotent event_id / metric_id ingestion and duplicate counts
+    // -------------------------------------------------------------------------
+    let ev1 = make_event(
+        "conf-ev-1",
+        events::WORK_CLAIMED,
+        repo_a,
+        agent_a,
+        t1,
+        Some(10),
+        Some(Stage::Implementation),
+    );
+    let ev2 = make_event(
+        "conf-ev-2",
+        events::RUNNER_HEARTBEAT,
+        repo_a,
+        agent_a,
+        t2,
+        Some(10),
+        Some(Stage::Implementation),
+    );
+    // Intentionally ingest an event with an earlier timestamp (t0) AFTER t2 to verify
+    // list_events_by_names sorts chronologically by (ts, seq).
+    let ev3 = make_event(
+        "conf-ev-3",
+        events::PR_MERGED,
+        repo_a,
+        agent_a,
+        t0,
+        Some(10),
+        Some(Stage::Followup),
+    );
+    let ev4 = make_event(
+        "conf-ev-4",
+        events::REVIEW_SUBMITTED,
+        repo_b,
+        agent_b,
+        t3,
+        Some(20),
+        Some(Stage::Review),
+    );
+    let ev5 = make_event(
+        "conf-ev-5",
+        events::PR_MERGED,
+        repo_b,
+        agent_a,
+        t4,
+        Some(20),
+        Some(Stage::Followup),
+    );
+
+    let first_ingest = store
+        .ingest_events(&[
+            ev1.clone(),
+            ev2.clone(),
+            ev3.clone(),
+            ev4.clone(),
+            ev5.clone(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(first_ingest.response.accepted, 5);
+    assert_eq!(first_ingest.response.duplicates, 0);
+    assert_eq!(first_ingest.response.rejected, 0);
+    assert_eq!(first_ingest.accepted_event_ids.len(), 5);
+
+    let dup_ingest = store
+        .ingest_events(&[ev1.clone(), ev4.clone()])
+        .await
+        .unwrap();
+    assert_eq!(dup_ingest.response.accepted, 0);
+    assert_eq!(dup_ingest.response.duplicates, 2);
+    assert_eq!(dup_ingest.response.rejected, 0);
+    assert_eq!(dup_ingest.accepted_event_ids, Vec::<String>::new());
+
+    let m1 = make_metric(
+        "conf-m-1",
+        "fabrica.stage.duration_ms",
+        1200.0,
+        repo_a,
+        agent_a,
+        t1,
+    );
+    let m2 = make_metric(
+        "conf-m-2",
+        "fabrica.stage.duration_ms",
+        800.0,
+        repo_b,
+        agent_b,
+        t2,
+    );
+    let m_first = store
+        .ingest_metrics(&[m1.clone(), m2.clone()])
+        .await
+        .unwrap();
+    assert_eq!(m_first.accepted, 2);
+    assert_eq!(m_first.duplicates, 0);
+    assert_eq!(m_first.rejected, 0);
+
+    let m_dup = store.ingest_metrics(&[m1]).await.unwrap();
+    assert_eq!(m_dup.accepted, 0);
+    assert_eq!(m_dup.duplicates, 1);
+
+    // -------------------------------------------------------------------------
+    // 2. Monotonic agent_fleet_state upserts and list_fleet_agents filtering
+    // -------------------------------------------------------------------------
+    let fleet_newer = make_fleet_state(
+        repo_a,
+        agent_a,
+        "run-new",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        t3,
+    );
+    store.upsert_fleet_state(&fleet_newer).await.unwrap();
+
+    // Older last_seen_at must NOT regress the stored row.
+    let fleet_older = make_fleet_state(repo_a, agent_a, "run-stale", RunnerState::Idle, None, t1);
+    store.upsert_fleet_state(&fleet_older).await.unwrap();
+
+    let fetched = store
+        .get_fleet_state(repo_a, agent_a)
+        .await
+        .unwrap()
+        .expect("fleet state must exist");
+    assert_eq!(fetched.run_id, "run-new");
+    assert_eq!(fetched.reported_state, RunnerState::Active);
+    assert_eq!(fetched.last_seen_at, t3);
+
+    // Equal or newer last_seen_at MUST update the stored row.
+    let fleet_updated = make_fleet_state(
+        repo_a,
+        agent_a,
+        "run-newest",
+        RunnerState::Draining,
+        Some(Stage::Followup),
+        t4,
+    );
+    store.upsert_fleet_state(&fleet_updated).await.unwrap();
+    let fetched_updated = store
+        .get_fleet_state(repo_a, agent_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_updated.run_id, "run-newest");
+    assert_eq!(fetched_updated.reported_state, RunnerState::Draining);
+
+    // Add a fleet row on repo_c (which has no telemetry_events) to test list_known_repos union.
+    let fleet_repo_c = make_fleet_state(repo_c, agent_b, "run-gamma", RunnerState::Idle, None, t2);
+    store.upsert_fleet_state(&fleet_repo_c).await.unwrap();
+
+    assert_eq!(store.list_fleet_agents(None, None).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .list_fleet_agents(Some(repo_a), None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_fleet_agents(None, Some(agent_b))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_fleet_agents(Some(repo_c), Some(agent_b))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_fleet_agents(Some(repo_c), Some(agent_a))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        store
+            .get_fleet_state(repo_c, agent_a)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. issue_participants, issue_lifecycles, get_issue_events, github timeline
+    // -------------------------------------------------------------------------
+    let alpha_issue = make_lifecycle(repo_a, 10, IssueLifecycleStatus::Merged, Some(agent_a), t4);
+    let beta_issue = make_lifecycle(
+        repo_b,
+        20,
+        IssueLifecycleStatus::InProgress,
+        Some(agent_a),
+        t3,
+    );
+    // Add a lifecycle on repo_d (which has neither events nor fleet_state) for list_known_repos.
+    let delta_issue = make_lifecycle(repo_d, 30, IssueLifecycleStatus::Open, Some(agent_b), t2);
+
+    store.upsert_issue_lifecycle(&alpha_issue).await.unwrap();
+    store.upsert_issue_lifecycle(&beta_issue).await.unwrap();
+    store.upsert_issue_lifecycle(&delta_issue).await.unwrap();
+
+    let participants = vec![
+        IssueParticipantRecord {
+            repo: repo_a.to_string(),
+            issue_number: 10,
+            issue_trace_id: compute_issue_trace_id(repo_a, 10),
+            agent: agent_a.to_string(),
+            role: AgentIssueRole::Author,
+            first_seen_at: t1,
+            last_seen_at: t4,
+        },
+        IssueParticipantRecord {
+            repo: repo_a.to_string(),
+            issue_number: 10,
+            issue_trace_id: compute_issue_trace_id(repo_a, 10),
+            agent: agent_b.to_string(),
+            role: AgentIssueRole::Reviewer,
+            first_seen_at: t2,
+            last_seen_at: t3,
+        },
+        IssueParticipantRecord {
+            repo: repo_b.to_string(),
+            issue_number: 20,
+            issue_trace_id: compute_issue_trace_id(repo_b, 20),
+            agent: agent_a.to_string(),
+            role: AgentIssueRole::Author,
+            first_seen_at: t2,
+            last_seen_at: t3,
+        },
+        IssueParticipantRecord {
+            repo: repo_d.to_string(),
+            issue_number: 30,
+            issue_trace_id: compute_issue_trace_id(repo_d, 30),
+            agent: agent_b.to_string(),
+            role: AgentIssueRole::Author,
+            first_seen_at: t1,
+            last_seen_at: t2,
+        },
+    ];
+    assert!(
+        store
+            .upsert_issue_participants(&participants)
+            .await
+            .unwrap()
+            >= 4
+    );
+
+    // Filter issue_participants by agent + role.
+    // agent_b is a reviewer on (repo_a, 10) via upsert_issue_participants AND on
+    // (repo_b, 20) via automatic projection from ev4 (review.submitted).
+    let reviewer_rows = store
+        .list_issue_participants(
+            &TimeRangeQuery {
+                agent: Some(agent_b.to_string()),
+                ..Default::default()
+            },
+            Some(AgentIssueRole::Reviewer),
+        )
+        .await
+        .unwrap();
+    let reviewer_issues: BTreeSet<(String, u64)> = reviewer_rows
+        .iter()
+        .map(|p| (p.repo.clone(), p.issue_number))
+        .collect();
+    assert_eq!(
+        reviewer_issues,
+        BTreeSet::from([(repo_a.to_string(), 10), (repo_b.to_string(), 20)])
+    );
+
+    // Filter list_issue_lifecycles by agent + role (Any / Author / Reviewer).
+    let b_any = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    agent: Some(agent_b.to_string()),
+                    ..Default::default()
+                },
+                status: None,
+                role: Some(AgentRoleFilter::Any),
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    let b_any_issues: BTreeSet<(String, u64)> = b_any
+        .issues
+        .iter()
+        .map(|i| (i.repo.clone(), i.issue_number))
+        .collect();
+    assert_eq!(
+        b_any_issues,
+        BTreeSet::from([
+            (repo_a.to_string(), 10),
+            (repo_b.to_string(), 20),
+            (repo_d.to_string(), 30),
+        ])
+    );
+
+    let b_author = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    agent: Some(agent_b.to_string()),
+                    ..Default::default()
+                },
+                status: None,
+                role: Some(AgentRoleFilter::Author),
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_author.issues.len(), 1);
+    assert_eq!(b_author.issues[0].repo, repo_d);
+    assert_eq!(b_author.issues[0].issue_number, 30);
+
+    let b_reviewer = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    agent: Some(agent_b.to_string()),
+                    ..Default::default()
+                },
+                status: None,
+                role: Some(AgentRoleFilter::Reviewer),
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    let b_reviewer_issues: BTreeSet<(String, u64)> = b_reviewer
+        .issues
+        .iter()
+        .map(|i| (i.repo.clone(), i.issue_number))
+        .collect();
+    assert_eq!(
+        b_reviewer_issues,
+        BTreeSet::from([(repo_a.to_string(), 10), (repo_b.to_string(), 20)])
+    );
+
+    // get_issue_events & GitHub timeline upsert/read.
+    let issue_10_events = store
+        .get_issue_events(repo_a, &compute_issue_trace_id(repo_a, 10))
+        .await
+        .unwrap();
+    assert_eq!(issue_10_events.len(), 3);
+    assert_eq!(issue_10_events[0].record.event_id, "conf-ev-3"); // ts = t0
+    assert_eq!(issue_10_events[1].record.event_id, "conf-ev-1"); // ts = t1
+    assert_eq!(issue_10_events[2].record.event_id, "conf-ev-2"); // ts = t2
+
+    let gh_ev = StoredGitHubTimelineEvent {
+        repo: repo_a.to_string(),
+        entity_type: "issue".to_string(),
+        entity_number: 10,
+        github_event_id: "gh-1001".to_string(),
+        event_type: "labeled".to_string(),
+        actor: Some("maintainer".to_string()),
+        label_name: Some("ready".to_string()),
+        pr_number: None,
+        merge_commit_sha: None,
+        state_reason: None,
+        occurred_at: t1,
+    };
+    assert_eq!(
+        store
+            .upsert_github_timeline_events(std::slice::from_ref(&gh_ev))
+            .await
+            .unwrap(),
+        1
+    );
+    let gh_rows = store.get_issue_github_timeline(repo_a, 10).await.unwrap();
+    assert_eq!(gh_rows, vec![gh_ev]);
+
+    // -------------------------------------------------------------------------
+    // 4. list_events_by_names, get_issue_lifecycle, and list_known_repos
+    // -------------------------------------------------------------------------
+    // Empty event_names returns empty Vec without scanning.
+    let empty_by_name = store
+        .list_events_by_names(&[], &TimeRangeQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(empty_by_name.len(), 0);
+
+    // Multi-name query skips runner.heartbeat and orders chronologically by (ts, seq).
+    let by_names = store
+        .list_events_by_names(
+            &[events::PR_MERGED, events::REVIEW_SUBMITTED],
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .unwrap();
+    let ids: Vec<&str> = by_names
+        .iter()
+        .map(|e| e.record.event_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["conf-ev-3", "conf-ev-4", "conf-ev-5"]);
+
+    // Filtered by repo, agent, from, and to.
+    let filtered = store
+        .list_events_by_names(
+            &[events::PR_MERGED, events::REVIEW_SUBMITTED],
+            &TimeRangeQuery {
+                repo: Some(repo_b.to_string()),
+                agent: Some(agent_a.to_string()),
+                from: Some(t3),
+                to: Some(t4),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].record.event_id, "conf-ev-5");
+
+    // Direct primary-key lookup via get_issue_lifecycle.
+    let hit = store
+        .get_issue_lifecycle(repo_a, 10)
+        .await
+        .unwrap()
+        .expect("lifecycle must exist");
+    assert_eq!(hit.repo, repo_a);
+    assert_eq!(hit.issue_number, 10);
+    assert_eq!(hit.status, IssueLifecycleStatus::Merged);
+    assert_eq!(hit.merged_at, Some(t4));
+    assert!(
+        store
+            .get_issue_lifecycle(repo_a, 9999)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // list_known_repos returns sorted, deduplicated union across fleet_state, lifecycles, events.
+    let known_repos = store.list_known_repos().await.unwrap();
+    assert_eq!(
+        known_repos,
+        vec![
+            repo_a.to_string(),
+            repo_b.to_string(),
+            repo_d.to_string(),
+            repo_c.to_string(),
+        ]
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. list_events_after_seq ordering & filtering
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        store
+            .list_events_after_seq(None, None, 0, 0)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    let all_after = store
+        .list_events_after_seq(None, None, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(all_after.len(), 5);
+    assert!(all_after.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    let after_second = store
+        .list_events_after_seq(None, None, all_after[1].seq, 100)
+        .await
+        .unwrap();
+    assert_eq!(after_second.len(), 3);
+    assert_eq!(after_second[0].seq, all_after[2].seq);
+
+    let repo_b_after = store
+        .list_events_after_seq(Some(repo_b), Some(agent_b), 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(repo_b_after.len(), 1);
+    assert_eq!(repo_b_after[0].record.event_id, "conf-ev-4");
+
+    // -------------------------------------------------------------------------
+    // 6. list_agent_events and list_issue_lifecycles cursor pagination
+    // -------------------------------------------------------------------------
+    let mut seen_event_ids = Vec::new();
+    let mut ev_cursor = None;
+    loop {
+        let page = store
+            .list_agent_events(
+                &TimeRangeQuery {
+                    repo: Some(repo_a.to_string()),
+                    ..Default::default()
+                },
+                &PaginationQuery {
+                    limit: Some(2),
+                    cursor: ev_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        for ev in page.events {
+            seen_event_ids.push(ev.record.event_id);
+        }
+        ev_cursor = page.next_cursor;
+        if ev_cursor.is_none() {
+            break;
+        }
+    }
+    let unique_ev_ids: BTreeSet<String> = seen_event_ids.iter().cloned().collect();
+    assert_eq!(seen_event_ids.len(), 3);
+    assert_eq!(
+        unique_ev_ids,
+        BTreeSet::from([
+            "conf-ev-1".to_string(),
+            "conf-ev-2".to_string(),
+            "conf-ev-3".to_string(),
+        ])
+    );
+
+    let mut seen_issues = Vec::new();
+    let mut lc_cursor = None;
+    loop {
+        let page = store
+            .list_issue_lifecycles(
+                &IssuesQuery::default(),
+                &PaginationQuery {
+                    limit: Some(2),
+                    cursor: lc_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        for item in page.issues {
+            seen_issues.push((item.repo, item.issue_number));
+        }
+        lc_cursor = page.next_cursor;
+        if lc_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_issues,
+        vec![
+            (repo_a.to_string(), 10),
+            (repo_b.to_string(), 20),
+            (repo_d.to_string(), 30),
+        ]
+    );
+
+    // -------------------------------------------------------------------------
+    // 7. execution_baselines idempotent insertion and filtering
+    // -------------------------------------------------------------------------
+    let b1 = ExecutionBaselineRecord {
+        event_id: "conf-base-1".to_string(),
+        repo: repo_a.to_string(),
+        source: "runner_gate".to_string(),
+        category: Some("test".to_string()),
+        command_fingerprint: Some("cargo test".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some("host-hash-1".to_string()),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: Some("aaa111".to_string()),
+        head_sha: Some("bbb222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 4_500,
+        exit_code: Some(0),
+        conclusion: None,
+        ts: t2,
+    };
+    let b2 = ExecutionBaselineRecord {
+        event_id: "conf-base-2".to_string(),
+        repo: repo_b.to_string(),
+        source: "ci_check".to_string(),
+        category: None,
+        command_fingerprint: None,
+        check_name: Some("rust-test".to_string()),
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label: Some("ubuntu-latest".to_string()),
+        branch_context: Some("main".to_string()),
+        base_sha: None,
+        head_sha: Some("ccc333".to_string()),
+        merge_commit_sha: Some("ddd444".to_string()),
+        duration_ms: 12_000,
+        exit_code: None,
+        conclusion: Some("success".to_string()),
+        ts: t5,
+    };
+
+    assert_eq!(
+        store
+            .insert_execution_baselines(&[b1.clone(), b2.clone()])
+            .await
+            .unwrap(),
+        2
+    );
+    // Re-inserting existing event_id is idempotent (0 newly inserted).
+    assert_eq!(store.insert_execution_baselines(&[b1]).await.unwrap(), 0);
+
+    let cmd_rows = store
+        .query_execution_baselines(
+            Some("runner_gate"),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_rows.len(), 1);
+    assert_eq!(cmd_rows[0].event_id, "conf-base-1");
+
+    let ci_rows = store
+        .query_execution_baselines(Some("ci_check"), &TimeRangeQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(ci_rows.len(), 1);
+    assert_eq!(ci_rows[0].event_id, "conf-base-2");
+}
+
+#[tokio::test]
+async fn sqlite_store_conformance() {
+    let store = SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store");
+    run_conformance_suite(&store, "sqlite").await;
+}
+
+struct IsolatedPostgresSchema {
+    admin_pool: PgPool,
+    schema_name: String,
+    store: PostgresTelemetryStore,
+}
+
+impl IsolatedPostgresSchema {
+    async fn setup() -> Option<Self> {
+        let Ok(url) = std::env::var(TEST_POSTGRES_URL_ENV) else {
+            eprintln!("skipping postgres conformance test ({TEST_POSTGRES_URL_ENV} not set)");
+            return None;
+        };
+        if url.trim().is_empty() {
+            eprintln!("skipping postgres conformance test ({TEST_POSTGRES_URL_ENV} is empty)");
+            return None;
+        }
+
+        let schema_name = format!("fabrica_conf_{}", Uuid::new_v4().simple());
+        let base_opts = PgConnectOptions::from_str(&url).expect("valid FABRICA_TEST_POSTGRES_URL");
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(base_opts.clone())
+            .await
+            .expect("connect admin pool");
+
+        admin_pool
+            .execute(format!("CREATE SCHEMA \"{schema_name}\"").as_str())
+            .await
+            .expect("create isolated conformance schema");
+
+        let schema_for_hook = schema_name.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(move |conn, _meta| {
+                let schema = schema_for_hook.clone();
+                Box::pin(async move {
+                    conn.execute(format!("SET search_path TO \"{schema}\"").as_str())
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(base_opts)
+            .await
+            .expect("connect isolated conformance pool");
+
+        let store = PostgresTelemetryStore::from_pool(pool);
+        let version = store.migrate().await.expect("run postgres migrations");
+        assert_eq!(version, PG_LATEST_SCHEMA_VERSION);
+
+        Some(Self {
+            admin_pool,
+            schema_name,
+            store,
+        })
+    }
+
+    async fn teardown(self) {
+        self.store.pool().close().await;
+        let _ = self
+            .admin_pool
+            .execute(format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema_name).as_str())
+            .await;
+        self.admin_pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_store_conformance() {
+    let Some(env) = IsolatedPostgresSchema::setup().await else {
+        return;
+    };
+
+    run_conformance_suite(&env.store, "postgres").await;
+
+    // PostgreSQL-specific commit-safe seq watermark visibility check:
+    // Hold the ingest seq lock in a transaction, spawn a concurrent ingest_events call,
+    // verify readers do not observe a skipped/future seq while the lock is held, then
+    // release the lock and confirm all newly committed events appear strictly in seq order.
+    let baseline = env
+        .store
+        .list_events_after_seq(None, None, 0, 100)
+        .await
+        .unwrap();
+    let high_water = baseline.last().map_or(0, |e| e.seq);
+
+    let mut holder_tx = env.store.pool().begin().await.unwrap();
+    acquire_ingest_seq_lock(&mut holder_tx).await.unwrap();
+
+    let store_arc = Arc::new(env.store.clone());
+    let writer_store = Arc::clone(&store_arc);
+    let writer = tokio::spawn(async move {
+        let ev = make_event(
+            "conf-pg-watermark-1",
+            events::WORK_CLAIMED,
+            "octo/alpha",
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-12T10:10:00Z"),
+            Some(99),
+            Some(Stage::Implementation),
+        );
+        writer_store.ingest_events(&[ev]).await.unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    let while_locked = store_arc
+        .list_events_after_seq(None, None, high_water, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        while_locked.len(),
+        0,
+        "uncommitted ingest must not leak past seq watermark"
+    );
+
+    holder_tx.commit().await.unwrap();
+    let outcome = writer.await.unwrap();
+    assert_eq!(outcome.response.accepted, 1);
+
+    let after_commit = store_arc
+        .list_events_after_seq(None, None, high_water, 100)
+        .await
+        .unwrap();
+    assert_eq!(after_commit.len(), 1);
+    assert_eq!(after_commit[0].record.event_id, "conf-pg-watermark-1");
+    assert!(after_commit[0].seq > high_water);
+
+    env.teardown().await;
+}

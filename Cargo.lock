@@ -577,8 +577,11 @@ dependencies = [
  "fabrica-telemetry-sqlite",
  "reqwest",
  "serde_json",
+ "sqlx-core",
+ "sqlx-postgres",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
