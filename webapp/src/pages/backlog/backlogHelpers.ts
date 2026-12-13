@@ -23,6 +23,36 @@ export const BACKLOG_QUEUE_STATUSES = [
 export type BacklogQueueStatus = (typeof BACKLOG_QUEUE_STATUSES)[number];
 
 export const BACKLOG_ISSUES_LIMIT_PER_STATUS = 50;
+export const BACKLOG_ISSUES_MAX_PAGES_PER_STATUS = 4;
+export const BACKLOG_ISSUES_MAX_ITEMS_PER_STATUS =
+  BACKLOG_ISSUES_LIMIT_PER_STATUS * BACKLOG_ISSUES_MAX_PAGES_PER_STATUS;
+
+export interface QueueTruncationState {
+  readonly truncatedStatuses: ReadonlyArray<BacklogQueueStatus>;
+  readonly isTruncated: boolean;
+  readonly isInFlightTruncated: boolean;
+  readonly isHumanHandoffTruncated: boolean;
+}
+
+export function summarizeQueueTruncation(
+  truncatedStatuses: ReadonlyArray<BacklogQueueStatus>,
+): QueueTruncationState {
+  const unique = BACKLOG_QUEUE_STATUSES.filter((status) =>
+    truncatedStatuses.includes(status),
+  );
+  const isInFlightTruncated = unique.some(
+    (status) => status === "in_progress" || status === "awaiting_review",
+  );
+  const isHumanHandoffTruncated = unique.some(
+    (status) => status === "awaiting_human_merge" || status === "escalated",
+  );
+  return {
+    truncatedStatuses: unique,
+    isTruncated: unique.length > 0,
+    isInFlightTruncated,
+    isHumanHandoffTruncated,
+  };
+}
 
 const QUEUE_STATUS_SET = new Set<string>(BACKLOG_QUEUE_STATUSES);
 

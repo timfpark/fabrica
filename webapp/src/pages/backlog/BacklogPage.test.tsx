@@ -166,6 +166,7 @@ interface MockBacklogFixtures {
   readonly fleet?: FleetAgentsResponse | number | Error;
   readonly locks?: LocksHealthResponse | number | Error;
   readonly issues?: ReadonlyArray<IssueLifecycleSummary> | number | Error;
+  readonly issuesHandler?: (url: URL) => IssuesListResponse | number | Error;
 }
 
 function stubBacklogFetch(fixtures: MockBacklogFixtures = {}) {
@@ -282,13 +283,16 @@ function stubBacklogFetch(fixtures: MockBacklogFixtures = {}) {
         return resolveFixture(locksFixture);
       }
       if (url.includes("/v1/issues")) {
+        const parsedUrl = new URL(url, "http://127.0.0.1:5180");
+        if (fixtures.issuesHandler !== undefined) {
+          return resolveFixture(fixtures.issuesHandler(parsedUrl));
+        }
         if (
           issuesFixture instanceof Error ||
           typeof issuesFixture === "number"
         ) {
           return resolveFixture(issuesFixture);
         }
-        const parsedUrl = new URL(url, "http://127.0.0.1:5180");
         const statusParam = parsedUrl.searchParams.get("status");
         const repoParam = parsedUrl.searchParams.get("repo");
         const filtered = issuesFixture.filter((item) => {
@@ -625,5 +629,272 @@ describe("BacklogPage (/backlog)", () => {
       await screen.findByText("Unable to load backlog telemetry"),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("omits from/to on /v1/issues queue requests while preserving them on time-windowed KPI and lock queries", async () => {
+    const staleUpdatedAt = new Date(
+      Date.now() - 72 * 60 * 60_000,
+    ).toISOString();
+    const { requestedUrls } = stubBacklogFetch({
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 301,
+          issue_trace_id: "trace-stale-301",
+          status: "awaiting_human_merge",
+          handoff_at: staleUpdatedAt,
+          updated_at: staleUpdatedAt,
+        }),
+      ],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/backlog?window=24h"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const queueTable = await screen.findByRole("table", {
+      name: "In-flight and human-handoff issue queue",
+    });
+    expect(
+      within(queueTable).getByRole("link", { name: "#301" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("backlog-handoff-count")).toHaveTextContent("1");
+
+    const issueUrls = requestedUrls
+      .filter((u) => u.includes("/v1/issues"))
+      .map((u) => new URL(u, "http://127.0.0.1:5180"));
+    expect(issueUrls).toHaveLength(4);
+    for (const parsed of issueUrls) {
+      expect(parsed.searchParams.has("from")).toBe(false);
+      expect(parsed.searchParams.has("to")).toBe(false);
+      expect(parsed.searchParams.get("limit")).toBe("50");
+    }
+
+    const kpiUrls = requestedUrls
+      .filter((u) => u.includes("/v1/kpis/summary"))
+      .map((u) => new URL(u, "http://127.0.0.1:5180"));
+    expect(kpiUrls.length).toBeGreaterThan(0);
+    for (const parsed of kpiUrls) {
+      expect(parsed.searchParams.has("from")).toBe(true);
+      expect(parsed.searchParams.has("to")).toBe(true);
+    }
+
+    const lockUrls = requestedUrls
+      .filter((u) => u.includes("/v1/locks/health"))
+      .map((u) => new URL(u, "http://127.0.0.1:5180"));
+    expect(lockUrls.length).toBeGreaterThan(0);
+    for (const parsed of lockUrls) {
+      expect(parsed.searchParams.has("from")).toBe(true);
+      expect(parsed.searchParams.has("to")).toBe(true);
+    }
+  });
+
+  it("paginates through next_cursor within the bounded cap without showing a truncation banner", async () => {
+    const requestedCursors: Array<string | null> = [];
+    stubBacklogFetch({
+      issuesHandler: (parsedUrl) => {
+        const status = parsedUrl.searchParams.get("status");
+        const cursor = parsedUrl.searchParams.get("cursor");
+        if (status === "in_progress") {
+          requestedCursors.push(cursor);
+          if (cursor === null) {
+            return {
+              issues: [
+                makeIssueSummary({
+                  repo: "timfpark/fabrica",
+                  issue_number: 401,
+                  issue_trace_id: "trace-401",
+                  status: "in_progress",
+                }),
+              ],
+              next_cursor: "cursor-page-2",
+            };
+          }
+          if (cursor === "cursor-page-2") {
+            return {
+              issues: [
+                makeIssueSummary({
+                  repo: "octo/demo",
+                  issue_number: 402,
+                  issue_trace_id: "trace-402",
+                  status: "in_progress",
+                }),
+              ],
+              next_cursor: null,
+            };
+          }
+        }
+        return { issues: [], next_cursor: null };
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/backlog"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const queueTable = await screen.findByRole("table", {
+      name: "In-flight and human-handoff issue queue",
+    });
+    expect(
+      within(queueTable).getByRole("link", { name: "#401" }),
+    ).toBeInTheDocument();
+    expect(
+      within(queueTable).getByRole("link", { name: "#402" }),
+    ).toBeInTheDocument();
+    expect(requestedCursors).toEqual([null, "cursor-page-2"]);
+    expect(screen.getByTestId("backlog-in-flight-count")).toHaveTextContent(
+      "2",
+    );
+    expect(screen.getByTestId("backlog-in-flight-count")).not.toHaveTextContent(
+      "2+",
+    );
+    expect(
+      screen.queryByTestId("backlog-queue-truncation-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("backlog-conwip-truncation-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("stops at 4 pages per status and renders truncation banners on queue and affected counts when next_cursor remains non-null", async () => {
+    const handoffCursors: Array<string | null> = [];
+    stubBacklogFetch({
+      issuesHandler: (parsedUrl) => {
+        const status = parsedUrl.searchParams.get("status");
+        const cursor = parsedUrl.searchParams.get("cursor");
+        if (status === "awaiting_human_merge") {
+          handoffCursors.push(cursor);
+          const pageNum =
+            cursor === null
+              ? 1
+              : Number.parseInt(cursor.replace("hm-p", ""), 10);
+          return {
+            issues: [
+              makeIssueSummary({
+                repo: "timfpark/fabrica",
+                issue_number: 500 + pageNum,
+                issue_trace_id: `trace-500-${pageNum}`,
+                status: "awaiting_human_merge",
+              }),
+            ],
+            next_cursor: `hm-p${pageNum + 1}`,
+          };
+        }
+        if (status === "in_progress") {
+          return {
+            issues: [
+              makeIssueSummary({
+                repo: "timfpark/fabrica",
+                issue_number: 601,
+                issue_trace_id: "trace-601",
+                status: "in_progress",
+              }),
+            ],
+            next_cursor: null,
+          };
+        }
+        return { issues: [], next_cursor: null };
+      },
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/backlog"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const queueBanner = await screen.findByTestId(
+      "backlog-queue-truncation-banner",
+    );
+    expect(queueBanner).toHaveTextContent(
+      /Issue queue truncated at pagination cap/,
+    );
+    expect(queueBanner).toHaveTextContent(/200 items \(4 pages\)/);
+    expect(queueBanner).toHaveTextContent(/Awaiting Human Merge/);
+
+    // Bounded cap enforced: exactly 4 pages requested, never requesting hm-p5
+    expect(handoffCursors).toEqual([null, "hm-p2", "hm-p3", "hm-p4"]);
+
+    // All 4 pages' items + the in_progress item are merged in the queue table
+    const queueTable = screen.getByRole("table", {
+      name: "In-flight and human-handoff issue queue",
+    });
+    expect(
+      within(queueTable).getByRole("link", { name: "#501" }),
+    ).toBeInTheDocument();
+    expect(
+      within(queueTable).getByRole("link", { name: "#504" }),
+    ).toBeInTheDocument();
+    expect(
+      within(queueTable).getByRole("link", { name: "#601" }),
+    ).toBeInTheDocument();
+
+    // Affected Human Handoff card shows lower-bound indicator, unaffected In-Flight card does not
+    const handoffCard = screen.getByTestId("backlog-handoff-count");
+    expect(handoffCard).toHaveTextContent("4+");
+    expect(handoffCard).toHaveTextContent(/truncated/i);
+
+    const inFlightCard = screen.getByTestId("backlog-in-flight-count");
+    expect(inFlightCard).toHaveTextContent("1");
+    expect(inFlightCard).not.toHaveTextContent("1+");
+    expect(inFlightCard).not.toHaveTextContent(/truncated/i);
+
+    // Queue badge and repository CONWIP panel also flag truncation
+    expect(screen.getByTestId("backlog-queue-count-badge")).toHaveTextContent(
+      "5+ items (truncated)",
+    );
+    const conwipBanner = screen.getByTestId("backlog-conwip-truncation-banner");
+    expect(conwipBanner).toHaveTextContent(/Human Handoff/);
+    expect(conwipBanner).toHaveTextContent(/Awaiting Human Merge/);
+
+    // Strict CSP invariant: zero inline styles
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("stops safely and flags truncation if the server repeats a pagination cursor", async () => {
+    const inProgressCursors: Array<string | null> = [];
+    stubBacklogFetch({
+      issuesHandler: (parsedUrl) => {
+        const status = parsedUrl.searchParams.get("status");
+        const cursor = parsedUrl.searchParams.get("cursor");
+        if (status === "in_progress") {
+          inProgressCursors.push(cursor);
+          return {
+            issues: [
+              makeIssueSummary({
+                repo: "timfpark/fabrica",
+                issue_number: 701,
+                issue_trace_id: "trace-701",
+                status: "in_progress",
+              }),
+            ],
+            next_cursor: "stuck-cursor",
+          };
+        }
+        return { issues: [], next_cursor: null };
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/backlog"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const queueBanner = await screen.findByTestId(
+      "backlog-queue-truncation-banner",
+    );
+    expect(queueBanner).toHaveTextContent(/In Progress/);
+    expect(inProgressCursors).toEqual([null, "stuck-cursor"]);
+    expect(screen.getByTestId("backlog-in-flight-count")).toHaveTextContent(
+      "1+",
+    );
+    expect(screen.getByTestId("backlog-handoff-count")).not.toHaveTextContent(
+      "+",
+    );
   });
 });
