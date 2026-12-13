@@ -2,6 +2,7 @@ import type { components } from "../../api/client";
 import type { SparklineInputSample } from "../../charts/sparklineGeometry";
 import { formatDurationMs } from "../../lib/format";
 
+export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
 export type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
 export type LocksHealthResponse = components["schemas"]["LocksHealthResponse"];
 export type DurationDistribution =

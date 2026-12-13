@@ -1,12 +1,14 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import {
+  computeDistributionTotalMs,
   computePhaseWaitBarLayout,
   DEFAULT_PHASE_BAR_MIN_SEGMENT_WIDTH,
   DEFAULT_PHASE_BAR_VIEWBOX_WIDTH,
   PHASE_WAIT_BUCKETS,
 } from "./phaseWaitGeometry";
 import type {
+  ActiveWorkSummary,
   DurationDistribution,
   PhaseBreakdownSummary,
 } from "./phaseWaitGeometry";
@@ -59,7 +61,11 @@ describe("computePhaseWaitBarLayout", () => {
 
     expect(PHASE_WAIT_BUCKETS).toHaveLength(7);
     expect(layout.totalMeanMs).toBe(1_000_000);
+    expect(layout.totalCumulativeMs).toBe(5_000_000);
+    expect(layout.sampledCount).toBe(5);
     expect(layout.segments).toHaveLength(7);
+    expect(computeDistributionTotalMs(breakdown.rework_ms)).toBe(900_000);
+    expect(computeDistributionTotalMs(dist(null))).toBeNull();
 
     const totalShare = layout.segments.reduce((sum, seg) => sum + seg.share, 0);
     expect(totalShare).toBeCloseTo(1, 6);
@@ -159,21 +165,28 @@ describe("PhaseWaitStackedBar component", () => {
     // Strict CSP invariant: zero inline style attributes anywhere.
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
 
-    // Companion table renders all 7 phase buckets and percentile columns.
+    // Companion table renders all 7 phase buckets, Mean / issue, Total, and percentile columns.
     expect(
       screen.getByRole("table", {
         name: "7-bucket wall-clock phase-wait distributions",
       }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: "Mean / issue" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("columnheader", { name: "Total" }),
+    ).toBeInTheDocument();
     expect(screen.getByText("Active agent execution")).toBeInTheDocument();
     expect(screen.getByText("Peer review queue wait")).toBeInTheDocument();
 
-    // Orthogonal rework callout is rendered separately.
+    // Orthogonal rework callout is rendered separately with per-issue mean and cumulative total.
     const reworkCallout = screen.getByTestId("rework-callout");
     expect(reworkCallout).toHaveTextContent(
       /Rework time \(orthogonal to stacked bar\)/,
     );
     expect(reworkCallout).toHaveTextContent("7m 30s");
+    expect(reworkCallout).toHaveTextContent("15m 00s");
   });
 
   it("updates the docked HTML inspector when a legend bucket is focused or clicked", () => {
@@ -181,8 +194,10 @@ describe("PhaseWaitStackedBar component", () => {
 
     const inspector = screen.getByTestId("phase-wait-inspector");
     expect(inspector).toHaveTextContent(
-      /Total additive mean across 7 phase buckets/,
+      /Per-issue additive mean across 7 phase buckets/,
     );
+    expect(inspector).toHaveTextContent("Mean 16m 40s");
+    expect(inspector).toHaveTextContent("Total 1h 23m");
 
     const ciButton = screen.getByRole("button", { name: /CI wait/ });
     fireEvent.click(ciButton);
@@ -190,23 +205,64 @@ describe("PhaseWaitStackedBar component", () => {
     expect(ciButton).toHaveAttribute("aria-pressed", "true");
     expect(inspector).toHaveTextContent("Remote CI wait");
     expect(inspector).toHaveTextContent("Mean 3m 00s (18.0%)");
+    expect(inspector).toHaveTextContent("Total 15m 00s");
     expect(inspector).toHaveTextContent("n=5");
 
     // Clicking again unpins back to total view.
     fireEvent.click(ciButton);
     expect(ciButton).toHaveAttribute("aria-pressed", "false");
     expect(inspector).toHaveTextContent(
-      /Total additive mean across 7 phase buckets/,
+      /Per-issue additive mean across 7 phase buckets/,
     );
   });
 
-  it("renders an accessible empty notice when total additive mean is zero", () => {
+  it("communicates sample scope for excluded pre-telemetry merges and surfaces active/escalated work separately", () => {
+    const activeWork: ActiveWorkSummary = {
+      issue_count: 2,
+      in_progress_count: 0,
+      awaiting_human_merge_count: 1,
+      escalated_count: 1,
+      total_active_agent_execution_ms: 1_800_000,
+      total_human_wait_ms: 39_600_000,
+    };
     const { container } = render(
-      <PhaseWaitStackedBar breakdown={makeEmptyBreakdown()} />,
+      <PhaseWaitStackedBar
+        breakdown={makeFullBreakdown()}
+        mergedPrs={9}
+        activeWork={activeWork}
+      />,
+    );
+
+    const scopeBanner = screen.getByTestId("phase-wait-scope");
+    expect(scopeBanner).toHaveTextContent(
+      /Per-issue means over 5 of 9 merged issues with reconciled phase telemetry \(4 pre-telemetry excluded to prevent zero-dilution\)/,
+    );
+    expect(scopeBanner).toHaveTextContent(/Cumulative tracked time: 1h 23m/);
+
+    const activeCallout = screen.getByTestId("active-work-callout");
+    expect(activeCallout).toHaveTextContent(
+      /Active & escalated in-flight work \(excluded from merged breakdown\)/,
+    );
+    expect(activeCallout).toHaveTextContent(
+      /1 awaiting human merge, 1 escalated/,
+    );
+    expect(activeCallout).toHaveTextContent("30m 00s");
+    expect(activeCallout).toHaveTextContent("11h 00m");
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("renders an accessible empty notice when total additive mean is zero and notes excluded pre-telemetry merges", () => {
+    const { container } = render(
+      <PhaseWaitStackedBar breakdown={makeEmptyBreakdown()} mergedPrs={4} />,
     );
 
     expect(
       screen.getByText("No phase-wait breakdown recorded"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /None of the 4 merged issues in this scope and time window have reconciled post-claim phase telemetry/,
+      ),
     ).toBeInTheDocument();
     expect(container.querySelector("svg")).toBeNull();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);

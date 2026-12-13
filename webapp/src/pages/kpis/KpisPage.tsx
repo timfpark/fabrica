@@ -428,9 +428,13 @@ export function KpisPage() {
 
               <Panel
                 title="Phase-Wait Breakdown"
-                subtitle="7-bucket additive mean proportions across reconciled issue lifecycles"
+                subtitle="Per-issue 7-bucket additive means and cumulative totals across merged issues with reconciled phase telemetry (in-flight work surfaced separately)"
               >
-                <PhaseWaitStackedBar breakdown={summary.phase_breakdown} />
+                <PhaseWaitStackedBar
+                  breakdown={summary.phase_breakdown}
+                  mergedPrs={summary.merged_prs}
+                  activeWork={summary.active_work}
+                />
               </Panel>
             </>
           ) : summaryError !== null ? (

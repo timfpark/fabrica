@@ -2868,6 +2868,199 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
 }
 
 #[tokio::test]
+async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_surfaces_active_work()
+ {
+    use chrono::TimeZone;
+    use fabrica_core::secret::SecretRedactor;
+    use fabrica_core::telemetry_api::{
+        IssueLifecycleStatus, IssueLifecycleSummary, KpisSummaryResponse,
+    };
+    use fabrica_telemetry::TelemetryAuthConfig;
+
+    let dt = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 12, h, m, 0).unwrap();
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("open sqlite"));
+
+    // Untracked pre-telemetry merged issue (#22) merged by a human without handoff_at
+    store
+        .upsert_issue_lifecycle(&IssueLifecycleSummary {
+            repo: "octo/alpha".to_string(),
+            issue_number: 22,
+            issue_trace_id: compute_issue_trace_id("octo/alpha", 22),
+            status: IssueLifecycleStatus::Merged,
+            owner_agent: None,
+            pr_number: Some(122),
+            issue_created_at: Some(dt(7, 0)),
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: Some(dt(9, 0)),
+            closed_at: Some(dt(9, 0)),
+            merged_by: Some("maintainer-tim".to_string()),
+            lead_time_ms: Some(7_200_000),
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 7_200_000,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: dt(9, 0),
+        })
+        .await
+        .unwrap();
+
+    // Tracked merged issue (#23) autonomously merged by a bot
+    store
+        .upsert_issue_lifecycle(&IssueLifecycleSummary {
+            repo: "octo/alpha".to_string(),
+            issue_number: 23,
+            issue_trace_id: compute_issue_trace_id("octo/alpha", 23),
+            status: IssueLifecycleStatus::Merged,
+            owner_agent: Some("agent-a[bot]".to_string()),
+            pr_number: Some(123),
+            issue_created_at: Some(dt(8, 0)),
+            triage_completed_at: Some(dt(8, 5)),
+            first_claimed_at: Some(dt(8, 15)),
+            pr_opened_at: Some(dt(8, 35)),
+            handoff_at: None,
+            merged_at: Some(dt(9, 15)),
+            closed_at: Some(dt(9, 15)),
+            merged_by: Some("agent-a[bot]".to_string()),
+            lead_time_ms: Some(4_500_000),
+            cycle_time_ms: Some(3_600_000),
+            pre_claim_triage_wait_ms: 300_000,
+            pre_claim_backlog_wait_ms: 600_000,
+            active_agent_execution_ms: 1_800_000,
+            remote_ci_wait_ms: 600_000,
+            peer_review_queue_wait_ms: 900_000,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 300_000,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 1,
+            escalation_count: 0,
+            total_ai_credits: 2.0,
+            total_input_tokens: 4_000,
+            total_output_tokens: 1_000,
+            updated_at: dt(9, 15),
+        })
+        .await
+        .unwrap();
+
+    // Active escalated issue (#128) waiting on a human
+    store
+        .upsert_issue_lifecycle(&IssueLifecycleSummary {
+            repo: "octo/alpha".to_string(),
+            issue_number: 128,
+            issue_trace_id: compute_issue_trace_id("octo/alpha", 128),
+            status: IssueLifecycleStatus::Escalated,
+            owner_agent: Some("agent-a[bot]".to_string()),
+            pr_number: Some(228),
+            issue_created_at: Some(dt(8, 0)),
+            triage_completed_at: None,
+            first_claimed_at: Some(dt(8, 10)),
+            pr_opened_at: Some(dt(8, 33)),
+            handoff_at: None,
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 600_000,
+            active_agent_execution_ms: 1_380_000,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 34_200_000,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 1,
+            total_ai_credits: 3.5,
+            total_input_tokens: 7_000,
+            total_output_tokens: 2_000,
+            updated_at: dt(10, 0),
+        })
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let policy = TelemetryAuthConfig {
+        ingest_token: None,
+        read_token: None,
+        allow_insecure_no_auth: true,
+    }
+    .resolve(addr)
+    .expect("auth");
+    let app = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig {
+            auth: policy,
+            ..Default::default()
+        },
+    );
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = reqwest::Client::new();
+    let kpis: KpisSummaryResponse = client
+        .get(format!("http://{addr}/v1/kpis/summary"))
+        .query(&[
+            ("repo", "octo/alpha"),
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(kpis.merged_prs, 2);
+    assert_eq!(kpis.human_merged_prs, 1);
+    assert_eq!(kpis.lead_time_ms.count, 2);
+    assert_eq!(kpis.cycle_time_ms.count, 1);
+    // Phase breakdown excludes untracked #22 -> count=1, undiluted active execution
+    assert_eq!(kpis.phase_breakdown.active_agent_execution_ms.count, 1);
+    assert_eq!(
+        kpis.phase_breakdown.active_agent_execution_ms.mean_ms,
+        Some(1_800_000.0)
+    );
+    assert_eq!(
+        kpis.phase_breakdown.active_agent_execution_ms.p50_ms,
+        Some(1_800_000.0)
+    );
+    // Active / escalated work surfaced separately
+    assert_eq!(kpis.active_work.issue_count, 1);
+    assert_eq!(kpis.active_work.escalated_count, 1);
+    assert_eq!(kpis.active_work.total_active_agent_execution_ms, 1_380_000);
+    assert_eq!(kpis.active_work.total_human_wait_ms, 34_200_000);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() {
     use fabrica_core::secret::{SecretRedactor, SecretString};
     use fabrica_core::telemetry_api::{

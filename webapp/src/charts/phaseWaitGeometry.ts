@@ -1,5 +1,6 @@
 import type { components } from "../api/client";
 
+export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
@@ -74,6 +75,7 @@ export interface PhaseWaitBucketEntry {
   readonly label: string;
   readonly shortLabel: string;
   readonly meanMs: number;
+  readonly totalMs: number | null;
   readonly share: number;
   readonly distribution: DurationDistribution;
 }
@@ -96,6 +98,8 @@ export interface PhaseWaitBarLayout {
   readonly barY: number;
   readonly barHeight: number;
   readonly totalMeanMs: number;
+  readonly totalCumulativeMs: number;
+  readonly sampledCount: number;
   readonly buckets: ReadonlyArray<PhaseWaitBucketEntry>;
   readonly segments: ReadonlyArray<PhaseWaitSegment>;
 }
@@ -115,6 +119,26 @@ function sanitizeMeanMs(value: number | null | undefined): number {
     return 0;
   }
   return value;
+}
+
+/**
+ * Recovers cumulative duration (`round(mean_ms * count)`) for a sampled
+ * duration distribution, returning `null` when no samples exist.
+ */
+export function computeDistributionTotalMs(
+  distribution: DurationDistribution,
+): number | null {
+  if (
+    !Number.isFinite(distribution.count) ||
+    distribution.count <= 0 ||
+    distribution.mean_ms === null ||
+    distribution.mean_ms === undefined ||
+    !Number.isFinite(distribution.mean_ms) ||
+    distribution.mean_ms < 0
+  ) {
+    return null;
+  }
+  return Math.round(distribution.mean_ms * distribution.count);
 }
 
 /**
@@ -151,10 +175,22 @@ export function computePhaseWaitBarLayout(
       spec,
       distribution,
       meanMs: sanitizeMeanMs(distribution.mean_ms),
+      totalMs: computeDistributionTotalMs(distribution),
     };
   });
 
   const totalMeanMs = rawMeans.reduce((sum, item) => sum + item.meanMs, 0);
+  const totalCumulativeMs = rawMeans.reduce(
+    (sum, item) => sum + (item.totalMs ?? 0),
+    0,
+  );
+  const sampledCount = rawMeans.reduce(
+    (max, item) =>
+      Number.isFinite(item.distribution.count) && item.distribution.count > max
+        ? item.distribution.count
+        : max,
+    0,
+  );
 
   const buckets: PhaseWaitBucketEntry[] = rawMeans.map((item) => ({
     bucket: item.spec.bucket,
@@ -162,6 +198,7 @@ export function computePhaseWaitBarLayout(
     label: item.spec.label,
     shortLabel: item.spec.shortLabel,
     meanMs: item.meanMs,
+    totalMs: item.totalMs,
     share: totalMeanMs > 0 ? item.meanMs / totalMeanMs : 0,
     distribution: item.distribution,
   }));
@@ -173,6 +210,8 @@ export function computePhaseWaitBarLayout(
       barY,
       barHeight,
       totalMeanMs: 0,
+      totalCumulativeMs: 0,
+      sampledCount,
       buckets,
       segments: [],
     };
@@ -187,6 +226,8 @@ export function computePhaseWaitBarLayout(
       barY,
       barHeight,
       totalMeanMs,
+      totalCumulativeMs,
+      sampledCount,
       buckets,
       segments: [{ ...single, x: 0, width: viewBoxWidth }],
     };
@@ -272,6 +313,8 @@ export function computePhaseWaitBarLayout(
     barY,
     barHeight,
     totalMeanMs,
+    totalCumulativeMs,
+    sampledCount,
     buckets,
     segments,
   };

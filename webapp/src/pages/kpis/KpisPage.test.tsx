@@ -99,6 +99,14 @@ function makeKpisSummary(
       unattributed_gap_ms: makeDist(60_000),
       rework_ms: makeDist(480_000, { count: 3 }),
     },
+    active_work: {
+      issue_count: 2,
+      in_progress_count: 0,
+      awaiting_human_merge_count: 1,
+      escalated_count: 1,
+      total_active_agent_execution_ms: 1_800_000,
+      total_human_wait_ms: 39_600_000,
+    },
     escalations_by_reason: {
       ci_timeout: 2,
       "needs-human": 1,
@@ -445,13 +453,22 @@ describe("KpisPage (/kpis)", () => {
     );
     expect(screen.getByTestId("kpi-escalations-total")).toHaveTextContent("3");
 
-    // 7-bucket stacked phase-wait SVG bar and orthogonal rework callout.
+    // 7-bucket stacked phase-wait SVG bar, sample scope, rework callout, and active/escalated work callout.
     expect(
       screen.getByRole("img", {
         name: /7-bucket additive mean phase-wait breakdown/,
       }),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
+      /Per-issue means over 4 of 12 merged issues with reconciled phase telemetry \(8 pre-telemetry excluded to prevent zero-dilution\)/,
+    );
     expect(screen.getByTestId("rework-callout")).toHaveTextContent("8m 00s");
+    const activeCallout = screen.getByTestId("active-work-callout");
+    expect(activeCallout).toHaveTextContent("30m 00s");
+    expect(activeCallout).toHaveTextContent("11h 00m");
+    expect(activeCallout).toHaveTextContent(
+      /1 awaiting human merge, 1 escalated/,
+    );
 
     // Escalations & AI Spend panel.
     expect(screen.getByText("ci_timeout")).toBeInTheDocument();
@@ -573,6 +590,37 @@ describe("KpisPage (/kpis)", () => {
     await waitFor(() => {
       expect(spy.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
     });
+  });
+
+  it("clarifies when no active or escalated issues are in flight", async () => {
+    stubKpisFetch({
+      kpis: makeKpisSummary({
+        merged_prs: 4,
+        active_work: {
+          issue_count: 0,
+          in_progress_count: 0,
+          awaiting_human_merge_count: 0,
+          escalated_count: 0,
+          total_active_agent_execution_ms: 0,
+          total_human_wait_ms: 0,
+        },
+      }),
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("active-work-callout")).toHaveTextContent(
+        /No active, awaiting-human-merge, or escalated issues are currently in flight/,
+      );
+    });
+    expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
+      /Per-issue means over 4 merged issues with reconciled phase telemetry\./,
+    );
   });
 
   it("renders Review Effectiveness calibration and Rolling Command & CI Baselines with SVG sparklines", async () => {
