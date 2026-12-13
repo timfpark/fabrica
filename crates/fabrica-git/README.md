@@ -2,7 +2,7 @@
 title: fabrica-git
 description: Implementation crate providing Git worktree lifecycle management and origin/main read utilities
 author: Tim Park
-ms.date: 2026-12-10
+ms.date: 2026-12-12
 ms.topic: reference
 keywords:
   - rust
@@ -23,5 +23,6 @@ estimated_reading_time: 1
 * Post-exit Git worktree invariant verification (`GitWorktreeVerifier`) enforcing read-only cleanliness/HEAD checks and mutating commit/merge post-conditions.
 * Detached read-only worktrees at `origin/main` (Stages 2 and 7) and exact PR `headRefOid` (Stage 4).
 * Feature worktree creation (`issue/<n>-<slug>`) recording exact `base_sha`, plus remote PR branch reconstruction after runner restarts.
+* Per-agent worktree namespacing under `<workdir>/<sanitized-agent-login>/`, untracked owner/PID metadata tracking (`WorktreeHolder`), and fail-safe reaping of stale dead-PID and same-PID-different-`run_id` Fabrica worktrees while preserving live sibling-agent and human worktrees.
 * Placement validation outside the main repository root and trusted parent directories, with RAII `WorktreeGuard` forced cleanup.
 * Credential-safe remote fetching (`refresh_origin_main_with_token`, `fetch_pr_commit_with_token`, `WorktreeManager::with_token_provider`) and branch pushing (`push_branch_with_token`) via ephemeral `GIT_ASKPASS`, plus concrete `GitWorkspacePort` / `WorktreeLease` adapters (`agent_adapter`).

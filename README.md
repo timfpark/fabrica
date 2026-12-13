@@ -2,41 +2,36 @@
 title: Fabrica
 description: GitHub-native software factory infrastructure enabling multiple GitHub Copilot CLI agents to take prioritized issues from backlog to merged on main
 author: Tim Park
-ms.date: 2026-12-11
+ms.date: 2026-12-12
 ms.topic: overview
 keywords:
   - software factory
   - github copilot cli
   - github issues
   - automation
-  - devcontainer
+  - observability
 estimated_reading_time: 3
 ---
 
 ## Overview
 
-Fabrica is a GitHub-native "software factory" runner that enables multiple GitHub Copilot CLI Issue Agents to take prioritized GitHub Issues from a central Backlog Issue through readiness assessment, implementation in isolated Git worktrees, deterministic local verification, pull request creation, cross-model peer code review, bounded PR convergence, automated merging with reserved-path human gates, backlog unblocking, and follow-up discovery — coordinating solely through standard GitHub primitives (`Issues`, `Pull Requests`, `Reviews`, `Actions`, and an atomic Git-ref lock).
+Fabrica is a GitHub-native software factory runner and observability stack built as a 10-crate Rust workspace ([Cargo.toml](./Cargo.toml)). Multiple GitHub Copilot CLI Issue Agents take prioritized GitHub Issues from a pinned central Backlog Issue through readiness, isolated worktree implementation, deterministic local validation, cross-model peer review, PR convergence, automated merging with reserved-path human gates, backlog unblocking, and follow-up discovery—coordinating solely through GitHub primitives (`Issues`, `Pull Requests`, `Reviews`, `Actions`, and an atomic Git-ref lock).
+
+Alongside the Issue Agent runner, Fabrica ships a phased telemetry and observability stack (`fabrica-telemetry`, SQLite and PostgreSQL storage adapters, and batched runner HTTP event shipping and live heartbeats) designed to power a read-only multi-repo fleet and KPI dashboard ([ADR 0007](./docs/adrs/0007-telemetry-database-state-ledger-and-outbox.md)–[ADR 0009](./docs/adrs/0009-webapp-implementation-architecture.md)).
 
 ## Goals
 
-* Maximize native GitHub and GitHub Copilot capabilities instead of introducing bespoke coordination servers.
-* Track prioritized work in a pinned central GitHub Backlog Issue, updated directly by Issue Agents under an atomic short-TTL Git-ref lock (`refs/fabrica/locks/backlog`) so concurrent agents never overwrite each other's changes.
-* Decouple GitHub Copilot CLI authentication from per-agent repository actor tokens (`GH_TOKEN`), keeping write tokens unreachable from Copilot subprocesses while supporting optional short-lived read-only GitHub App credentials for live `gh` reads inside stages.
-* Run the exact same deterministic local validation gate (`checks.local_command`) before pushing that human contributors run locally.
-* Maximize observability and metrics over this whole process for comprehensive understanding about what is happening.
+* Maximize native GitHub and GitHub Copilot capabilities rather than introducing bespoke coordination servers.
+* Track prioritized work in a pinned central GitHub Backlog Issue guarded by an atomic short-TTL Git-ref lock (`refs/fabrica/locks/backlog`).
+* Decouple Copilot CLI authentication (`COPILOT_HOME` or `COPILOT_GITHUB_TOKEN`) from per-agent repository identities (GitHub Apps via `fabrica pool` or `GH_TOKEN`), keeping write tokens unreachable from Copilot subprocesses while supporting read-only GitHub App context.
+* Run the same deterministic local validation gate (`checks.local_command`) before pushing that human contributors run locally.
+* Emit structured, redacted telemetry, metrics, and live heartbeats across the entire lifecycle.
 
-## Installing Fabrica
+## Quickstart
 
-Tagged releases (`vX.Y.Z`) publish cross-platform static `fabrica` binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64` with `.sha256` checksums and build provenance attestations) on GitHub Releases and multi-arch `ghcr.io/<owner>/fabrica-agent` OCI images (`linux/amd64`, `linux/arm64`) built from [deploy/Dockerfile](./deploy/Dockerfile) via [.github/workflows/release.yml](./.github/workflows/release.yml). You can also install `fabrica` directly from source:
+**Prerequisites:** `git >= 2.38`, `gh >= 2.50`, `copilot >= 1.0.0`, and the pinned Rust toolchain ([rust-toolchain.toml](./rust-toolchain.toml)) when building from source. Tagged releases (`vX.Y.Z`) also publish static `fabrica` binaries on GitHub Releases and multi-arch `ghcr.io/<owner>/fabrica-agent` OCI images.
 
-### Prerequisites
-
-* `git >= 2.38`
-* `gh >= 2.50` (GitHub CLI)
-* `copilot >= 1.0.0` (GitHub Copilot CLI)
-* Stable Rust toolchain (see [rust-toolchain.toml](./rust-toolchain.toml)) when building `fabrica` from source
-
-### Build and install the CLI
+### 1. Install `fabrica`
 
 ```bash
 git clone https://github.com/timfpark/fabrica.git
@@ -45,159 +40,69 @@ cargo install --path crates/fabrica-runner --locked
 fabrica version
 ```
 
-*(If you are running directly out of a `fabrica` checkout without installing globally, you can substitute `./tools/cli` for `fabrica` in the commands below.)*
+*(Running directly from a source checkout without installing globally? Substitute `./tools/cli` for `fabrica`, or use `./tools/run-agent` for auto-rebuilding local development runs.)*
 
-## Adopting Fabrica in a repository
-
-Downstream repositories do not vendor Fabrica source code. Opt a repository into Fabrica in three steps:
-
-### 1. Provision labels, Backlog Issue, templates, and starter config
-
-Run `fabrica init` inside a local clone of the target repository (preview first with `--dry-run`):
+### 2. Initialize a target repository
 
 ```bash
 fabrica init --repo <owner>/<repo> --dry-run
 fabrica init --repo <owner>/<repo>
 ```
 
-`fabrica init` idempotently provisions:
+Commit the generated `.fabrica/config.yml`, `.github/ISSUE_TEMPLATE/`, and your `AGENTS.md` on `main` (Fabrica reads `.fabrica/config.yml` and `.fabrica/prompts/` exclusively from `origin/main`). Queue work by removing `needs-triage` from an issue and adding a row to the central Backlog Issue table.
 
-* All seven ADR 0002 coordination labels (`fabrica:backlog`, `needs-review`, `needs-clarification`, `needs-human`, `needs-triage`, `require-human-merge`, `blocked`).
-* A pinned central Backlog Issue (`fabrica:backlog`) with the canonical six-column Markdown table (`#`, `Work item`, `Subsystems`, `Owner`, `Outcome`, `Prerequisite`).
-* Starter `.fabrica/config.yml` (`version: 1`) and `.github/ISSUE_TEMPLATE/` forms defaulting new human issues to `needs-triage` (from [crates/fabrica-core/templates/](./crates/fabrica-core/templates/), preserving any existing files without overwriting).
+### 3. Provision agent identities and configure Copilot auth
 
-*(For zero-binary GitHub label/Backlog bootstrap inside this repository, `./tools/setup` remains available.)*
-
-### 2. Commit repository configuration on `main`
-
-Review and commit the generated `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on `main` (Fabrica reads `.fabrica/config.yml` and `.fabrica/prompts/` exclusively from `origin/main` so feature branches cannot tamper with agent settings):
-
-* **`.fabrica/config.yml`** (`version: 1`) — set `checks.local_command` to your repository's canonical local verification command (for example `./tools/check`, or `null` to disable), tune `limits.max_active_backlog_items`, and configure independent model families for `models.default` / `models.implementation` vs `models.review`.
-* **`AGENTS.md`** (and optional `.fabrica/prompts/<stage>.append.md`) — repository coding standards and instructions loaded by Copilot CLI stages.
-
-To queue work for agents, triage an issue (remove `needs-triage`) and add a row to the central Backlog Issue table with an empty `Owner` cell and `None` (or `#<prereq>`) in `Prerequisite`.
-
-### 3. Configure decoupled identities and pool topology
-
-Fabrica strictly separates GitHub Copilot CLI authentication from per-agent repository actor identities (`GH_TOKEN`):
-
-1. **Authenticate GitHub Copilot CLI in a dedicated `COPILOT_HOME` (or via `COPILOT_GITHUB_TOKEN`):** Fabrica never reads or modifies your personal `~/.copilot` directory so unattended agent runs stay isolated from your interactive sessions, trusted folders, and sandbox auth preferences.
-
-   **Interactive host setup (one-time per dedicated directory):** Create an isolated `COPILOT_HOME`, disable sandbox token forwarding in `$COPILOT_HOME/settings.json` per [ADR 0003](./docs/adrs/0003-stage-prompts-contracts-observability.md) (required when `copilot.sandbox: true`, the default in the [starter config](./crates/fabrica-core/templates/config.yml) and this repository's [.fabrica/config.yml](./.fabrica/config.yml)), and authenticate it:
-
-   ```bash
-   export COPILOT_HOME="$HOME/.copilot-fabrica"
-   mkdir -p "$COPILOT_HOME" && chmod 700 "$COPILOT_HOME"
-   cat > "$COPILOT_HOME/settings.json" <<'EOF'
-   {
-     "sandbox": {
-       "auth": {
-         "gh": false,
-         "git": false
-       }
-     }
-   }
-   EOF
-   chmod 600 "$COPILOT_HOME/settings.json"
-   env -u COPILOT_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN copilot
-   ```
-
-   Inside the Copilot session, run `/login` to choose and authenticate the GitHub account holding Copilot access, then exit (`/exit`). Keep `export COPILOT_HOME="$HOME/.copilot-fabrica"` set in your shell profile or service environment whenever you run `fabrica doctor` or `fabrica run`.
-
-   **Headless / container alternative:** Skip `COPILOT_HOME` and export a fine-grained PAT with **Copilot Requests** permission (distinct from `GH_TOKEN`):
-
-   ```bash
-   export COPILOT_GITHUB_TOKEN="<copilot-requests-token>"
-   ```
-
-   In token mode without `COPILOT_HOME`, Fabrica automatically provisions an ephemeral per-stage `COPILOT_HOME` with sandbox auth forwarding disabled.
-
-2. **Provision and size your agent identity pool:** Run a minimum of `review.required_approvals + 1` distinct actor identities (at least **2** when `review.required_approvals: 1`; recommended starter pool of **3–5** identities paired with `limits.max_active_backlog_items: 3`) so peers can review each other's PRs without self-approval conflicts.
-
-   **Automated centralized GitHub App pool (recommended per [ADR 0006](./docs/adrs/0006-github-app-agent-identities.md)):** By default, `fabrica pool` creates one reusable, repo-agnostic pool (`~/.config/fabrica/pools/shared/`, App prefix `<owner>-agent`) with Spanish alternating male/female A–Z write agent identities (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`, `Eduardo`, ...) **plus one shared strictly read-only context App** (`<owner>-agent-readonly`, for live read-only `gh` queries inside Copilot stages) via GitHub's App Manifest flow, stores mode-`0400` private keys outside Git, verifies write and read-only installation permissions, and auto-refreshes single-repository-scoped 1-hour tokens at runtime.
-
-   Preview the pool first (optional), then provision 4 agents (`Alejandro`, `Beatriz`, `Carlos`, `Daniela`) plus the shared read-only context App and install them on your target repository. Open each printed URL in a browser signed into the GitHub account that has **admin access to your target repository** (not a separate GitHub Copilot-only login):
-
-   ```bash
-   fabrica pool provision --count 4 --dry-run
-   fabrica pool provision --count 4
-   ```
-
-   Verify the pool and load an agent's environment (including `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`) for `fabrica doctor` / `fabrica run`:
-
-   ```bash
-   fabrica pool status
-   eval "$(fabrica pool env --name alejandro)"
-   ```
-
-   To reuse the same centralized pool on another repository later (skipping App creation and simply adding the new repository to each existing App's installation):
-
-   ```bash
-   fabrica pool provision --repo <owner>/<other-repo> --count 4
-   ```
-
-   *(If you already provisioned an agent pool before read-only provisioning became default, add the shared read-only App anytime without touching existing agents via `fabrica pool provision --readonly-only`. Pass `--skip-readonly` if you prefer Copilot stages without live read-only `gh` access, or pass `--per-repo`—or custom `--prefix` and `--pool-dir` flags—for strict key and App isolation per repository in `~/.config/fabrica/pools/<owner>-<repo>/`. You can also preview names or add one agent anytime with `fabrica pool roster --count 6` or `fabrica pool provision --name eduardo`. In a local checkout without `fabrica` installed globally, substitute `./tools/cli pool`.)*
-
-   **Manual machine-user / read-only token alternative:** If you prefer dedicated GitHub user accounts instead of GitHub Apps, export a per-agent fine-grained PAT (`GH_TOKEN`, never exposed to `copilot` subprocesses) with repository write permissions for Contents, Issues, Pull Requests, and Actions, and optionally supply a separate strictly read-only GitHub App ([deploy/github-app-manifest.readonly.json](./deploy/github-app-manifest.readonly.json)) or read-only fine-grained PAT (`FABRICA_GITHUB_READ_TOKEN`, `github_pat_`; classic `ghp_` and OAuth `gho_` tokens are rejected by `fabrica doctor`):
-
-   ```bash
-   export GH_TOKEN="<agent-role-token>"
-   ```
-
-   Ensure each agent's local clone uses an HTTPS `origin` remote (`https://github.com/<owner>/<repo>.git`) so the runner can push feature branches cleanly.
-
-3. **Multi-agent container pools & egress sandboxing:** For unattended multi-agent deployments, run 1:1 container-per-identity pools using [deploy/compose.example.yml](./deploy/compose.example.yml) and [deploy/Dockerfile](./deploy/Dockerfile) with isolated `/work` volumes, non-root user `fabrica`, dropped capabilities, and egress firewall rules restricting outbound traffic to GitHub/Copilot/approved package registries while blocking `169.254.169.254`. See the [Operations and Multi-Agent Pool Runbook](./docs/operations.md) for complete deployment, toolchain layering (`FROM` / `COPY --from`), and two-agent bootstrap verification instructions.
-
-## Running an Issue Agent
-
-From a local clone of the target repository, run preflight diagnostics first without mutating GitHub:
+Provision a pool of per-agent GitHub Apps plus the shared read-only context App, then load one agent's credentials alongside a decoupled Copilot CLI identity (`COPILOT_HOME` or `COPILOT_GITHUB_TOKEN`):
 
 ```bash
+fabrica pool provision --count 4 --dry-run
+fabrica pool provision --count 4
+fabrica pool status
+eval "$(fabrica pool env --name alejandro)"
+```
+
+See the [Operations and Multi-Agent Pool Runbook](./docs/operations.md) for one-time `COPILOT_HOME/settings.json` bootstrap, `COPILOT_GITHUB_TOKEN`, manual PAT fallback, multi-agent Compose deployment, and container egress sandboxing, and the [Fabrica CLI Reference](./docs/cli.md) for all `fabrica pool` flags and environment overrides.
+
+### 4. Verify and run
+
+```bash
+# Run non-mutating startup preflight checks
 fabrica doctor --log-format pretty
-```
 
-`fabrica doctor` validates tool versions (`git`, `gh`, `copilot`), required non-interactive Copilot CLI flags, decoupled auth and `settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence (loaded from `origin/main`), target repository resolution, and central Backlog Issue discovery. You can also dry-run prompt rendering with `fabrica render-prompt --stage readiness --issue <n>`.
-
-Once `fabrica doctor` passes, run a single poll/execution cycle or start the continuous polling loop:
-
-```bash
-# Execute a single Stage 1-7 poll/execution cycle and exit
+# Run one Stage 1-7 poll/execution cycle, or start the continuous polling loop
 fabrica run --once --log-format pretty
-
-# Run continuously (polls on polling.interval_seconds; stops cleanly on SIGTERM/SIGINT)
 fabrica run --log-format pretty
+
+# Local development alternative that auto-rebuilds between phases when origin/main advances
+./tools/run-agent --agent alejandro --log-format pretty
 ```
 
-Common runtime overrides (CLI flags > environment variables > `.fabrica/config.yml` > defaults):
-
-* `--repo <owner>/<repo>` / `FABRICA_REPO`: override the target repository.
-* `--workdir <path>`: base directory for isolated Git worktrees (must sit outside the repository root and any trusted parent folder; defaults to `<temp_dir>/fabrica-worktrees`). Each agent namespaces its worktrees under `<workdir>/<sanitized-agent-login>/` and automatically reaps stale dead-PID Fabrica worktrees on startup and before worktree setup.
-* `--model <model>` / `FABRICA_MODEL` / `FABRICA_MODEL_<STAGE>`: override Copilot models globally or per stage.
-* `--max-credits-per-issue <n>` / `FABRICA_MAX_CREDITS_PER_ISSUE`: cap cumulative AI credits spent across all stages for one issue.
-* `--log-format json|pretty`: emit ingestion-ready NDJSON (default) or human-readable logs to `stderr`.
-
-### Lifecycle coverage (Stages 1–7)
+## Lifecycle coverage (Stages 1–7)
 
 Fabrica implements the full seven-stage [ADR 0002](./docs/adrs/0002-issue-agent-lifecycle.md) Issue Agent lifecycle:
 
-* **Stage 1 (Identify and claim work):** Tier 1 resumes interrupted peer reviews, owned open issues without PRs, and actionable authored PRs (skipping authored PRs awaiting CI or peer review so authors can service peer reviews); Tier 2 claims green peer PRs carrying `needs-review` with `review.wait_for_ci`, `review.required_approvals`, stale-claim timeout takeover, and two-step PR assignee verification; Tier 3 enforces per-agent and repo-wide CONWIP/prerequisite rules with two-step issue claiming and locked Backlog updates.
-* **Stage 2 (Assess readiness):** Evaluates `ready`, `needs_clarification`, `already_resolved`, and `too_complex` against a clean `origin/main` checkout.
-* **Stage 3 (Implement and open PR):** Implements in an isolated `issue/<n>-<slug>` worktree, enforces the deterministic pre-push `checks.local_command` gate (with bounded local `ci_fix` retries), pushes the branch, opens a PR with `Closes #<n>`, runner-verified `## Validation`, and `needs-review`, and updates the Backlog Issue under lock.
-* **Stage 4 (Peer code review):** Checks out the exact PR `headRefOid` into a detached temporary review worktree, runs a read-only `review` session with `--no-custom-instructions` and `origin/main` `scoped_guides`, discards stale reviews if the head moves, submits `commit_id`-pinned reviews via the GitHub Reviews API (folding out-of-diff and HTTP `422` findings into `## Findings`), manages multi-approval `needs-review` removal, and bounds terminal failures via `review_failure` attempt markers and `limits.max_review_failures`.
-* **Stage 5 (PR convergence loop):** Reconstructs remote PR worktrees, addresses review feedback with independent Git commit verification and itemized thread replies (5a), watches and deterministically attributes CI failures across `pr_regression`, `inherited_from_main`, `infra_flake`, and `unknown` with `ci_fix` and `gh run rerun --failed` (5b), syncs behind/conflicted branches with `origin/main` and `conflict_resolution` (5c), gates every push on `checks.local_command`, derives retry counters and `limits.max_credits_per_issue` from GitHub state (honoring authorized human `needs-human` label-removal resets), and executes full Human Escalation on exceeded limits or unrecoverable failures.
-* **Stage 6 (Merge, human reserved-path gate, and backlog completion):** Verifies `review.required_approvals` approvals, green CI, and clean mergeability; halts before merge when changed files match `merge.require_human_paths` (default `.fabrica/**`, `.github/workflows/**`) or when `require-human-merge` is applied (posting a merge-readiness summary, labeling both PR and issue `needs-human`, updating Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleaning up the worktree); otherwise merges honoring `merge.strategy` and `merge.delete_branch`, emits `pr.merged`, confirms linked issue closure, and acquires `refs/fabrica/locks/backlog` to remove the completed row and unblock dependent `Prerequisite` cells (preserving malformed rows untouched with ADR 0004's 10-second retry fallback).
-* **Stage 7 (Follow-up discovery and cleanup):** Runs a fresh read-only `followup` session over the closed issue, merged PR diff, review threads, and conflict notes; files `0..5` warranted `needs-triage` follow-ups (including `conventions` updates for `AGENTS.md` / `.fabrica/prompts/`) assigned to the resolved human owner without modifying the Backlog Issue; handles terminal validation failures gracefully; emits `issue.completed` with end-to-end lead/cycle times; and removes local Git worktrees and feature branches cleanly.
+| Stage   | Phase                                   | Summary                                                                                                                                        |
+|---------|-----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
+| Stage 1 | Identify and claim work                 | Tier 1 resumes interrupted work; Tier 2 claims green peer `needs-review` PRs; Tier 3 claims eligible backlog issues under CONWIP and lock.     |
+| Stage 2 | Assess readiness                        | Evaluates `ready`, `needs_clarification`, `already_resolved`, or `too_complex` against a clean `origin/main` worktree.                         |
+| Stage 3 | Implement and open PR                   | Implements in an isolated `issue/<n>-<slug>` worktree, enforces `checks.local_command`, pushes, opens PR with `needs-review`, updates backlog. |
+| Stage 4 | Peer code review                        | Runs read-only cross-model review at exact `headRefOid` with `origin/main` `scoped_guides`, posting `commit_id`-pinned reviews.                |
+| Stage 5 | PR convergence loop                     | Addresses review threads (5a), attributes/fixes CI failures (5b), syncs `origin/main` conflicts (5c), and escalates on exhausted limits.       |
+| Stage 6 | Merge, human gate, and backlog complete | Enforces `merge.require_human_paths` / `require-human-merge` gates; otherwise merges, closes issue, and unblocks backlog prerequisites.        |
+| Stage 7 | Follow-up discovery and cleanup         | Runs read-only `followup` session to file `needs-triage` follow-ups, emits `issue.completed`, and removes local worktrees and branches.        |
 
 ## Contributing and development
 
-For contributing to Fabrica itself — including the Dev Container setup, full seven-crate Cargo workspace layout, `./tools/check`, and `./tools/pr` — see the [Development Guide](./docs/development.md), [Operations and Multi-Agent Pool Runbook](./docs/operations.md), and [AGENTS.md](./AGENTS.md).
+Fabrica is organized as a 10-crate Cargo workspace ([Cargo.toml](./Cargo.toml)). Implement changes on a feature branch, validate with `./tools/check`, and submit pull requests with `./tools/pr`. See the [Development Guide](./docs/development.md) for Dev Container setup and crate boundaries.
 
-## Architecture decisions
+## Documentation map
 
-Architectural choices and accepted trade-offs are recorded in [docs/adrs/README.md](./docs/adrs/README.md):
-
-* [ADR 0001: Monorepo Structure and Software Factory Foundations](./docs/adrs/0001-monorepo-structure.md)
-* [ADR 0002: Issue Agent Core Lifecycle](./docs/adrs/0002-issue-agent-lifecycle.md)
-* [ADR 0003: Stage Prompt Templates, Runner-Copilot Output Contracts, and Observability](./docs/adrs/0003-stage-prompts-contracts-observability.md)
-* [ADR 0004: Backlog Issue Markdown Schema, Parser Tolerance, and Lock Protocol](./docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md)
-* [ADR 0005: Outer Runner Runtime, Packaging, and Downstream Repository Adoption](./docs/adrs/0005-outer-runner-runtime-packaging-and-adoption.md)
+| Document                                                        | Purpose                                                                                             |
+|-----------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
+| [Fabrica CLI Reference](./docs/cli.md)                          | Canonical reference for `fabrica` subcommands, precedence rules, environment overrides, and exits   |
+| [Operations and Multi-Agent Pool Runbook](./docs/operations.md) | `COPILOT_HOME` setup, pool sizing, read-only App setup, container egress, and two-agent E2E testing |
+| [Development Guide](./docs/development.md)                      | Dev Container setup, 10-crate Cargo workspace layout, and validation workflow                       |
+| [Architecture Decision Records](./docs/adrs/README.md)          | Accepted architectural decisions, trade-offs, and governed subsystems                               |
+| [Fabrica Tools](./tools/README.md)                              | Repository shell scripts (`cli`, `run-agent`, `check`, `pr`, `backlog-lock`, `setup`)               |
+| [AGENTS.md](./AGENTS.md)                                        | Repository map and working conventions for coding agents                                            |
