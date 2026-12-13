@@ -27,13 +27,56 @@ jobs:
           # Full history lets tools/check resolve origin/main and validate PR commits.
           fetch-depth: 0
 
-      - name: Setup Node.js LTS
+      - name: Setup Node.js 26 LTS
         uses: actions/setup-node@v7
         with:
-          node-version: "lts/*"
+          node-version: "26.13.1"
 
       - name: Run repository checks
-        run: ./tools/check --skip-rust
+        run: ./tools/check --skip-rust --skip-webapp
+
+  webapp:
+    name: Webapp validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci --no-audit --no-fund
+
+      - name: Check OpenAPI generated types
+        working-directory: webapp
+        run: npm run api:check
+
+      - name: Check formatting
+        working-directory: webapp
+        run: npm run format:check
+
+      - name: Run linter
+        working-directory: webapp
+        run: npm run lint
+
+      - name: Run typecheck
+        working-directory: webapp
+        run: npm run typecheck
+
+      - name: Run unit tests
+        working-directory: webapp
+        run: npm run test
+
+      - name: Build production bundle
+        working-directory: webapp
+        run: npm run build
 
   rust-fmt:
     name: Rust formatting
