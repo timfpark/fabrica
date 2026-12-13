@@ -6,10 +6,10 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::TelemetryStore;
 use fabrica_github::timeline::HttpGitHubTimelineClient;
 use fabrica_telemetry::{
-    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_REPLAY_WINDOW,
-    DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler, NoopRepoSyncStatusProvider,
-    ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig, TelemetryEventHub,
-    TelemetryServerConfig, build_telemetry_router, openapi_json,
+    DEFAULT_ACTIVE_POLL_INTERVAL_SECONDS, DEFAULT_BACKLOG_LABEL, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_REPLAY_WINDOW, DEFAULT_SWEEP_INTERVAL_SECONDS, GitHubTimelineReconciler,
+    NoopRepoSyncStatusProvider, ReconcilerConfig, RepoSyncStatusProvider, TelemetryAuthConfig,
+    TelemetryEventHub, TelemetryServerConfig, build_telemetry_router, openapi_json,
 };
 use fabrica_telemetry_postgres::{PostgresStoreConfig, PostgresTelemetryStore};
 use fabrica_telemetry_sqlite::{SqliteStoreConfig, SqliteTelemetryStore};
@@ -109,6 +109,14 @@ struct ServeArgs {
     /// Recently-updated GitHub issue sweep interval in seconds.
     #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL_SECONDS)]
     reconciler_sweep_interval: u64,
+
+    /// Label identifying the central Backlog Issue excluded from `issue_lifecycles` reconciliation.
+    #[arg(
+        long,
+        env = "FABRICA_TELEMETRY_BACKLOG_LABEL",
+        default_value = DEFAULT_BACKLOG_LABEL
+    )]
+    backlog_label: String,
 
     /// Maximum number of missed events replayed on SSE `Last-Event-ID` reconnect before
     /// emitting `stream.resync_required` (default: 1000).
@@ -415,6 +423,7 @@ fn start_optional_reconciler(
                 repos: allowlist,
                 active_poll_interval: Duration::from_secs(args.reconciler_active_interval.max(1)),
                 sweep_interval: Duration::from_secs(args.reconciler_sweep_interval.max(1)),
+                backlog_label: args.backlog_label.clone(),
                 ..ReconcilerConfig::default()
             };
             let reconciler = Arc::new(
