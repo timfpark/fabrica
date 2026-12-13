@@ -1062,6 +1062,35 @@ mod tests {
         > {
             self.inner.query_execution_baselines(source, query)
         }
+
+        fn list_events_by_names<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            query: &'a fabrica_core::telemetry_api::TimeRangeQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<fabrica_core::telemetry_api::StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.inner.list_events_by_names(event_names, query)
+        }
+
+        fn get_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Option<fabrica_core::telemetry_api::IssueLifecycleSummary>, TelemetryStoreError>,
+        > {
+            self.inner.get_issue_lifecycle(repo, issue_number)
+        }
+
+        fn list_known_repos(
+            &self,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>>
+        {
+            self.inner.list_known_repos()
+        }
     }
 
     #[tokio::test]

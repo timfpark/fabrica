@@ -1490,6 +1490,17 @@ pub trait TelemetryStore: Send + Sync {
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>>;
 
+    /// Returns chronologically ordered `(ts, seq)` events whose canonical `event`
+    /// matches any entry in `event_names`, filtered by optional `repo`, `agent`,
+    /// `from`, and `to` (inclusive).
+    ///
+    /// An empty `event_names` slice returns an empty `Vec` without scanning.
+    fn list_events_by_names<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
     fn get_issue_events<'a>(
         &'a self,
         repo: &'a str,
@@ -1502,11 +1513,23 @@ pub trait TelemetryStore: Send + Sync {
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>;
 
+    /// Direct primary-key lookup on `(repo, issue_number)` in `issue_lifecycles`.
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>>;
+
     fn list_issue_lifecycles<'a>(
         &'a self,
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
+
+    /// Returns a sorted, deduplicated list of repository slugs observed across
+    /// persisted telemetry (`agent_fleet_state`, `issue_lifecycles`, and
+    /// `telemetry_events`).
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>>;
 
     fn upsert_issue_lifecycle<'a>(
         &'a self,

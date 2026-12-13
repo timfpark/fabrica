@@ -5,12 +5,13 @@ use crate::projection::{
 };
 use crate::query::{
     EventsCursor, IssuesCursor, build_list_agent_events_query, build_list_events_after_seq_query,
-    build_list_fleet_agents_query, build_list_issue_lifecycles_query,
-    build_list_issue_participants_query, build_query_execution_baselines_query,
-    decode_events_cursor, decode_issues_cursor, issue_role_as_str, issue_status_as_str,
-    log_level_as_str, metric_kind_as_str, normalize_page_limit, row_to_execution_baseline,
-    row_to_fleet_state, row_to_github_timeline_event, row_to_issue_lifecycle,
-    row_to_issue_participant, row_to_stored_event, u32_to_i32, u64_to_i64,
+    build_list_events_by_names_query, build_list_fleet_agents_query,
+    build_list_issue_lifecycles_query, build_list_issue_participants_query,
+    build_query_execution_baselines_query, decode_events_cursor, decode_issues_cursor,
+    issue_role_as_str, issue_status_as_str, log_level_as_str, metric_kind_as_str,
+    normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
+    row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
+    row_to_stored_event, u32_to_i32, u64_to_i64,
 };
 use crate::watermark::acquire_ingest_seq_lock;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
@@ -1036,6 +1037,82 @@ impl TelemetryStore for PostgresTelemetryStore {
                 TelemetryStoreError::Query(format!("failed to query_execution_baselines: {e}"))
             })?;
             rows.iter().map(row_to_execution_baseline).collect()
+        })
+    }
+
+    fn list_events_by_names<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if event_names.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut qb = build_list_events_by_names_query(event_names, query);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to list_events_by_names: {e}"))
+            })?;
+            rows.iter().map(row_to_stored_event).collect()
+        })
+    }
+
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
+            let row = sqlx_core::query::query(
+                "SELECT repo, issue_number, issue_trace_id, status, owner_agent, pr_number, \
+                 issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at, \
+                 handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
+                 pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
+                 remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, \
+                 unattributed_gap_ms, rework_ms, rework_rounds, review_rounds, \
+                 escalation_count, total_ai_credits, total_input_tokens, total_output_tokens, \
+                 updated_at \
+                 FROM issue_lifecycles \
+                 WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to get_issue_lifecycle: {e}"))
+            })?;
+
+            row.as_ref().map(row_to_issue_lifecycle).transpose()
+        })
+    }
+
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let rows = sqlx_core::query::query(
+                "SELECT repo FROM ( \
+                    SELECT DISTINCT repo FROM agent_fleet_state WHERE BTRIM(repo) <> '' \
+                    UNION \
+                    SELECT DISTINCT repo FROM issue_lifecycles WHERE BTRIM(repo) <> '' \
+                    UNION \
+                    SELECT DISTINCT repo FROM telemetry_events WHERE BTRIM(repo) <> '' \
+                 ) AS known_repos \
+                 ORDER BY repo COLLATE \"C\" ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| TelemetryStoreError::Query(format!("failed to list_known_repos: {e}")))?;
+
+            rows.iter()
+                .map(|row| {
+                    row.try_get::<String, _>("repo").map_err(|e| {
+                        TelemetryStoreError::Query(format!(
+                            "failed to decode repo in list_known_repos: {e}"
+                        ))
+                    })
+                })
+                .collect()
         })
     }
 }
