@@ -1016,6 +1016,196 @@
         ]
       }
     },
+    "/v1/kpis/summary": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns engineering system KPIs (throughput, lead/cycle time distributions, 7-bucket\nphase breakdown plus orthogonal rework, escalations, AI spend, active CONWIP, and\nbacklog anomaly counts) across one or all repositories and optionally sliced by agent.",
+        "operationId": "get_kpis_summary_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Engineering system KPI summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KpisSummaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/locks/health": {
+      "get": {
+        "tags": [
+          "locks"
+        ],
+        "summary": "Returns Backlog lock health metrics (acquisitions, contention rate, stale lock deletions,\nexhaustion count, conflict retries, and wait/hold duration distributions) across one or\nall repositories.",
+        "operationId": "get_locks_health_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backlog lock health summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocksHealthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/reviews/effectiveness": {
       "get": {
         "tags": [
@@ -2260,6 +2450,86 @@
           }
         }
       },
+      "KpisSummaryResponse": {
+        "type": "object",
+        "required": [
+          "merged_prs",
+          "human_merged_prs",
+          "lead_time_ms",
+          "cycle_time_ms",
+          "phase_breakdown",
+          "escalations_by_reason",
+          "total_ai_credits",
+          "active_conwip",
+          "backlog_row_malformed_count",
+          "backlog_prerequisite_anomaly_count"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "backlog_prerequisite_anomaly_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "backlog_row_malformed_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "credits_per_merge": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "cycle_time_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "escalations_by_reason": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lead_time_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "phase_breakdown": {
+            "$ref": "#/components/schemas/PhaseBreakdownSummary"
+          },
+          "tokens_per_merge": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "total_ai_credits": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "LifecycleUpdatedEvent": {
         "type": "object",
         "description": "SSE `lifecycle.updated` payload emitted when the GitHub timeline reconciler materializes\nor updates an issue lifecycle.",
@@ -2269,6 +2539,56 @@
         "properties": {
           "lifecycle": {
             "$ref": "#/components/schemas/IssueLifecycleSummary"
+          }
+        }
+      },
+      "LocksHealthResponse": {
+        "type": "object",
+        "required": [
+          "acquisitions",
+          "contention_events",
+          "contention_rate",
+          "stale_locks_deleted",
+          "acquire_exhausted_count",
+          "conflict_retries",
+          "lock_wait_ms",
+          "lock_hold_ms"
+        ],
+        "properties": {
+          "acquire_exhausted_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "acquisitions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "conflict_retries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "contention_events": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "contention_rate": {
+            "type": "number",
+            "format": "double"
+          },
+          "lock_hold_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "lock_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "stale_locks_deleted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -2435,6 +2755,45 @@
           "value": {
             "type": "number",
             "format": "double"
+          }
+        }
+      },
+      "PhaseBreakdownSummary": {
+        "type": "object",
+        "required": [
+          "pre_claim_triage_wait_ms",
+          "pre_claim_backlog_wait_ms",
+          "active_agent_execution_ms",
+          "remote_ci_wait_ms",
+          "peer_review_queue_wait_ms",
+          "human_wait_ms",
+          "unattributed_gap_ms",
+          "rework_ms"
+        ],
+        "properties": {
+          "active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "human_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "pre_claim_backlog_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "pre_claim_triage_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "rework_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "unattributed_gap_ms": {
+            "$ref": "#/components/schemas/DurationDistribution"
           }
         }
       },
@@ -2799,6 +3158,14 @@
     {
       "name": "issues",
       "description": "Tracked issue lifecycles and unified runner + GitHub timelines"
+    },
+    {
+      "name": "kpis",
+      "description": "Engineering system KPIs, phase breakdowns, escalations, AI spend, and CONWIP"
+    },
+    {
+      "name": "locks",
+      "description": "Backlog lock acquisition, contention, staleness, and wait/hold distributions"
     },
     {
       "name": "reviews",

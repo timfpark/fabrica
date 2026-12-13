@@ -47,6 +47,8 @@ FABRICA_TELEMETRY_PORT=8090 npm run dev
 | `npm run dev`          | Start Vite dev server on `127.0.0.1:5180` with same-origin `/v1` proxy       |
 | `npm run build`        | Build production static bundle to `webapp/dist/`                             |
 | `npm run preview`      | Preview the built `webapp/dist/` bundle on `127.0.0.1:5180`                  |
+| `npm run api:generate` | Regenerate `src/api/generated/schema.d.ts` from `openapi.json`               |
+| `npm run api:check`    | Verify `src/api/generated/schema.d.ts` matches `openapi.json` without edits  |
 | `npm run format`       | Format source and config files with Prettier 3                               |
 | `npm run format:check` | Verify Prettier formatting without modifying files                           |
 | `npm run lint`         | Run Oxlint 1 + `oxlint-tsgolint` (`--type-aware --deny-warnings`)            |

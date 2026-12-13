@@ -13,6 +13,7 @@ readonly REPO_ROOT
 
 ALLOW_DEFAULT_BRANCH="false"
 SKIP_RUST="false"
+SKIP_WEBAPP="false"
 TARGET_PATHS=()
 
 usage() {
@@ -27,10 +28,12 @@ Checks:
   3. Markdown YAML frontmatter structure and required fields
   4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
   5. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
+  6. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
   --skip-rust             Skip Cargo workspace checks (for split CI jobs)
+  --skip-webapp           Skip webapp checks (for split CI jobs)
   -h, --help              Show this help message and exit
 
 Arguments:
@@ -177,7 +180,7 @@ check_commit_messages() {
 }
 
 ensure_node_in_path() {
-  if command -v npx >/dev/null 2>&1; then
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then
     return 0
   fi
 
@@ -523,6 +526,74 @@ check_rust() {
   return "$status"
 }
 
+check_webapp() {
+  if [[ "$SKIP_WEBAPP" == "true" ]]; then
+    log "Skipping webapp checks (--skip-webapp)."
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  local webapp_dir="${REPO_ROOT}/webapp"
+  if [[ ! -f "${webapp_dir}/package.json" ]]; then
+    return 0
+  fi
+
+  ensure_node_in_path
+  if ! command -v node >/dev/null 2>&1; then
+    err "Required command 'node' (Node.js) not found in PATH."
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    err "Required command 'npm' (Node.js) not found in PATH."
+    return 1
+  fi
+
+  log "Installing webapp dependencies (npm ci --no-audit --no-fund)..."
+  if ! (cd "$webapp_dir" && npm ci --no-audit --no-fund); then
+    return 1
+  fi
+
+  local status=0
+
+  log "Checking webapp OpenAPI generated types (npm run api:check)..."
+  if ! (cd "$webapp_dir" && npm run api:check); then
+    status=1
+  fi
+
+  log "Checking webapp formatting (npm run format:check)..."
+  if ! (cd "$webapp_dir" && npm run format:check); then
+    status=1
+  fi
+
+  log "Checking webapp lints (npm run lint)..."
+  if ! (cd "$webapp_dir" && npm run lint); then
+    status=1
+  fi
+
+  log "Checking webapp types (npm run typecheck)..."
+  if ! (cd "$webapp_dir" && npm run typecheck); then
+    status=1
+  fi
+
+  log "Running webapp tests (npm run test)..."
+  if ! (cd "$webapp_dir" && npm run test); then
+    status=1
+  fi
+
+  log "Building webapp bundle (npm run build)..."
+  if ! (cd "$webapp_dir" && npm run build); then
+    status=1
+  elif [[ ! -f "${webapp_dir}/dist/index.html" ]]; then
+    err "Expected webapp build output not found: ${webapp_dir}/dist/index.html"
+    status=1
+  fi
+
+  return "$status"
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -532,6 +603,10 @@ parse_args() {
         ;;
       --skip-rust)
         SKIP_RUST="true"
+        shift
+        ;;
+      --skip-webapp)
+        SKIP_WEBAPP="true"
         shift
         ;;
       -h|--help)
@@ -576,6 +651,10 @@ main() {
   fi
 
   if ! check_rust; then
+    status=1
+  fi
+
+  if ! check_webapp; then
     status=1
   fi
 

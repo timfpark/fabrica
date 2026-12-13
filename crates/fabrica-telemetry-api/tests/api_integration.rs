@@ -1835,6 +1835,568 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
 }
 
 #[tokio::test]
+async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
+    use chrono::TimeZone;
+    use fabrica_core::secret::{SecretRedactor, SecretString};
+    use fabrica_core::telemetry_api::{
+        AgentIssueRole, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+        KpisSummaryResponse, LocksHealthResponse,
+    };
+    use fabrica_telemetry::TelemetryAuthConfig;
+    use serde_json::{Map, json};
+
+    let dt = |hour: u32, min: u32| Utc.with_ymd_and_hms(2026, 12, 12, hour, min, 0).unwrap();
+
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("sqlite"));
+
+    // Seed lifecycles across two repos:
+    // - octo/alpha#10: Merged autonomously by agent-a[bot] (reviewed by agent-b[bot]), with rework
+    // - octo/beta#20: Merged via human handoff by agent-b[bot]
+    // - octo/alpha#30: InProgress owned by agent-a[bot] (active CONWIP)
+    let lc_alpha_10 = IssueLifecycleSummary {
+        repo: "octo/alpha".to_string(),
+        issue_number: 10,
+        issue_trace_id: compute_issue_trace_id("octo/alpha", 10),
+        status: IssueLifecycleStatus::Merged,
+        owner_agent: Some("agent-a[bot]".to_string()),
+        pr_number: Some(110),
+        issue_created_at: Some(dt(8, 0)),
+        triage_completed_at: Some(dt(8, 10)),
+        first_claimed_at: Some(dt(8, 20)),
+        pr_opened_at: Some(dt(8, 50)),
+        handoff_at: None,
+        merged_at: Some(dt(9, 0)),
+        closed_at: None,
+        merged_by: Some("agent-a[bot]".to_string()),
+        lead_time_ms: Some(3_600_000),
+        cycle_time_ms: Some(2_400_000),
+        pre_claim_triage_wait_ms: 600_000,
+        pre_claim_backlog_wait_ms: 600_000,
+        active_agent_execution_ms: 1_200_000,
+        remote_ci_wait_ms: 300_000,
+        peer_review_queue_wait_ms: 600_000,
+        human_wait_ms: 0,
+        unattributed_gap_ms: 300_000,
+        rework_ms: 450_000,
+        rework_rounds: 1,
+        review_rounds: 1,
+        escalation_count: 0,
+        total_ai_credits: 3.0,
+        total_input_tokens: 9_000,
+        total_output_tokens: 1_500,
+        updated_at: dt(9, 0),
+    };
+    let lc_beta_20 = IssueLifecycleSummary {
+        repo: "octo/beta".to_string(),
+        issue_number: 20,
+        issue_trace_id: compute_issue_trace_id("octo/beta", 20),
+        status: IssueLifecycleStatus::Merged,
+        owner_agent: Some("agent-b[bot]".to_string()),
+        pr_number: Some(220),
+        issue_created_at: Some(dt(9, 0)),
+        triage_completed_at: Some(dt(9, 5)),
+        first_claimed_at: Some(dt(9, 10)),
+        pr_opened_at: Some(dt(9, 30)),
+        handoff_at: Some(dt(9, 40)),
+        merged_at: Some(dt(10, 0)),
+        closed_at: None,
+        merged_by: Some("human-maintainer".to_string()),
+        lead_time_ms: Some(3_600_000),
+        cycle_time_ms: Some(3_000_000),
+        pre_claim_triage_wait_ms: 300_000,
+        pre_claim_backlog_wait_ms: 300_000,
+        active_agent_execution_ms: 1_200_000,
+        remote_ci_wait_ms: 300_000,
+        peer_review_queue_wait_ms: 300_000,
+        human_wait_ms: 1_200_000,
+        unattributed_gap_ms: 0,
+        rework_ms: 0,
+        rework_rounds: 0,
+        review_rounds: 1,
+        escalation_count: 0,
+        total_ai_credits: 1.0,
+        total_input_tokens: 3_000,
+        total_output_tokens: 500,
+        updated_at: dt(10, 0),
+    };
+    let lc_alpha_30 = IssueLifecycleSummary {
+        repo: "octo/alpha".to_string(),
+        issue_number: 30,
+        issue_trace_id: compute_issue_trace_id("octo/alpha", 30),
+        status: IssueLifecycleStatus::InProgress,
+        owner_agent: Some("agent-a[bot]".to_string()),
+        pr_number: None,
+        issue_created_at: Some(dt(10, 0)),
+        triage_completed_at: None,
+        first_claimed_at: Some(dt(10, 5)),
+        pr_opened_at: None,
+        handoff_at: None,
+        merged_at: None,
+        closed_at: None,
+        merged_by: None,
+        lead_time_ms: None,
+        cycle_time_ms: None,
+        pre_claim_triage_wait_ms: 0,
+        pre_claim_backlog_wait_ms: 0,
+        active_agent_execution_ms: 0,
+        remote_ci_wait_ms: 0,
+        peer_review_queue_wait_ms: 0,
+        human_wait_ms: 0,
+        unattributed_gap_ms: 0,
+        rework_ms: 0,
+        rework_rounds: 0,
+        review_rounds: 0,
+        escalation_count: 0,
+        total_ai_credits: 0.0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        updated_at: dt(10, 15),
+    };
+    for lc in [&lc_alpha_10, &lc_beta_20, &lc_alpha_30] {
+        store.upsert_issue_lifecycle(lc).await.unwrap();
+    }
+
+    store
+        .upsert_issue_participants(&[
+            IssueParticipantRecord {
+                repo: "octo/alpha".to_string(),
+                issue_number: 10,
+                issue_trace_id: lc_alpha_10.issue_trace_id.clone(),
+                agent: "agent-a[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt(8, 20),
+                last_seen_at: dt(9, 0),
+            },
+            IssueParticipantRecord {
+                repo: "octo/alpha".to_string(),
+                issue_number: 10,
+                issue_trace_id: lc_alpha_10.issue_trace_id.clone(),
+                agent: "agent-b[bot]".to_string(),
+                role: AgentIssueRole::Reviewer,
+                first_seen_at: dt(8, 52),
+                last_seen_at: dt(8, 55),
+            },
+            IssueParticipantRecord {
+                repo: "octo/beta".to_string(),
+                issue_number: 20,
+                issue_trace_id: lc_beta_20.issue_trace_id.clone(),
+                agent: "agent-b[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt(9, 10),
+                last_seen_at: dt(10, 0),
+            },
+            IssueParticipantRecord {
+                repo: "octo/alpha".to_string(),
+                issue_number: 30,
+                issue_trace_id: lc_alpha_30.issue_trace_id.clone(),
+                agent: "agent-a[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt(10, 5),
+                last_seen_at: dt(10, 15),
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Seed events for copilot usage, escalations, backlog anomalies, and lock health
+    let make_ev = |id: &str,
+                   repo: &str,
+                   agent: &str,
+                   event: &str,
+                   issue_number: Option<u64>,
+                   ts: DateTime<Utc>,
+                   fields: Map<String, serde_json::Value>| {
+        let corr = CorrelationContext {
+            agent: agent.to_string(),
+            repo: repo.to_string(),
+            run_id: "run-kpi".to_string(),
+            issue_number,
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(LogLevel::Info, event, &corr, ts, fields);
+        rec.event_id = id.to_string();
+        rec
+    };
+
+    let mut copilot_a = Map::new();
+    copilot_a.insert("ai_credits".to_string(), json!(3.0));
+    copilot_a.insert("input_tokens".to_string(), json!(9_000));
+    copilot_a.insert("output_tokens".to_string(), json!(1_500));
+
+    let mut copilot_b = Map::new();
+    copilot_b.insert("ai_credits".to_string(), json!(1.0));
+    copilot_b.insert("input_tokens".to_string(), json!(3_000));
+    copilot_b.insert("output_tokens".to_string(), json!(500));
+
+    let mut esc_fields = Map::new();
+    esc_fields.insert("reason_code".to_string(), json!("max_rework_rounds"));
+
+    let mut acq_1 = Map::new();
+    acq_1.insert("wait_ms".to_string(), json!(100));
+    let mut acq_2 = Map::new();
+    acq_2.insert("wait_ms".to_string(), json!(400));
+    let mut rel_1 = Map::new();
+    rel_1.insert("hold_ms".to_string(), json!(1_000));
+    let mut rel_2 = Map::new();
+    rel_2.insert("hold_ms".to_string(), json!(2_000));
+
+    let seed_events = vec![
+        make_ev(
+            "kpi-copilot-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::COPILOT_COMPLETED,
+            Some(10),
+            dt(8, 45),
+            copilot_a,
+        ),
+        make_ev(
+            "kpi-copilot-b",
+            "octo/beta",
+            "agent-b[bot]",
+            events::COPILOT_COMPLETED,
+            Some(20),
+            dt(9, 25),
+            copilot_b,
+        ),
+        make_ev(
+            "kpi-esc-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::ESCALATION_TRIGGERED,
+            Some(30),
+            dt(10, 12),
+            esc_fields,
+        ),
+        make_ev(
+            "kpi-anom-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::BACKLOG_ROW_MALFORMED,
+            None,
+            dt(10, 14),
+            Map::new(),
+        ),
+        make_ev(
+            "lock-acq-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::LOCK_ACQUIRED,
+            Some(10),
+            dt(8, 20),
+            acq_1,
+        ),
+        make_ev(
+            "lock-cont-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::LOCK_CONTENTION,
+            Some(10),
+            dt(8, 21),
+            Map::new(),
+        ),
+        make_ev(
+            "lock-rel-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::LOCK_RELEASED,
+            Some(10),
+            dt(8, 22),
+            rel_1,
+        ),
+        make_ev(
+            "lock-retry-a",
+            "octo/alpha",
+            "agent-a[bot]",
+            events::BACKLOG_CONFLICT_RETRYING,
+            Some(10),
+            dt(8, 23),
+            Map::new(),
+        ),
+        make_ev(
+            "lock-acq-b",
+            "octo/beta",
+            "agent-b[bot]",
+            events::LOCK_ACQUIRED,
+            Some(20),
+            dt(9, 10),
+            acq_2,
+        ),
+        make_ev(
+            "lock-stale-b",
+            "octo/beta",
+            "agent-b[bot]",
+            events::LOCK_STALE_DELETED,
+            Some(20),
+            dt(9, 11),
+            Map::new(),
+        ),
+        make_ev(
+            "lock-exh-b",
+            "octo/beta",
+            "agent-b[bot]",
+            events::LOCK_ACQUIRE_EXHAUSTED,
+            Some(20),
+            dt(9, 12),
+            Map::new(),
+        ),
+        make_ev(
+            "lock-rel-b",
+            "octo/beta",
+            "agent-b[bot]",
+            events::LOCK_RELEASED,
+            Some(20),
+            dt(9, 13),
+            rel_2,
+        ),
+    ];
+    store.ingest_events(&seed_events).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let policy = TelemetryAuthConfig {
+        ingest_token: Some(SecretString::new("ingest-secret")),
+        read_token: Some(SecretString::new("read-secret")),
+        allow_insecure_no_auth: false,
+    }
+    .resolve(addr)
+    .expect("auth");
+    let app = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig {
+            auth: policy,
+            ..Default::default()
+        },
+    );
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{addr}");
+
+    // 1. Auth enforcement on both endpoints
+    for path in ["/v1/kpis/summary", "/v1/locks/health"] {
+        assert_eq!(
+            client
+                .get(format!("{base_url}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base_url}{path}"))
+                .bearer_auth("ingest-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // 2. GET /v1/kpis/summary — all repos
+    let all_kpis: KpisSummaryResponse = client
+        .get(format!("{base_url}/v1/kpis/summary"))
+        .query(&[
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_kpis.merged_prs, 2);
+    assert_eq!(all_kpis.human_merged_prs, 1);
+    assert_eq!(all_kpis.active_conwip, 1);
+    assert_eq!(all_kpis.lead_time_ms.count, 2);
+    assert_eq!(all_kpis.cycle_time_ms.count, 2);
+    assert_eq!(
+        all_kpis.escalations_by_reason.get("max_rework_rounds"),
+        Some(&1)
+    );
+    assert_eq!(all_kpis.backlog_row_malformed_count, 1);
+    assert_eq!(all_kpis.backlog_prerequisite_anomaly_count, 0);
+    assert!((all_kpis.total_ai_credits - 4.0).abs() < 1e-6);
+    assert!((all_kpis.credits_per_merge.unwrap() - 2.0).abs() < 1e-6);
+    assert!((all_kpis.tokens_per_merge.unwrap() - 7_000.0).abs() < 1e-6);
+    // 7 non-overlapping phase bucket means sum to mean lead time (3_600_000ms), orthogonal to rework_ms
+    let pb = &all_kpis.phase_breakdown;
+    let phase_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
+        + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
+        + pb.active_agent_execution_ms.mean_ms.unwrap()
+        + pb.remote_ci_wait_ms.mean_ms.unwrap()
+        + pb.peer_review_queue_wait_ms.mean_ms.unwrap()
+        + pb.human_wait_ms.mean_ms.unwrap()
+        + pb.unattributed_gap_ms.mean_ms.unwrap();
+    assert!((phase_mean_sum - all_kpis.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
+    assert_eq!(pb.rework_ms.count, 2);
+    assert!((pb.rework_ms.mean_ms.unwrap() - 225_000.0).abs() < 1e-6);
+
+    // 3. GET /v1/kpis/summary — single repo (octo/alpha)
+    let alpha_kpis: KpisSummaryResponse = client
+        .get(format!("{base_url}/v1/kpis/summary"))
+        .query(&[
+            ("repo", "octo/alpha"),
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alpha_kpis.merged_prs, 1);
+    assert_eq!(alpha_kpis.human_merged_prs, 0);
+    assert_eq!(alpha_kpis.active_conwip, 1);
+    assert!((alpha_kpis.total_ai_credits - 3.0).abs() < 1e-6);
+    assert!((alpha_kpis.phase_breakdown.rework_ms.p50_ms.unwrap() - 450_000.0).abs() < 1e-6);
+
+    // 4. GET /v1/kpis/summary — per-agent slicing (agent-b[bot] reviewed alpha#10 but authored beta#20)
+    let agent_b_kpis: KpisSummaryResponse = client
+        .get(format!("{base_url}/v1/kpis/summary"))
+        .query(&[
+            ("agent", "agent-b[bot]"),
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agent_b_kpis.merged_prs, 1);
+    assert_eq!(agent_b_kpis.human_merged_prs, 1);
+    assert!(agent_b_kpis.escalations_by_reason.is_empty());
+    assert!((agent_b_kpis.total_ai_credits - 1.0).abs() < 1e-6);
+
+    // 5. GET /v1/locks/health — all repos
+    let all_locks: LocksHealthResponse = client
+        .get(format!("{base_url}/v1/locks/health"))
+        .query(&[
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_locks.acquisitions, 2);
+    assert_eq!(all_locks.contention_events, 1);
+    assert!((all_locks.contention_rate - (1.0 / 3.0)).abs() < 1e-9);
+    assert_eq!(all_locks.stale_locks_deleted, 1);
+    assert_eq!(all_locks.acquire_exhausted_count, 1);
+    assert_eq!(all_locks.conflict_retries, 1);
+    assert_eq!(all_locks.lock_wait_ms.count, 2);
+    assert_eq!(all_locks.lock_hold_ms.count, 2);
+
+    // 6. GET /v1/locks/health — single repo (octo/alpha)
+    let alpha_locks: LocksHealthResponse = client
+        .get(format!("{base_url}/v1/locks/health"))
+        .query(&[
+            ("repo", "octo/alpha"),
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T11:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alpha_locks.acquisitions, 1);
+    assert_eq!(alpha_locks.contention_events, 1);
+    assert!((alpha_locks.contention_rate - 0.5).abs() < 1e-9);
+    assert_eq!(alpha_locks.stale_locks_deleted, 0);
+    assert_eq!(alpha_locks.conflict_retries, 1);
+
+    // 7. Empty window -> 200 zeroed; inverted window -> 400
+    let empty_kpis: KpisSummaryResponse = client
+        .get(format!("{base_url}/v1/kpis/summary"))
+        .query(&[
+            ("from", "2026-12-13T00:00:00Z"),
+            ("to", "2026-12-14T00:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_kpis.merged_prs, 0);
+    assert_eq!(empty_kpis.credits_per_merge, None);
+
+    let empty_locks: LocksHealthResponse = client
+        .get(format!("{base_url}/v1/locks/health"))
+        .query(&[
+            ("from", "2026-12-13T00:00:00Z"),
+            ("to", "2026-12-14T00:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_locks.acquisitions, 0);
+    assert_eq!(empty_locks.contention_rate, 0.0);
+
+    for path in ["/v1/kpis/summary", "/v1/locks/health"] {
+        assert_eq!(
+            client
+                .get(format!("{base_url}{path}"))
+                .query(&[
+                    ("from", "2026-12-14T00:00:00Z"),
+                    ("to", "2026-12-13T00:00:00Z"),
+                ])
+                .bearer_auth("read-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() {
     use fabrica_core::secret::{SecretRedactor, SecretString};
     use fabrica_core::telemetry_api::{

@@ -29,6 +29,7 @@ estimated_reading_time: 3
 | `vitest.config.ts`  | Vitest 5 (`jsdom` + Testing Library) unit and component test configuration               |
 | `.oxlintrc.json`    | Oxlint 1 + `oxlint-tsgolint` type-aware lint and CSP/XSS security rules                  |
 | `.prettierignore`   | Excludes generated API schemas, build artifacts, lockfile, and Markdown (`*.md`)         |
+| `src/api/`          | OpenAPI generated schema (`generated/schema.d.ts`) and typed `openapi-fetch` client      |
 | `src/styles/`       | Semantic CSS custom property tokens (`tokens.css`) supporting `prefers-color-scheme`     |
 | `src/App.tsx`       | Root application shell and client-side `react-router` route tree                         |
 | `src/test/setup.ts` | Shared Vitest setup registering `@testing-library/jest-dom/vitest` matchers              |
@@ -39,6 +40,7 @@ Run all local quality gates from `webapp/` before committing changes:
 
 ```bash
 npm ci
+npm run api:check
 npm run format:check
 npm run lint
 npm run typecheck

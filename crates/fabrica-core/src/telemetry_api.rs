@@ -562,6 +562,7 @@ pub struct DurationDistribution {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PhaseBreakdownSummary {
     pub pre_claim_triage_wait_ms: DurationDistribution,
     pub pre_claim_backlog_wait_ms: DurationDistribution,
@@ -574,6 +575,7 @@ pub struct PhaseBreakdownSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KpisSummaryResponse {
     pub merged_prs: u64,
     pub human_merged_prs: u64,
@@ -752,6 +754,7 @@ pub struct ReviewsEffectivenessResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LocksHealthResponse {
     pub acquisitions: u64,
     pub contention_events: u64,
