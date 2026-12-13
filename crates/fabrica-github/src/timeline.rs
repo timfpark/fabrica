@@ -302,6 +302,7 @@ impl HttpGitHubTimelineClient {
         let mut items: Vec<T> = serde_json::from_str(&first_page.body)
             .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
         let mut next_url = first_page.next_url;
+        let is_multi_page = next_url.is_some();
 
         for _ in 1..MAX_PAGINATION_PAGES {
             let Some(url) = next_url.take() else {
@@ -317,9 +318,11 @@ impl HttpGitHubTimelineClient {
             next_url = page.next_url;
         }
 
+        // Only return page 1's ETag for single-page responses; on multi-page chronological
+        // timelines, new events append to later pages while page 1's ETag remains unchanged.
         Ok(ConditionalResponse::Modified {
             value: items,
-            etag: first_etag,
+            etag: if is_multi_page { None } else { first_etag },
         })
     }
 }
@@ -803,7 +806,9 @@ mod tests {
         let ConditionalResponse::Modified { value, etag } = first else {
             panic!("expected Modified response");
         };
-        assert_eq!(etag.as_deref(), Some("W/\"tl-etag-1\""));
+        // Multi-page timeline omits page 1's ETag so subsequent polls do not miss
+        // chronological events appended to later pages.
+        assert_eq!(etag, None);
         assert_eq!(value.len(), 3);
         assert_eq!(value[0].github_event_id, "2001");
         assert_eq!(value[0].event_type, "labeled");
@@ -813,8 +818,9 @@ mod tests {
         assert_eq!(value[2].github_event_id, "CE_pr_link");
         assert_eq!(value[2].pr_number, Some(77));
 
+        // Explicit single-page ETag conditional request still short-circuits on 304.
         let second = client
-            .fetch_issue_timeline("octo/demo", 45, etag.as_deref())
+            .fetch_issue_timeline("octo/demo", 45, Some("W/\"tl-etag-1\""))
             .await
             .unwrap();
         assert_eq!(second, ConditionalResponse::NotModified);
