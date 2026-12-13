@@ -1,0 +1,377 @@
+.container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.chartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.svgFrame {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  padding: var(--space-3) var(--space-3) var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 4rem;
+  overflow: visible;
+}
+
+.track {
+  fill: var(--color-chart-track);
+}
+
+.gridLine {
+  stroke: var(--color-border);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.humanPauseBand {
+  fill: var(--color-gantt-human-band);
+}
+
+.bar {
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.bar:focus-visible {
+  outline: none;
+  stroke: var(--color-focus-ring);
+  stroke-width: 2;
+}
+
+.barDimmed {
+  opacity: 0.4;
+}
+
+.barActive {
+  stroke: var(--color-text);
+  stroke-width: 1.75;
+}
+
+.barHumanPause {
+  stroke: var(--color-danger-border);
+  stroke-width: 1.25;
+}
+
+.divider {
+  stroke: var(--color-surface);
+  stroke-width: 1;
+}
+
+.handoffLine {
+  stroke: var(--color-gantt-handoff);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 2;
+}
+
+.handoffMarker {
+  fill: var(--color-gantt-handoff);
+  stroke: var(--color-surface);
+  stroke-width: 1;
+}
+
+.phaseTriage {
+  fill: var(--color-phase-triage);
+  background-color: var(--color-phase-triage);
+}
+
+.phaseBacklog {
+  fill: var(--color-phase-backlog);
+  background-color: var(--color-phase-backlog);
+}
+
+.phaseExecution {
+  fill: var(--color-phase-execution);
+  background-color: var(--color-phase-execution);
+}
+
+.phaseCi {
+  fill: var(--color-phase-ci);
+  background-color: var(--color-phase-ci);
+}
+
+.phaseReview {
+  fill: var(--color-phase-review);
+  background-color: var(--color-phase-review);
+}
+
+.phaseHuman {
+  fill: var(--color-phase-human);
+  background-color: var(--color-phase-human);
+}
+
+.phaseGap {
+  fill: var(--color-phase-gap);
+  background-color: var(--color-phase-gap);
+}
+
+.axisRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.axisSummary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--color-text-secondary);
+}
+
+.compressionNote {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+}
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--text-xs);
+}
+
+.inspectorHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.inspectorTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+  font-size: var(--text-sm);
+  color: var(--color-text);
+}
+
+.inspectorMetrics {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.inspectorMetaRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--color-text-secondary);
+}
+
+.inspectorHint {
+  color: var(--color-text-muted);
+}
+
+.clearPinButton {
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.clearPinButton:hover {
+  background-color: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.1875rem var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+.legendValue {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.swatchHumanPause {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+  background-color: var(--color-gantt-human-band);
+  border: 1px solid var(--color-danger-border);
+  flex-shrink: 0;
+}
+
+.swatchHandoff {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+  background-color: var(--color-gantt-handoff);
+  flex-shrink: 0;
+}
+
+.handoffStrip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-accent-border);
+  background-color: var(--color-accent-subtle);
+  font-size: var(--text-xs);
+}
+
+.handoffStripTitle {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.handoffList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.handoffItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+}
+
+.monoText {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+}
+
+.pausePill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-danger-border);
+  background-color: var(--color-danger-bg);
+  color: var(--color-danger-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.handoffPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-accent-border);
+  background-color: var(--color-accent-subtle);
+  color: var(--color-accent);
+  font-size: var(--text-xs);
+}
+
+.agentPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.signalsCell {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.spanRow {
+  cursor: pointer;
+}
+
+.spanRowActive {
+  background-color: var(--color-accent-subtle);
+}
+
+.spanSelectButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.spanSelectButton:hover {
+  color: var(--color-accent);
+}

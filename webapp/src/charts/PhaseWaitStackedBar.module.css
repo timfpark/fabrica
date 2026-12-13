@@ -1,0 +1,217 @@
+.container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.chartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 2.25rem;
+  overflow: visible;
+}
+
+.track {
+  fill: var(--color-chart-track);
+}
+
+.segment {
+  transition: opacity 120ms ease;
+}
+
+.segmentDimmed {
+  opacity: 0.45;
+}
+
+.segmentActive {
+  stroke: var(--color-text);
+  stroke-width: 1.5;
+}
+
+.divider {
+  stroke: var(--color-surface);
+  stroke-width: 1;
+}
+
+.phaseTriage {
+  fill: var(--color-phase-triage);
+  background-color: var(--color-phase-triage);
+}
+
+.phaseBacklog {
+  fill: var(--color-phase-backlog);
+  background-color: var(--color-phase-backlog);
+}
+
+.phaseExecution {
+  fill: var(--color-phase-execution);
+  background-color: var(--color-phase-execution);
+}
+
+.phaseCi {
+  fill: var(--color-phase-ci);
+  background-color: var(--color-phase-ci);
+}
+
+.phaseReview {
+  fill: var(--color-phase-review);
+  background-color: var(--color-phase-review);
+}
+
+.phaseHuman {
+  fill: var(--color-phase-human);
+  background-color: var(--color-phase-human);
+}
+
+.phaseGap {
+  fill: var(--color-phase-gap);
+  background-color: var(--color-phase-gap);
+}
+
+.inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--text-xs);
+}
+
+.inspectorTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.inspectorMetrics {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.legendButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.25rem var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.legendButton:hover {
+  background-color: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
+.legendButtonActive {
+  border-color: var(--color-accent-border);
+  background-color: var(--color-accent-subtle);
+  color: var(--color-text);
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.legendValue {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.bucketCell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rowActive {
+  background-color: var(--color-accent-subtle);
+}
+
+.reworkCallout {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-warning-border);
+  background-color: var(--color-warning-bg);
+}
+
+.reworkHeader {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.reworkTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-warning-text);
+}
+
+.reworkNote {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.reworkStats {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text);
+}
+
+.reworkStatItem {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.reworkStatLabel {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}

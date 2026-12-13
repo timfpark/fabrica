@@ -1,0 +1,834 @@
+import type { components } from "../api/client";
+import { formatCompactUtc, formatDurationMs } from "../lib/format";
+import { PHASE_WAIT_BUCKETS } from "./phaseWaitGeometry";
+import type { PhaseBucket } from "./phaseWaitGeometry";
+
+export type PhaseSpan = components["schemas"]["PhaseSpan"];
+export type TimelineEntry = components["schemas"]["TimelineEntry"];
+
+export type HandoffDirection =
+  "author_to_reviewer" | "reviewer_to_author" | "agent_handoff";
+
+export interface PhaseGanttHandoff {
+  readonly id: string;
+  readonly ts: string;
+  readonly tsMs: number;
+  readonly x: number;
+  readonly fromAgent: string;
+  readonly toAgent: string;
+  readonly event: string;
+  readonly stage: string | null;
+  readonly direction: HandoffDirection;
+  readonly label: string;
+  readonly spanIndex: number | null;
+}
+
+export interface PhaseGanttBar {
+  readonly id: string;
+  readonly index: number;
+  readonly bucket: PhaseBucket;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly startAt: string;
+  readonly endAt: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly durationMs: number;
+  readonly share: number;
+  readonly x: number;
+  readonly width: number;
+  readonly compressed: boolean;
+  readonly isHumanPause: boolean;
+  readonly pauseReasons: ReadonlyArray<string>;
+  readonly agents: ReadonlyArray<string>;
+  readonly handoffs: ReadonlyArray<PhaseGanttHandoff>;
+}
+
+export interface PhaseGanttTick {
+  readonly index: number;
+  readonly tsMs: number;
+  readonly x: number;
+  readonly label: string;
+}
+
+export interface PhaseGanttLayoutOptions {
+  readonly viewBoxWidth?: number;
+  readonly viewBoxHeight?: number;
+  readonly barHeight?: number;
+  readonly minSpanWidth?: number;
+  readonly tickCount?: number;
+}
+
+export interface PhaseGanttLayout {
+  readonly viewBoxWidth: number;
+  readonly viewBoxHeight: number;
+  readonly barY: number;
+  readonly barHeight: number;
+  readonly domainStartMs: number | null;
+  readonly domainEndMs: number | null;
+  readonly totalWallClockMs: number;
+  readonly totalSpanDurationMs: number;
+  readonly humanPauseCount: number;
+  readonly humanPauseDurationMs: number;
+  readonly hasDynamicRangeCompression: boolean;
+  readonly presentBuckets: ReadonlyArray<{
+    readonly bucket: PhaseBucket;
+    readonly label: string;
+    readonly shortLabel: string;
+    readonly totalDurationMs: number;
+    readonly count: number;
+  }>;
+  readonly bars: ReadonlyArray<PhaseGanttBar>;
+  readonly handoffs: ReadonlyArray<PhaseGanttHandoff>;
+  readonly ticks: ReadonlyArray<PhaseGanttTick>;
+}
+
+export const DEFAULT_GANTT_VIEWBOX_WIDTH = 800;
+export const DEFAULT_GANTT_VIEWBOX_HEIGHT = 64;
+export const DEFAULT_GANTT_BAR_HEIGHT = 30;
+export const DEFAULT_GANTT_MIN_SPAN_WIDTH = 12;
+export const DEFAULT_GANTT_TICK_COUNT = 5;
+
+const BUCKET_META_MAP: ReadonlyMap<
+  PhaseBucket,
+  { readonly label: string; readonly shortLabel: string }
+> = new Map(
+  PHASE_WAIT_BUCKETS.map((spec) => [
+    spec.bucket,
+    { label: spec.label, shortLabel: spec.shortLabel },
+  ]),
+);
+
+const HUMAN_PAUSE_LABELS = new Set(["needs-clarification", "needs-human"]);
+
+interface NormalizedSpan {
+  readonly originalIndex: number;
+  readonly bucket: PhaseBucket;
+  readonly startAt: string;
+  readonly endAt: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly durationMs: number;
+}
+
+interface ParsedEntry {
+  readonly entry: TimelineEntry;
+  readonly tsMs: number;
+  readonly originalIndex: number;
+}
+
+interface RawSlot {
+  readonly kind: "span" | "gap";
+  readonly spanIndex: number | null;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly durationMs: number;
+}
+
+interface LaidOutSlot extends RawSlot {
+  readonly x: number;
+  readonly width: number;
+  readonly compressed: boolean;
+}
+
+function getBucketMeta(bucket: PhaseBucket): {
+  readonly label: string;
+  readonly shortLabel: string;
+} {
+  return (
+    BUCKET_META_MAP.get(bucket) ?? {
+      label: bucket.replace(/_/g, " "),
+      shortLabel: bucket.replace(/_/g, " "),
+    }
+  );
+}
+
+function parseSortedEntries(
+  entries: ReadonlyArray<TimelineEntry>,
+): ReadonlyArray<ParsedEntry> {
+  const parsed: ParsedEntry[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const tsMs = Date.parse(entry.ts);
+    if (!Number.isNaN(tsMs)) {
+      parsed.push({ entry, tsMs, originalIndex: i });
+    }
+  }
+  parsed.sort((a, b) => {
+    if (a.tsMs !== b.tsMs) {
+      return a.tsMs - b.tsMs;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+  return parsed;
+}
+
+function extractLabelsFromDetails(details: unknown): ReadonlyArray<string> {
+  if (
+    details === null ||
+    typeof details !== "object" ||
+    Array.isArray(details)
+  ) {
+    return [];
+  }
+  const labels: string[] = [];
+
+  for (const [key, val] of Object.entries(details)) {
+    if (
+      (key === "label_name" || key === "label") &&
+      typeof val === "string" &&
+      val.trim().length > 0
+    ) {
+      labels.push(val.trim().toLowerCase());
+    } else if (key === "labels" && Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string" && item.trim().length > 0) {
+          labels.push(item.trim().toLowerCase());
+        }
+      }
+    }
+  }
+
+  return labels;
+}
+
+function isReviewEntry(entry: TimelineEntry): boolean {
+  if (entry.stage === "review") {
+    return true;
+  }
+  const lowerEvent = entry.event.toLowerCase();
+  return lowerEvent.startsWith("review.");
+}
+
+function detectPauseReasons(
+  span: NormalizedSpan,
+  entries: ReadonlyArray<ParsedEntry>,
+): ReadonlyArray<string> {
+  if (span.bucket === "pre_claim_triage_wait") {
+    return ["needs-triage"];
+  }
+  if (span.bucket !== "human_wait") {
+    return [];
+  }
+
+  const reasons = new Set<string>();
+  const toleranceMs = 1_000;
+  const windowStart = span.startMs - toleranceMs;
+  const windowEnd = span.endMs + toleranceMs;
+
+  // Track human-wait labels that are active across the span window.
+  const openLabels = new Set<string>();
+
+  for (const { entry, tsMs } of entries) {
+    const lowerEvent = entry.event.toLowerCase();
+    const labels = extractLabelsFromDetails(entry.details);
+
+    if (lowerEvent === "labeled") {
+      for (const label of labels) {
+        if (HUMAN_PAUSE_LABELS.has(label)) {
+          if (tsMs <= windowEnd) {
+            openLabels.add(label);
+            if (tsMs >= windowStart) {
+              reasons.add(label);
+            }
+          }
+        }
+      }
+    } else if (lowerEvent === "unlabeled") {
+      for (const label of labels) {
+        if (HUMAN_PAUSE_LABELS.has(label)) {
+          if (tsMs >= windowStart && tsMs <= windowEnd) {
+            reasons.add(label);
+          }
+          if (tsMs < windowStart) {
+            openLabels.delete(label);
+          }
+        }
+      }
+    }
+
+    if (
+      tsMs >= windowStart &&
+      tsMs <= windowEnd &&
+      (lowerEvent === "pr.handoff_human_merge" ||
+        lowerEvent.includes("handoff_human_merge"))
+    ) {
+      reasons.add("pr.handoff_human_merge");
+    }
+  }
+
+  for (const label of openLabels) {
+    reasons.add(label);
+  }
+
+  if (reasons.size === 0) {
+    return ["human_wait"];
+  }
+  return Array.from(reasons);
+}
+
+function collectSpanAgents(
+  span: NormalizedSpan,
+  entries: ReadonlyArray<ParsedEntry>,
+): ReadonlyArray<string> {
+  const agents: string[] = [];
+  const seen = new Set<string>();
+  const toleranceMs = 1_000;
+  const windowStart = span.startMs - toleranceMs;
+  const windowEnd = span.endMs + toleranceMs;
+
+  for (const { entry, tsMs } of entries) {
+    if (entry.source !== "runner") {
+      continue;
+    }
+    if (tsMs < windowStart || tsMs > windowEnd) {
+      continue;
+    }
+    const actor = entry.agent_or_actor?.trim() ?? "";
+    if (actor.length > 0 && !seen.has(actor)) {
+      seen.add(actor);
+      agents.push(actor);
+    }
+  }
+  return agents;
+}
+
+function projectTimestampToX(
+  tsMs: number,
+  domainStartMs: number,
+  domainEndMs: number,
+  slots: ReadonlyArray<LaidOutSlot>,
+  viewBoxWidth: number,
+): number {
+  if (slots.length === 0 || domainEndMs <= domainStartMs) {
+    return viewBoxWidth / 2;
+  }
+  if (tsMs <= domainStartMs) {
+    return 0;
+  }
+  if (tsMs >= domainEndMs) {
+    return viewBoxWidth;
+  }
+
+  for (const slot of slots) {
+    if (tsMs < slot.startMs) {
+      return slot.x;
+    }
+    if (tsMs <= slot.endMs) {
+      const spanRange = slot.endMs - slot.startMs;
+      if (spanRange <= 0) {
+        return slot.x + slot.width / 2;
+      }
+      const ratio = (tsMs - slot.startMs) / spanRange;
+      return slot.x + ratio * slot.width;
+    }
+  }
+
+  return viewBoxWidth;
+}
+
+function findContainingSpanIndex(
+  tsMs: number,
+  spans: ReadonlyArray<NormalizedSpan>,
+): number | null {
+  if (spans.length === 0) {
+    return null;
+  }
+
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    if (tsMs >= span.startMs && tsMs <= span.endMs) {
+      return i;
+    }
+  }
+
+  // Fallback to nearest span by midpoint distance.
+  let bestIndex = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    const dist =
+      tsMs < span.startMs
+        ? span.startMs - tsMs
+        : Math.max(0, tsMs - span.endMs);
+    if (dist < bestDistance) {
+      bestDistance = dist;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+function formatTickLabel(
+  tsMs: number,
+  domainStartMs: number,
+  totalWallClockMs: number,
+  isBoundary: boolean,
+): string {
+  if (isBoundary || totalWallClockMs <= 0) {
+    return formatCompactUtc(new Date(tsMs).toISOString());
+  }
+  const offsetMs = Math.max(0, tsMs - domainStartMs);
+  return `+${formatDurationMs(offsetMs)}`;
+}
+
+function computeLaidOutSlots(
+  spans: ReadonlyArray<NormalizedSpan>,
+  viewBoxWidth: number,
+  requestedMinSpanWidth: number,
+): ReadonlyArray<LaidOutSlot> {
+  if (spans.length === 0) {
+    return [];
+  }
+
+  if (spans.length === 1) {
+    const only = spans[0]!;
+    return [
+      {
+        kind: "span",
+        spanIndex: 0,
+        startMs: only.startMs,
+        endMs: only.endMs,
+        durationMs: only.durationMs,
+        x: 0,
+        width: viewBoxWidth,
+        compressed: false,
+      },
+    ];
+  }
+
+  const rawSlots: RawSlot[] = [];
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    if (i > 0) {
+      const prev = spans[i - 1]!;
+      if (span.startMs > prev.endMs) {
+        rawSlots.push({
+          kind: "gap",
+          spanIndex: null,
+          startMs: prev.endMs,
+          endMs: span.startMs,
+          durationMs: span.startMs - prev.endMs,
+        });
+      }
+    }
+    rawSlots.push({
+      kind: "span",
+      spanIndex: i,
+      startMs: span.startMs,
+      endMs: span.endMs,
+      durationMs: Math.max(0, span.endMs - span.startMs),
+    });
+  }
+
+  const totalRawDuration = rawSlots.reduce(
+    (sum, slot) => sum + slot.durationMs,
+    0,
+  );
+
+  // If all spans are zero-duration at the exact same timestamp, distribute evenly.
+  if (totalRawDuration <= 0) {
+    const equalWidth = viewBoxWidth / spans.length;
+    return spans.map((span, idx) => ({
+      kind: "span" as const,
+      spanIndex: idx,
+      startMs: span.startMs,
+      endMs: span.endMs,
+      durationMs: span.durationMs,
+      x: idx * equalWidth,
+      width:
+        idx === spans.length - 1
+          ? Math.max(0, viewBoxWidth - idx * equalWidth)
+          : equalWidth,
+      compressed: false,
+    }));
+  }
+
+  const effectiveMinWidth = Math.min(
+    requestedMinSpanWidth,
+    viewBoxWidth / spans.length,
+  );
+
+  // Iteratively lock span slots whose proportional width falls below
+  // `effectiveMinWidth`, then distribute remaining width across unlocked slots.
+  const lockedIndices = new Map<number, number>();
+  let unlockedIndices = rawSlots.map((_, idx) => idx);
+  let remainingWidth = viewBoxWidth;
+
+  while (unlockedIndices.length > 0) {
+    const unlockedDuration = unlockedIndices.reduce(
+      (sum, idx) => sum + rawSlots[idx]!.durationMs,
+      0,
+    );
+    let lockedAny = false;
+    const nextUnlocked: number[] = [];
+
+    for (const idx of unlockedIndices) {
+      const slot = rawSlots[idx]!;
+      if (slot.kind !== "span") {
+        nextUnlocked.push(idx);
+        continue;
+      }
+
+      const proportionalWidth =
+        unlockedDuration > 0
+          ? (slot.durationMs / unlockedDuration) * remainingWidth
+          : 0;
+
+      if (proportionalWidth < effectiveMinWidth) {
+        lockedIndices.set(idx, effectiveMinWidth);
+        remainingWidth = Math.max(0, remainingWidth - effectiveMinWidth);
+        lockedAny = true;
+      } else {
+        nextUnlocked.push(idx);
+      }
+    }
+
+    unlockedIndices = nextUnlocked;
+    if (!lockedAny) {
+      break;
+    }
+  }
+
+  const unlockedDuration = unlockedIndices.reduce(
+    (sum, idx) => sum + rawSlots[idx]!.durationMs,
+    0,
+  );
+
+  // If all remaining unlocked slots have 0 duration (e.g. only 0ms gaps),
+  // redistribute any leftover width equally across locked spans.
+  const extraPerSpan =
+    unlockedDuration <= 0 && remainingWidth > 0 && spans.length > 0
+      ? remainingWidth / spans.length
+      : 0;
+
+  const laidOut: LaidOutSlot[] = [];
+  let cursorX = 0;
+
+  for (let i = 0; i < rawSlots.length; i += 1) {
+    const slot = rawSlots[i]!;
+    const isLast = i === rawSlots.length - 1;
+    let width: number;
+    let compressed = false;
+
+    const lockedWidth = lockedIndices.get(i);
+    if (lockedWidth !== undefined) {
+      width = lockedWidth + extraPerSpan;
+      const rawProportional =
+        (slot.durationMs / totalRawDuration) * viewBoxWidth;
+      compressed = rawProportional < effectiveMinWidth - 1e-6;
+    } else if (unlockedDuration > 0) {
+      width = (slot.durationMs / unlockedDuration) * remainingWidth;
+    } else {
+      width = 0;
+    }
+
+    if (isLast) {
+      width = Math.max(0, viewBoxWidth - cursorX);
+    }
+
+    laidOut.push({
+      ...slot,
+      x: cursorX,
+      width,
+      compressed,
+    });
+    cursorX += width;
+  }
+
+  return laidOut;
+}
+
+/**
+ * Pure-math layout for the horizontal wall-clock SVG Gantt phase-span timeline.
+ * Enforces a minimum visible/focusable bar width under extreme dynamic ranges
+ * (e.g. seconds-long CI runs next to multi-day human pauses) without overlapping
+ * bars or overflowing `viewBoxWidth`, while projecting multi-agent handoff
+ * markers and time-axis ticks onto the exact piecewise-linear timeline.
+ */
+export function computePhaseGanttLayout(
+  phaseSpans: ReadonlyArray<PhaseSpan>,
+  entries: ReadonlyArray<TimelineEntry> = [],
+  options: PhaseGanttLayoutOptions = {},
+): PhaseGanttLayout {
+  const viewBoxWidth = Math.max(
+    1,
+    options.viewBoxWidth ?? DEFAULT_GANTT_VIEWBOX_WIDTH,
+  );
+  const viewBoxHeight = Math.max(
+    1,
+    options.viewBoxHeight ?? DEFAULT_GANTT_VIEWBOX_HEIGHT,
+  );
+  const barHeight = Math.min(
+    viewBoxHeight,
+    Math.max(1, options.barHeight ?? DEFAULT_GANTT_BAR_HEIGHT),
+  );
+  const barY = Math.round((viewBoxHeight - barHeight) / 2);
+  const requestedMinSpanWidth = Math.max(
+    0,
+    options.minSpanWidth ?? DEFAULT_GANTT_MIN_SPAN_WIDTH,
+  );
+  const tickCount = Math.max(2, options.tickCount ?? DEFAULT_GANTT_TICK_COUNT);
+
+  const normalizedSpans: NormalizedSpan[] = [];
+  for (let i = 0; i < phaseSpans.length; i += 1) {
+    const span = phaseSpans[i]!;
+    const startMs = Date.parse(span.start_at);
+    const parsedEndMs = Date.parse(span.end_at);
+    if (Number.isNaN(startMs) || Number.isNaN(parsedEndMs)) {
+      continue;
+    }
+    const endMs = Math.max(startMs, parsedEndMs);
+    const durationMs =
+      Number.isFinite(span.duration_ms) && span.duration_ms >= 0
+        ? span.duration_ms
+        : Math.max(0, endMs - startMs);
+
+    normalizedSpans.push({
+      originalIndex: i,
+      bucket: span.bucket,
+      startAt: span.start_at,
+      endAt: span.end_at,
+      startMs,
+      endMs,
+      durationMs,
+    });
+  }
+
+  normalizedSpans.sort((a, b) => {
+    if (a.startMs !== b.startMs) {
+      return a.startMs - b.startMs;
+    }
+    if (a.endMs !== b.endMs) {
+      return a.endMs - b.endMs;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  if (normalizedSpans.length === 0) {
+    return {
+      viewBoxWidth,
+      viewBoxHeight,
+      barY,
+      barHeight,
+      domainStartMs: null,
+      domainEndMs: null,
+      totalWallClockMs: 0,
+      totalSpanDurationMs: 0,
+      humanPauseCount: 0,
+      humanPauseDurationMs: 0,
+      hasDynamicRangeCompression: false,
+      presentBuckets: [],
+      bars: [],
+      handoffs: [],
+      ticks: [],
+    };
+  }
+
+  const domainStartMs = normalizedSpans[0]!.startMs;
+  const domainEndMs = normalizedSpans.reduce(
+    (maxEnd, span) => Math.max(maxEnd, span.endMs),
+    domainStartMs,
+  );
+  const totalWallClockMs = Math.max(0, domainEndMs - domainStartMs);
+  const totalSpanDurationMs = normalizedSpans.reduce(
+    (sum, span) => sum + span.durationMs,
+    0,
+  );
+
+  const sortedEntries = parseSortedEntries(entries);
+  const laidOutSlots = computeLaidOutSlots(
+    normalizedSpans,
+    viewBoxWidth,
+    requestedMinSpanWidth,
+  );
+
+  // Detect multi-agent handoffs between consecutive runner agents.
+  const handoffs: PhaseGanttHandoff[] = [];
+  let prevRunnerEntry: ParsedEntry | null = null;
+  let prevAgent = "";
+
+  for (const parsed of sortedEntries) {
+    if (parsed.entry.source !== "runner") {
+      continue;
+    }
+    const currAgent = parsed.entry.agent_or_actor?.trim() ?? "";
+    if (currAgent.length === 0) {
+      continue;
+    }
+
+    if (prevRunnerEntry !== null && currAgent !== prevAgent) {
+      let direction: HandoffDirection = "agent_handoff";
+      let label = "Agent handoff";
+
+      if (isReviewEntry(parsed.entry)) {
+        direction = "author_to_reviewer";
+        label = "Author → Peer Reviewer";
+      } else if (isReviewEntry(prevRunnerEntry.entry)) {
+        direction = "reviewer_to_author";
+        label = "Peer Reviewer → Author";
+      }
+
+      const x = projectTimestampToX(
+        parsed.tsMs,
+        domainStartMs,
+        domainEndMs,
+        laidOutSlots,
+        viewBoxWidth,
+      );
+      const spanIndex = findContainingSpanIndex(parsed.tsMs, normalizedSpans);
+
+      handoffs.push({
+        id: `handoff-${handoffs.length}-${parsed.entry.ts}`,
+        ts: parsed.entry.ts,
+        tsMs: parsed.tsMs,
+        x,
+        fromAgent: prevAgent,
+        toAgent: currAgent,
+        event: parsed.entry.event,
+        stage: parsed.entry.stage ?? null,
+        direction,
+        label,
+        spanIndex,
+      });
+    }
+
+    prevRunnerEntry = parsed;
+    prevAgent = currAgent;
+  }
+
+  // Group handoffs by span index for fast inspector lookup.
+  const handoffsBySpan = new Map<number, PhaseGanttHandoff[]>();
+  for (const handoff of handoffs) {
+    if (handoff.spanIndex !== null) {
+      const list = handoffsBySpan.get(handoff.spanIndex) ?? [];
+      list.push(handoff);
+      handoffsBySpan.set(handoff.spanIndex, list);
+    }
+  }
+
+  const bars: PhaseGanttBar[] = [];
+  const bucketTotals = new Map<
+    PhaseBucket,
+    { totalDurationMs: number; count: number }
+  >();
+  let humanPauseCount = 0;
+  let humanPauseDurationMs = 0;
+  let hasDynamicRangeCompression = false;
+
+  for (const slot of laidOutSlots) {
+    if (slot.kind !== "span" || slot.spanIndex === null) {
+      continue;
+    }
+    const span = normalizedSpans[slot.spanIndex]!;
+    const meta = getBucketMeta(span.bucket);
+    const isHumanPause =
+      span.bucket === "human_wait" || span.bucket === "pre_claim_triage_wait";
+    const pauseReasons = isHumanPause
+      ? detectPauseReasons(span, sortedEntries)
+      : [];
+    const agents = collectSpanAgents(span, sortedEntries);
+    const spanHandoffs = handoffsBySpan.get(slot.spanIndex) ?? [];
+
+    if (isHumanPause) {
+      humanPauseCount += 1;
+      humanPauseDurationMs += span.durationMs;
+    }
+    if (slot.compressed) {
+      hasDynamicRangeCompression = true;
+    }
+
+    const prevBucket = bucketTotals.get(span.bucket) ?? {
+      totalDurationMs: 0,
+      count: 0,
+    };
+    bucketTotals.set(span.bucket, {
+      totalDurationMs: prevBucket.totalDurationMs + span.durationMs,
+      count: prevBucket.count + 1,
+    });
+
+    bars.push({
+      id: `span-${slot.spanIndex}-${span.bucket}-${span.startAt}`,
+      index: slot.spanIndex,
+      bucket: span.bucket,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      startAt: span.startAt,
+      endAt: span.endAt,
+      startMs: span.startMs,
+      endMs: span.endMs,
+      durationMs: span.durationMs,
+      share:
+        totalSpanDurationMs > 0 ? span.durationMs / totalSpanDurationMs : 0,
+      x: slot.x,
+      width: slot.width,
+      compressed: slot.compressed,
+      isHumanPause,
+      pauseReasons,
+      agents,
+      handoffs: spanHandoffs,
+    });
+  }
+
+  const presentBuckets = PHASE_WAIT_BUCKETS.filter((spec) =>
+    bucketTotals.has(spec.bucket),
+  ).map((spec) => {
+    const totals = bucketTotals.get(spec.bucket)!;
+    return {
+      bucket: spec.bucket,
+      label: spec.label,
+      shortLabel: spec.shortLabel,
+      totalDurationMs: totals.totalDurationMs,
+      count: totals.count,
+    };
+  });
+
+  // Compute time-axis ticks.
+  const ticks: PhaseGanttTick[] = [];
+  const effectiveTickCount = totalWallClockMs <= 0 ? 2 : tickCount;
+  for (let i = 0; i < effectiveTickCount; i += 1) {
+    const ratio = i / (effectiveTickCount - 1);
+    const tsMs = domainStartMs + Math.round(totalWallClockMs * ratio);
+    const x =
+      i === 0
+        ? 0
+        : i === effectiveTickCount - 1
+          ? viewBoxWidth
+          : projectTimestampToX(
+              tsMs,
+              domainStartMs,
+              domainEndMs,
+              laidOutSlots,
+              viewBoxWidth,
+            );
+    ticks.push({
+      index: i,
+      tsMs,
+      x,
+      label: formatTickLabel(
+        tsMs,
+        domainStartMs,
+        totalWallClockMs,
+        i === 0 || i === effectiveTickCount - 1,
+      ),
+    });
+  }
+
+  return {
+    viewBoxWidth,
+    viewBoxHeight,
+    barY,
+    barHeight,
+    domainStartMs,
+    domainEndMs,
+    totalWallClockMs,
+    totalSpanDurationMs,
+    humanPauseCount,
+    humanPauseDurationMs,
+    hasDynamicRangeCompression,
+    presentBuckets,
+    bars,
+    handoffs,
+    ticks,
+  };
+}

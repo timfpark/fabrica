@@ -1,0 +1,81 @@
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.1875rem var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.icon {
+  width: 0.75rem;
+  height: 0.75rem;
+  flex-shrink: 0;
+  display: block;
+}
+
+.iconFill {
+  fill: currentColor;
+}
+
+.iconStroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.active {
+  color: var(--color-status-active);
+  background-color: var(--color-status-active-bg);
+  border-color: var(--color-status-active-border);
+}
+
+.active .icon {
+  color: var(--color-status-active-dot);
+}
+
+.idle {
+  color: var(--color-status-idle);
+  background-color: var(--color-status-idle-bg);
+  border-color: var(--color-status-idle-border);
+}
+
+.idle .icon {
+  color: var(--color-status-idle-dot);
+}
+
+.stale {
+  color: var(--color-status-stale);
+  background-color: var(--color-status-stale-bg);
+  border-color: var(--color-status-stale-border);
+}
+
+.stale .icon {
+  color: var(--color-status-stale-dot);
+}
+
+.offline {
+  color: var(--color-status-offline);
+  background-color: var(--color-status-offline-bg);
+  border-color: var(--color-status-offline-border);
+}
+
+.offline .icon {
+  color: var(--color-status-offline-dot);
+}
+
+.unmonitored {
+  color: var(--color-status-unmonitored);
+  background-color: var(--color-status-unmonitored-bg);
+  border-color: var(--color-status-unmonitored-border);
+}
+
+.unmonitored .icon {
+  color: var(--color-status-unmonitored-dot);
+}

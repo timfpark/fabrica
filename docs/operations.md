@@ -170,7 +170,7 @@ Keep `pool.json` outside Git with mode `0600` (`chmod 600 ~/.config/fabrica/pool
   chmod 600 deploy/.env
   ```
 
-  To temporarily disable telemetry shipping without editing `pool.json`, pass `--no-telemetry` to `fabrica pool env`. For containerized observability deployments using Docker Compose `--profile observability` and reverse-proxy dashboard authentication, see [ADR 0008](./adrs/0008-observability-web-ui-and-dashboard.md).
+  To temporarily disable telemetry shipping without editing `pool.json`, pass `--no-telemetry` to `fabrica pool env`. For containerized observability deployments using Docker Compose `--profile observability` and reverse-proxy dashboard authentication, see [Section 7](#7-observability-dashboard-and-telemetry-api) and [ADR 0008](./adrs/0008-observability-web-ui-and-dashboard.md).
 
 ### Verify ingestion and live fleet status with `curl`
 
@@ -186,13 +186,137 @@ curl -sf \
 
 Once agents are shipping events, you can also query `/v1/agents`, `/v1/agents/{agent}/activity`, `/v1/issues`, `/v1/issues/{n}/timeline`, `/v1/kpis/summary`, `/v1/locks/health`, and stream live updates over `GET /v1/stream/events` (with additional analytical and SSE query capabilities tracked under #118, #120, #121, #162, and #163).
 
-## 7. Stage 6 human merge gate and human recovery
+## 7. Observability dashboard and telemetry API
+
+`fabrica-telemetry-api` embeds the compiled read-only Observability Web UI (`webapp/dist/`) in a single minimal non-root container image (`deploy/Dockerfile.telemetry`) with no Node.js runtime, shell helpers, or write GitHub credentials ([ADR 0008](./adrs/0008-observability-web-ui-and-dashboard.md) and [ADR 0009](./adrs/0009-webapp-implementation-architecture.md)). Run `--no-ui` or set `FABRICA_TELEMETRY_UI_ENABLED=false` when you need a headless API-only instance.
+
+### Start the local Compose observability profile
+
+Default `docker compose up -d` starts only the stateless agent pool. To enable the SQLite telemetry database and web dashboard alongside your pool:
+
+1. Add telemetry shipping settings to your untracked mode-`0600` `deploy/.env`:
+
+   ```bash
+   FABRICA_TELEMETRY_API_URL=http://telemetry-api:8080
+   FABRICA_TELEMETRY_INGEST_TOKEN=<output-of-openssl-rand-hex-32>
+   # Optional: override the local loopback port (defaults to 8080)
+   # FABRICA_TELEMETRY_PORT=8080
+   ```
+
+2. Build locally (if not pulling a release image) and start the pool with the `observability` profile:
+
+   ```bash
+   docker build -f deploy/Dockerfile.telemetry -t ghcr.io/timfpark/fabrica-telemetry-api:v0.1.0 .
+   docker compose --env-file deploy/.env -f deploy/compose.example.yml --profile observability up -d
+   ```
+
+3. Open the read-only dashboard in your browser at `http://127.0.0.1:8080`. Container health is monitored automatically via the built-in exec-form probe (`fabrica-telemetry-api healthcheck` against `http://127.0.0.1:8080/v1/health`).
+
+### Loopback-only Compose authentication boundary
+
+In `deploy/compose.example.yml`, `telemetry-api` binds `0.0.0.0:8080` inside the private container network with `--allow-insecure-no-auth`, while publishing the port **exclusively** to host loopback (`127.0.0.1:${FABRICA_TELEMETRY_PORT:-8080}:8080`):
+
+* **Read-only UI, `/v1/*` queries, and `/v1/stream/events` SSE** are accessible from the local host without browser token headers when `FABRICA_TELEMETRY_READ_TOKEN` is unset.
+* **`/v1/ingest/*` write ingestion** still enforces `Authorization: Bearer ${FABRICA_TELEMETRY_INGEST_TOKEN}` whenever `FABRICA_TELEMETRY_INGEST_TOKEN` is set (there is no implicit fallback from `FABRICA_TELEMETRY_READ_TOKEN` to `FABRICA_TELEMETRY_INGEST_TOKEN` in this mode).
+* Agent containers ship events over the private `fabrica_telemetry` internal bridge network (`http://telemetry-api:8080`), while `telemetry-api` uses the mounted read-only `fabrica_ro_app_key` secret (mode `0400`) for GitHub timeline reconciliation.
+* **Never** bind `telemetry-api` to a public interface or remove the `127.0.0.1:` host publish prefix while `--allow-insecure-no-auth` is enabled.
+
+### SQLite persistence, backup, and retention
+
+The `telemetry_data` named volume mounts at `/var/lib/fabrica` (owned by UID `10001` user `fabrica`) and stores `/var/lib/fabrica/telemetry.db` in SQLite WAL mode (`telemetry.db`, `telemetry.db-wal`, `telemetry.db-shm`).
+
+* **Consistent online backups:** Avoid copying raw `.db` files directly while writers are active without including WAL state. Take a point-in-time snapshot using SQLite's online backup API (or pause `telemetry-api` briefly before archiving the volume):
+
+  ```bash
+  # Option A: Stop telemetry-api briefly and archive the Compose project-scoped volume
+  # (Compose prefixes named volumes with the project name: `deploy` by default for
+  # `-f deploy/compose.example.yml`, or the value of `-p` / `COMPOSE_PROJECT_NAME`.)
+  docker compose --env-file deploy/.env -f deploy/compose.example.yml stop telemetry-api
+  docker run --rm \
+    -v "${COMPOSE_PROJECT_NAME:-deploy}_telemetry_data:/data:ro" \
+    -v "$PWD/backups:/backup" \
+    ubuntu:24.04 tar czf "/backup/fabrica-telemetry-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /data .
+  docker compose --env-file deploy/.env -f deploy/compose.example.yml --profile observability up -d telemetry-api
+  ```
+
+* **Retention and scaling:** For single-host pools, periodic volume snapshots and host disk monitoring are sufficient. For multi-host pools or long-term retention, point `FABRICA_TELEMETRY_DATABASE_URL` at PostgreSQL 16+ (`postgres://...`) per [ADR 0007](./adrs/0007-telemetry-database-state-ledger-and-outbox.md) and run `fabrica-telemetry-api --migrate-only` before rolling out upgrades.
+
+### Reverse-proxy deployment for shared dashboards
+
+For shared team access outside `127.0.0.1`, remove `--allow-insecure-no-auth`, configure distinct `FABRICA_TELEMETRY_INGEST_TOKEN` and `FABRICA_TELEMETRY_READ_TOKEN` secrets on `fabrica-telemetry-api`, and place an authenticating reverse proxy (TLS + SSO/OIDC/Basic auth) in front of the loopback port:
+
+* **Server-side read-token injection only:** Browser `EventSource` cannot send custom `Authorization` headers. Inject `Authorization: Bearer <FABRICA_TELEMETRY_READ_TOKEN>` at the reverse proxy after authenticating the operator. Never pass `FABRICA_TELEMETRY_READ_TOKEN` in URL query strings or store tokens in browser `localStorage`/`sessionStorage`.
+* **Block `/v1/ingest/*` externally:** Deny all external requests to `/v1/ingest/*` at the reverse proxy so only agent containers on the private network can ingest events using `FABRICA_TELEMETRY_INGEST_TOKEN`.
+* **Disable proxy buffering for SSE:** Disable response buffering and extend read timeouts on `/v1/stream/events` so `text/event-stream` frames and 15-second keep-alive heartbeats flush immediately.
+
+#### Reference Nginx configuration
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name fabrica.example.com;
+
+    # Authenticate operators here (OIDC / auth_request / client TLS) before proxying.
+
+    # Deny external ingestion traffic; agents reach /v1/ingest/* only over the private network.
+    location ^~ /v1/ingest/ {
+        return 403;
+    }
+
+    # Unbuffered Server-Sent Events stream with server-side read token injection.
+    location = /v1/stream/events {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "Bearer ${FABRICA_TELEMETRY_READ_TOKEN}";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+        add_header X-Accel-Buffering no;
+    }
+
+    # Read-only UI and /v1/* query endpoints with server-side read token injection.
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "Bearer ${FABRICA_TELEMETRY_READ_TOKEN}";
+    }
+}
+```
+
+#### Reference Caddy configuration
+
+```caddyfile
+fabrica.example.com {
+    # Authenticate operators here (for example forward_auth to an OIDC proxy).
+
+    # Deny external ingestion traffic; agents reach /v1/ingest/* only over the private network.
+    @ingest path /v1/ingest/*
+    respond @ingest 403
+
+    # Unbuffered SSE stream with server-side read token injection.
+    @sse path /v1/stream/events
+    reverse_proxy @sse 127.0.0.1:8080 {
+        flush_interval -1
+        header_up Authorization "Bearer {$FABRICA_TELEMETRY_READ_TOKEN}"
+    }
+
+    # Read-only UI and /v1/* query endpoints with server-side read token injection.
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Authorization "Bearer {$FABRICA_TELEMETRY_READ_TOKEN}"
+    }
+}
+```
+
+## 8. Stage 6 human merge gate and human recovery
 
 * **Reserved-path human merge gate:** Stage 6 evaluates changed files against `merge.require_human_paths` (default `.fabrica/**` and `.github/workflows/**`) and checks both PR and linked issue for the `require-human-merge` label. When triggered, the runner stops before merge, posts a merge-readiness summary listing matched paths and verification results, applies `needs-human` on both PR and issue, assigns the resolved human owner, sets Backlog `Outcome` to `Ready for human merge: PR #<pr>`, and cleans up the local worktree.
 * **Resuming after `needs-human`:** When a human fixes an escalation or unblocks a PR and removes the `needs-human` label, the runner automatically resets its active retry window (`ci_fix_attempts`, `sync_attempts`, `review_failures`) from the authorized `unlabeled` timeline event ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)).
 * **Triaging Stage 7 follow-ups:** Follow-up stories (including `conventions` proposals for `AGENTS.md` or `.fabrica/prompts/` updates) are filed with `needs-triage` and assigned to the resolved human owner without modifying the central Backlog Issue. Remove `needs-triage` and add a Backlog row when ready for autonomous execution.
 
-## 8. Two-agent bootstrap verification
+## 9. Two-agent bootstrap verification
 
 ### Automated full Stages 1–7 verification suite
 

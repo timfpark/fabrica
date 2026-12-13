@@ -1,0 +1,23 @@
+# Exclude VCS metadata, local build outputs, dependencies, and untracked secrets
+# from Docker build contexts for deploy/Dockerfile and deploy/Dockerfile.telemetry.
+
+.git
+.github
+.devcontainer
+.DS_Store
+
+target/
+**/*.rs.bk
+
+webapp/node_modules/
+webapp/dist/
+
+docs/
+tools/
+
+deploy/.env
+deploy/.env.*
+*.pem
+*.db
+*.db-shm
+*.db-wal

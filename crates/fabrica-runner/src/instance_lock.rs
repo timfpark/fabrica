@@ -75,11 +75,12 @@ fn format_already_running(
 /// RAII guard holding an exclusive OS advisory file lock (`File::try_lock()`) for a single
 /// `(repo, agent)` runner instance on this host.
 ///
-/// `Drop` calls `File::unlock()` explicitly so the lock is released immediately even if a
-/// concurrently spawned subprocess briefly holds a duplicate open file description before
-/// `O_CLOEXEC` completes. On abrupt termination (`SIGKILL` / `OOMKill`), the OS kernel releases
-/// the lock when the process exits. The lock file itself is intentionally left on disk on drop to
-/// avoid the Unix `flock(2)` unlink race between concurrent starters.
+/// Dropping the guard explicitly unlocks the open file description (`File::unlock()`) before
+/// closing the descriptor so concurrent subprocess spawns cannot transiently keep the `flock(2)`
+/// lock alive via an inherited descriptor prior to `exec`. On abrupt termination (`SIGKILL` /
+/// `OOMKill`), the OS kernel automatically releases the lock. The lock file itself is
+/// intentionally left on disk on drop to avoid the Unix `flock(2)` unlink race between concurrent
+/// starters.
 #[derive(Debug)]
 pub struct InstanceLockGuard {
     file: File,
@@ -449,10 +450,6 @@ mod tests {
             sample_metadata("acme/demo", "acme-agent-alpha[bot]", "run-first", "/demo"),
         )
         .expect("first lock succeeds");
-        // Duplicate the open file description (matching a concurrent subprocess spawn window
-        // before O_CLOEXEC closes inherited fds) to verify Drop explicitly unlocks rather than
-        // relying solely on closing the last fd.
-        let _duplicated_fd = guard.file.try_clone().expect("clone lock fd");
         drop(guard);
 
         let second = acquire_in_dir(
@@ -463,6 +460,27 @@ mod tests {
         let on_disk: InstanceLockMetadata =
             serde_json::from_str(&fs::read_to_string(second.path()).unwrap()).unwrap();
         assert_eq!(on_disk.run_id, "run-second");
+    }
+
+    #[test]
+    fn drop_explicitly_unlocks_even_with_duplicated_file_descriptor() {
+        let dir = tempdir().unwrap();
+        let guard = acquire_in_dir(
+            dir.path(),
+            sample_metadata("acme/demo", "acme-agent-alpha[bot]", "run-first", "/demo"),
+        )
+        .expect("first lock succeeds");
+        // Simulates a concurrent fork/exec child transiently holding a duplicate descriptor to the
+        // same open file description while the parent drops the guard.
+        let _dup_fd = guard.file.try_clone().expect("duplicate lock descriptor");
+        drop(guard);
+
+        let second = acquire_in_dir(
+            dir.path(),
+            sample_metadata("acme/demo", "acme-agent-alpha[bot]", "run-second", "/demo"),
+        )
+        .expect("re-acquisition after drop succeeds despite duplicated descriptor");
+        assert_eq!(second.metadata().run_id, "run-second");
     }
 
     #[test]
