@@ -734,6 +734,18 @@ impl<E: GhExecutor> GhClient<E> {
             .await
     }
 
+    fn etag_cache_key(method: &str, endpoint: &str) -> String {
+        format!("{}:{endpoint}", method.to_ascii_uppercase())
+    }
+
+    fn evict_etag_cache(&self, method: &str, endpoint: &str) {
+        let key = Self::etag_cache_key(method, endpoint);
+        self.etag_cache
+            .lock()
+            .expect("etag cache mutex poisoned")
+            .remove(&key);
+    }
+
     /// Executes a `gh api --include` request, returning non-2xx responses whose status code is
     /// listed in `allowed_statuses` instead of converting them into `GhError::ApiStatus`.
     pub async fn api_request_allowing_statuses(
@@ -745,7 +757,7 @@ impl<E: GhExecutor> GhClient<E> {
         allowed_statuses: &[u16],
     ) -> Result<GhApiResponse, GhError> {
         let is_get = method.eq_ignore_ascii_case("GET");
-        let cache_key = format!("{method}:{endpoint}");
+        let cache_key = Self::etag_cache_key(method, endpoint);
 
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             let mut args = vec![
@@ -837,11 +849,19 @@ impl<E: GhExecutor> GhClient<E> {
             if parsed.status_code == 304
                 && let Some(entry) = cached
             {
+                let link = parsed.headers.get("link").cloned();
+                let has_next_link = link.as_deref().is_some_and(link_header_has_next_rel);
+                if has_next_link {
+                    self.etag_cache
+                        .lock()
+                        .expect("etag cache mutex poisoned")
+                        .remove(&cache_key);
+                }
                 return Ok(GhApiResponse {
                     status_code: 304,
                     body: entry.body,
                     etag: parsed.etag.or(Some(entry.etag)),
-                    link: None,
+                    link,
                     server_date: parsed.server_date,
                     rate_limit: parsed.rate_limit,
                     from_cache: true,
@@ -908,9 +928,10 @@ impl<E: GhExecutor> GhClient<E> {
     /// headers up to `self.max_pagination_pages`, extracting items from each page via
     /// `extract_page`.
     ///
-    /// Conditional `ETag` caching (`use_etag_cache`) applies to single-page responses; multi-page
-    /// reads evict page 1's cache entry and fetch subsequent pages uncached so newly appended
-    /// items on later pages are never masked by a page-1 `304 Not Modified`.
+    /// Conditional `ETag` caching (`use_etag_cache`) applies only to strictly partial single-page
+    /// responses (`page_items.len() < per_page`); full-page (`>= per_page`) and multi-page reads
+    /// evict page 1's cache entry and fetch subsequent pages uncached so newly appended items on
+    /// later pages are never masked by a page-1 `304 Not Modified`.
     async fn get_paginated<P, T>(
         &self,
         initial_endpoint: &str,
@@ -924,21 +945,45 @@ impl<E: GhExecutor> GhClient<E> {
         let mut current_endpoint = initial_endpoint.to_string();
         let mut visited_endpoints = HashSet::new();
         visited_endpoints.insert(current_endpoint.clone());
+        let per_page = requested_per_page(initial_endpoint);
 
         for page_index in 0..self.max_pagination_pages {
             let page_use_etag = use_etag_cache && page_index == 0;
-            let resp = self
+            let mut resp = self
                 .api_request("GET", &current_endpoint, None, page_use_etag)
                 .await?;
             let parsed_page: P = serde_json::from_str(&resp.body)
                 .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-            items.extend(extract_page(parsed_page));
+            let mut page_items = extract_page(parsed_page);
 
-            let next_endpoint = match resp.link.as_deref() {
+            let mut next_endpoint = match resp.link.as_deref() {
                 Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
                     .map_err(|e| GhError::Pagination(self.redact(&e)))?,
                 None => None,
             };
+
+            if page_index == 0 && use_etag_cache && page_items.len() >= per_page {
+                // A full first page (>= per_page items) can spill newly appended items onto
+                // page 2 without changing page 1's body/ETag. Evict its cache entry, and if
+                // this response came from a 304 without a `rel="next"` Link header, re-fetch
+                // page 1 uncached so any newly created page 2 is discovered immediately.
+                self.evict_etag_cache("GET", &current_endpoint);
+                if resp.from_cache && next_endpoint.is_none() {
+                    resp = self
+                        .api_request("GET", &current_endpoint, None, false)
+                        .await?;
+                    let fresh_page: P = serde_json::from_str(&resp.body)
+                        .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+                    page_items = extract_page(fresh_page);
+                    next_endpoint = match resp.link.as_deref() {
+                        Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
+                            .map_err(|e| GhError::Pagination(self.redact(&e)))?,
+                        None => None,
+                    };
+                }
+            }
+
+            items.extend(page_items);
 
             let Some(next) = next_endpoint else {
                 return Ok((items, resp));
@@ -1365,6 +1410,8 @@ impl<E: GhExecutor> GhClient<E> {
         Ok(resp.status_code != 404 && resp.status_code != 422)
     }
 
+    /// Fetches all `unlabeled` timeline events across all pages uncached so oldest-first
+    /// timeline growth past page 1 is never masked by a page-1 `304 Not Modified`.
     pub async fn get_issue_unlabel_events(
         &self,
         repo: &str,
@@ -1372,7 +1419,7 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<Vec<TimelineUnlabelEvent>, GhError> {
         let endpoint = format!("/repos/{repo}/issues/{issue_number}/timeline?per_page=100");
         let (raw_events, _) = self
-            .get_paginated_list::<RawTimelineEvent>(&endpoint, true)
+            .get_paginated_list::<RawTimelineEvent>(&endpoint, false)
             .await?;
 
         let events = raw_events
@@ -2307,6 +2354,21 @@ fn link_header_has_next_rel(link_header: &str) -> bool {
         .into_iter()
         .filter_map(link_entry_target_and_is_next)
         .any(|(_, is_next)| is_next)
+}
+
+fn requested_per_page(endpoint: &str) -> usize {
+    const DEFAULT_GITHUB_REST_PER_PAGE: usize = 30;
+    let Some((_, query)) = endpoint.split_once('?') else {
+        return DEFAULT_GITHUB_REST_PER_PAGE;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| *k == "per_page")
+        .filter_map(|(_, v)| v.parse::<usize>().ok())
+        .next_back()
+        .unwrap_or(DEFAULT_GITHUB_REST_PER_PAGE)
 }
 
 fn parse_next_link_endpoint(
@@ -3644,5 +3706,223 @@ X-RateLimit-Remaining: 4990\r\n\
                 .iter()
                 .any(|a| a.starts_with("If-None-Match:"))
         );
+    }
+
+    #[tokio::test]
+    async fn full_100_item_page_boundary_does_not_mask_page_2_on_304_or_next_poll() {
+        let endpoint = "/repos/example-org/example-repo/issues/249/timeline?per_page=100";
+        let next_link = "Link: <https://api.github.com/repos/example-org/example-repo/issues/249/timeline?per_page=100&page=2>; rel=\"next\"\r\n";
+
+        let full_page_1_events: Vec<serde_json::Value> = (0..100)
+            .map(|idx| {
+                if idx == 0 {
+                    serde_json::json!({
+                        "event": "unlabeled",
+                        "label": { "name": "needs-triage" },
+                        "actor": { "login": "human-1", "type": "User" },
+                        "created_at": "2026-12-13T10:00:00Z"
+                    })
+                } else {
+                    serde_json::json!({
+                        "event": "labeled",
+                        "label": { "name": format!("tag-{idx}") },
+                        "actor": { "login": "agent-a", "type": "User" },
+                        "created_at": "2026-12-13T10:01:00Z"
+                    })
+                }
+            })
+            .collect();
+        let full_page_1_body = serde_json::to_string(&full_page_1_events).unwrap();
+        let page_2_body = r#"[{"event":"unlabeled","label":{"name":"needs-triage"},"actor":{"login":"human-2","type":"User"},"created_at":"2026-12-13T12:00:00Z"}]"#;
+
+        // 1. A full 100-item single page on get_paginated_list(..., true) must not be retained
+        //    in the ETag cache, so the next poll fetches uncached and sees event 101 on page 2.
+        {
+            let poll1_p1 = http_200_with_headers("ETag: W/\"full-100\"\r\n", &full_page_1_body);
+            let poll2_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let poll2_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![poll1_p1, poll2_p1, poll2_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let (first, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 100);
+
+            let (second, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 101);
+            assert_eq!(
+                second[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(
+                !calls[1]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:")),
+                "full 100-item page must not be retained in the ETag cache"
+            );
+        }
+
+        // 2. If a 100-item single-page entry is already cached and page 1 returns 304 without a
+        //    Link header, get_paginated must evict, re-fetch page 1 uncached, and return page 2.
+        {
+            let seed_100 = http_200_with_headers("ETag: W/\"cached-100\"\r\n", &full_page_1_body);
+            let resp_304_no_link = GhCommandOutput {
+                status_code: 0,
+                stdout: "HTTP/2.0 304 Not Modified\r\nDate: Sun, 13 Dec 2026 19:02:00 GMT\r\nETag: W/\"cached-100\"\r\n\r\n".to_string(),
+                stderr: String::new(),
+            };
+            let refetch_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let refetch_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![seed_100, resp_304_no_link, refetch_p1, refetch_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let (items, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 101);
+            assert_eq!(
+                items[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert!(
+                calls[1]
+                    .args
+                    .contains(&"If-None-Match: W/\"cached-100\"".to_string())
+            );
+            assert!(
+                !calls[2]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:"))
+            );
+        }
+
+        // 3. If a 100-item cached entry returns 304 WITH a rel="next" Link header, the 304 branch
+        //    must propagate the Link header, evict the cache entry, and fetch page 2 directly.
+        {
+            let seed_100 =
+                http_200_with_headers("ETag: W/\"cached-100-link\"\r\n", &full_page_1_body);
+            let resp_304_with_link = GhCommandOutput {
+                status_code: 0,
+                stdout: format!(
+                    "HTTP/2.0 304 Not Modified\r\nDate: Sun, 13 Dec 2026 19:03:00 GMT\r\nETag: W/\"cached-100-link\"\r\n{next_link}\r\n"
+                ),
+                stderr: String::new(),
+            };
+            let page2 = http_200_with_headers("", page_2_body);
+            let subsequent_p1 = http_200_with_headers("", "[]");
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![seed_100, resp_304_with_link, page2, subsequent_p1]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let (items, _) = client
+                .get_paginated_list::<RawTimelineEvent>(endpoint, true)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 101);
+            assert_eq!(
+                items[100].actor.as_ref().map(|a| a.login.as_str()),
+                Some("human-2")
+            );
+
+            // Confirm cache entry was evicted so the subsequent request omits If-None-Match.
+            let _ = client
+                .api_request("GET", endpoint, None, true)
+                .await
+                .unwrap();
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert!(
+                calls[1]
+                    .args
+                    .contains(&"If-None-Match: W/\"cached-100-link\"".to_string())
+            );
+            assert!(
+                calls[2].args.contains(
+                    &"/repos/example-org/example-repo/issues/249/timeline?per_page=100&page=2"
+                        .to_string()
+                )
+            );
+            assert!(
+                !calls[3]
+                    .args
+                    .iter()
+                    .any(|a| a.starts_with("If-None-Match:"))
+            );
+        }
+
+        // 4. get_issue_unlabel_events never uses ETag caching, so a 100-event timeline followed
+        //    by event 101 on page 2 always observes the new unlabel event without If-None-Match.
+        {
+            let poll1_p1 = http_200_with_headers("ETag: W/\"tl-100\"\r\n", &full_page_1_body);
+            let poll2_p1 = http_200_with_headers(next_link, &full_page_1_body);
+            let poll2_p2 = http_200_with_headers("", page_2_body);
+
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![poll1_p1, poll2_p1, poll2_p2]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+
+            let first = client
+                .get_issue_unlabel_events("example-org/example-repo", 249)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 1);
+
+            let second = client
+                .get_issue_unlabel_events("example-org/example-repo", 249)
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 2);
+            assert_eq!(second[1].actor.login, "human-2");
+
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.args.iter().any(|a| a.starts_with("If-None-Match:")))
+            );
+        }
     }
 }
