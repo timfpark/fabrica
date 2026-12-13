@@ -229,7 +229,7 @@ fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
                 agent: "render-prompt".to_string(),
                 repo: repo_name,
                 run_id: Uuid::new_v4().to_string(),
-                stage: Some(args.stage),
+                stage: Some(args.stage.into()),
                 issue_number: Some(args.issue),
                 pr_number: args.pr,
                 ..Default::default()

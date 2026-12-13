@@ -176,7 +176,7 @@ impl CopilotStageHarness {
 
         let session_id = Uuid::new_v4().to_string();
         let mut corr = req.correlation.clone();
-        corr.stage = Some(req.stage);
+        corr.stage = Some(req.stage.into());
         corr.copilot_session_id = Some(session_id.clone());
         if corr.issue_trace_id.is_none()
             && let Some(issue) = corr.issue_number
@@ -568,7 +568,8 @@ impl CopilotStageHarness {
             agent: corr.agent.clone(),
             repo: corr.repo.clone(),
             run_id: corr.run_id.clone(),
-            stage: corr.stage,
+            workflow: corr.workflow.clone(),
+            stage: corr.stage.clone(),
             issue_number: corr.issue_number,
             issue_trace_id: corr.issue_trace_id.clone(),
             pr_number: corr.pr_number,
@@ -966,7 +967,7 @@ impl CopilotStageHarness {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
         labels.insert("agent".to_string(), corr.agent.clone());
-        if let Some(stage) = corr.stage {
+        if let Some(stage) = &corr.stage {
             labels.insert("stage".to_string(), stage.as_str().to_string());
         }
         labels.insert("category".to_string(), ev.category.as_str().to_string());
@@ -993,7 +994,11 @@ impl CopilotStageHarness {
         usage: Option<&CopilotUsage>,
     ) {
         let now = Utc::now();
-        let stage_str = corr.stage.map_or("unknown", Stage::as_str).to_string();
+        let stage_str = corr
+            .stage
+            .as_ref()
+            .map_or("unknown", fabrica_core::stage::StageId::as_str)
+            .to_string();
 
         let mut dur_labels = BTreeMap::new();
         dur_labels.insert("repo".to_string(), corr.repo.clone());

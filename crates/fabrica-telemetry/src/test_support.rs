@@ -485,7 +485,7 @@ pub(crate) fn sample_log_record(event_id: &str, event: &str, ts: DateTime<Utc>) 
         agent: "octo-agent-alejandro[bot]".to_string(),
         repo: "octo/demo".to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::Implementation),
+        stage: Some(Stage::Implementation.into()),
         issue_number: Some(44),
         ..Default::default()
     };
@@ -527,7 +527,7 @@ pub(crate) fn sample_heartbeat_event(
         agent: agent.to_string(),
         repo: repo.to_string(),
         run_id: run_id.to_string(),
-        stage,
+        stage: stage.map(Into::into),
         issue_number: Some(44),
         ..Default::default()
     };
@@ -603,7 +603,7 @@ pub(crate) fn sample_command_event(
         agent: "octo-agent-alejandro[bot]".to_string(),
         repo: repo.to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::Implementation),
+        stage: Some(Stage::Implementation.into()),
         pr_number: Some(10),
         head_sha: Some("abc123".to_string()),
         ..Default::default()
@@ -642,7 +642,7 @@ pub(crate) fn sample_ci_check_event(
         agent: "octo-agent-alejandro[bot]".to_string(),
         repo: repo.to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::CiFix),
+        stage: Some(Stage::CiFix.into()),
         pr_number: Some(10),
         head_sha: Some("abc123".to_string()),
         ..Default::default()
@@ -677,7 +677,7 @@ pub(crate) fn sample_ci_run_event(
         agent: "octo-agent-alejandro[bot]".to_string(),
         repo: repo.to_string(),
         run_id: "run-1".to_string(),
-        stage: Some(Stage::CiFix),
+        stage: Some(Stage::CiFix.into()),
         pr_number: Some(10),
         head_sha: Some("abc123".to_string()),
         ..Default::default()

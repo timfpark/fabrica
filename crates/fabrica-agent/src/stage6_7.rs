@@ -581,7 +581,7 @@ impl IssueAgentRunner {
 
         // ---------- Stage 7: Follow-up Discovery and Cleanup (ADRs 0002 & 0003) ----------
         let mut s7_corr = merge_corr.clone();
-        s7_corr.stage = Some(Stage::Followup);
+        s7_corr.stage = Some(Stage::Followup.into());
         self.emit_stage_transition(&s7_corr, s6.prev_stage, Stage::Followup);
 
         let (followup_issue_numbers, stage7_outcome) = self

@@ -128,7 +128,10 @@ impl HeartbeatReporter {
         now: DateTime<Utc>,
     ) {
         let mut corr = self.base_corr.clone();
-        corr.stage = snap.stage;
+        if snap.workflow.is_some() {
+            corr.workflow.clone_from(&snap.workflow);
+        }
+        corr.stage.clone_from(&snap.stage);
         corr.issue_number = snap.issue_number;
         corr.issue_trace_id.clone_from(&snap.issue_trace_id);
         corr.pr_number = snap.pr_number;
@@ -170,6 +173,7 @@ impl HeartbeatStatePort for HeartbeatReporter {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = guard.state != snapshot.state
+                || guard.workflow != snapshot.workflow
                 || guard.stage != snapshot.stage
                 || guard.issue_number != snapshot.issue_number
                 || guard.pr_number != snapshot.pr_number;
@@ -246,7 +250,8 @@ mod tests {
         let long_err = format!("failed with super-secret-err-token {}", "x".repeat(400));
         reporter.update(RunnerLiveSnapshot {
             state: RunnerState::Active,
-            stage: Some(Stage::Implementation),
+            workflow: None,
+            stage: Some(Stage::Implementation.into()),
             stage_started_at: Some(Utc::now()),
             issue_number: Some(43),
             issue_trace_id: Some("trace-43".to_string()),
@@ -264,7 +269,7 @@ mod tests {
 
         assert_eq!(records[0].event, events::RUNNER_HEARTBEAT);
         assert_eq!(records[0].level, LogLevel::Info);
-        assert_eq!(records[0].stage, Some(Stage::Implementation));
+        assert_eq!(records[0].stage, Some(Stage::Implementation.into()));
         let err_str = records[0].fields["last_error"].as_str().unwrap();
         assert!(!err_str.contains("super-secret-err-token"));
         assert!(err_str.len() <= MAX_HEARTBEAT_ERROR_BYTES);

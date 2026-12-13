@@ -106,7 +106,8 @@ fn project_heartbeat(
         runner_version: hb.runner_version,
         host_profile: hb.host_profile,
         reported_state: hb.state,
-        stage: record.stage,
+        workflow: record.workflow.clone(),
+        stage: record.stage.clone(),
         stage_started_at,
         issue_number: record.issue_number,
         issue_trace_id: record.issue_trace_id.clone(),
@@ -139,6 +140,7 @@ fn project_stopped(
         }
         let mut next = prev.clone();
         next.run_id.clone_from(&record.run_id);
+        next.workflow.clone_from(&record.workflow);
         next.reported_state = RunnerState::Idle;
         next.stage = None;
         next.stage_started_at = None;
@@ -159,6 +161,7 @@ fn project_stopped(
             containerized: false,
         },
         reported_state: RunnerState::Idle,
+        workflow: record.workflow.clone(),
         stage: None,
         stage_started_at: None,
         issue_number: record.issue_number,

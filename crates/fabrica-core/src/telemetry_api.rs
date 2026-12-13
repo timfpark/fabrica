@@ -1,7 +1,8 @@
 use crate::output::ReviewVerdict;
-use crate::stage::Stage;
+use crate::stage::{Stage, StageId};
 use crate::telemetry::{
-    HostProfile, LogRecord, MetricRecord, RunnerState, compute_issue_trace_id, event_fields, events,
+    HostProfile, LogRecord, MetricRecord, RunnerState, WorkflowId, compute_issue_trace_id,
+    deserialize_workflow_or_default, event_fields, events,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -61,8 +62,10 @@ pub struct AgentFleetStateRecord {
     pub runner_version: String,
     pub host_profile: HostProfile,
     pub reported_state: RunnerState,
+    #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
+    pub workflow: WorkflowId,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>,
+    pub stage: Option<StageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,8 +130,10 @@ pub struct FleetAgentView {
     pub run_id: String,
     pub runner_version: String,
     pub status: FleetAgentStatus,
+    #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
+    pub workflow: WorkflowId,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>,
+    pub stage: Option<StageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,7 +173,8 @@ impl FleetAgentView {
             run_id: state.run_id.clone(),
             runner_version: state.runner_version.clone(),
             status,
-            stage: state.stage,
+            workflow: state.workflow.clone(),
+            stage: state.stage.clone(),
             stage_started_at: state.stage_started_at,
             elapsed_stage_ms,
             issue_number: state.issue_number,
@@ -325,13 +331,14 @@ pub fn derive_issue_participant(record: &LogRecord) -> Option<IssueParticipantRe
             .and_then(serde_json::Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("pr"));
 
-    let role = if record.stage == Some(Stage::Review)
+    let known_stage = record.stage.as_ref().and_then(StageId::as_known_stage);
+    let role = if known_stage == Some(Stage::Review)
         || record.event == events::REVIEW_SUBMITTED
         || is_pr_claim
     {
         AgentIssueRole::Reviewer
     } else if matches!(
-        record.stage,
+        known_stage,
         Some(
             Stage::Readiness
                 | Stage::Implementation
@@ -664,8 +671,10 @@ pub struct TimelineEntry {
     pub event: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_or_actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowId>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>,
+    pub stage: Option<StageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
     pub details: serde_json::Value,
@@ -673,7 +682,7 @@ pub struct TimelineEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageBreakdownItem {
-    pub stage: Stage,
+    pub stage: StageId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub invocations: u64,
@@ -1035,7 +1044,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     breakdown.copilot_llm_ms = breakdown.copilot_llm_ms.saturating_add(llm_ms);
                 }
                 if matches!(
-                    ev.stage,
+                    ev.stage.as_ref().and_then(StageId::as_known_stage),
                     Some(Stage::CiFix | Stage::ConflictResolution | Stage::Feedback)
                 ) {
                     first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
@@ -1638,7 +1647,8 @@ mod tests {
                 containerized: true,
             },
             reported_state,
-            stage: Some(Stage::Implementation),
+            workflow: WorkflowId::feature_delivery(),
+            stage: Some(StageId::from(Stage::Implementation)),
             stage_started_at: Some(last_seen_at - ChronoDuration::seconds(15)),
             issue_number: Some(43),
             issue_trace_id: Some("trace-43".to_string()),
@@ -1735,7 +1745,7 @@ mod tests {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/demo".to_string(),
             run_id: "run-1".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(StageId::from(Stage::Implementation)),
             issue_number: Some(43),
             ..Default::default()
         };
@@ -1760,7 +1770,7 @@ mod tests {
         );
 
         let mut feedback_corr = corr.clone();
-        feedback_corr.stage = Some(Stage::Feedback);
+        feedback_corr.stage = Some(StageId::from(Stage::Feedback));
         let mut feedback_fields = Map::new();
         feedback_fields.insert(event_fields::DURATION_MS.to_string(), json!(240_000u64));
         feedback_fields.insert(event_fields::LOCAL_BUILD_MS.to_string(), json!(0u64));
@@ -1995,7 +2005,7 @@ mod tests {
             agent: "octo-agent-alejandro[bot]".to_string(),
             repo: "octo/app-a".to_string(),
             run_id: "run-1".to_string(),
-            stage: Some(Stage::Implementation),
+            stage: Some(StageId::from(Stage::Implementation)),
             issue_number: Some(12),
             ..Default::default()
         };
