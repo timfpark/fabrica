@@ -8,6 +8,7 @@ members = [
     "crates/fabrica-copilot",
     "crates/fabrica-agent",
     "crates/fabrica-telemetry",
+    "crates/fabrica-telemetry-api",
     "crates/fabrica-runner",
     "crates/fabrica-telemetry-sqlite",
     "crates/fabrica-telemetry-postgres",
@@ -35,6 +36,7 @@ struct_excessive_bools = "allow"
 struct_field_names = "allow"
 
 [workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -44,6 +46,9 @@ fabrica-core = { path = "crates/fabrica-core" }
 fabrica-git = { path = "crates/fabrica-git" }
 fabrica-github = { path = "crates/fabrica-github" }
 fabrica-observability = { path = "crates/fabrica-observability" }
+fabrica-telemetry = { path = "crates/fabrica-telemetry" }
+fabrica-telemetry-postgres = { path = "crates/fabrica-telemetry-postgres" }
+fabrica-telemetry-sqlite = { path = "crates/fabrica-telemetry-sqlite" }
 globset = "0.4"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 process-wrap = { version = "8", default-features = false, features = ["tokio1", "process-session"] }
@@ -61,6 +66,8 @@ sqlx-postgres = { version = "0.8", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 url = "2"
+utoipa = { version = "5", features = ["chrono"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }

@@ -1,0 +1,695 @@
+use crate::fleet::FleetLivenessService;
+use crate::ingestion::TelemetryIngestionService;
+use crate::reconciler::GitHubTimelineReconciler;
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::telemetry_api::{
+    FleetAgentsResponse, GitHubTimelineClient, HealthResponse, IngestEventsRequest,
+    IngestMetricsRequest, IngestResponse, RepoSyncStatus, TelemetryStore, TelemetryStoreError,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use utoipa::{IntoParams, ToSchema};
+
+/// Maximum HTTP request body size accepted by ingestion endpoints (8 MiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Structured JSON error payload returned by `/v1/*` endpoints on 4xx/5xx responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiErrorResponse {
+    pub error: String,
+    pub message: String,
+}
+
+impl ApiErrorResponse {
+    pub fn new(error: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Configuration and startup validation errors for the telemetry HTTP API.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TelemetryApiError {
+    #[error(
+        "refusing to bind non-loopback address {bind_addr} without bearer-token authentication; \
+         set FABRICA_TELEMETRY_INGEST_TOKEN (and optionally FABRICA_TELEMETRY_READ_TOKEN) or pass \
+         --allow-insecure-no-auth for isolated private networks"
+    )]
+    InsecureNonLoopbackBind { bind_addr: SocketAddr },
+}
+
+/// Raw authentication inputs supplied from CLI flags and environment variables.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryAuthConfig {
+    pub ingest_token: Option<SecretString>,
+    pub read_token: Option<SecretString>,
+    pub allow_insecure_no_auth: bool,
+}
+
+impl TelemetryAuthConfig {
+    /// Validates and resolves effective ingest and read bearer-token requirements per
+    /// ADR 0007 and ADR 0008.
+    ///
+    /// * On non-loopback binds without `allow_insecure_no_auth`, both `/v1/ingest/*` and
+    ///   read-only `/v1/*` routes must be authenticated (with `read_token` falling back to
+    ///   `ingest_token` when unset).
+    /// * When `allow_insecure_no_auth` is enabled and `read_token` is unset, read-only
+    ///   `/v1/*` routes allow unauthenticated access while `/v1/ingest/*` still enforces
+    ///   `ingest_token` whenever configured (no implicit fallback of `read_token` to
+    ///   `ingest_token`).
+    pub fn resolve(self, bind_addr: SocketAddr) -> Result<ResolvedAuthPolicy, TelemetryApiError> {
+        let ingest_token = normalize_secret(self.ingest_token);
+        let explicit_read_token = normalize_secret(self.read_token);
+
+        let effective_read_token = if explicit_read_token.is_some() {
+            explicit_read_token
+        } else if self.allow_insecure_no_auth {
+            None
+        } else {
+            ingest_token.clone()
+        };
+
+        if !bind_addr.ip().is_loopback()
+            && !self.allow_insecure_no_auth
+            && (ingest_token.is_none() || effective_read_token.is_none())
+        {
+            return Err(TelemetryApiError::InsecureNonLoopbackBind { bind_addr });
+        }
+
+        Ok(ResolvedAuthPolicy {
+            ingest_token,
+            read_token: effective_read_token,
+        })
+    }
+}
+
+fn normalize_secret(token: Option<SecretString>) -> Option<SecretString> {
+    token.and_then(|s| {
+        let trimmed = s.expose().trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(SecretString::new(trimmed.to_string()))
+        }
+    })
+}
+
+/// Effective bearer-token enforcement policy after ADR 0007 / ADR 0008 resolution.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedAuthPolicy {
+    ingest_token: Option<SecretString>,
+    read_token: Option<SecretString>,
+}
+
+impl ResolvedAuthPolicy {
+    pub fn ingest_token_required(&self) -> bool {
+        self.ingest_token.is_some()
+    }
+
+    pub fn read_token_required(&self) -> bool {
+        self.read_token.is_some()
+    }
+
+    pub(crate) fn verify_ingest_bearer(&self, header_value: Option<&str>) -> bool {
+        verify_optional_bearer(self.ingest_token.as_ref(), header_value)
+    }
+
+    pub(crate) fn verify_read_bearer(&self, header_value: Option<&str>) -> bool {
+        verify_optional_bearer(self.read_token.as_ref(), header_value)
+    }
+}
+
+fn verify_optional_bearer(expected: Option<&SecretString>, header_value: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let Some(raw) = header_value else {
+        return false;
+    };
+    let Some(provided) = extract_bearer_token(raw) else {
+        return false;
+    };
+    constant_time_token_eq(expected.expose().as_bytes(), provided.as_bytes())
+}
+
+fn extract_bearer_token(header: &str) -> Option<&str> {
+    let mut parts = header.trim().splitn(2, char::is_whitespace);
+    let scheme = parts.next()?;
+    let token = parts.next()?.trim();
+    if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Constant-time comparison over fixed-length SHA-256 digests so neither token length nor
+/// matching prefixes leak through timing side channels.
+fn constant_time_token_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let expected_digest = Sha256::digest(expected);
+    let provided_digest = Sha256::digest(provided);
+    let mut diff = 0u8;
+    for (a, b) in expected_digest.iter().zip(provided_digest.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Server configuration passed from the composition root (`fabrica-telemetry-api`) into
+/// [`build_telemetry_router`].
+#[derive(Debug, Clone)]
+pub struct TelemetryServerConfig {
+    pub auth: ResolvedAuthPolicy,
+    /// Whether embedded web UI serving is enabled (`--no-ui` / `FABRICA_TELEMETRY_UI_ENABLED`).
+    /// Reserved for `rust-embed` static asset serving wired in a follow-up slice.
+    pub ui_enabled: bool,
+}
+
+impl Default for TelemetryServerConfig {
+    fn default() -> Self {
+        Self {
+            auth: ResolvedAuthPolicy::default(),
+            ui_enabled: true,
+        }
+    }
+}
+
+/// Read-only provider exposing per-repository reconciler sync timestamps to `GET /v1/health`.
+pub trait RepoSyncStatusProvider: Send + Sync {
+    fn repo_sync_statuses(&self) -> Vec<RepoSyncStatus>;
+}
+
+/// Default no-op [`RepoSyncStatusProvider`] used when GitHub reconciliation is not configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopRepoSyncStatusProvider;
+
+impl RepoSyncStatusProvider for NoopRepoSyncStatusProvider {
+    fn repo_sync_statuses(&self) -> Vec<RepoSyncStatus> {
+        Vec::new()
+    }
+}
+
+impl<S, C> RepoSyncStatusProvider for GitHubTimelineReconciler<S, C>
+where
+    S: TelemetryStore + ?Sized + 'static,
+    C: GitHubTimelineClient + ?Sized + 'static,
+{
+    fn repo_sync_statuses(&self) -> Vec<RepoSyncStatus> {
+        GitHubTimelineReconciler::repo_sync_statuses(self)
+    }
+}
+
+pub(crate) struct ApiStateInner {
+    store: Arc<dyn TelemetryStore>,
+    ingestion: TelemetryIngestionService<dyn TelemetryStore>,
+    fleet: FleetLivenessService<dyn TelemetryStore>,
+    repo_sync: Arc<dyn RepoSyncStatusProvider>,
+    auth: ResolvedAuthPolicy,
+    redactor: SecretRedactor,
+    ui_enabled: bool,
+}
+
+pub(crate) type ApiState = Arc<ApiStateInner>;
+
+/// Query parameters for `GET /v1/fleet/agents`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct FleetAgentsQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+}
+
+/// Builds the Axum HTTP router for the Fabrica Telemetry API.
+pub fn build_telemetry_router(
+    store: Arc<dyn TelemetryStore>,
+    repo_sync: Arc<dyn RepoSyncStatusProvider>,
+    redactor: SecretRedactor,
+    config: TelemetryServerConfig,
+) -> Router {
+    let ingestion =
+        TelemetryIngestionService::new(Arc::clone(&store)).with_redactor(redactor.clone());
+    let fleet = FleetLivenessService::new(Arc::clone(&store));
+
+    let state = Arc::new(ApiStateInner {
+        store,
+        ingestion,
+        fleet,
+        repo_sync,
+        auth: config.auth,
+        redactor,
+        ui_enabled: config.ui_enabled,
+    });
+
+    let ingest_routes = Router::new()
+        .route("/events", post(ingest_events_handler))
+        .route("/metrics", post(ingest_metrics_handler))
+        .route("/ndjson", post(ingest_ndjson_handler))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_ingest_auth,
+        ));
+
+    let read_routes = Router::new()
+        .route("/fleet/agents", get(list_fleet_agents_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_read_auth,
+        ));
+
+    let v1_routes = Router::new()
+        .route("/health", get(health_handler))
+        .nest("/ingest", ingest_routes)
+        .merge(read_routes)
+        .fallback(v1_not_found_handler);
+
+    let _ = state.ui_enabled;
+
+    Router::new()
+        .nest("/v1", v1_routes)
+        .fallback(v1_not_found_handler)
+        .with_state(state)
+}
+
+async fn require_ingest_auth(
+    State(state): State<ApiState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let auth_header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !state.auth.verify_ingest_bearer(auth_header) {
+        return unauthorized_response();
+    }
+    next.run(request).await
+}
+
+async fn require_read_auth(
+    State(state): State<ApiState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let auth_header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !state.auth.verify_read_bearer(auth_header) {
+        return unauthorized_response();
+    }
+    next.run(request).await
+}
+
+fn unauthorized_response() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(ApiErrorResponse::new(
+            "unauthorized",
+            "missing or invalid bearer token",
+        )),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+async fn v1_not_found_handler() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiErrorResponse::new(
+            "not_found",
+            "requested endpoint does not exist",
+        )),
+    )
+}
+
+fn store_error_response(redactor: &SecretRedactor, err: &TelemetryStoreError) -> Response {
+    let status = match err {
+        TelemetryStoreError::Validation(_) => StatusCode::BAD_REQUEST,
+        TelemetryStoreError::Connection(_)
+        | TelemetryStoreError::Migration(_)
+        | TelemetryStoreError::Query(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let code = match err {
+        TelemetryStoreError::Validation(_) => "validation_error",
+        TelemetryStoreError::Connection(_)
+        | TelemetryStoreError::Migration(_)
+        | TelemetryStoreError::Query(_) => "storage_error",
+    };
+    let message = redactor.redact(&err.to_string());
+    (status, Json(ApiErrorResponse::new(code, message))).into_response()
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Service health, active storage backend, schema version, and per-repo reconciler sync status.
+#[utoipa::path(
+    get,
+    path = "/v1/health",
+    tag = "health",
+    responses(
+        (status = 200, description = "Service is healthy", body = HealthResponse),
+        (status = 500, description = "Storage health check failed", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn health_handler(State(state): State<ApiState>) -> Response {
+    match state.store.schema_version().await {
+        Ok(schema_version) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ok".to_string(),
+                storage_backend: state.store.backend_name().to_string(),
+                schema_version,
+                repo_sync: state.repo_sync.repo_sync_statuses(),
+            }),
+        )
+            .into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Ingests a batch of structured Fabrica runner log events idempotently by `event_id`.
+#[utoipa::path(
+    post,
+    path = "/v1/ingest/events",
+    tag = "ingestion",
+    security(("bearer_auth" = [])),
+    request_body = IngestEventsRequest,
+    responses(
+        (status = 200, description = "Batch processed", body = IngestResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn ingest_events_handler(
+    State(state): State<ApiState>,
+    Json(payload): Json<IngestEventsRequest>,
+) -> Response {
+    match state.ingestion.ingest_events(payload).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Ingests a batch of Fabrica metric samples idempotently by `event_id`.
+#[utoipa::path(
+    post,
+    path = "/v1/ingest/metrics",
+    tag = "ingestion",
+    security(("bearer_auth" = [])),
+    request_body = IngestMetricsRequest,
+    responses(
+        (status = 200, description = "Batch processed", body = IngestResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn ingest_metrics_handler(
+    State(state): State<ApiState>,
+    Json(payload): Json<IngestMetricsRequest>,
+) -> Response {
+    match state.ingestion.ingest_metrics(payload).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Ingests newline-delimited JSON (`stderr` NDJSON) runner events idempotently by `event_id`.
+#[utoipa::path(
+    post,
+    path = "/v1/ingest/ndjson",
+    tag = "ingestion",
+    security(("bearer_auth" = [])),
+    request_body(content = String, content_type = "application/x-ndjson"),
+    responses(
+        (status = 200, description = "NDJSON stream processed", body = IngestResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn ingest_ndjson_handler(State(state): State<ApiState>, body: String) -> Response {
+    match state.ingestion.ingest_ndjson(&body).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Lists live agent fleet liveness snapshots across one or all repositories.
+#[utoipa::path(
+    get,
+    path = "/v1/fleet/agents",
+    tag = "fleet",
+    security(("bearer_auth" = [])),
+    params(FleetAgentsQuery),
+    responses(
+        (status = 200, description = "Live fleet snapshots", body = FleetAgentsResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn list_fleet_agents_handler(
+    State(state): State<ApiState>,
+    Query(query): Query<FleetAgentsQuery>,
+) -> Response {
+    let repo = non_empty_trimmed(query.repo.as_deref());
+    let agent = non_empty_trimmed(query.agent.as_deref());
+    match state.fleet.list_fleet_agents(repo, agent, Utc::now()).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+    use axum::body::{Body, to_bytes};
+    use axum::http::Method;
+    use chrono::Duration as ChronoDuration;
+    use fabrica_core::stage::Stage;
+    use fabrica_core::telemetry::RunnerState;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tower::ServiceExt;
+
+    fn loopback_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
+    }
+
+    fn non_loopback_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080)
+    }
+
+    #[test]
+    fn auth_policy_enforces_adr0007_and_adr0008_rules() {
+        // 1. Loopback default with no tokens -> allowed, both unauthenticated
+        let policy = TelemetryAuthConfig::default()
+            .resolve(loopback_addr())
+            .expect("loopback default should succeed");
+        assert!(!policy.ingest_token_required());
+        assert!(!policy.read_token_required());
+
+        // 2. Non-loopback without tokens and without --allow-insecure-no-auth -> refused
+        let err = TelemetryAuthConfig::default()
+            .resolve(non_loopback_addr())
+            .expect_err("non-loopback without tokens must fail");
+        assert!(matches!(
+            err,
+            TelemetryApiError::InsecureNonLoopbackBind { .. }
+        ));
+
+        // 3. Non-loopback with read token only (no ingest token) -> refused
+        let err = TelemetryAuthConfig {
+            ingest_token: None,
+            read_token: Some(SecretString::new("read-secret")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(non_loopback_addr())
+        .expect_err("non-loopback without ingest token must fail");
+        assert!(matches!(
+            err,
+            TelemetryApiError::InsecureNonLoopbackBind { .. }
+        ));
+
+        // 4. Non-loopback with ingest token only -> read falls back to ingest token
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-secret")),
+            read_token: None,
+            allow_insecure_no_auth: false,
+        }
+        .resolve(non_loopback_addr())
+        .expect("non-loopback with ingest token should succeed");
+        assert!(policy.verify_ingest_bearer(Some("Bearer ingest-secret")));
+        assert!(policy.verify_read_bearer(Some("Bearer ingest-secret")));
+        assert!(!policy.verify_read_bearer(None));
+
+        // 5. ADR 0008 amendment: --allow-insecure-no-auth + ingest token + unset read token ->
+        //    read is unauthenticated while ingest still requires ingest_token
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-secret")),
+            read_token: None,
+            allow_insecure_no_auth: true,
+        }
+        .resolve(non_loopback_addr())
+        .expect("allow-insecure-no-auth should succeed");
+        assert!(policy.ingest_token_required());
+        assert!(!policy.read_token_required());
+        assert!(!policy.verify_ingest_bearer(None));
+        assert!(policy.verify_ingest_bearer(Some("Bearer ingest-secret")));
+        assert!(policy.verify_read_bearer(None));
+    }
+
+    #[tokio::test]
+    async fn router_handles_health_ingest_fleet_auth_and_404() {
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let auth = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(non_loopback_addr())
+        .expect("valid auth");
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                auth,
+                ui_enabled: true,
+            },
+        );
+
+        // 1. GET /v1/health is unauthenticated
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let health: HealthResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.storage_backend, "in-memory");
+
+        // 2. Unauthorized ingest returns 401
+        let now = Utc::now();
+        let hb = sample_heartbeat_event(
+            "hb-1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now - ChronoDuration::seconds(10)),
+            30,
+            now,
+        );
+        let ingest_body = serde_json::to_vec(&IngestEventsRequest { events: vec![hb] }).unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ingest_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Authorized ingest succeeds
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer ingest-tok")
+                    .body(Body::from(ingest_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let ingest_res: IngestResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ingest_res.accepted, 1);
+
+        // 4. Read route rejects ingest token when distinct read token is configured
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/fleet/agents")
+                    .header("authorization", "Bearer ingest-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Read route succeeds with read token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/fleet/agents?repo=octo/demo")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let fleet: FleetAgentsResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fleet.agents.len(), 1);
+        assert_eq!(fleet.agents[0].agent, "agent-a[bot]");
+
+        // 6. Unknown /v1/* route returns JSON 404
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err_json.error, "not_found");
+    }
+}

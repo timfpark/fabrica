@@ -27,6 +27,8 @@ pub struct InvalidWorkflowIdError(pub String);
 /// Accepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,
 /// `feature_delivery`, `security-review`, or `signal_synthesis`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String, pattern = "^[a-z][a-z0-9_-]*$"))]
 #[serde(try_from = "String", into = "String")]
 pub struct WorkflowId(String);
 
@@ -274,6 +276,7 @@ pub fn build_otel_resource_attributes(
 // ---------- Host profile & command classification ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct HostProfile {
     pub os: String,
     pub arch: String,
@@ -527,6 +530,7 @@ pub struct CorrelationContext {
 
 /// Ingestion-ready NDJSON structured log record per ADR 0003 Section 5.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogRecord {
     pub telemetry_schema_version: u32,
     pub event_id: String,
@@ -555,6 +559,7 @@ pub struct LogRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copilot_session_id: Option<String>,
     #[serde(flatten)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BTreeMap<String, Object>))]
     pub fields: Map<String, Value>,
 }
 
@@ -923,6 +928,7 @@ pub fn redact_metric_record(metric: &MetricRecord, redactor: &SecretRedactor) ->
 // ---------- Metrics records & port traits ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MetricKind {
     Counter,
@@ -930,6 +936,7 @@ pub enum MetricKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MetricRecord {
     pub telemetry_schema_version: u32,
     pub event_id: String,

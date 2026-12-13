@@ -1,0 +1,577 @@
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use fabrica_core::config::LogLevel;
+use fabrica_core::stage::{Stage, StageId};
+use fabrica_core::telemetry::{
+    CorrelationContext, HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState,
+    events, fields_from_serialize,
+};
+use fabrica_core::telemetry_api::{
+    BoxFuture, ConditionalResponse, FleetAgentsResponse, GitHubIssueSnapshot, GitHubPrSnapshot,
+    GitHubTimelineClient, GitHubTimelineClientError, HealthResponse, IngestEventsRequest,
+    IngestMetricsRequest, IngestResponse, StoredGitHubTimelineEvent, TelemetryStore,
+};
+use fabrica_telemetry::{
+    ApiErrorResponse, GitHubTimelineReconciler, ReconcilerConfig, TelemetryIngestionService,
+    openapi_json,
+};
+use fabrica_telemetry_sqlite::SqliteTelemetryStore;
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_fabrica-telemetry-api")
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn wait_until_healthy(base_url: &str) {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = format!("{base_url}/v1/health");
+    while Instant::now() < deadline {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("server at {base_url} did not become healthy within 10s");
+}
+
+fn spawn_api_server(
+    bind: &str,
+    db_path: &Path,
+    extra_args: &[&str],
+    extra_envs: &[(&str, &str)],
+) -> ChildGuard {
+    let mut cmd = Command::new(bin_path());
+    cmd.args([
+        "--bind",
+        bind,
+        "--database-url",
+        &db_path.display().to_string(),
+    ])
+    .args(extra_args)
+    // Ensure host GitHub/telemetry env vars do not leak into isolated tests.
+    .env_remove("FABRICA_TELEMETRY_BIND")
+    .env_remove("FABRICA_TELEMETRY_DATABASE_URL")
+    .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+    .env_remove("FABRICA_TELEMETRY_READ_TOKEN")
+    .env_remove("FABRICA_TELEMETRY_UI_ENABLED")
+    .env_remove("FABRICA_TELEMETRY_REPOS")
+    .env_remove("FABRICA_GITHUB_READ_APP_ID")
+    .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
+    .env_remove("FABRICA_GITHUB_READ_TOKEN")
+    .env_remove("GH_TOKEN")
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    for &(k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+
+    let child = cmd.spawn().expect("spawn fabrica-telemetry-api");
+    ChildGuard(child)
+}
+
+fn sample_heartbeat(
+    event_id: &str,
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    now: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: run_id.to_string(),
+        stage: Some(StageId::from(Stage::Implementation)),
+        issue_number: Some(46),
+        ..Default::default()
+    };
+    let fields = fields_from_serialize(&RunnerHeartbeatFields {
+        state: RunnerState::Active,
+        runner_version: "0.1.0".to_string(),
+        host_profile: HostProfile {
+            os: "linux".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_count: 8,
+            containerized: true,
+        },
+        stage_started_at: Some(now - ChronoDuration::seconds(15)),
+        model: Some("claude-sonnet-4".to_string()),
+        active_issue_count: 1,
+        polling_interval_seconds: 30,
+        heartbeat_interval_seconds: 30,
+        last_error: None,
+    });
+    let mut rec = LogRecord::new(LogLevel::Info, events::RUNNER_HEARTBEAT, &corr, now, fields);
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+#[test]
+fn openapi_json_is_fresh_byte_for_byte() {
+    let committed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
+    let committed = std::fs::read_to_string(&committed_path)
+        .expect("committed crates/fabrica-telemetry-api/openapi.json must exist");
+
+    let live_from_lib = openapi_json();
+    assert_eq!(
+        committed, live_from_lib,
+        "crates/fabrica-telemetry-api/openapi.json is stale; regenerate with \
+         `cargo run -p fabrica-telemetry-api -- openapi --output crates/fabrica-telemetry-api/openapi.json`"
+    );
+
+    let output = Command::new(bin_path())
+        .arg("openapi")
+        .output()
+        .expect("run fabrica-telemetry-api openapi");
+    assert!(
+        output.status.success(),
+        "openapi subcommand failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let live_from_cli = String::from_utf8(output.stdout).expect("valid UTF-8 OpenAPI JSON");
+    assert_eq!(committed, live_from_cli);
+
+    let parsed: serde_json::Value = serde_json::from_str(&committed).expect("valid JSON");
+    assert_eq!(parsed["openapi"], "3.1.0");
+}
+
+#[test]
+fn non_loopback_bind_refuses_to_start_without_tokens_or_insecure_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("refused.db");
+
+    let output = Command::new(bin_path())
+        .args([
+            "--bind",
+            "0.0.0.0:18089",
+            "--database-url",
+            &db_path.display().to_string(),
+        ])
+        .env_remove("FABRICA_TELEMETRY_INGEST_TOKEN")
+        .env_remove("FABRICA_TELEMETRY_READ_TOKEN")
+        .output()
+        .expect("run fabrica-telemetry-api");
+
+    assert!(
+        !output.status.success(),
+        "non-loopback bind without auth should refuse to start"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to bind non-loopback address"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn migrate_only_and_no_migrate_flags_work_with_sqlite() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("migrate.db");
+
+    let output = Command::new(bin_path())
+        .args([
+            "--migrate-only",
+            "--database-url",
+            &db_path.display().to_string(),
+        ])
+        .output()
+        .expect("run --migrate-only");
+    assert!(
+        output.status.success(),
+        "--migrate-only failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(db_path.exists(), "SQLite file should be created");
+
+    let store = SqliteTelemetryStore::open(&db_path).expect("open migrated db");
+    assert_eq!(store.backend_name(), "sqlite");
+}
+
+#[tokio::test]
+async fn end_to_end_loopback_ingest_fleet_healthcheck_and_404() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("e2e.db");
+    let port = free_loopback_port();
+    let bind = format!("127.0.0.1:{port}");
+    let base_url = format!("http://{bind}");
+
+    let _server = spawn_api_server(&bind, &db_path, &["--no-ui"], &[]);
+    wait_until_healthy(&base_url).await;
+
+    let client = reqwest::Client::new();
+
+    // 1. GET /v1/health
+    let health: HealthResponse = client
+        .get(format!("{base_url}/v1/health"))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.storage_backend, "sqlite");
+    assert!(health.schema_version >= 1);
+
+    // 2. healthcheck subcommand exits 0 on live server and non-zero on unused port
+    let hc_ok = Command::new(bin_path())
+        .args(["healthcheck", "--port", &port.to_string()])
+        .output()
+        .expect("run healthcheck");
+    assert!(
+        hc_ok.status.success(),
+        "healthcheck should pass: {}",
+        String::from_utf8_lossy(&hc_ok.stderr)
+    );
+
+    let unused_port = free_loopback_port();
+    let hc_fail = Command::new(bin_path())
+        .args([
+            "healthcheck",
+            "--port",
+            &unused_port.to_string(),
+            "--timeout-secs",
+            "1",
+        ])
+        .output()
+        .expect("run failing healthcheck");
+    assert!(
+        !hc_fail.status.success(),
+        "healthcheck against closed port should fail"
+    );
+
+    // 3. POST /v1/ingest/events across two repos -> GET /v1/fleet/agents (single-repo & all-repo)
+    let now = Utc::now();
+    let ev_a = sample_heartbeat("e2e-hb-a", "octo/alpha", "agent-a[bot]", "run-a", now);
+    let ev_b = sample_heartbeat("e2e-hb-b", "octo/beta", "agent-b[bot]", "run-b", now);
+
+    let ingest_res: IngestResponse = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![ev_a, ev_b],
+        })
+        .send()
+        .await
+        .expect("ingest events")
+        .json()
+        .await
+        .expect("ingest json");
+    assert_eq!(ingest_res.accepted, 2);
+    assert_eq!(ingest_res.duplicates, 0);
+    assert_eq!(ingest_res.rejected, 0);
+
+    let all_fleet: FleetAgentsResponse = client
+        .get(format!("{base_url}/v1/fleet/agents"))
+        .send()
+        .await
+        .expect("fleet all")
+        .json()
+        .await
+        .expect("fleet json");
+    assert_eq!(all_fleet.agents.len(), 2);
+
+    let alpha_fleet: FleetAgentsResponse = client
+        .get(format!("{base_url}/v1/fleet/agents?repo=octo/alpha"))
+        .send()
+        .await
+        .expect("fleet single repo")
+        .json()
+        .await
+        .expect("fleet json");
+    assert_eq!(alpha_fleet.agents.len(), 1);
+    assert_eq!(alpha_fleet.agents[0].repo, "octo/alpha");
+    assert_eq!(alpha_fleet.agents[0].agent, "agent-a[bot]");
+
+    // 4. POST /v1/ingest/metrics
+    let mut labels = BTreeMap::new();
+    labels.insert("repo".to_string(), "octo/alpha".to_string());
+    labels.insert("agent".to_string(), "agent-a[bot]".to_string());
+    let metric = MetricRecord::counter("fabrica.pr.merged.count", 1.0, labels, now);
+
+    let metric_res: IngestResponse = client
+        .post(format!("{base_url}/v1/ingest/metrics"))
+        .json(&IngestMetricsRequest {
+            metrics: vec![metric],
+        })
+        .send()
+        .await
+        .expect("ingest metrics")
+        .json()
+        .await
+        .expect("metrics json");
+    assert_eq!(metric_res.accepted, 1);
+
+    // 5. POST /v1/ingest/ndjson
+    let ev_c = sample_heartbeat("e2e-hb-c", "octo/gamma", "agent-c[bot]", "run-c", now);
+    let ndjson_line = serde_json::to_string(&ev_c).expect("serialize ndjson");
+    let ndjson_res: IngestResponse = client
+        .post(format!("{base_url}/v1/ingest/ndjson"))
+        .header("content-type", "application/x-ndjson")
+        .body(format!("{ndjson_line}\n"))
+        .send()
+        .await
+        .expect("ingest ndjson")
+        .json()
+        .await
+        .expect("ndjson json");
+    assert_eq!(ndjson_res.accepted, 1);
+
+    // 6. Unknown /v1/* returns JSON 404
+    let not_found = client
+        .get(format!("{base_url}/v1/unknown-route"))
+        .send()
+        .await
+        .expect("404 request");
+    assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+    let err_body: ApiErrorResponse = not_found.json().await.expect("404 json");
+    assert_eq!(err_body.error, "not_found");
+}
+
+#[tokio::test]
+async fn bearer_auth_and_allow_insecure_no_auth_ingest_enforcement() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Mode A: Distinct ingest and read bearer tokens
+    let db_a = tmp.path().join("auth_a.db");
+    let port_a = free_loopback_port();
+    let bind_a = format!("127.0.0.1:{port_a}");
+    let url_a = format!("http://{bind_a}");
+    let _server_a = spawn_api_server(
+        &bind_a,
+        &db_a,
+        &[],
+        &[
+            ("FABRICA_TELEMETRY_INGEST_TOKEN", "secret-ingest-1"),
+            ("FABRICA_TELEMETRY_READ_TOKEN", "secret-read-1"),
+        ],
+    );
+    wait_until_healthy(&url_a).await;
+
+    let client = reqwest::Client::new();
+
+    // Health stays unauthenticated
+    let health = client
+        .get(format!("{url_a}/v1/health"))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    // Ingest without token -> 401
+    let resp = client
+        .post(format!("{url_a}/v1/ingest/events"))
+        .json(&IngestEventsRequest { events: vec![] })
+        .send()
+        .await
+        .expect("unauth ingest");
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Ingest with ingest token -> 200
+    let resp = client
+        .post(format!("{url_a}/v1/ingest/events"))
+        .bearer_auth("secret-ingest-1")
+        .json(&IngestEventsRequest { events: vec![] })
+        .send()
+        .await
+        .expect("auth ingest");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Fleet without token -> 401; with ingest token -> 401; with read token -> 200
+    assert_eq!(
+        client
+            .get(format!("{url_a}/v1/fleet/agents"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{url_a}/v1/fleet/agents"))
+            .bearer_auth("secret-ingest-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{url_a}/v1/fleet/agents"))
+            .bearer_auth("secret-read-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Mode B (ADR 0008 amendment): --allow-insecure-no-auth + FABRICA_TELEMETRY_INGEST_TOKEN set +
+    // FABRICA_TELEMETRY_READ_TOKEN unset -> read routes unauthenticated, ingest STILL enforced!
+    let db_b = tmp.path().join("auth_b.db");
+    let port_b = free_loopback_port();
+    let bind_b = format!("127.0.0.1:{port_b}");
+    let url_b = format!("http://{bind_b}");
+    let _server_b = spawn_api_server(
+        &bind_b,
+        &db_b,
+        &["--allow-insecure-no-auth"],
+        &[
+            ("FABRICA_TELEMETRY_INGEST_TOKEN", "secret-ingest-2"),
+            ("FABRICA_TELEMETRY_UI_ENABLED", "false"),
+        ],
+    );
+    wait_until_healthy(&url_b).await;
+
+    // Read route works WITHOUT auth
+    assert_eq!(
+        client
+            .get(format!("{url_b}/v1/fleet/agents"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Ingest route STILL requires FABRICA_TELEMETRY_INGEST_TOKEN
+    assert_eq!(
+        client
+            .post(format!("{url_b}/v1/ingest/events"))
+            .json(&IngestEventsRequest { events: vec![] })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{url_b}/v1/ingest/events"))
+            .bearer_auth("secret-ingest-2")
+            .json(&IngestEventsRequest { events: vec![] })
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+}
+
+#[derive(Default)]
+struct RecordingTimelineClient {
+    swept_repos: Mutex<Vec<String>>,
+}
+
+impl GitHubTimelineClient for RecordingTimelineClient {
+    fn fetch_issue_timeline<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+        _etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<StoredGitHubTimelineEvent>>, GitHubTimelineClientError>,
+    > {
+        Box::pin(async { Ok(ConditionalResponse::NotModified) })
+    }
+
+    fn fetch_issue_snapshot<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+        _etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubIssueSnapshot>, GitHubTimelineClientError>>
+    {
+        Box::pin(async { Ok(ConditionalResponse::NotModified) })
+    }
+
+    fn fetch_pr_snapshot<'a>(
+        &'a self,
+        _repo: &'a str,
+        _pr_number: u64,
+        _etag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ConditionalResponse<GitHubPrSnapshot>, GitHubTimelineClientError>>
+    {
+        Box::pin(async { Ok(ConditionalResponse::NotModified) })
+    }
+
+    fn list_recently_updated_issues<'a>(
+        &'a self,
+        repo: &'a str,
+        _since: DateTime<Utc>,
+        _etag: Option<&'a str>,
+    ) -> BoxFuture<
+        'a,
+        Result<ConditionalResponse<Vec<GitHubIssueSnapshot>>, GitHubTimelineClientError>,
+    > {
+        self.swept_repos.lock().unwrap().push(repo.to_string());
+        Box::pin(async { Ok(ConditionalResponse::NotModified) })
+    }
+}
+
+#[tokio::test]
+async fn reconciler_respects_explicit_allowlist_vs_dynamic_sqlite_discovery() {
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("in-memory sqlite"));
+    let ingestion = TelemetryIngestionService::new(Arc::clone(&store));
+
+    let now = Utc::now();
+    ingestion
+        .ingest_events(IngestEventsRequest {
+            events: vec![
+                sample_heartbeat("rec-hb-1", "octo/one", "agent-1[bot]", "run-1", now),
+                sample_heartbeat("rec-hb-2", "octo/two", "agent-2[bot]", "run-2", now),
+            ],
+        })
+        .await
+        .expect("ingest events into sqlite");
+
+    // 1. Dynamic discovery (empty allowlist) discovers both observed repos
+    let client_dyn = Arc::new(RecordingTimelineClient::default());
+    let reconciler_dyn = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::clone(&client_dyn),
+        ReconcilerConfig::default(),
+    );
+    let discovered = reconciler_dyn
+        .discover_target_repos()
+        .await
+        .expect("discover repos");
+    assert_eq!(discovered, vec!["octo/one", "octo/two"]);
+
+    // 2. Explicit allowlist restricts strictly to configured repos
+    let client_allow = Arc::new(RecordingTimelineClient::default());
+    let reconciler_allow = GitHubTimelineReconciler::new(
+        Arc::clone(&store),
+        Arc::clone(&client_allow),
+        ReconcilerConfig::for_repos(["octo/two"]),
+    );
+    let allowed = reconciler_allow
+        .discover_target_repos()
+        .await
+        .expect("allowlist repos");
+    assert_eq!(allowed, vec!["octo/two"]);
+}

@@ -1,0 +1,26 @@
+---
+title: fabrica-telemetry-api
+description: Binary crate providing the fabrica-telemetry-api HTTP server, storage wiring, reconciler composition, healthcheck, and OpenAPI generator
+author: Tim Park
+ms.date: 2026-12-12
+ms.topic: reference
+keywords:
+  - rust
+  - binary
+  - telemetry
+  - api
+  - openapi
+estimated_reading_time: 1
+---
+
+## Overview
+
+* **Crate kind:** Binary (binary only — exposes no library target)
+* **Workspace dependencies:** `fabrica-core`, `fabrica-github`, `fabrica-telemetry`, `fabrica-telemetry-sqlite`, `fabrica-telemetry-postgres`
+
+`fabrica-telemetry-api` is the thin composition root for Fabrica's observability service per [ADR 0007](../../docs/adrs/0007-telemetry-database-state-ledger-and-outbox.md), [ADR 0008](../../docs/adrs/0008-observability-web-ui-and-dashboard.md), and [ADR 0009](../../docs/adrs/0009-webapp-implementation-architecture.md):
+
+* Selects and initializes `fabrica-telemetry-sqlite` (default) or `fabrica-telemetry-postgres` (`postgres://` / `postgresql://`) from `FABRICA_TELEMETRY_DATABASE_URL`, supporting `--migrate-only` and `--no-migrate`.
+* Enforces `127.0.0.1:8080` default bind and ADR 0007 / ADR 0008 bearer-token authentication rules (`FABRICA_TELEMETRY_INGEST_TOKEN`, `FABRICA_TELEMETRY_READ_TOKEN`, `--allow-insecure-no-auth`).
+* Wires `HttpGitHubTimelineClient` and `GitHubTimelineReconciler` when read-only GitHub credentials are configured, tracking either `FABRICA_TELEMETRY_REPOS` / `--repos` or dynamically discovered repositories from telemetry state.
+* Exposes `fabrica-telemetry-api healthcheck` for exec-form container health checks and `fabrica-telemetry-api openapi` to emit the deterministic OpenAPI 3.1.0 specification committed at `crates/fabrica-telemetry-api/openapi.json`.

@@ -105,6 +105,8 @@ pub struct InvalidStageIdError(pub String);
 /// built-in [`Stage`] variants as well as future or custom workflow stages (for example,
 /// `security_scan` or `design_critique`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String, pattern = "^[a-z][a-z0-9_]*$"))]
 #[serde(try_from = "String", into = "String")]
 pub struct StageId(String);
 
