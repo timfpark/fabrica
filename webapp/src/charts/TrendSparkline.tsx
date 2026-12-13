@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { cx } from "../lib/cx";
 import { formatCompactUtc, formatDurationMs } from "../lib/format";
 import { computeSparklineLayout } from "./sparklineGeometry";
@@ -31,9 +32,29 @@ export function TrendSparkline({
   );
 
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
 
+  if (
+    layout.points.length === 0 &&
+    (focusedIndex !== null || hoveredIndex !== null)
+  ) {
+    setFocusedIndex(null);
+    setHoveredIndex(null);
+  }
+
+  const lastIndex = layout.points.length - 1;
+  const clampedFocusedIndex =
+    focusedIndex !== null && lastIndex >= 0
+      ? Math.min(focusedIndex, lastIndex)
+      : null;
+  const clampedHoveredIndex =
+    hoveredIndex !== null && lastIndex >= 0
+      ? Math.min(hoveredIndex, lastIndex)
+      : null;
+
+  const activeIndex = clampedHoveredIndex ?? clampedFocusedIndex;
   const activePoint =
-    hoveredIndex !== null ? (layout.points[hoveredIndex] ?? null) : null;
+    activeIndex !== null ? (layout.points[activeIndex] ?? null) : null;
 
   const ariaLabel = useMemo(() => {
     if (layout.points.length === 0) {
@@ -72,8 +93,89 @@ export function TrendSparkline({
     );
   }
 
+  function handleControlFocus(): void {
+    setHoveredIndex(null);
+    setFocusedIndex((current) =>
+      current !== null ? Math.min(current, lastIndex) : lastIndex,
+    );
+  }
+
+  function handleControlClick(): void {
+    setHoveredIndex(null);
+    setFocusedIndex((current) =>
+      current !== null ? Math.min(current, lastIndex) : lastIndex,
+    );
+  }
+
+  function handleControlBlur(): void {
+    setFocusedIndex(null);
+  }
+
+  function handleControlKeyDown(event: KeyboardEvent<HTMLButtonElement>): void {
+    switch (event.key) {
+      case "ArrowLeft":
+      case "ArrowDown": {
+        event.preventDefault();
+        setHoveredIndex(null);
+        setFocusedIndex((current) => {
+          if (current === null) {
+            return lastIndex;
+          }
+          return Math.max(0, Math.min(current, lastIndex) - 1);
+        });
+        break;
+      }
+      case "ArrowRight":
+      case "ArrowUp": {
+        event.preventDefault();
+        setHoveredIndex(null);
+        setFocusedIndex((current) => {
+          if (current === null) {
+            return 0;
+          }
+          return Math.min(lastIndex, Math.min(current, lastIndex) + 1);
+        });
+        break;
+      }
+      case "Home": {
+        event.preventDefault();
+        setHoveredIndex(null);
+        setFocusedIndex(0);
+        break;
+      }
+      case "End": {
+        event.preventDefault();
+        setHoveredIndex(null);
+        setFocusedIndex(lastIndex);
+        break;
+      }
+      case "Escape": {
+        event.preventDefault();
+        setHoveredIndex(null);
+        setFocusedIndex(null);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   const pointFillClass =
     tone === "main" ? styles["pointMain"] : styles["pointPr"];
+  const controlAriaLabel =
+    layout.points.length > 1
+      ? `Inspect ${label} samples (use Left and Right arrow keys)`
+      : `Inspect ${label} sample`;
+  const controlKeyShortcuts =
+    layout.points.length > 1
+      ? "ArrowLeft ArrowRight Home End Escape"
+      : "Escape";
+  const controlText =
+    clampedFocusedIndex !== null
+      ? layout.points.length > 1
+        ? `‹ ${clampedFocusedIndex + 1}/${layout.points.length} ›`
+        : "1/1"
+      : "Inspect";
 
   return (
     <div className={styles["container"]}>
@@ -116,8 +218,8 @@ export function TrendSparkline({
           ) : null}
 
           {layout.points.map((point) => {
-            const isActive = hoveredIndex === point.index;
-            const isLatest = point.index === layout.points.length - 1;
+            const isActive = activeIndex === point.index;
+            const isLatest = point.index === lastIndex;
             const radius = isActive
               ? 3.5
               : isLatest || layout.points.length === 1
@@ -149,6 +251,22 @@ export function TrendSparkline({
             );
           })}
         </svg>
+
+        <button
+          type="button"
+          className={cx(
+            styles["sampleControl"],
+            clampedFocusedIndex !== null && styles["sampleControlActive"],
+          )}
+          aria-label={controlAriaLabel}
+          aria-keyshortcuts={controlKeyShortcuts}
+          onFocus={handleControlFocus}
+          onBlur={handleControlBlur}
+          onClick={handleControlClick}
+          onKeyDown={handleControlKeyDown}
+        >
+          {controlText}
+        </button>
       </div>
 
       <div className={styles["readout"]} aria-live="polite">
