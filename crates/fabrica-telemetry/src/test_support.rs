@@ -31,6 +31,8 @@ struct StoreState {
     github_events: Vec<StoredGitHubTimelineEvent>,
     lifecycles: BTreeMap<(String, u64), IssueLifecycleSummary>,
     participants: BTreeMap<(String, u64, String, AgentIssueRole), IssueParticipantRecord>,
+    fail_next_github_timeline_upsert: Option<String>,
+    fail_next_lifecycle_upsert: Option<String>,
 }
 
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
@@ -59,6 +61,14 @@ impl InMemoryTelemetryStore {
             .unwrap()
             .fleet_state
             .insert((record.repo.clone(), record.agent.clone()), record.clone());
+    }
+
+    pub(crate) fn fail_next_github_timeline_upsert(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_github_timeline_upsert = Some(msg.into());
+    }
+
+    pub(crate) fn fail_next_lifecycle_upsert(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_lifecycle_upsert = Some(msg.into());
     }
 }
 
@@ -139,6 +149,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
+            if let Some(msg) = state.fail_next_github_timeline_upsert.take() {
+                return Err(TelemetryStoreError::Connection(msg));
+            }
             let mut inserted = 0usize;
             for ev in events {
                 let exists = state.github_events.iter().any(|existing| {
@@ -358,6 +371,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         Box::pin(async move {
             let mut state = self.inner.lock().unwrap();
+            if let Some(msg) = state.fail_next_lifecycle_upsert.take() {
+                return Err(TelemetryStoreError::Connection(msg));
+            }
             state.lifecycles.insert(
                 (summary.repo.clone(), summary.issue_number),
                 summary.clone(),

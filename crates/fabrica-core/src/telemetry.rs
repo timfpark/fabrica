@@ -539,7 +539,9 @@ pub mod events {
     pub const ESCALATION_TRIGGERED: &str = "escalation.triggered";
     pub const PR_HANDOFF_HUMAN_MERGE: &str = "pr.handoff_human_merge";
     pub const PR_MERGED: &str = "pr.merged";
+    pub const PR_MERGED_RECONCILED: &str = "pr.merged_reconciled";
     pub const ISSUE_COMPLETED: &str = "issue.completed";
+    pub const ISSUE_COMPLETED_RECONCILED: &str = "issue.completed_reconciled";
     pub const BACKLOG_UPDATED: &str = "backlog.updated";
     pub const BACKLOG_RECONCILED: &str = "backlog.reconciled";
     pub const BACKLOG_SCHEMA_ERROR: &str = "backlog.schema_error";
@@ -579,7 +581,9 @@ pub fn is_milestone_event(event: &str) -> bool {
             | events::REVIEW_SUBMITTED
             | events::PR_HANDOFF_HUMAN_MERGE
             | events::PR_MERGED
+            | events::PR_MERGED_RECONCILED
             | events::ISSUE_COMPLETED
+            | events::ISSUE_COMPLETED_RECONCILED
             | events::ESCALATION_TRIGGERED
     )
 }

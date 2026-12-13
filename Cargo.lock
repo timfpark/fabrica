@@ -503,6 +503,7 @@ dependencies = [
  "chrono",
  "fabrica-core",
  "serde_json",
+ "thiserror",
  "tokio",
 ]
 
