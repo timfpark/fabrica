@@ -19,7 +19,7 @@ estimated_reading_time: 16
 
 ## Decision summary
 
-* Status: Accepted (2026-12-09); amended 2026-12-09 to add read-only `gh` access, build and CI timing telemetry, and hardened invocation and output contracts; amended 2026-12-10 to add path-scoped `origin/main` instruction injection for Stage 4, expanded readiness and follow-up contracts, runner-verified PR check summaries, unattended sandboxing/egress defaults, tool-thrashing detection, per-issue credit ceilings, reviewer-effectiveness telemetry, and end-to-end issue lifecycle traceability (`issue_trace_id`, milestone events, and lead-time/cycle-time metrics); amended 2026-12-11 to inject prior `review_threads` into Stage 4 (`review`), fold `non_blocking` findings into `## Non-blocking notes` on `APPROVE` reviews, and add `type=feedback` attempt markers to bound Stage 5a cycles against `limits.max_review_rounds`; amended 2026-12-12 by [ADR 0010](./0010-deterministic-test-validity-and-suite-integrity.md) (adds `change_class` to Stage 2 `readiness`, `regression_tests` and `intentional_test_removals` to Stages 3/5, `bug` label on Stage 7 `"bug"` follow-ups, runner-rendered red/green evidence in PR `## Validation`, and `test_validity.*` NDJSON events with `source: "test_validity"`); amended 2026-12-12 by [ADR 0011](./0011-automated-issue-decomposition.md) (adds `decomposition` and `decomposition_critique` stage templates, JSON output contracts, proposal/decline/lineage comment markers, and `decomposition.*` NDJSON events); amended 2026-12-13 by [ADR 0014](./0014-pluggable-verification-gates-and-multimodal-ui-review.md) (adds read-only `visual_review` stage template with `--attachment` image delivery, linked issue injection, `<untrusted_visual_artifacts>` framing, `visual_review` JSON output contract, `intentional_capture_removals` in Stages 3/5, and `visual_review.*` NDJSON events); amended 2026-12-12 by [ADR 0015](./0015-periodic-security-review-workflow-topology.md) (adds `security_scan` and `security_verify` stage templates, JSON output contracts, `fabrica:security-finding` markers, and `security_review.*` NDJSON events)
+* Status: Accepted (2026-12-09); amended 2026-12-09 to add read-only `gh` access, build and CI timing telemetry, and hardened invocation and output contracts; amended 2026-12-10 to add path-scoped `origin/main` instruction injection for Stage 4, expanded readiness and follow-up contracts, runner-verified PR check summaries, unattended sandboxing/egress defaults, tool-thrashing detection, per-issue credit ceilings, reviewer-effectiveness telemetry, and end-to-end issue lifecycle traceability (`issue_trace_id`, milestone events, and lead-time/cycle-time metrics); amended 2026-12-11 to inject prior `review_threads` into Stage 4 (`review`), fold `non_blocking` findings into `## Non-blocking notes` on `APPROVE` reviews, and add `type=feedback` attempt markers to bound Stage 5a cycles against `limits.max_review_rounds`; amended 2026-12-12 by [ADR 0010](./0010-deterministic-test-validity-and-suite-integrity.md) (adds `change_class` to Stage 2 `readiness`, `regression_tests` and `intentional_test_removals` to Stages 3/5, `bug` label on Stage 7 `"bug"` follow-ups, runner-rendered red/green evidence in PR `## Validation`, and `test_validity.*` NDJSON events with `source: "test_validity"`); amended 2026-12-12 by [ADR 0011](./0011-automated-issue-decomposition.md) (adds `decomposition` and `decomposition_critique` stage templates, JSON output contracts, proposal/decline/lineage comment markers, and `decomposition.*` NDJSON events); amended 2026-12-13 by [ADR 0014](./0014-pluggable-verification-gates-and-multimodal-ui-review.md) (adds read-only `visual_review` stage template with `--attachment` image delivery, linked issue injection, `<untrusted_visual_artifacts>` framing, `visual_review` JSON output contract, `intentional_capture_removals` in Stages 3/5, and `visual_review.*` NDJSON events); amended 2026-12-12 by [ADR 0015](./0015-periodic-security-review-workflow-topology.md) (adds `security_scan` and `security_verify` stage templates, JSON output contracts, `fabrica:security-finding` markers, and `security_review.*` NDJSON events); amended 2026-12-13 to add per-stage `context_tier` (`--context`) configuration, precedence, and `copilot.invoked` telemetry
 * Subsystems: `agent`
 * Built-in stage prompts use plain Markdown templates with single-pass `{{variable}}` interpolation, deterministic context-injection byte budgets, explicit untrusted-data XML boundary tags, and repository-level overrides loaded exclusively from `origin/main` under `.fabrica/prompts/` (supporting append mode by default and replace mode while preserving an immutable runner safety and output envelope). In Stage 4 (`review`), the runner retains `--no-custom-instructions` to block PR-branch instruction tampering and deterministically injects path-scoped `AGENTS.md` and `.github/instructions/` guides from `origin/main` under `scoped_guides`.
 * The outer runner invokes GitHub Copilot CLI (`copilot`) non-interactively with structured output, untrusted-folder execution by default (preventing PR hooks and workspace MCP servers from running), unattended sandboxing (`copilot.sandbox: true` by default, or network-restricted containers), and file-based prompt delivery. Stages run `gh` directly with a separate, short-lived, read-only GitHub credential so GitHub enforces the read-only boundary server-side; the agent's repository `GH_TOKEN`, Git credential helpers, and SSH agent stay unreachable from the `copilot` process tree, and the outer runner exclusively owns Git pushes and GitHub mutations.
@@ -135,6 +135,7 @@ copilot \
   --secret-env-vars=<comma_separated_secret_var_names> \
   [stage permission and instruction flags] \
   [optional --reasoning-effort <level>] \
+  [optional --context <tier>] \
   [optional --max-ai-credits <credits>] \
   [optional --sandbox] \
   -p "Read and execute the complete stage instructions in <ephemeral_dir>/prompt.md."
@@ -220,7 +221,7 @@ Read-only stages rely on Copilot CLI's built-in read-only tool and command auto-
 
 `--deny-tool` rules match command text and are guardrails rather than a security boundary. The boundary is that no credential with write access is reachable from the `copilot` process tree.
 
-#### Model and reasoning effort precedence
+#### Model, reasoning effort, and context tier precedence
 
 Model resolution follows the strict precedence established in [ADR 0002](./0002-issue-agent-lifecycle.md):
 
@@ -229,7 +230,7 @@ Model resolution follows the strict precedence established in [ADR 0002](./0002-
 3. `.fabrica/config.yml` `models.<stage>` (when non-null)
 4. `.fabrica/config.yml` `models.default`
 
-Optional reasoning effort resolves identically (`FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`) and is passed via `--reasoning-effort` only when non-null. Optional per-session credit caps resolve from `FABRICA_MAX_AI_CREDITS` > `copilot.max_ai_credits` and are passed via `--max-ai-credits` only when non-null.
+Optional reasoning effort resolves identically (`CLI --reasoning-effort` > `FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`) and is passed via `--reasoning-effort` only when non-null. Optional context window tier resolves identically (`CLI --context-tier` > `FABRICA_CONTEXT_TIER_<STAGE>` > `FABRICA_CONTEXT_TIER` > `context_tier.<stage>` > `context_tier.default`, accepting `default` or `long_context`) and is passed via `--context` only when non-null. Optional per-session credit caps resolve from `FABRICA_MAX_AI_CREDITS` > `copilot.max_ai_credits` and are passed via `--max-ai-credits` only when non-null.
 
 An optional cumulative per-issue credit ceiling resolves from `FABRICA_MAX_CREDITS_PER_ISSUE` > `limits.max_credits_per_issue`. Because `--max-ai-credits` only bounds a single Copilot session, the outer runner accumulates `ai_credits` reported in `--usage-output-file` across stages for an issue/PR (incorporating optional `credits=` metadata from runner PR comments or a configured telemetry store across restarts). Before invoking a new stage and after each stage completes, if cumulative spend exceeds `limits.max_credits_per_issue`, the runner emits `budget.exceeded` and executes Human Escalation (`needs-human`) cleanly rather than continuing multi-round retries.
 
@@ -606,7 +607,7 @@ Canonical event catalog emitted by the outer runner:
 | `lock.acquired`                  | `info`        | `lock_ref`, `lock_id`, `attempt`, `wait_ms`                                                                                                                                                                                                                      |
 | `lock.contention`                | `warn`        | `lock_ref`, `holder`, `attempt`, `backoff_ms`, `expired`                                                                                                                                                                                                         |
 | `lock.released`                  | `info`        | `lock_ref`, `lock_id`, `hold_ms`, `verified`                                                                                                                                                                                                                     |
-| `copilot.invoked`                | `info`        | `model`, `reasoning_effort`, `timeout_seconds`, `workdir_mode`                                                                                                                                                                                                   |
+| `copilot.invoked`                | `info`        | `model`, `reasoning_effort`, `context_tier`, `timeout_seconds`, `workdir_mode`                                                                                                                                                                                   |
 | `copilot.thrashing_detected`     | `warn`        | `tool_name`, `consecutive_failures`, `threshold`, `signature_hash`                                                                                                                                                                                               |
 | `github.read`                    | `info`/`warn` | `command` (redacted, bounded), `exit_code`, `duration_ms`                                                                                                                                                                                                        |
 | `command.completed`              | `info`/`warn` | `source` (`copilot_tool`, `runner_gate`), `category` (`build`, `test`, `check`), `command`, `command_fingerprint`, `cache_state` (`cold`, `warm`, `unknown`), `host_profile`, `exit_code`, `passed`, `duration_ms`                                               |
@@ -727,6 +728,16 @@ All fields introduced by this ADR are optional extensions to the `version: 1` `.
 # Optional extensions to .fabrica/config.yml (version: 1)
 reasoning_effort:
   default: null             # none | minimal | low | medium | high | xhigh | max
+  readiness: null
+  implementation: null
+  review: null
+  feedback: null
+  ci_fix: null
+  conflict_resolution: null
+  followup: null
+
+context_tier:
+  default: null             # default | long_context
   readiness: null
   implementation: null
   review: null

@@ -753,6 +753,13 @@ impl CopilotStageHarness {
                 None => Value::Null,
             },
         );
+        fields.insert(
+            "context_tier".to_string(),
+            match spec.context_tier {
+                Some(t) => json!(t.as_str()),
+                None => Value::Null,
+            },
+        );
         fields.insert("timeout_seconds".to_string(), json!(timeout.as_secs()));
         fields.insert(
             "workdir_mode".to_string(),
@@ -1370,18 +1377,41 @@ exit 0
         );
 
         // Verify telemetry events and metrics emitted
-        let emitted: Vec<String> = telemetry
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|r| r.event.clone())
-            .collect();
-        assert!(emitted.contains(&events::COPILOT_INVOKED.to_string()));
-        assert!(emitted.contains(&events::GITHUB_READ.to_string()));
-        assert!(emitted.contains(&events::COMMAND_COMPLETED.to_string()));
-        assert!(emitted.contains(&events::COPILOT_COMPLETED.to_string()));
+        {
+            let records = telemetry.0.lock().unwrap();
+            let emitted: Vec<String> = records.iter().map(|r| r.event.clone()).collect();
+            assert!(emitted.contains(&events::COPILOT_INVOKED.to_string()));
+            assert!(emitted.contains(&events::GITHUB_READ.to_string()));
+            assert!(emitted.contains(&events::COMMAND_COMPLETED.to_string()));
+            assert!(emitted.contains(&events::COPILOT_COMPLETED.to_string()));
+            let invoked = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_INVOKED)
+                .expect("copilot.invoked event");
+            assert_eq!(invoked.fields.get("context_tier"), Some(&Value::Null));
+        }
         assert!(!metrics.0.lock().unwrap().is_empty());
+
+        // Verify configured context_tier is emitted in copilot.invoked telemetry
+        let mut long_ctx_cfg = FabricaConfig::default();
+        long_ctx_cfg.context_tier.readiness = Some(fabrica_core::config::ContextTier::LongContext);
+        let req2 = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget2 = IssueCreditBudget::new(Some(10.0), 0.0);
+        let result2 = harness
+            .execute_stage(&long_ctx_cfg, &req2, &mut budget2)
+            .await
+            .unwrap();
+        assert_eq!(result2.outcome, StageOutcome::Success);
+        let records = telemetry.0.lock().unwrap();
+        let last_invoked = records
+            .iter()
+            .rev()
+            .find(|r| r.event == events::COPILOT_INVOKED)
+            .expect("second copilot.invoked event");
+        assert_eq!(
+            last_invoked.fields.get("context_tier"),
+            Some(&json!("long_context"))
+        );
     }
 
     #[cfg(unix)]

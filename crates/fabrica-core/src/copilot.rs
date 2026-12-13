@@ -1,4 +1,4 @@
-use crate::config::{CopilotLogLevel, FabricaConfig, ReasoningEffort};
+use crate::config::{ContextTier, CopilotLogLevel, FabricaConfig, ReasoningEffort};
 use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::secret::SecretString;
 use crate::stage::{Stage, WorkspaceMode};
@@ -78,6 +78,7 @@ pub struct CopilotInvocationSpec {
     pub session_id: String,
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub context_tier: Option<ContextTier>,
     pub max_ai_credits: Option<f64>,
     pub sandbox: bool,
     pub copilot_log_level: CopilotLogLevel,
@@ -103,6 +104,7 @@ impl CopilotInvocationSpec {
             session_id,
             model: config.resolved_model(stage).to_string(),
             reasoning_effort: config.resolved_reasoning_effort(stage),
+            context_tier: config.resolved_context_tier(stage),
             max_ai_credits: config.copilot.max_ai_credits,
             sandbox: config.copilot.sandbox,
             copilot_log_level: config.observability.copilot_log_level,
@@ -212,6 +214,11 @@ pub fn build_copilot_args(spec: &CopilotInvocationSpec) -> Vec<String> {
     if let Some(effort) = spec.reasoning_effort {
         args.push("--reasoning-effort".to_string());
         args.push(effort.as_str().to_string());
+    }
+
+    if let Some(tier) = spec.context_tier {
+        args.push("--context".to_string());
+        args.push(tier.as_str().to_string());
     }
 
     if let Some(credits) = spec.max_ai_credits {
@@ -974,6 +981,64 @@ mod tests {
         assert!(repair_args.contains(&"--deny-tool=shell".to_string()));
         assert!(repair_args.contains(&"--deny-tool=shell(gh:*)".to_string()));
         assert!(!repair_args.contains(&"--allow-all-tools".to_string()));
+        assert!(!repair_args.contains(&"--context".to_string()));
+    }
+
+    #[test]
+    fn passes_context_flag_only_when_context_tier_is_configured() {
+        let mut cfg = FabricaConfig::default();
+        cfg.context_tier.implementation = Some(ContextTier::LongContext);
+        cfg.context_tier.review = Some(ContextTier::Default);
+
+        let impl_spec = CopilotInvocationSpec::from_config(
+            &cfg,
+            Stage::Implementation,
+            Path::new("/tmp/wt"),
+            Path::new("/tmp/eph"),
+            "11111111-1111-4111-8111-111111111111".to_string(),
+            false,
+            false,
+        );
+        let impl_args = build_copilot_args(&impl_spec);
+        let ctx_pos = impl_args
+            .iter()
+            .position(|a| a == "--context")
+            .expect("expected --context flag for implementation");
+        assert_eq!(
+            impl_args.get(ctx_pos + 1).map(String::as_str),
+            Some("long_context")
+        );
+
+        let review_spec = CopilotInvocationSpec::from_config(
+            &cfg,
+            Stage::Review,
+            Path::new("/tmp/wt"),
+            Path::new("/tmp/eph"),
+            "22222222-2222-4222-8222-222222222222".to_string(),
+            false,
+            false,
+        );
+        let review_args = build_copilot_args(&review_spec);
+        let review_ctx_pos = review_args
+            .iter()
+            .position(|a| a == "--context")
+            .expect("expected --context flag for review");
+        assert_eq!(
+            review_args.get(review_ctx_pos + 1).map(String::as_str),
+            Some("default")
+        );
+
+        let readiness_spec = CopilotInvocationSpec::from_config(
+            &cfg,
+            Stage::Readiness,
+            Path::new("/tmp/wt"),
+            Path::new("/tmp/eph"),
+            "33333333-3333-4333-8333-333333333333".to_string(),
+            false,
+            false,
+        );
+        let readiness_args = build_copilot_args(&readiness_spec);
+        assert!(!readiness_args.contains(&"--context".to_string()));
     }
 
     #[test]

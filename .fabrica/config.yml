@@ -32,6 +32,16 @@ reasoning_effort:
   conflict_resolution: null
   followup: null
 
+context_tier:
+  default: null             # default | long_context
+  readiness: null
+  implementation: null
+  review: null
+  feedback: null
+  ci_fix: null
+  conflict_resolution: null
+  followup: null
+
 polling:
   interval_seconds: 60
   ci_poll_interval_seconds: 30
