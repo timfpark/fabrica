@@ -399,6 +399,27 @@ pub fn select_aggregate_ci_failure_class(
     CiFailureClass::Unknown
 }
 
+/// Returns `true` when at least one non-infra failing PR check cannot yet be attributed
+/// because the default branch's baseline CI run is still in flight (either the matching
+/// check is `pending`, or it is `missing` while other checks on the default branch have
+/// not reached a terminal state, such as downstream `needs:` jobs not yet scheduled).
+pub fn has_pending_main_baseline_for_failures(
+    failed_pr_checks: &[CheckRunInfo],
+    main_checks: &[CheckRunInfo],
+    failed_logs_by_run_id: &BTreeMap<u64, String>,
+) -> bool {
+    let main_all_terminal = summarize_check_runs(main_checks).all_terminal;
+    failed_pr_checks.iter().any(|check| {
+        let log_opt = check
+            .run_id
+            .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
+        let cls = classify_ci_failure(check, main_checks, log_opt);
+        cls.classification == CiFailureClass::Unknown
+            && (cls.main_status == "pending"
+                || (cls.main_status == "missing" && !main_all_terminal))
+    })
+}
+
 // ---------- Review Approval, Changes-Requested & Round Counting ----------
 
 pub fn is_decisive_review_state(state: &str) -> bool {
@@ -1325,6 +1346,69 @@ mod tests {
         assert_eq!(unknown.classification, CiFailureClass::Unknown);
         assert_eq!(unknown.main_status, "missing");
         assert_eq!(unknown.action, CiFailureAction::Escalate);
+    }
+
+    #[test]
+    fn has_pending_main_baseline_for_failures_detects_in_flight_main_checks() {
+        let failed_pr = vec![check("Webapp validation", "completed", Some("failure"), 20)];
+        let no_logs = BTreeMap::new();
+
+        // Matching check on main is still in_progress -> wait
+        let pending_main = vec![check("Webapp validation", "in_progress", None, 10)];
+        assert!(has_pending_main_baseline_for_failures(
+            &failed_pr,
+            &pending_main,
+            &no_logs,
+        ));
+
+        // Downstream check not yet created while another check on main is in_progress -> wait
+        let failed_downstream = vec![check(
+            "Rust embedded UI verification",
+            "completed",
+            Some("failure"),
+            21,
+        )];
+        assert!(has_pending_main_baseline_for_failures(
+            &failed_downstream,
+            &pending_main,
+            &no_logs,
+        ));
+
+        // Main checks are all terminal, but check doesn't exist on main -> do not wait
+        let terminal_main = vec![check("Rust clippy", "completed", Some("success"), 11)];
+        assert!(!has_pending_main_baseline_for_failures(
+            &failed_downstream,
+            &terminal_main,
+            &no_logs,
+        ));
+
+        // Empty main check list (no baseline configured) -> do not wait
+        assert!(!has_pending_main_baseline_for_failures(
+            &failed_pr,
+            &[],
+            &no_logs,
+        ));
+
+        // Terminal matching check on main (passed or failed) -> do not wait
+        let passed_main = vec![check("Webapp validation", "completed", Some("success"), 12)];
+        assert!(!has_pending_main_baseline_for_failures(
+            &failed_pr,
+            &passed_main,
+            &no_logs,
+        ));
+
+        // Infra flake on PR does not wait for pending main baseline
+        let infra_failed_pr = vec![check(
+            "Webapp validation",
+            "completed",
+            Some("startup_failure"),
+            22,
+        )];
+        assert!(!has_pending_main_baseline_for_failures(
+            &infra_failed_pr,
+            &pending_main,
+            &no_logs,
+        ));
     }
 
     #[test]
