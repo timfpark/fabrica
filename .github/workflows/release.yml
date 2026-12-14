@@ -19,10 +19,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-webapp:
+    name: Build observability web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci --no-audit --no-fund
+
+      - name: Build production bundle
+        working-directory: webapp
+        run: npm run build
+
+      - name: Upload webapp dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+          if-no-files-found: error
+          retention-days: 1
+
   build-binaries:
-    name: Build static binary (${{ matrix.platform }})
+    name: Build static binaries (${{ matrix.platform }})
+    needs: [build-webapp]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -34,31 +68,24 @@ jobs:
           - platform: linux-x86_64
             target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
-            cross_cc: ""
           - platform: linux-aarch64
             target: aarch64-unknown-linux-musl
             runner: ubuntu-latest
-            cross_cc: aarch64-linux-gnu-gcc
           - platform: darwin-arm64
             target: aarch64-apple-darwin
             runner: macos-14
-            cross_cc: ""
           - platform: darwin-x86_64
             target: x86_64-apple-darwin
             runner: macos-14
-            cross_cc: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux musl cross-compilation tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          if [ -n "${{ matrix.cross_cc }}" ]; then
-            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
-          fi
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
 
       - name: Install Rust toolchain and target
         uses: dtolnay/rust-toolchain@master
@@ -66,46 +93,78 @@ jobs:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
+      - name: Install Linux musl cross-compilation toolchain
+        if: runner.os == 'Linux'
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+          runner: none
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "release-${{ matrix.target }}"
 
-      - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p fabrica-runner
+      - name: Build release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p fabrica-runner -p fabrica-telemetry-api
 
-      - name: Package archive and SHA-256 checksum
+      - name: Verify static linking (Linux musl)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in fabrica fabrica-telemetry-api; do
+            path="target/${{ matrix.target }}/release/${bin}"
+            file "${path}"
+            if readelf -d "${path}" 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "error: ${path} has unexpected dynamic library dependencies:" >&2
+              readelf -d "${path}" | grep '(NEEDED)' >&2
+              exit 1
+            fi
+          done
+
+      - name: Package archives and SHA-256 checksums
         id: package
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG:-v0.0.0-dry-run}"
           fi
-          ARCHIVE="fabrica-${TAG}-${{ matrix.platform }}.tar.gz"
-          mkdir -p dist/stage
-          cp "target/${{ matrix.target }}/release/fabrica" dist/stage/fabrica
-          chmod 0755 dist/stage/fabrica
-          tar -C dist/stage -czf "dist/${ARCHIVE}" fabrica
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            else
-              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            fi
-          )
-          echo "archive=dist/${ARCHIVE}" >> "${GITHUB_OUTPUT}"
 
-      - name: Generate build provenance attestation
+          mkdir -p dist
+          for bin in fabrica fabrica-telemetry-api; do
+            archive="${bin}-${TAG}-${{ matrix.platform }}.tar.gz"
+            stage="dist/stage-${bin}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            cp "target/${{ matrix.target }}/release/${bin}" "${stage}/${bin}"
+            chmod 0755 "${stage}/${bin}"
+            tar -C "${stage}" -czf "dist/${archive}" "${bin}"
+            (
+              cd dist
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "${archive}" > "${archive}.sha256"
+              else
+                shasum -a 256 "${archive}" > "${archive}.sha256"
+              fi
+            )
+          done
+
+          echo "fabrica_archive=dist/fabrica-${TAG}-${{ matrix.platform }}.tar.gz" >> "${GITHUB_OUTPUT}"
+          echo "telemetry_api_archive=dist/fabrica-telemetry-api-${TAG}-${{ matrix.platform }}.tar.gz" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ${{ steps.package.outputs.archive }}
+          subject-path: |
+            ${{ steps.package.outputs.fabrica_archive }}
+            ${{ steps.package.outputs.telemetry_api_archive }}
 
-      - name: Upload release archive artifact
+      - name: Upload release archive artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -208,5 +267,73 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/fabrica-agent
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  publish-oci-telemetry:
+    name: Build and publish multi-arch telemetry OCI image
+    needs: [build-webapp]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute OCI metadata and SemVer tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/fabrica-telemetry-api
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch telemetry OCI image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.telemetry
+          build-contexts: |
+            webapp-dist=webapp/dist
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=fabrica-telemetry-api
+          cache-to: type=gha,mode=max,scope=fabrica-telemetry-api
+
+      - name: Attest telemetry OCI image provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/fabrica-telemetry-api
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
