@@ -19,14 +19,14 @@ use fabrica_core::telemetry_api::{
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest,
     IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
+    PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
     project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
-    TelemetryIngestionService,
+    KpisQueryService, TelemetryIngestionService,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -130,6 +130,7 @@ fn make_fleet_state(
         active_issue_count: u32::from(reported_state == RunnerState::Active),
         polling_interval_seconds: 60,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(3),
         last_error: None,
         last_seen_at,
         stopped_at: None,
@@ -2221,6 +2222,7 @@ fn make_fleet_heartbeat_record(
         active_issue_count,
         polling_interval_seconds: 60,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(4),
         last_error,
     };
     let mut rec = LogRecord::new(
@@ -2385,6 +2387,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     .await;
     let active_state =
         assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
+    assert_eq!(active_state.max_active_backlog_items, Some(4));
     assert_eq!(
         active_state.issue_trace_id,
         Some(compute_issue_trace_id(svc_repo, 284))
@@ -2675,6 +2678,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     assert_eq!(first_stop_state.runner_version, "unknown");
     assert_eq!(first_stop_state.host_profile, unknown_host_profile());
     assert_eq!(first_stop_state.active_issue_count, 0);
+    assert_eq!(first_stop_state.max_active_backlog_items, None);
     assert_eq!(
         first_stop_state.stopped_at,
         Some(base_ts + Duration::seconds(50))
@@ -2723,11 +2727,239 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     assert_eq!(pr_hits[0].record.event_id, "conf-wi-pr-a");
 }
 
+async fn run_conwip_capacity_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
+    let now = dt("2026-12-14T12:00:00Z");
+
+    // 1. octo/alpha: conflicting live caps (agent-a cap=2 newer than agent-b cap=5),
+    //    mixed-version runner (agent-legacy cap=None, agent-zero cap=Some(0)),
+    //    over-capacity (3 active CONWIP > 2 cap), plus 1 escalated excluded from CONWIP.
+    for (issue, status, owner) in [
+        (1, IssueLifecycleStatus::InProgress, "agent-a[bot]"),
+        (2, IssueLifecycleStatus::AwaitingReview, "agent-b[bot]"),
+        (3, IssueLifecycleStatus::AwaitingHumanMerge, "agent-a[bot]"),
+        (4, IssueLifecycleStatus::Escalated, "agent-b[bot]"),
+    ] {
+        let lc = make_lifecycle("octo/alpha", issue, status, Some(owner), now);
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+    }
+
+    let mut hb_a = make_fleet_heartbeat_record(
+        "conwip-hb-a",
+        "octo/alpha",
+        "agent-a[bot]",
+        "run-a",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(now - Duration::seconds(30)),
+        Some(1),
+        None,
+        1,
+        None,
+        now - Duration::seconds(10),
+    );
+    hb_a.fields
+        .insert("max_active_backlog_items".to_string(), json!(2));
+
+    let mut hb_b = make_fleet_heartbeat_record(
+        "conwip-hb-b",
+        "octo/alpha",
+        "agent-b[bot]",
+        "run-b",
+        RunnerState::Active,
+        Some(Stage::Review),
+        Some(now - Duration::seconds(40)),
+        Some(2),
+        None,
+        1,
+        None,
+        now - Duration::seconds(20),
+    );
+    hb_b.fields
+        .insert("max_active_backlog_items".to_string(), json!(5));
+
+    let mut hb_legacy = make_fleet_heartbeat_record(
+        "conwip-hb-legacy",
+        "octo/alpha",
+        "agent-legacy[bot]",
+        "run-legacy",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        now - Duration::seconds(5),
+    );
+    hb_legacy.fields.remove("max_active_backlog_items");
+
+    let mut hb_zero = make_fleet_heartbeat_record(
+        "conwip-hb-zero",
+        "octo/alpha",
+        "agent-zero[bot]",
+        "run-zero",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        now - Duration::seconds(3),
+    );
+    hb_zero
+        .fields
+        .insert("max_active_backlog_items".to_string(), json!(0));
+
+    // 2. octo/beta: active lifecycle with stopped runner preserving cap=4 via offline fallback
+    //    (cap_conflict must be false on offline-only fallback).
+    let lc_beta = make_lifecycle(
+        "octo/beta",
+        10,
+        IssueLifecycleStatus::AwaitingHumanMerge,
+        Some("agent-c[bot]"),
+        now,
+    );
+    store.upsert_issue_lifecycle(&lc_beta).await.unwrap();
+
+    let mut hb_c = make_fleet_heartbeat_record(
+        "conwip-hb-c",
+        "octo/beta",
+        "agent-c[bot]",
+        "run-c",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(now - Duration::seconds(300)),
+        Some(10),
+        None,
+        1,
+        None,
+        now - Duration::seconds(200),
+    );
+    hb_c.fields
+        .insert("max_active_backlog_items".to_string(), json!(4));
+    let stop_c = make_fleet_stopped_record(
+        "conwip-stop-c",
+        "octo/beta",
+        "agent-c[bot]",
+        "run-c",
+        now - Duration::seconds(180),
+    );
+
+    // 3. octo/gamma: live older runner (no cap) with active_issue_count=1 and no lifecycles
+    //    => fleet fallback sets active_conwip=1, max_active_backlog_items=None (partial aggregate).
+    let mut hb_gamma = make_fleet_heartbeat_record(
+        "conwip-hb-gamma",
+        "octo/gamma",
+        "agent-g[bot]",
+        "run-g",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(now - Duration::seconds(20)),
+        Some(20),
+        None,
+        1,
+        None,
+        now - Duration::seconds(5),
+    );
+    hb_gamma.fields.remove("max_active_backlog_items");
+
+    store
+        .ingest_events(&[hb_a, hb_b, hb_legacy, hb_zero, hb_c, stop_c, hb_gamma])
+        .await
+        .unwrap();
+
+    // Verify stopped runner preserved max_active_backlog_items = Some(4) in the backend store.
+    let stopped_c = store
+        .get_fleet_state("octo/beta", "agent-c[bot]")
+        .await
+        .unwrap()
+        .expect("stopped beta row");
+    assert_eq!(stopped_c.max_active_backlog_items, Some(4));
+    assert!(stopped_c.stopped_at.is_some());
+
+    let kpis = KpisQueryService::new(store.clone());
+
+    // All-repo summary: partial cap (2 of 3 repos capped -> aggregate cap is None).
+    let all = kpis
+        .get_kpis_summary(&TimeRangeQuery::default(), now)
+        .await
+        .unwrap();
+    assert_eq!(all.conwip_capacity.repos_total, 3);
+    assert_eq!(all.conwip_capacity.repos_with_cap, 2);
+    assert_eq!(all.conwip_capacity.max_active_backlog_items, None);
+    assert!(!all.conwip_capacity.over_capacity);
+    assert_eq!(all.conwip_capacity.active_conwip, 5);
+    assert_eq!(all.conwip_capacity.in_flight_count, 3);
+    assert_eq!(all.conwip_capacity.awaiting_human_merge_count, 2);
+    assert_eq!(all.conwip_capacity.escalated_count, 1);
+    assert_eq!(
+        all.conwip_capacity.repos,
+        vec![
+            RepoConwipCapacity {
+                repo: "octo/alpha".to_string(),
+                active_conwip: 3,
+                in_flight_count: 2,
+                awaiting_human_merge_count: 1,
+                escalated_count: 1,
+                max_active_backlog_items: Some(2),
+                cap_conflict: true,
+                over_capacity: true,
+            },
+            RepoConwipCapacity {
+                repo: "octo/beta".to_string(),
+                active_conwip: 1,
+                in_flight_count: 0,
+                awaiting_human_merge_count: 1,
+                escalated_count: 0,
+                max_active_backlog_items: Some(4),
+                cap_conflict: false,
+                over_capacity: false,
+            },
+            RepoConwipCapacity {
+                repo: "octo/gamma".to_string(),
+                active_conwip: 1,
+                in_flight_count: 1,
+                awaiting_human_merge_count: 0,
+                escalated_count: 0,
+                max_active_backlog_items: None,
+                cap_conflict: false,
+                over_capacity: false,
+            },
+        ]
+    );
+
+    // Single-repo + ?agent= ignores ?agent= for conwip_capacity while keeping active_conwip scoped.
+    let alpha_agent_b = kpis
+        .get_kpis_summary(
+            &TimeRangeQuery {
+                repo: Some("octo/alpha".to_string()),
+                agent: Some("agent-b[bot]".to_string()),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alpha_agent_b.active_conwip, 1);
+    assert_eq!(alpha_agent_b.conwip_capacity.active_conwip, 3);
+    assert_eq!(
+        alpha_agent_b.conwip_capacity.max_active_backlog_items,
+        Some(2)
+    );
+    assert!(alpha_agent_b.conwip_capacity.over_capacity);
+}
+
 #[tokio::test]
 async fn sqlite_store_conformance() {
     let store =
         Arc::new(SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store"));
     run_conformance_suite(store, "sqlite").await;
+
+    let conwip_store = Arc::new(
+        SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for conwip suite"),
+    );
+    run_conwip_capacity_conformance_suite(conwip_store).await;
 }
 
 struct IsolatedPostgresSchema {
@@ -2804,6 +3036,11 @@ async fn postgres_store_conformance() {
     };
 
     run_conformance_suite(Arc::new(env.store.clone()), "postgres").await;
+
+    if let Some(conwip_env) = IsolatedPostgresSchema::setup().await {
+        run_conwip_capacity_conformance_suite(Arc::new(conwip_env.store.clone())).await;
+        conwip_env.teardown().await;
+    }
 
     // PostgreSQL-specific commit-safe seq watermark visibility check:
     // Hold the ingest seq lock in a transaction, spawn a concurrent ingest_events call,

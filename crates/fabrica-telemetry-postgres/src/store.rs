@@ -40,7 +40,7 @@ const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
 const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
-    heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
+    heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
     FROM agent_fleet_state";
 
 /// Configuration for [`PostgresTelemetryStore`].
@@ -178,18 +178,22 @@ where
         state.heartbeat_interval_seconds,
         "heartbeat_interval_seconds",
     )?;
+    let max_active_backlog_items = state
+        .max_active_backlog_items
+        .map(|n| u32_to_i32(n, "max_active_backlog_items"))
+        .transpose()?;
 
     sqlx_core::query::query(
         "INSERT INTO agent_fleet_state (
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11, $12, $13,
             $14, $15, $16,
-            $17, $18, $19
+            $17, $18, $19, $20
          )
          ON CONFLICT (repo, agent) DO UPDATE SET
             run_id = EXCLUDED.run_id,
@@ -206,6 +210,7 @@ where
             active_issue_count = EXCLUDED.active_issue_count,
             polling_interval_seconds = EXCLUDED.polling_interval_seconds,
             heartbeat_interval_seconds = EXCLUDED.heartbeat_interval_seconds,
+            max_active_backlog_items = EXCLUDED.max_active_backlog_items,
             last_error = EXCLUDED.last_error,
             last_seen_at = EXCLUDED.last_seen_at,
             stopped_at = EXCLUDED.stopped_at
@@ -227,6 +232,7 @@ where
     .bind(active_issue_count)
     .bind(polling_interval_seconds)
     .bind(heartbeat_interval_seconds)
+    .bind(max_active_backlog_items)
     .bind(&state.last_error)
     .bind(state.last_seen_at)
     .bind(state.stopped_at)

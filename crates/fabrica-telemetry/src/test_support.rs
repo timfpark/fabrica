@@ -785,6 +785,7 @@ pub(crate) fn sample_heartbeat_event(
         active_issue_count: u32::from(runner_state == RunnerState::Active),
         polling_interval_seconds: 60,
         heartbeat_interval_seconds,
+        max_active_backlog_items: Some(3),
         last_error: None,
     };
     let mut rec = LogRecord::new(
@@ -1037,6 +1038,7 @@ mod tests {
             active_issue_count: 0,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds: 30,
+            max_active_backlog_items: None,
             last_error: None,
             last_seen_at: t2,
             stopped_at: None,

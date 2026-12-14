@@ -73,6 +73,7 @@ mod tests {
             active_issue_count: 1,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(3),
             last_error: None,
         };
         let hb_record = LogRecord::new(

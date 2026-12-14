@@ -53,6 +53,7 @@ fn make_heartbeat_event(
         active_issue_count: u32::from(issue_number.is_some()),
         polling_interval_seconds: 60,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(3),
         last_error: None,
     };
     let corr = CorrelationContext {
@@ -160,8 +161,8 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
     assert_eq!(store.schema_version().await.expect("version 0"), 0);
 
     let applied_first = store.run_migrations().expect("run migrations");
-    assert_eq!(applied_first, 2);
-    assert_eq!(store.schema_version().await.expect("version 2"), 2);
+    assert_eq!(applied_first, 3);
+    assert_eq!(store.schema_version().await.expect("version 3"), 3);
 
     // Re-running migrations on the same handle is a no-op.
     let applied_second = store.run_migrations().expect("idempotent rerun");
@@ -178,7 +179,7 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
 
     // Reopening existing DB with auto_migrate=true stays idempotent and keeps WAL.
     let reopened = SqliteTelemetryStore::open(&db_path).expect("reopen existing db");
-    assert_eq!(reopened.schema_version().await.expect("version 2"), 2);
+    assert_eq!(reopened.schema_version().await.expect("version 3"), 3);
     let reopened_pragmas = reopened.pragma_state().expect("reopened pragmas");
     assert_eq!(reopened_pragmas.journal_mode, "wal");
     assert!(reopened_pragmas.foreign_keys);
@@ -1068,6 +1069,7 @@ async fn get_and_upsert_fleet_state_enforce_monotonic_last_seen_at() {
         active_issue_count: 1,
         polling_interval_seconds: 60,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(4),
         last_error: None,
         last_seen_at: t0,
         stopped_at: None,
@@ -1213,6 +1215,7 @@ async fn custom_stage_and_workflow_roundtrip_across_events_and_fleet_state() {
         active_issue_count: 1,
         polling_interval_seconds: 60,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(3),
         last_error: None,
     };
     let mut hb_rec = LogRecord::new(
@@ -1312,9 +1315,9 @@ async fn migration_0002_workflow_backfills_legacy_rows_to_feature_delivery() {
         .expect("insert legacy fleet row");
     }
 
-    // Reopen through SqliteTelemetryStore to auto-apply 0002_workflow.sql.
+    // Reopen through SqliteTelemetryStore to auto-apply 0002_workflow.sql and 0003_conwip_cap.sql.
     let store = SqliteTelemetryStore::open(&db_path).expect("upgrade legacy db");
-    assert_eq!(store.schema_version().await.expect("version 2"), 2);
+    assert_eq!(store.schema_version().await.expect("version 3"), 3);
 
     let events = store
         .list_events_after_seq(Some("octo/alpha"), Some("agent-legacy[bot]"), 0, 10)
@@ -1331,6 +1334,89 @@ async fn migration_0002_workflow_backfills_legacy_rows_to_feature_delivery() {
         .expect("legacy fleet present");
     assert_eq!(fleet.workflow, WorkflowId::feature_delivery());
     assert_eq!(fleet.stage, Some(Stage::Implementation.into()));
+    assert_eq!(fleet.max_active_backlog_items, None);
+}
+
+#[tokio::test]
+async fn migration_0003_conwip_cap_upgrades_v2_fleet_rows_and_preserves_cap_on_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v2.db");
+
+    // Seed a database at schema version 2 (0001_init + 0002_workflow) with an existing fleet row.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .expect("create schema_migrations");
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .expect("apply 0001_init");
+        conn.execute_batch(include_str!("../migrations/0002_workflow.sql"))
+            .expect("apply 0002_workflow");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-12-12T00:00:00.000000000Z')",
+            [],
+        )
+        .expect("record v2");
+        conn.execute(
+            "INSERT INTO agent_fleet_state (
+                repo, agent, run_id, runner_version, host_profile_json, reported_state,
+                workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+                active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+                last_error, last_seen_at, stopped_at
+            ) VALUES (
+                'octo/alpha', 'agent-v2[bot]', 'run-v2', '0.2.0',
+                '{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_count\":4,\"containerized\":true}',
+                'idle', 'feature_delivery', NULL, NULL, NULL, NULL, NULL, NULL,
+                0, 60, 30, NULL, '2026-12-12T10:00:00.000000000Z', NULL
+            )",
+            [],
+        )
+        .expect("insert v2 fleet row");
+    }
+
+    let store = SqliteTelemetryStore::open(&db_path).expect("upgrade v2 db");
+    assert_eq!(
+        store.schema_version().await.expect("version 3"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
+
+    let pre = store
+        .get_fleet_state("octo/alpha", "agent-v2[bot]")
+        .await
+        .expect("read v2 row")
+        .expect("v2 row present");
+    assert_eq!(pre.max_active_backlog_items, None);
+
+    let t1 = dt("2026-12-12T10:05:00Z");
+    let t2 = dt("2026-12-12T10:06:00Z");
+    let mut hb = make_heartbeat_event(
+        "mig-v3-hb",
+        "octo/alpha",
+        "agent-v2[bot]",
+        "run-v3",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(99),
+        t1,
+    );
+    hb.fields
+        .insert("max_active_backlog_items".to_string(), json!(6));
+    let stop = make_stopped_event("mig-v3-stop", "octo/alpha", "agent-v2[bot]", "run-v3", t2);
+
+    store
+        .ingest_events(&[hb, stop])
+        .await
+        .expect("ingest hb + stop");
+
+    let post = store
+        .get_fleet_state("octo/alpha", "agent-v2[bot]")
+        .await
+        .expect("read stopped row")
+        .expect("stopped row present");
+    assert_eq!(post.max_active_backlog_items, Some(6));
+    assert_eq!(post.stopped_at, Some(t2));
+    assert_eq!(post.active_issue_count, 0);
 }
 
 #[tokio::test]

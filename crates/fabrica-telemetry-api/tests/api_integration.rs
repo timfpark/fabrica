@@ -126,6 +126,7 @@ fn sample_heartbeat(
         active_issue_count: 1,
         polling_interval_seconds: 30,
         heartbeat_interval_seconds: 30,
+        max_active_backlog_items: Some(3),
         last_error: None,
     });
     let mut rec = LogRecord::new(LogLevel::Info, events::RUNNER_HEARTBEAT, &corr, now, fields);
@@ -3273,6 +3274,305 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
     assert_eq!(kpis.active_work.escalated_count, 1);
     assert_eq!(kpis.active_work.total_active_agent_execution_ms, 1_380_000);
     assert_eq!(kpis.active_work.total_human_wait_ms, 34_200_000);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn kpis_summary_and_fleet_http_expose_conwip_capacity_across_single_multi_conflict_and_mixed_runners()
+ {
+    use fabrica_core::secret::SecretRedactor;
+    use fabrica_core::telemetry_api::{
+        CommandBaselinesResponse, FleetAgentsResponse, IssueLifecycleStatus, IssueLifecycleSummary,
+        KpisSummaryResponse, LocksHealthResponse, RepoConwipCapacity,
+    };
+    use fabrica_telemetry::TelemetryAuthConfig;
+    use serde_json::json;
+
+    let now = Utc::now();
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("open sqlite"));
+
+    let make_lc =
+        |repo: &str, num: u64, status: IssueLifecycleStatus, owner: &str| IssueLifecycleSummary {
+            repo: repo.to_string(),
+            issue_number: num,
+            issue_trace_id: compute_issue_trace_id(repo, num),
+            status,
+            owner_agent: Some(owner.to_string()),
+            pr_number: Some(num + 100),
+            issue_created_at: Some(now - ChronoDuration::minutes(30)),
+            triage_completed_at: None,
+            first_claimed_at: Some(now - ChronoDuration::minutes(20)),
+            pr_opened_at: None,
+            handoff_at: (status == IssueLifecycleStatus::AwaitingHumanMerge)
+                .then_some(now - ChronoDuration::minutes(5)),
+            merged_at: None,
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 60_000,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: u32::from(status == IssueLifecycleStatus::Escalated),
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: now - ChronoDuration::seconds(10),
+        };
+
+    // octo/alpha: 2 in_flight + 1 awaiting_human_merge = 3 active_conwip, 1 escalated
+    // Live conflicting caps: agent-a cap=2 (newer -> wins) vs agent-b cap=4; plus mixed-version agent-old (None)
+    for (num, status, owner) in [
+        (1, IssueLifecycleStatus::InProgress, "agent-a[bot]"),
+        (2, IssueLifecycleStatus::AwaitingReview, "agent-b[bot]"),
+        (3, IssueLifecycleStatus::AwaitingHumanMerge, "agent-a[bot]"),
+        (4, IssueLifecycleStatus::Escalated, "agent-b[bot]"),
+    ] {
+        store
+            .upsert_issue_lifecycle(&make_lc("octo/alpha", num, status, owner))
+            .await
+            .unwrap();
+    }
+
+    // octo/beta: 1 awaiting_human_merge, only offline stopped runner with preserved cap=5
+    store
+        .upsert_issue_lifecycle(&make_lc(
+            "octo/beta",
+            10,
+            IssueLifecycleStatus::AwaitingHumanMerge,
+            "agent-c[bot]",
+        ))
+        .await
+        .unwrap();
+
+    // Start in-process HTTP server
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let policy = TelemetryAuthConfig {
+        ingest_token: None,
+        read_token: None,
+        allow_insecure_no_auth: true,
+    }
+    .resolve(addr)
+    .unwrap();
+    let app = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::default(),
+        TelemetryServerConfig {
+            auth: policy,
+            ..Default::default()
+        },
+    );
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = reqwest::Client::new();
+
+    // Ingest heartbeats + runner.stopped over HTTP /v1/ingest/events
+    let mut hb_a = sample_heartbeat(
+        "http-conwip-a",
+        "octo/alpha",
+        "agent-a[bot]",
+        "run-a",
+        now - ChronoDuration::seconds(5),
+    );
+    hb_a.fields
+        .insert("max_active_backlog_items".to_string(), json!(2));
+
+    let mut hb_b = sample_heartbeat(
+        "http-conwip-b",
+        "octo/alpha",
+        "agent-b[bot]",
+        "run-b",
+        now - ChronoDuration::seconds(15),
+    );
+    hb_b.fields
+        .insert("max_active_backlog_items".to_string(), json!(4));
+
+    let mut hb_old = sample_heartbeat(
+        "http-conwip-old",
+        "octo/alpha",
+        "agent-old[bot]",
+        "run-old",
+        now - ChronoDuration::seconds(2),
+    );
+    hb_old.fields.remove("max_active_backlog_items");
+
+    let mut hb_c = sample_heartbeat(
+        "http-conwip-c",
+        "octo/beta",
+        "agent-c[bot]",
+        "run-c",
+        now - ChronoDuration::seconds(60),
+    );
+    hb_c.fields
+        .insert("max_active_backlog_items".to_string(), json!(5));
+
+    let mut stop_c = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_STOPPED,
+        &CorrelationContext {
+            agent: "agent-c[bot]".to_string(),
+            repo: "octo/beta".to_string(),
+            run_id: "run-c".to_string(),
+            ..Default::default()
+        },
+        now - ChronoDuration::seconds(50),
+        fields_from_serialize(&fabrica_core::telemetry::RunnerStoppedFields {
+            reason: fabrica_core::telemetry::RunnerStopReason::CompletedOnce,
+            exit_code: 0,
+            uptime_ms: 10_000,
+        }),
+    );
+    stop_c.event_id = "http-conwip-stop-c".to_string();
+
+    let mut hb_gamma = sample_heartbeat(
+        "http-conwip-gamma",
+        "octo/gamma",
+        "agent-g[bot]",
+        "run-g",
+        now - ChronoDuration::seconds(4),
+    );
+    hb_gamma.fields.remove("max_active_backlog_items");
+
+    client
+        .post(format!("http://{addr}/v1/ingest/events"))
+        .json(&IngestEventsRequest {
+            events: vec![hb_a, hb_b, hb_old, hb_c, stop_c, hb_gamma],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. GET /v1/fleet/agents surfaces max_active_backlog_items and preserves it on stopped agent-c
+    let fleet: FleetAgentsResponse = client
+        .get(format!("http://{addr}/v1/fleet/agents"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_c_view = fleet
+        .agents
+        .iter()
+        .find(|a| a.agent == "agent-c[bot]")
+        .expect("agent-c view");
+    assert_eq!(agent_c_view.max_active_backlog_items, Some(5));
+    let agent_old_view = fleet
+        .agents
+        .iter()
+        .find(|a| a.agent == "agent-old[bot]")
+        .expect("agent-old view");
+    assert_eq!(agent_old_view.max_active_backlog_items, None);
+
+    // 2. GET /v1/kpis/summary (all repos -> partial cap due to octo/gamma omitting cap)
+    let all_kpis: KpisSummaryResponse = client
+        .get(format!("http://{addr}/v1/kpis/summary"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_kpis.conwip_capacity.repos_total, 3);
+    assert_eq!(all_kpis.conwip_capacity.repos_with_cap, 2);
+    assert_eq!(all_kpis.conwip_capacity.max_active_backlog_items, None);
+    assert!(!all_kpis.conwip_capacity.over_capacity);
+    assert_eq!(all_kpis.conwip_capacity.active_conwip, 5);
+    assert_eq!(
+        all_kpis.conwip_capacity.repos,
+        vec![
+            RepoConwipCapacity {
+                repo: "octo/alpha".to_string(),
+                active_conwip: 3,
+                in_flight_count: 2,
+                awaiting_human_merge_count: 1,
+                escalated_count: 1,
+                max_active_backlog_items: Some(2),
+                cap_conflict: true,
+                over_capacity: true,
+            },
+            RepoConwipCapacity {
+                repo: "octo/beta".to_string(),
+                active_conwip: 1,
+                in_flight_count: 0,
+                awaiting_human_merge_count: 1,
+                escalated_count: 0,
+                max_active_backlog_items: Some(5),
+                cap_conflict: false,
+                over_capacity: false,
+            },
+            RepoConwipCapacity {
+                repo: "octo/gamma".to_string(),
+                active_conwip: 1,
+                in_flight_count: 1,
+                awaiting_human_merge_count: 0,
+                escalated_count: 0,
+                max_active_backlog_items: None,
+                cap_conflict: false,
+                over_capacity: false,
+            },
+        ]
+    );
+
+    // 3. GET /v1/kpis/summary?repo=octo/alpha&agent=agent-b[bot] keeps conwip_capacity repo-scoped
+    let scoped: KpisSummaryResponse = client
+        .get(format!("http://{addr}/v1/kpis/summary"))
+        .query(&[("repo", "octo/alpha"), ("agent", "agent-b[bot]")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scoped.active_conwip, 1);
+    assert_eq!(scoped.active_work.issue_count, 2); // #2 awaiting_review + #4 escalated
+    assert_eq!(scoped.conwip_capacity.repos_total, 1);
+    assert_eq!(scoped.conwip_capacity.active_conwip, 3);
+    assert_eq!(scoped.conwip_capacity.max_active_backlog_items, Some(2));
+    assert!(scoped.conwip_capacity.over_capacity);
+
+    // 4. Existing endpoints remain intact
+    let _: LocksHealthResponse = client
+        .get(format!("http://{addr}/v1/locks/health"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: CommandBaselinesResponse = client
+        .get(format!("http://{addr}/v1/baselines/commands"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
 
     server_handle.abort();
 }

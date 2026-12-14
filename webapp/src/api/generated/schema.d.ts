@@ -451,6 +451,25 @@ export interface components {
         CommandBaselinesResponse: {
             groups: components["schemas"]["CommandBaselineGroup"][];
         };
+        /** @description Aggregate repository-scoped live CONWIP capacity rollup on `GET /v1/kpis/summary` (ADR 0018 §3.1). */
+        ConwipCapacitySummary: {
+            /** Format: int64 */
+            active_conwip: number;
+            /** Format: int64 */
+            awaiting_human_merge_count: number;
+            /** Format: int64 */
+            escalated_count: number;
+            /** Format: int64 */
+            in_flight_count: number;
+            /** Format: int64 */
+            max_active_backlog_items?: number | null;
+            over_capacity: boolean;
+            repos: components["schemas"]["RepoConwipCapacity"][];
+            /** Format: int64 */
+            repos_total: number;
+            /** Format: int64 */
+            repos_with_cap: number;
+        };
         DurationDistribution: {
             /** Format: int64 */
             count: number;
@@ -479,6 +498,8 @@ export interface components {
             last_error?: string | null;
             /** Format: date-time */
             last_seen_at: string;
+            /** Format: int32 */
+            max_active_backlog_items?: number | null;
             model?: string | null;
             /** Format: int64 */
             pr_number?: number | null;
@@ -601,6 +622,7 @@ export interface components {
             backlog_prerequisite_anomaly_count: number;
             /** Format: int64 */
             backlog_row_malformed_count: number;
+            conwip_capacity?: components["schemas"]["ConwipCapacitySummary"];
             /** Format: double */
             credits_per_merge?: number | null;
             cycle_time_ms: components["schemas"]["DurationDistribution"];
@@ -706,6 +728,22 @@ export interface components {
             stage?: null | components["schemas"]["StageId"];
             /** Format: date-time */
             start_at: string;
+        };
+        /** @description Per-repository live CONWIP capacity rollup reported on `GET /v1/kpis/summary` (ADR 0018 §3.1). */
+        RepoConwipCapacity: {
+            /** Format: int64 */
+            active_conwip: number;
+            /** Format: int64 */
+            awaiting_human_merge_count: number;
+            cap_conflict: boolean;
+            /** Format: int64 */
+            escalated_count: number;
+            /** Format: int64 */
+            in_flight_count: number;
+            /** Format: int32 */
+            max_active_backlog_items?: number | null;
+            over_capacity: boolean;
+            repo: string;
         };
         RepoSyncStatus: {
             /** Format: date-time */

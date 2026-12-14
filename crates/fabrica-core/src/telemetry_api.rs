@@ -88,6 +88,8 @@ pub struct AgentFleetStateRecord {
     pub active_issue_count: u32,
     pub polling_interval_seconds: u64,
     pub heartbeat_interval_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_backlog_items: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub last_seen_at: DateTime<Utc>,
@@ -157,6 +159,8 @@ pub struct FleetAgentView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub active_issue_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_backlog_items: Option<u32>,
     pub host_profile: HostProfile,
     pub last_seen_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,7 @@ impl FleetAgentView {
             pr_number: state.pr_number,
             model: state.model.clone(),
             active_issue_count: state.active_issue_count,
+            max_active_backlog_items: state.max_active_backlog_items,
             host_profile: state.host_profile.clone(),
             last_seen_at: state.last_seen_at,
             last_error: state.last_error.clone(),
@@ -370,6 +375,7 @@ fn project_fleet_heartbeat(
         active_issue_count: hb.active_issue_count,
         polling_interval_seconds: hb.polling_interval_seconds,
         heartbeat_interval_seconds: hb.heartbeat_interval_seconds,
+        max_active_backlog_items: hb.max_active_backlog_items,
         last_error: hb.last_error.map(|e| truncate_error_for_heartbeat(&e)),
         last_seen_at: record.ts,
         stopped_at: None,
@@ -421,6 +427,7 @@ fn project_fleet_stopped(
         active_issue_count: 0,
         polling_interval_seconds: 0,
         heartbeat_interval_seconds: 0,
+        max_active_backlog_items: None,
         last_error: None,
         last_seen_at: record.ts,
         stopped_at: Some(record.ts),
@@ -847,6 +854,37 @@ pub struct ActiveWorkSummary {
     pub total_human_wait_ms: u64,
 }
 
+/// Per-repository live CONWIP capacity rollup reported on `GET /v1/kpis/summary` (ADR 0018 §3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RepoConwipCapacity {
+    pub repo: String,
+    pub active_conwip: u64,
+    pub in_flight_count: u64,
+    pub awaiting_human_merge_count: u64,
+    pub escalated_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_backlog_items: Option<u32>,
+    pub cap_conflict: bool,
+    pub over_capacity: bool,
+}
+
+/// Aggregate repository-scoped live CONWIP capacity rollup on `GET /v1/kpis/summary` (ADR 0018 §3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ConwipCapacitySummary {
+    pub active_conwip: u64,
+    pub in_flight_count: u64,
+    pub awaiting_human_merge_count: u64,
+    pub escalated_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_backlog_items: Option<u64>,
+    pub repos_with_cap: u64,
+    pub repos_total: u64,
+    pub over_capacity: bool,
+    pub repos: Vec<RepoConwipCapacity>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KpisSummaryResponse {
@@ -864,6 +902,8 @@ pub struct KpisSummaryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_per_merge: Option<f64>,
     pub active_conwip: u64,
+    #[serde(default)]
+    pub conwip_capacity: ConwipCapacitySummary,
     pub backlog_row_malformed_count: u64,
     pub backlog_prerequisite_anomaly_count: u64,
 }
@@ -2470,6 +2510,7 @@ mod tests {
             active_issue_count: 1,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds,
+            max_active_backlog_items: Some(3),
             last_error: None,
             last_seen_at,
             stopped_at,
@@ -3845,12 +3886,18 @@ mod tests {
                 active_issue_count: 2,
                 polling_interval_seconds: 60,
                 heartbeat_interval_seconds: 30,
+                max_active_backlog_items: Some(4),
                 last_error: Some(long_error.clone()),
             }),
         );
         hb_active.event_id = "ev-hb-active".to_string();
 
         let active_state = project_fleet_event(None, &hb_active).expect("active heartbeat");
+        assert_eq!(active_state.max_active_backlog_items, Some(4));
+        assert_eq!(
+            FleetAgentView::from_state(&active_state, t0).max_active_backlog_items,
+            Some(4)
+        );
         assert_eq!(
             active_state.issue_trace_id,
             Some(compute_issue_trace_id("octo/demo", 284))
@@ -3885,6 +3932,7 @@ mod tests {
                 active_issue_count: 1,
                 polling_interval_seconds: 60,
                 heartbeat_interval_seconds: 30,
+                max_active_backlog_items: None,
                 last_error: None,
             }),
         );
@@ -3892,6 +3940,7 @@ mod tests {
         let draining_state =
             project_fleet_event(Some(&active_state), &hb_idle).expect("draining heartbeat");
         assert_eq!(draining_state.stage_started_at, None);
+        assert_eq!(draining_state.max_active_backlog_items, None);
 
         // Takeover grace window: different run_id within RUN_TAKEOVER_GRACE_SECONDS is ignored;
         // strictly past RUN_TAKEOVER_GRACE_SECONDS replaces the snapshot.
@@ -3913,6 +3962,7 @@ mod tests {
                 active_issue_count: 0,
                 polling_interval_seconds: 60,
                 heartbeat_interval_seconds: 30,
+                max_active_backlog_items: Some(5),
                 last_error: None,
             }),
         );
@@ -3925,8 +3975,10 @@ mod tests {
         let taken_over =
             project_fleet_event(Some(&active_state), &hb_takeover).expect("takeover after grace");
         assert_eq!(taken_over.run_id, "run-1");
+        assert_eq!(taken_over.max_active_backlog_items, Some(5));
 
-        // Rule 4: runner.stopped on existing snapshot resets active_issue_count = 0 AND updates run_id.
+        // Rule 4: runner.stopped on existing snapshot resets active_issue_count = 0 AND updates run_id
+        // while preserving prior max_active_backlog_items.
         let corr_stop_new = CorrelationContext {
             run_id: "run-3".to_string(),
             ..corr_active.clone()
@@ -3952,6 +4004,7 @@ mod tests {
         assert_eq!(stopped_state.stage_started_at, None);
         assert_eq!(stopped_state.stopped_at, Some(t0 + Duration::seconds(10)));
         assert_eq!(stopped_state.runner_version, "0.2.0");
+        assert_eq!(stopped_state.max_active_backlog_items, Some(4));
 
         // Out-of-order strictly older runner.stopped (even for the same run_id) is ignored.
         let mut stale_same_run_stop = LogRecord::new(
@@ -3974,6 +4027,7 @@ mod tests {
         assert_eq!(first_stop.runner_version, "unknown");
         assert_eq!(first_stop.host_profile, unknown_host_profile());
         assert_eq!(first_stop.active_issue_count, 0);
+        assert_eq!(first_stop.max_active_backlog_items, None);
         assert_eq!(first_stop.stopped_at, Some(t0 + Duration::seconds(10)));
         assert_eq!(
             first_stop.issue_trace_id,

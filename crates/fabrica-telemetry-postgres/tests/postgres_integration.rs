@@ -147,6 +147,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             active_issue_count: 1,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(3),
             last_error: None,
         }),
     );
@@ -175,6 +176,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
             active_issue_count: 0,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(5),
             last_error: None,
         }),
     );
@@ -295,6 +297,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .unwrap();
     assert_eq!(repo_b_fleet.len(), 1);
     assert_eq!(repo_b_fleet[0].stopped_at, Some(t2));
+    assert_eq!(repo_b_fleet[0].max_active_backlog_items, Some(5));
 
     let fetched_b = store
         .get_fleet_state("octo/repo-b", "octo-agent-alejandro[bot]")
@@ -302,6 +305,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .unwrap()
         .expect("repo-b fleet state");
     assert_eq!(fetched_b.stopped_at, Some(t2));
+    assert_eq!(fetched_b.max_active_backlog_items, Some(5));
     // Older snapshot must not regress newer last_seen_at
     let mut stale_b = fetched_b.clone();
     stale_b.last_seen_at = t0;
@@ -763,6 +767,7 @@ async fn round_trips_custom_stage_and_workflow_identifiers() {
             active_issue_count: 1,
             polling_interval_seconds: 60,
             heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(2),
             last_error: None,
         }),
     );

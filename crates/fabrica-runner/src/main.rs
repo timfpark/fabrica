@@ -567,6 +567,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         host_profile.clone(),
         config.polling.interval_seconds,
         config.observability.heartbeat_interval_seconds,
+        Some(config.limits.max_active_backlog_items),
     ));
     heartbeat_reporter.emit_periodic_tick(Utc::now());
 
