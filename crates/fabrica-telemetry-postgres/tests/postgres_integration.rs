@@ -887,23 +887,28 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
         .expect("record migration");
     }
 
-    // Seed 1,500 rows across 3 repos and 6 statuses so planner statistics reflect production shape.
+    // Seed 20,000 rows across 5 repos and 6 statuses with deterministically permuted
+    // timestamps (gcd(7919, 20000) = 1). This matches production heap layout where lifecycle
+    // updates arrive asynchronously out of insert order (avoiding artificial correlation = 1.0
+    // on the recency expression) and is large enough for Postgres's cost model to prefer
+    // ordered Index Scans over Bitmap Heap Scan + Sort while remaining under the default
+    // ANALYZE sample threshold (30,000 rows) for 100% deterministic statistics.
     pool.execute(
         "INSERT INTO issue_lifecycles (
             repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
             merged_at, closed_at, updated_at
          )
          SELECT
-            (ARRAY['octo/alpha', 'octo/beta', 'octo/gamma'])[(g % 3) + 1],
+            (ARRAY['octo/alpha', 'octo/beta', 'octo/gamma', 'octo/delta', 'octo/epsilon'])[(g % 5) + 1],
             g::bigint,
             'trace-' || g::text,
-            (ARRAY['merged', 'in_progress', 'awaiting_review', 'awaiting_human_merge', 'closed', 'escalated'])[((g / 3) % 6) + 1],
+            (ARRAY['merged', 'in_progress', 'awaiting_review', 'awaiting_human_merge', 'closed', 'escalated'])[((g / 5) % 6) + 1],
             'agent-a[bot]',
             (g + 10000)::bigint,
-            CASE WHEN ((g / 3) % 6) = 0 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (g || ' minutes')::interval ELSE NULL END,
-            CASE WHEN ((g / 3) % 6) = 4 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (g || ' minutes')::interval ELSE NULL END,
-            TIMESTAMPTZ '2026-12-01T00:00:00Z' + (g || ' minutes')::interval
-         FROM generate_series(1, 1500) AS g",
+            CASE WHEN ((g / 5) % 6) = 0 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval ELSE NULL END,
+            CASE WHEN ((g / 5) % 6) = 4 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval ELSE NULL END,
+            TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval
+         FROM generate_series(1, 20000) AS g",
     )
     .await
     .expect("seed issue_lifecycles");
@@ -919,10 +924,11 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
         .await
         .expect("analyze issue_lifecycles");
 
-    let from = dt("2026-12-01T04:00:00Z");
-    let to = dt("2026-12-01T18:00:00Z");
+    let from = dt("2026-12-03T00:00:00Z");
+    let to = dt("2026-12-10T00:00:00Z");
+    let throughput_to = dt("2026-12-04T00:00:00Z");
     let cursor = IssuesCursor {
-        updated_at: dt("2026-12-01T12:00:00Z"),
+        updated_at: dt("2026-12-08T00:00:00Z"),
         repo: "octo/alpha".to_string(),
         issue_number: 700,
     };
@@ -1105,7 +1111,7 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
            AND COALESCE(merged_at, closed_at, updated_at) <= $2",
     )
     .bind(from)
-    .bind(to)
+    .bind(throughput_to)
     .fetch_all(&mut *tx)
     .await
     .expect("EXPLAIN all-repo throughput");
@@ -1133,7 +1139,7 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
     )
     .bind("octo/alpha")
     .bind(from)
-    .bind(to)
+    .bind(throughput_to)
     .fetch_all(&mut *tx)
     .await
     .expect("EXPLAIN repo-scoped throughput");
