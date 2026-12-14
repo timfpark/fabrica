@@ -243,6 +243,38 @@ impl IssueAgentRunner {
                         .await;
                 }
 
+                let feedback_entries =
+                    build_stage5a_feedback_entries(&unresolved_threads, &active_changes_requested);
+                // Short-circuit before spending a Stage 5a Copilot session (or counting against
+                // `limits.max_review_rounds`) when zero actionable unresolved inline threads
+                // remain and every active `CHANGES_REQUESTED` review has an empty/whitespace-only
+                // body. Always escalate to `needs-human` regardless of peer approval status
+                // because another reviewer's approval cannot dismiss an active
+                // `CHANGES_REQUESTED` review.
+                if unresolved_threads.is_empty()
+                    && changes_requested
+                    && feedback_entries.thread_entries.is_empty()
+                {
+                    let reviewers = active_changes_requested
+                        .iter()
+                        .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = worktree.cleanup();
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            pr_number,
+                            Stage::Feedback,
+                            "changes_requested_awaiting_reviewer",
+                            &format!(
+                                "Active CHANGES_REQUESTED review(s) ({reviewers}) have no actionable summary body and zero unresolved inline review threads remain on `{current_head_sha}`. Skipped Stage 5a Copilot feedback because another reviewer's approval cannot dismiss an active CHANGES_REQUESTED review. The active CHANGES_REQUESTED reviewer(s) must provide actionable feedback, re-review, approve, or dismiss their review before the PR can proceed."
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+
                 let mut fb_corr =
                     self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
                 fb_corr.head_sha = Some(current_head_sha.clone());
@@ -276,8 +308,6 @@ impl IssueAgentRunner {
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
 
-                let feedback_entries =
-                    build_stage5a_feedback_entries(&unresolved_threads, &active_changes_requested);
                 let thread_entries = feedback_entries.thread_entries;
                 let expected_ids = feedback_entries.expected_ids;
                 let real_thread_ids = feedback_entries.real_thread_ids;
