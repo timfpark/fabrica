@@ -2,11 +2,11 @@ use chrono::{DateTime, Utc};
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::events;
 use fabrica_core::telemetry_api::{
-    ActiveWorkSummary, AgentRoleFilter, FleetAgentStatus, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssuesQuery, KpisSummaryResponse, PaginationQuery,
-    PhaseBreakdownSummary, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    TimelineDecompositionInput, compute_duration_distribution, compute_fleet_liveness,
-    decompose_issue_timeline,
+    ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
+    FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
+    KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
+    compute_duration_distribution, compute_fleet_liveness, decompose_issue_timeline,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,7 +150,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         let mut lifecycle_credits_fallback: f64 = 0.0;
         let mut lifecycle_tokens_fallback: u64 = 0;
 
-        for lc in lifecycles {
+        for lc in &lifecycles {
             if matches!(
                 lc.status,
                 IssueLifecycleStatus::InProgress
@@ -176,7 +176,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                     _ => {}
                 }
 
-                let phases = self.resolve_lifecycle_phases(&lc, now).await?;
+                let phases = self.resolve_lifecycle_phases(lc, now).await?;
                 active_work.total_active_agent_execution_ms = active_work
                     .total_active_agent_execution_ms
                     .saturating_add(phases.active_agent_execution_ms);
@@ -206,7 +206,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 .saturating_add(lc.total_input_tokens)
                 .saturating_add(lc.total_output_tokens);
 
-            let phases = self.resolve_lifecycle_phases(&lc, now).await?;
+            let phases = self.resolve_lifecycle_phases(lc, now).await?;
             if let Some(lt) = phases.lead_time_ms {
                 lead_times.push(lt);
             }
@@ -229,12 +229,37 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             }
         }
 
+        // Fetch repository-scoped fleet states once; conwip_capacity is always repository-scoped
+        // (respecting ?repo= and ignoring ?agent= per ADR 0018 §3.1).
+        let repo_fleet_states = self.store.list_fleet_agents(repo, None).await?;
+        let repo_lifecycles = if agent.is_some() {
+            let repo_lifecycle_query = IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: repo.map(ToString::to_string),
+                    agent: None,
+                    from: None,
+                    to: None,
+                },
+                status: None,
+                role: None,
+            };
+            Some(collect_all_issue_lifecycles(&*self.store, &repo_lifecycle_query).await?)
+        } else {
+            None
+        };
+        let conwip_capacity = compute_conwip_capacity(
+            repo_lifecycles.as_deref().unwrap_or(&lifecycles),
+            &repo_fleet_states,
+            now,
+        );
+
         // Fall back to live fleet snapshot active_issue_count when no active issue_lifecycles
         // have been reconciled yet.
         if active_conwip == 0 {
-            let fleet_states = self.store.list_fleet_agents(repo, agent).await?;
-            for state in fleet_states {
-                if compute_fleet_liveness(&state, now) != FleetAgentStatus::Offline {
+            for state in &repo_fleet_states {
+                if agent.is_none_or(|a| state.agent == a)
+                    && compute_fleet_liveness(state, now) != FleetAgentStatus::Offline
+                {
                     active_conwip =
                         active_conwip.saturating_add(u64::from(state.active_issue_count));
                 }
@@ -280,6 +305,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             credits_per_merge,
             tokens_per_merge,
             active_conwip,
+            conwip_capacity,
             backlog_row_malformed_count,
             backlog_prerequisite_anomaly_count,
         })
@@ -354,6 +380,178 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             unattributed_gap_ms: breakdown.unattributed_gap_ms,
             rework_ms: breakdown.rework_ms,
         })
+    }
+}
+
+#[derive(Debug, Default)]
+struct RepoConwipAccumulator {
+    in_flight_count: u64,
+    awaiting_human_merge_count: u64,
+    escalated_count: u64,
+    non_offline_active_issues: u64,
+    live_cap_candidates: Vec<CapCandidate>,
+}
+
+#[derive(Debug)]
+struct CapCandidate {
+    last_seen_at: DateTime<Utc>,
+    cap: u32,
+    agent: String,
+}
+
+fn resolve_cap_candidates(
+    candidates: &mut [CapCandidate],
+    check_conflict: bool,
+) -> (Option<u32>, bool) {
+    if candidates.is_empty() {
+        return (None, false);
+    }
+    candidates.sort_by(|a, b| {
+        b.last_seen_at
+            .cmp(&a.last_seen_at)
+            .then_with(|| a.cap.cmp(&b.cap))
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
+    let chosen = candidates[0].cap;
+    let conflict = check_conflict && candidates.iter().any(|c| c.cap != chosen);
+    (Some(chosen), conflict)
+}
+
+/// Computes the deterministic liveness-aware per-repository and aggregate CONWIP capacity rollup
+/// specified by ADR 0018 §3.1.
+fn compute_conwip_capacity(
+    lifecycles: &[IssueLifecycleSummary],
+    fleet_states: &[AgentFleetStateRecord],
+    now: DateTime<Utc>,
+) -> ConwipCapacitySummary {
+    let mut by_repo: BTreeMap<String, RepoConwipAccumulator> = BTreeMap::new();
+    let mut offline_caps: BTreeMap<String, Vec<CapCandidate>> = BTreeMap::new();
+
+    for lc in lifecycles {
+        if lc.repo.trim().is_empty() {
+            continue;
+        }
+        match lc.status {
+            IssueLifecycleStatus::InProgress | IssueLifecycleStatus::AwaitingReview => {
+                let acc = by_repo.entry(lc.repo.clone()).or_default();
+                acc.in_flight_count = acc.in_flight_count.saturating_add(1);
+            }
+            IssueLifecycleStatus::AwaitingHumanMerge => {
+                let acc = by_repo.entry(lc.repo.clone()).or_default();
+                acc.awaiting_human_merge_count = acc.awaiting_human_merge_count.saturating_add(1);
+            }
+            IssueLifecycleStatus::Escalated => {
+                let acc = by_repo.entry(lc.repo.clone()).or_default();
+                acc.escalated_count = acc.escalated_count.saturating_add(1);
+            }
+            IssueLifecycleStatus::Open
+            | IssueLifecycleStatus::Merged
+            | IssueLifecycleStatus::Closed => {}
+        }
+    }
+
+    for state in fleet_states {
+        if state.repo.trim().is_empty() {
+            continue;
+        }
+        let status = compute_fleet_liveness(state, now);
+        let valid_cap = state.max_active_backlog_items.filter(|&cap| cap > 0);
+        if status != FleetAgentStatus::Offline {
+            let acc = by_repo.entry(state.repo.clone()).or_default();
+            acc.non_offline_active_issues = acc
+                .non_offline_active_issues
+                .saturating_add(u64::from(state.active_issue_count));
+            if let Some(cap) = valid_cap {
+                acc.live_cap_candidates.push(CapCandidate {
+                    last_seen_at: state.last_seen_at,
+                    cap,
+                    agent: state.agent.clone(),
+                });
+            }
+        } else if let Some(cap) = valid_cap {
+            offline_caps
+                .entry(state.repo.clone())
+                .or_default()
+                .push(CapCandidate {
+                    last_seen_at: state.last_seen_at,
+                    cap,
+                    agent: state.agent.clone(),
+                });
+        }
+    }
+
+    let mut repos = Vec::with_capacity(by_repo.len());
+    let mut total_active_conwip: u64 = 0;
+    let mut total_in_flight: u64 = 0;
+    let mut total_awaiting_human_merge: u64 = 0;
+    let mut total_escalated: u64 = 0;
+    let mut repos_with_cap: u64 = 0;
+    let mut cap_sum: u64 = 0;
+
+    for (repo, mut acc) in by_repo {
+        let mut in_flight_count = acc.in_flight_count;
+        let awaiting_human_merge_count = acc.awaiting_human_merge_count;
+        let escalated_count = acc.escalated_count;
+        let mut active_conwip = in_flight_count.saturating_add(awaiting_human_merge_count);
+
+        if active_conwip == 0 && acc.non_offline_active_issues > 0 {
+            in_flight_count = acc.non_offline_active_issues;
+            active_conwip = in_flight_count;
+        }
+
+        let (max_active_backlog_items, cap_conflict) = if !acc.live_cap_candidates.is_empty() {
+            resolve_cap_candidates(&mut acc.live_cap_candidates, true)
+        } else if let Some(offline) = offline_caps.get_mut(&repo)
+            && !offline.is_empty()
+        {
+            resolve_cap_candidates(offline, false)
+        } else {
+            (None, false)
+        };
+
+        let over_capacity =
+            max_active_backlog_items.is_some_and(|cap| active_conwip > u64::from(cap));
+
+        total_active_conwip = total_active_conwip.saturating_add(active_conwip);
+        total_in_flight = total_in_flight.saturating_add(in_flight_count);
+        total_awaiting_human_merge =
+            total_awaiting_human_merge.saturating_add(awaiting_human_merge_count);
+        total_escalated = total_escalated.saturating_add(escalated_count);
+        if let Some(cap) = max_active_backlog_items {
+            repos_with_cap = repos_with_cap.saturating_add(1);
+            cap_sum = cap_sum.saturating_add(u64::from(cap));
+        }
+
+        repos.push(RepoConwipCapacity {
+            repo,
+            active_conwip,
+            in_flight_count,
+            awaiting_human_merge_count,
+            escalated_count,
+            max_active_backlog_items,
+            cap_conflict,
+            over_capacity,
+        });
+    }
+
+    let repos_total = repos.len() as u64;
+    let max_active_backlog_items = if repos_total > 0 && repos_with_cap == repos_total {
+        Some(cap_sum)
+    } else {
+        None
+    };
+    let over_capacity = max_active_backlog_items.is_some_and(|cap| total_active_conwip > cap);
+
+    ConwipCapacitySummary {
+        active_conwip: total_active_conwip,
+        in_flight_count: total_in_flight,
+        awaiting_human_merge_count: total_awaiting_human_merge,
+        escalated_count: total_escalated,
+        max_active_backlog_items,
+        repos_with_cap,
+        repos_total,
+        over_capacity,
+        repos,
     }
 }
 
@@ -991,6 +1189,7 @@ mod tests {
                 active_issue_count: 2,
                 polling_interval_seconds: 30,
                 heartbeat_interval_seconds: 30,
+                max_active_backlog_items: Some(3),
                 last_error: None,
                 last_seen_at: dt("2026-12-12T11:59:50Z"),
                 stopped_at: None,
@@ -1423,5 +1622,391 @@ mod tests {
         assert_eq!(alpha.active_work.escalated_count, 1);
         assert_eq!(alpha.active_work.total_active_agent_execution_ms, 1_560_000);
         assert_eq!(alpha.active_work.total_human_wait_ms, 34_200_000);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_fleet_row(
+        repo: &str,
+        agent: &str,
+        reported_state: RunnerState,
+        active_issue_count: u32,
+        max_active_backlog_items: Option<u32>,
+        last_seen_at: DateTime<Utc>,
+        stopped_at: Option<DateTime<Utc>>,
+    ) -> AgentFleetStateRecord {
+        AgentFleetStateRecord {
+            repo: repo.to_string(),
+            agent: agent.to_string(),
+            run_id: format!("run-{agent}"),
+            runner_version: "0.3.0".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            reported_state,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            stage: None,
+            stage_started_at: None,
+            issue_number: None,
+            issue_trace_id: None,
+            pr_number: None,
+            model: None,
+            active_issue_count,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds: 30,
+            max_active_backlog_items,
+            last_error: None,
+            last_seen_at,
+            stopped_at,
+        }
+    }
+
+    fn make_active_lifecycle(
+        repo: &str,
+        issue_number: u64,
+        owner_agent: &str,
+        status: IssueLifecycleStatus,
+        now: DateTime<Utc>,
+    ) -> IssueLifecycleSummary {
+        let mut lc = make_merged_lifecycle(repo, issue_number, owner_agent, now, None, 0, 0, 0);
+        lc.status = status;
+        lc.merged_at = None;
+        lc.closed_at = None;
+        lc.merged_by = None;
+        lc.lead_time_ms = None;
+        lc.cycle_time_ms = None;
+        lc
+    }
+
+    #[tokio::test]
+    async fn conwip_capacity_reconciles_single_and_multi_repo_caps_conflicts_fallbacks_and_scoping()
+    {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-14T12:00:00Z");
+
+        // octo/alpha: 1 InProgress, 1 AwaitingReview, 1 AwaitingHumanMerge, 1 Escalated
+        // => in_flight=2, awaiting_human_merge=1, active_conwip=3, escalated=1.
+        // Live runners report conflicting caps:
+        //   agent-a: cap=2 at 11:59:50 (most recent -> wins), agent-b: cap=4 at 11:59:40,
+        //   agent-old: cap=None (ignored), agent-zero: cap=Some(0) (ignored).
+        // => cap=Some(2), cap_conflict=true, over_capacity=true (3 > 2).
+        for (num, owner, status) in [
+            (1, "agent-a[bot]", IssueLifecycleStatus::InProgress),
+            (2, "agent-b[bot]", IssueLifecycleStatus::AwaitingReview),
+            (3, "agent-a[bot]", IssueLifecycleStatus::AwaitingHumanMerge),
+            (4, "agent-b[bot]", IssueLifecycleStatus::Escalated),
+        ] {
+            store
+                .upsert_issue_lifecycle(&make_active_lifecycle(
+                    "octo/alpha",
+                    num,
+                    owner,
+                    status,
+                    now,
+                ))
+                .await
+                .unwrap();
+        }
+        for row in [
+            make_fleet_row(
+                "octo/alpha",
+                "agent-a[bot]",
+                RunnerState::Active,
+                1,
+                Some(2),
+                dt("2026-12-14T11:59:50Z"),
+                None,
+            ),
+            make_fleet_row(
+                "octo/alpha",
+                "agent-b[bot]",
+                RunnerState::Active,
+                1,
+                Some(4),
+                dt("2026-12-14T11:59:40Z"),
+                None,
+            ),
+            make_fleet_row(
+                "octo/alpha",
+                "agent-old[bot]",
+                RunnerState::Idle,
+                0,
+                None,
+                dt("2026-12-14T11:59:55Z"),
+                None,
+            ),
+            make_fleet_row(
+                "octo/alpha",
+                "agent-zero[bot]",
+                RunnerState::Idle,
+                0,
+                Some(0),
+                dt("2026-12-14T11:59:58Z"),
+                None,
+            ),
+        ] {
+            store.upsert_fleet_state(&row).await.unwrap();
+        }
+
+        // octo/beta: active lifecycle (awaiting_human_merge) with ONLY offline runners reporting
+        // different historical caps at equal last_seen_at => tie-break picks conservative min(3, 5) = 3,
+        // and cap_conflict MUST be false on offline-only fallback.
+        store
+            .upsert_issue_lifecycle(&make_active_lifecycle(
+                "octo/beta",
+                10,
+                "agent-c[bot]",
+                IssueLifecycleStatus::AwaitingHumanMerge,
+                now,
+            ))
+            .await
+            .unwrap();
+        for row in [
+            make_fleet_row(
+                "octo/beta",
+                "agent-c[bot]",
+                RunnerState::Idle,
+                0,
+                Some(5),
+                dt("2026-12-14T11:00:00Z"),
+                Some(dt("2026-12-14T11:00:00Z")),
+            ),
+            make_fleet_row(
+                "octo/beta",
+                "agent-d[bot]",
+                RunnerState::Idle,
+                0,
+                Some(3),
+                dt("2026-12-14T11:00:00Z"),
+                Some(dt("2026-12-14T11:00:00Z")),
+            ),
+        ] {
+            store.upsert_fleet_state(&row).await.unwrap();
+        }
+
+        // octo/gamma: no active lifecycles, non-offline older runner with active_issue_count=2
+        // and cap=None => triggers per-repo fleet fallback (in_flight=2, active_conwip=2, cap=None)
+        // and makes aggregate partial-cap -> aggregate max_active_backlog_items = None.
+        store
+            .upsert_fleet_state(&make_fleet_row(
+                "octo/gamma",
+                "agent-e[bot]",
+                RunnerState::Active,
+                2,
+                None,
+                dt("2026-12-14T11:59:50Z"),
+                None,
+            ))
+            .await
+            .unwrap();
+
+        // octo/retired: ONLY offline fleet row and NO active lifecycles => MUST NOT appear in repos.
+        store
+            .upsert_fleet_state(&make_fleet_row(
+                "octo/retired",
+                "agent-z[bot]",
+                RunnerState::Idle,
+                0,
+                Some(9),
+                dt("2026-12-14T08:00:00Z"),
+                Some(dt("2026-12-14T08:00:00Z")),
+            ))
+            .await
+            .unwrap();
+
+        let service = KpisQueryService::new(store.clone());
+
+        // 1. All repos (partial cap: alpha=Some(2), beta=Some(3), gamma=None -> aggregate cap=None)
+        let all = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        let cc = &all.conwip_capacity;
+        assert_eq!(cc.repos_total, 3);
+        assert_eq!(cc.repos_with_cap, 2);
+        assert_eq!(cc.max_active_backlog_items, None);
+        assert!(!cc.over_capacity);
+        assert_eq!(cc.active_conwip, 6); // alpha(3) + beta(1) + gamma(2 via fleet fallback)
+        assert_eq!(cc.in_flight_count, 4); // alpha(2) + beta(0) + gamma(2)
+        assert_eq!(cc.awaiting_human_merge_count, 2); // alpha(1) + beta(1)
+        assert_eq!(cc.escalated_count, 1); // alpha(1)
+        assert_eq!(
+            cc.repos.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(),
+            vec!["octo/alpha", "octo/beta", "octo/gamma"]
+        );
+
+        assert_eq!(
+            cc.repos[0],
+            RepoConwipCapacity {
+                repo: "octo/alpha".to_string(),
+                active_conwip: 3,
+                in_flight_count: 2,
+                awaiting_human_merge_count: 1,
+                escalated_count: 1,
+                max_active_backlog_items: Some(2),
+                cap_conflict: true,
+                over_capacity: true,
+            }
+        );
+        assert_eq!(
+            cc.repos[1],
+            RepoConwipCapacity {
+                repo: "octo/beta".to_string(),
+                active_conwip: 1,
+                in_flight_count: 0,
+                awaiting_human_merge_count: 1,
+                escalated_count: 0,
+                max_active_backlog_items: Some(3),
+                cap_conflict: false,
+                over_capacity: false,
+            }
+        );
+        assert_eq!(
+            cc.repos[2],
+            RepoConwipCapacity {
+                repo: "octo/gamma".to_string(),
+                active_conwip: 2,
+                in_flight_count: 2,
+                awaiting_human_merge_count: 0,
+                escalated_count: 0,
+                max_active_backlog_items: None,
+                cap_conflict: false,
+                over_capacity: false,
+            }
+        );
+
+        // 2. Single-repo + ?agent= filter: conwip_capacity ignores ?agent= while top-level
+        //    active_conwip and active_work remain agent-scoped.
+        let alpha_for_a = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    agent: Some("agent-a[bot]".to_string()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha_for_a.active_conwip, 2); // agent-a owns #1 (InProgress) and #3 (Handoff)
+        assert_eq!(alpha_for_a.active_work.issue_count, 2);
+        assert_eq!(alpha_for_a.conwip_capacity.repos_total, 1);
+        assert_eq!(alpha_for_a.conwip_capacity.repos_with_cap, 1);
+        assert_eq!(alpha_for_a.conwip_capacity.active_conwip, 3); // full repo octo/alpha
+        assert_eq!(alpha_for_a.conwip_capacity.escalated_count, 1);
+        assert_eq!(
+            alpha_for_a.conwip_capacity.max_active_backlog_items,
+            Some(2)
+        );
+        assert!(alpha_for_a.conwip_capacity.over_capacity);
+
+        // 3. Once octo/gamma reports a cap, aggregate max_active_backlog_items becomes Some(sum).
+        store
+            .upsert_fleet_state(&make_fleet_row(
+                "octo/gamma",
+                "agent-e[bot]",
+                RunnerState::Active,
+                2,
+                Some(1),
+                dt("2026-12-14T11:59:59Z"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let all_capped = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(all_capped.conwip_capacity.repos_total, 3);
+        assert_eq!(all_capped.conwip_capacity.repos_with_cap, 3);
+        // 2 (alpha) + 3 (beta) + 1 (gamma) = 6; active_conwip = 6 => not over capacity (6 <= 6)
+        assert_eq!(all_capped.conwip_capacity.max_active_backlog_items, Some(6));
+        assert!(!all_capped.conwip_capacity.over_capacity);
+        assert!(all_capped.conwip_capacity.repos[2].over_capacity); // gamma: 2 > 1
+    }
+
+    #[tokio::test]
+    async fn conwip_capacity_tie_breaks_equal_timestamp_by_min_cap_and_ignores_offline_when_live_exists()
+     {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-14T12:00:00Z");
+        let ts = dt("2026-12-14T11:59:50Z");
+
+        // Equal last_seen_at live candidates: cap=6 vs cap=4 -> conservative min=4, cap_conflict=true.
+        for row in [
+            make_fleet_row(
+                "octo/tie",
+                "agent-a[bot]",
+                RunnerState::Idle,
+                0,
+                Some(6),
+                ts,
+                None,
+            ),
+            make_fleet_row(
+                "octo/tie",
+                "agent-b[bot]",
+                RunnerState::Idle,
+                0,
+                Some(4),
+                ts,
+                None,
+            ),
+            // Offline candidate with newer timestamp (stopped at 11:59:55) must NOT override live candidates.
+            make_fleet_row(
+                "octo/tie",
+                "agent-c[bot]",
+                RunnerState::Idle,
+                0,
+                Some(9),
+                dt("2026-12-14T11:59:55Z"),
+                Some(dt("2026-12-14T11:59:55Z")),
+            ),
+        ] {
+            store.upsert_fleet_state(&row).await.unwrap();
+        }
+
+        // Mixed-version live runner (None) + offline runner (Some(5)) => falls back to offline Some(5),
+        // cap_conflict = false.
+        for row in [
+            make_fleet_row(
+                "octo/mixed",
+                "agent-old[bot]",
+                RunnerState::Idle,
+                0,
+                None,
+                ts,
+                None,
+            ),
+            make_fleet_row(
+                "octo/mixed",
+                "agent-new[bot]",
+                RunnerState::Idle,
+                0,
+                Some(5),
+                dt("2026-12-14T11:30:00Z"),
+                Some(dt("2026-12-14T11:30:00Z")),
+            ),
+        ] {
+            store.upsert_fleet_state(&row).await.unwrap();
+        }
+
+        let service = KpisQueryService::new(store);
+        let summary = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        let repos = &summary.conwip_capacity.repos;
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].repo, "octo/mixed");
+        assert_eq!(repos[0].max_active_backlog_items, Some(5));
+        assert!(!repos[0].cap_conflict);
+
+        assert_eq!(repos[1].repo, "octo/tie");
+        assert_eq!(repos[1].max_active_backlog_items, Some(4));
+        assert!(repos[1].cap_conflict);
     }
 }

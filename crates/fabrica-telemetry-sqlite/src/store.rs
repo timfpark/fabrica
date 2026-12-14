@@ -1,8 +1,9 @@
 use crate::convert::{
     agent_role_to_str, decode_lifecycle_cursor, encode_lifecycle_cursor, format_ts, i64_to_u32,
-    i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u64,
-    opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role, str_to_lifecycle_status,
-    str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow, u64_to_i64,
+    i64_to_u64, lifecycle_status_to_str, log_level_to_str, metric_kind_to_str, opt_i64_to_u32,
+    opt_i64_to_u64, opt_u64_to_i64, parse_opt_ts, parse_ts, str_to_agent_role,
+    str_to_lifecycle_status, str_to_log_level, str_to_runner_state, str_to_stage, str_to_workflow,
+    u64_to_i64,
 };
 use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
@@ -38,7 +39,7 @@ const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_ver
 const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
-    heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
+    heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
     FROM agent_fleet_state";
 
 const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
@@ -294,6 +295,7 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     let active_issue_count_raw: i64 = get_col(row, "active_issue_count")?;
     let polling_raw: i64 = get_col(row, "polling_interval_seconds")?;
     let heartbeat_raw: i64 = get_col(row, "heartbeat_interval_seconds")?;
+    let max_active_backlog_items_raw: Option<i64> = get_col(row, "max_active_backlog_items")?;
     let last_error: Option<String> = get_col(row, "last_error")?;
     let last_seen_raw: String = get_col(row, "last_seen_at")?;
     let stopped_at_raw: Option<String> = get_col(row, "stopped_at")?;
@@ -319,6 +321,10 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
         active_issue_count: i64_to_u32(active_issue_count_raw, "active_issue_count")?,
         polling_interval_seconds: i64_to_u64(polling_raw, "polling_interval_seconds")?,
         heartbeat_interval_seconds: i64_to_u64(heartbeat_raw, "heartbeat_interval_seconds")?,
+        max_active_backlog_items: opt_i64_to_u32(
+            max_active_backlog_items_raw,
+            "max_active_backlog_items",
+        )?,
         last_error,
         last_seen_at: parse_ts(&last_seen_raw, "last_seen_at")?,
         stopped_at: parse_opt_ts(stopped_at_raw, "stopped_at")?,
@@ -373,12 +379,12 @@ pub(crate) fn upsert_fleet_state_conn(
             repo, agent, run_id, runner_version, host_profile_json, reported_state,
             workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
             active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-            last_error, last_seen_at, stopped_at
+            max_active_backlog_items, last_error, last_seen_at, stopped_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16,
-            ?17, ?18, ?19
+            ?17, ?18, ?19, ?20
         )
         ON CONFLICT(repo, agent) DO UPDATE SET
             run_id = excluded.run_id,
@@ -395,6 +401,7 @@ pub(crate) fn upsert_fleet_state_conn(
             active_issue_count = excluded.active_issue_count,
             polling_interval_seconds = excluded.polling_interval_seconds,
             heartbeat_interval_seconds = excluded.heartbeat_interval_seconds,
+            max_active_backlog_items = excluded.max_active_backlog_items,
             last_error = excluded.last_error,
             last_seen_at = excluded.last_seen_at,
             stopped_at = excluded.stopped_at
@@ -416,6 +423,7 @@ pub(crate) fn upsert_fleet_state_conn(
             i64::from(state.active_issue_count),
             polling_secs,
             heartbeat_secs,
+            state.max_active_backlog_items.map(i64::from),
             state.last_error,
             last_seen_at,
             stopped_at,
@@ -2252,11 +2260,11 @@ mod tests {
                 repo, agent, run_id, runner_version, host_profile_json, reported_state,
                 workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
                 active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-                last_error, last_seen_at, stopped_at
+                max_active_backlog_items, last_error, last_seen_at, stopped_at
             ) VALUES (
                 'octo/demo', 'agent-b[bot]', 'run-7', '0.2.0', ?1, 'active',
                 'feature_delivery', 'peer_review', ?2, 140, 'trace-140', 201, 'gpt-5',
-                2, 60, 30, 'transient timeout', ?3, ?4
+                2, 60, 30, 5, 'transient timeout', ?3, ?4
             )",
             params![host_json, stage_ts, seen_ts, stopped_ts],
         )
@@ -2265,10 +2273,11 @@ mod tests {
         // Select columns in reverse order relative to AGENT_FLEET_STATE_SELECT.
         let mut stmt = conn
             .prepare(
-                "SELECT stopped_at, last_seen_at, last_error, heartbeat_interval_seconds,
-                        polling_interval_seconds, active_issue_count, model, pr_number,
-                        issue_trace_id, issue_number, stage_started_at, stage, workflow,
-                        reported_state, host_profile_json, runner_version, run_id, agent, repo
+                "SELECT stopped_at, last_seen_at, last_error, max_active_backlog_items,
+                        heartbeat_interval_seconds, polling_interval_seconds, active_issue_count,
+                        model, pr_number, issue_trace_id, issue_number, stage_started_at, stage,
+                        workflow, reported_state, host_profile_json, runner_version, run_id,
+                        agent, repo
                  FROM agent_fleet_state
                  WHERE repo = 'octo/demo' AND agent = 'agent-b[bot]'",
             )
@@ -2302,6 +2311,7 @@ mod tests {
         assert_eq!(decoded.active_issue_count, 2);
         assert_eq!(decoded.polling_interval_seconds, 60);
         assert_eq!(decoded.heartbeat_interval_seconds, 30);
+        assert_eq!(decoded.max_active_backlog_items, Some(5));
         assert_eq!(decoded.last_error.as_deref(), Some("transient timeout"));
         assert_eq!(
             decoded.last_seen_at,

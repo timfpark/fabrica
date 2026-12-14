@@ -25,4 +25,4 @@ estimated_reading_time: 1
 * `host`: Execution-environment `HostProfile` detection (`os`, `arch`, `cpu_count`, `containerized`).
 * `metrics`: Pluggable `MetricsSinkPort` implementations (`none`, `jsonl`, and `otlp` HTTP via `rustls`).
 * `shipper`: Non-blocking batched HTTP telemetry exporter (`TelemetryShipper`) with bounded event/metric buffers and fan-out adapters (`FanoutTelemetrySink`, `FanoutMetricsSink`) posting to `fabrica-telemetry-api`.
-* `heartbeat`: Periodic background runner liveness reporter (`HeartbeatReporter`) emitting `runner.heartbeat` events with current stage, issue, and PR state.
+* `heartbeat`: Periodic background runner liveness reporter (`HeartbeatReporter`) emitting `runner.heartbeat` events with current stage, issue, PR state, and configured CONWIP cap (`max_active_backlog_items`).

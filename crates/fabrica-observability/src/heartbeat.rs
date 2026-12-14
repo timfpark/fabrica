@@ -22,6 +22,7 @@ pub struct HeartbeatReporter {
     host_profile: HostProfile,
     polling_interval_seconds: u64,
     heartbeat_interval_seconds: u64,
+    max_active_backlog_items: Option<u32>,
 }
 
 impl HeartbeatReporter {
@@ -34,6 +35,7 @@ impl HeartbeatReporter {
         host_profile: HostProfile,
         polling_interval_seconds: u64,
         heartbeat_interval_seconds: u64,
+        max_active_backlog_items: Option<u32>,
     ) -> Self {
         Self {
             state: RwLock::new(RunnerLiveSnapshot::default()),
@@ -44,6 +46,7 @@ impl HeartbeatReporter {
             host_profile,
             polling_interval_seconds,
             heartbeat_interval_seconds,
+            max_active_backlog_items,
         }
     }
 
@@ -149,6 +152,7 @@ impl HeartbeatReporter {
             active_issue_count: snap.active_issue_count,
             polling_interval_seconds: self.polling_interval_seconds,
             heartbeat_interval_seconds: self.heartbeat_interval_seconds,
+            max_active_backlog_items: self.max_active_backlog_items,
             last_error: snap.last_error.clone(),
         };
 
@@ -245,6 +249,7 @@ mod tests {
             },
             60,
             30,
+            Some(5),
         );
 
         let long_err = format!("failed with super-secret-err-token {}", "x".repeat(400));
@@ -270,12 +275,14 @@ mod tests {
         assert_eq!(records[0].event, events::RUNNER_HEARTBEAT);
         assert_eq!(records[0].level, LogLevel::Info);
         assert_eq!(records[0].stage, Some(Stage::Implementation.into()));
+        assert_eq!(records[0].fields["max_active_backlog_items"], 5);
         let err_str = records[0].fields["last_error"].as_str().unwrap();
         assert!(!err_str.contains("super-secret-err-token"));
         assert!(err_str.len() <= MAX_HEARTBEAT_ERROR_BYTES);
 
         assert_eq!(records[1].event, events::RUNNER_HEARTBEAT);
         assert_eq!(records[1].level, LogLevel::Debug);
+        assert_eq!(records[1].fields["max_active_backlog_items"], 5);
 
         assert_eq!(records[2].event, events::RUNNER_STOPPED);
         assert_eq!(records[2].level, LogLevel::Info);

@@ -190,7 +190,8 @@ pub fn build_list_fleet_agents_query<'a>(
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT repo, agent, run_id, runner_version, host_profile_json, reported_state, workflow, \
          stage, stage_started_at, issue_number, issue_trace_id, pr_number, model, active_issue_count, \
-         polling_interval_seconds, heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
+         polling_interval_seconds, heartbeat_interval_seconds, max_active_backlog_items, \
+         last_error, last_seen_at, stopped_at \
          FROM agent_fleet_state WHERE TRUE",
     );
     if let Some(r) = repo {
@@ -700,6 +701,11 @@ pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, Telemetr
             .map_err(|e| map_row_err("heartbeat_interval_seconds", &e))?,
         "heartbeat_interval_seconds",
     )?;
+    let max_active_backlog_items = row
+        .try_get::<Option<i32>, _>("max_active_backlog_items")
+        .map_err(|e| map_row_err("max_active_backlog_items", &e))?
+        .map(|v| i32_to_u32(v, "max_active_backlog_items"))
+        .transpose()?;
 
     Ok(AgentFleetStateRecord {
         repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
@@ -726,6 +732,7 @@ pub fn row_to_fleet_state(row: &PgRow) -> Result<AgentFleetStateRecord, Telemetr
         active_issue_count,
         polling_interval_seconds,
         heartbeat_interval_seconds,
+        max_active_backlog_items,
         last_error: row
             .try_get("last_error")
             .map_err(|e| map_row_err("last_error", &e))?,

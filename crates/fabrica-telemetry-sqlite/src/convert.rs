@@ -52,6 +52,10 @@ pub fn i64_to_u32(val: i64, field: &str) -> Result<u32, TelemetryStoreError> {
     })
 }
 
+pub fn opt_i64_to_u32(val: Option<i64>, field: &str) -> Result<Option<u32>, TelemetryStoreError> {
+    val.map(|v| i64_to_u32(v, field)).transpose()
+}
+
 pub const fn log_level_to_str(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Debug => "debug",
