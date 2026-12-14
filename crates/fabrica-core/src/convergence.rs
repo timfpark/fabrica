@@ -1518,7 +1518,8 @@ pub fn format_feedback_summary_comment(
     let has_pr_title = output
         .pr_title
         .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
+        .and_then(crate::agent::clean_pr_title)
+        .is_some();
     let has_pr_summary = output
         .pr_summary_bullets
         .as_deref()

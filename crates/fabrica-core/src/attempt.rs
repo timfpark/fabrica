@@ -1,3 +1,4 @@
+use crate::markdown::{MarkdownFence, detect_opening_fence};
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -187,21 +188,18 @@ impl TraceAnchor {
 /// so quoted examples inside comments cannot spoof attempt or trace markers.
 pub fn strip_fenced_code_blocks(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
-    let mut active_fence: Option<(char, usize)> = None;
+    let mut active_fence: Option<MarkdownFence> = None;
 
     for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim_start();
-        if let Some((fence_char, fence_len)) = active_fence {
-            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-            let rest = trimmed[count..].trim();
-            if count >= fence_len && rest.is_empty() {
+        if let Some(fence) = active_fence {
+            if fence.is_closed_by(raw_line) {
                 active_fence = None;
             }
             continue;
         }
 
-        if let Some((fence_char, fence_len)) = opening_fence(trimmed) {
-            active_fence = Some((fence_char, fence_len));
+        if let Some(fence) = detect_opening_fence(raw_line) {
+            active_fence = Some(fence);
             continue;
         }
 
@@ -210,22 +208,6 @@ pub fn strip_fenced_code_blocks(markdown: &str) -> String {
     }
 
     out
-}
-
-fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    // CommonMark: backtick info strings cannot contain backticks.
-    if first == '`' && trimmed[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
 }
 
 /// Parses all valid `fabrica:attempt` markers from a comment body after stripping code fences.
@@ -612,6 +594,19 @@ mod tests {
             "Example:\n```html\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_A} -->\n```\n\
              ~~~\n<!-- fabrica:attempt v=1 type=sync count=1 head={SHA_B} -->\n~~~\n\
              <!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_C} -->"
+        );
+        let parsed = parse_attempt_markers(&body);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].head, SHA_C);
+    }
+
+    #[test]
+    fn code_fence_stripping_enforces_commonmark_three_space_indent_limit() {
+        // 4-space indented backticks are not a CommonMark opening fence, so a subsequent
+        // real marker outside any fence must NOT be swallowed.
+        let body = format!(
+            "    ```html\n\
+             <!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_C} -->\n"
         );
         let parsed = parse_attempt_markers(&body);
         assert_eq!(parsed.len(), 1);
