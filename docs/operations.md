@@ -93,7 +93,7 @@ Fabrica never reads or modifies your personal `~/.copilot` directory so unattend
 
 ### Cross-model family diversity
 
-Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: claude-opus-5.5`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
+Configure independent model families for authoring and peer review in `.fabrica/config.yml` (default `models.default: gemini-4-neon`, `models.review: gpt-6.3-astra`), or override per container via `FABRICA_MODEL_IMPLEMENTATION` and `FABRICA_MODEL_REVIEW`. Startup diagnostics (`fabrica doctor` and `fabrica run`) log a warning whenever `implementation` and `review` resolve to the same model family.
 
 ## 4. Shared read-only GitHub App provisioning
 

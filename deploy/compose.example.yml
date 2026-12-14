@@ -48,7 +48,7 @@ x-fabrica-agent: &fabrica-agent
     FABRICA_AGENT_APP_KEY_FILE: /run/secrets/agent-app.pem
     # Optional cross-model diversity overrides (defaults come from .fabrica/config.yml):
     # FABRICA_MODEL_IMPLEMENTATION: gemini-4-neon
-    # FABRICA_MODEL_REVIEW: claude-opus-5.5
+    # FABRICA_MODEL_REVIEW: gpt-6.3-astra
     # Optional read-only GitHub App credentials (ADR 0003 & ADR 0005):
     FABRICA_GITHUB_READ_APP_ID: ${FABRICA_GITHUB_READ_APP_ID:-}
     FABRICA_GITHUB_READ_APP_KEY_FILE: ${FABRICA_GITHUB_READ_APP_KEY_FILE:-/run/secrets/fabrica-ro-app.pem}
