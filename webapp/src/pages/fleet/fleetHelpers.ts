@@ -1,5 +1,6 @@
 import type { components } from "../../api/client";
 import type { TelemetryStreamEvent } from "../../api/stream";
+export { formatStageLabel } from "../../lib/format";
 
 export type FleetAgentView = components["schemas"]["FleetAgentView"];
 export type FleetAgentStatus = components["schemas"]["FleetAgentStatus"];
@@ -30,22 +31,6 @@ const STATUS_SORT_WEIGHT: Record<FleetAgentStatus, number> = {
   active: 2,
   idle: 3,
   unmonitored: 4,
-};
-
-const KNOWN_STAGE_LABELS: Readonly<Record<string, string>> = {
-  selection: "Stage 1 · Selection",
-  claiming: "Stage 1 · Claiming",
-  readiness: "Stage 2 · Readiness",
-  implementation: "Stage 3 · Implementation",
-  review: "Stage 4 · Review",
-  feedback: "Stage 5 · Feedback",
-  ci_fix: "Stage 5 · CI Fix",
-  conflict_resolution: "Stage 5 · Conflict Resolution",
-  merge: "Stage 6 · Merge Gate",
-  merge_gate: "Stage 6 · Merge Gate",
-  followup: "Stage 7 · Follow-up",
-  idle: "Idle",
-  draining: "Draining",
 };
 
 export interface FleetScopeFilter {
@@ -140,31 +125,6 @@ export function upsertFleetAgent(
   const next = previous.slice();
   next[idx] = updated;
   return next;
-}
-
-export function formatStageLabel(
-  stage: string | null | undefined,
-  status?: FleetAgentStatus,
-): string {
-  if (stage !== undefined && stage !== null) {
-    const trimmed = stage.trim();
-    if (trimmed.length > 0) {
-      const normalized = trimmed.toLowerCase();
-      const known = KNOWN_STAGE_LABELS[normalized];
-      if (known !== undefined) {
-        return known;
-      }
-      return trimmed
-        .split("_")
-        .filter((part) => part.length > 0)
-        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-        .join(" ");
-    }
-  }
-  if (status === "idle") {
-    return "Idle";
-  }
-  return "—";
 }
 
 export function formatHostProfile(profile: HostProfile): string {

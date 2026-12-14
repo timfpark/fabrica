@@ -1,5 +1,9 @@
 import type { components } from "../api/client";
-import { formatCompactUtc, formatDurationMs } from "../lib/format";
+import {
+  formatCompactUtc,
+  formatDurationMs,
+  formatStageLabel,
+} from "../lib/format";
 import { PHASE_WAIT_BUCKETS } from "./phaseWaitGeometry";
 import type { PhaseBucket } from "./phaseWaitGeometry";
 
@@ -27,6 +31,8 @@ export interface PhaseGanttBar {
   readonly id: string;
   readonly index: number;
   readonly bucket: PhaseBucket;
+  readonly stage: string | null;
+  readonly stageLabel: string | null;
   readonly label: string;
   readonly shortLabel: string;
   readonly startAt: string;
@@ -104,6 +110,7 @@ const HUMAN_PAUSE_LABELS = new Set(["needs-clarification", "needs-human"]);
 interface NormalizedSpan {
   readonly originalIndex: number;
   readonly bucket: PhaseBucket;
+  readonly stage: string | null;
   readonly startAt: string;
   readonly endAt: string;
   readonly startMs: number;
@@ -584,9 +591,13 @@ export function computePhaseGanttLayout(
         ? span.duration_ms
         : Math.max(0, endMs - startMs);
 
+    const rawStage = span.stage?.trim() ?? "";
+    const stage = rawStage.length > 0 ? rawStage : null;
+
     normalizedSpans.push({
       originalIndex: i,
       bucket: span.bucket,
+      stage,
       startAt: span.start_at,
       endAt: span.end_at,
       startMs,
@@ -751,6 +762,8 @@ export function computePhaseGanttLayout(
       id: `span-${slot.spanIndex}-${span.bucket}-${span.startAt}`,
       index: slot.spanIndex,
       bucket: span.bucket,
+      stage: span.stage,
+      stageLabel: span.stage !== null ? formatStageLabel(span.stage) : null,
       label: meta.label,
       shortLabel: meta.shortLabel,
       startAt: span.startAt,

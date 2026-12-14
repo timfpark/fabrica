@@ -329,6 +329,174 @@ describe("IssuesPage (/issues)", () => {
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
+  it("defaults /issues to Merged, persists ?status=all for All statuses, resets Clear filters to Merged, and renders effective recency tooltips", async () => {
+    const mergedPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 318,
+          issue_trace_id: "trace-318",
+          status: "merged",
+          merged_at: "2026-12-12T08:15:00Z",
+          closed_at: "2026-12-12T08:15:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+        }),
+      ],
+      next_cursor: null,
+    };
+    const allStatusesPage: IssuesListResponse = {
+      issues: [
+        ...mergedPage.issues,
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 319,
+          issue_trace_id: "trace-319",
+          status: "closed",
+          merged_at: null,
+          closed_at: "2026-12-11T14:30:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+        }),
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 320,
+          issue_trace_id: "trace-320",
+          status: "in_progress",
+          merged_at: null,
+          closed_at: null,
+          updated_at: "2026-12-12T10:00:00Z",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    const { requestedUrls } = stubIssuesFetch((url) => {
+      const payload =
+        url.searchParams.get("status") === "merged"
+          ? mergedPage
+          : allStatusesPage;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const table = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+
+    // Absent ?status= defaults to Merged and requests status=merged.
+    const statusSelect = screen.getByLabelText("Lifecycle status");
+    expect(statusSelect).toHaveValue("merged");
+    expect(requestedUrls[0]?.searchParams.get("status")).toBe("merged");
+    expect(
+      screen.queryByRole("button", { name: "Clear filters" }),
+    ).not.toBeInTheDocument();
+
+    // Merged row displays merged_at with "Merged <utc>" tooltip rather than reconciliation updated_at.
+    const mergedRow = within(table)
+      .getByRole("link", { name: "#318" })
+      .closest("tr")!;
+    const mergedTime = mergedRow.querySelector("time")!;
+    expect(mergedTime).toHaveAttribute("dateTime", "2026-12-12T08:15:00Z");
+    expect(mergedTime).toHaveAttribute(
+      "title",
+      "Merged 2026-12-12 08:15:00 UTC",
+    );
+
+    // Selecting All statuses sends no status filter and shows Clear filters.
+    fireEvent.change(statusSelect, { target: { value: "all" } });
+
+    const allTable = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+    await waitFor(() => {
+      expect(
+        within(allTable).getByRole("link", { name: "#319" }),
+      ).toBeInTheDocument();
+      expect(
+        within(allTable).getByRole("link", { name: "#320" }),
+      ).toBeInTheDocument();
+    });
+    expect(statusSelect).toHaveValue("all");
+    expect(
+      requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+    ).toBeNull();
+
+    // Closed row uses closed_at; active row falls back to updated_at.
+    const closedTime = within(allTable)
+      .getByRole("link", { name: "#319" })
+      .closest("tr")!
+      .querySelector("time")!;
+    expect(closedTime).toHaveAttribute("dateTime", "2026-12-11T14:30:00Z");
+    expect(closedTime).toHaveAttribute(
+      "title",
+      "Closed 2026-12-11 14:30:00 UTC",
+    );
+
+    const activeTime = within(allTable)
+      .getByRole("link", { name: "#320" })
+      .closest("tr")!
+      .querySelector("time")!;
+    expect(activeTime).toHaveAttribute("dateTime", "2026-12-12T10:00:00Z");
+    expect(activeTime).toHaveAttribute(
+      "title",
+      "Updated 2026-12-12 10:00:00 UTC",
+    );
+
+    // Clear filters resets back to default Merged status.
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("merged");
+      expect(
+        requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+      ).toBe("merged");
+    });
+    expect(
+      screen.queryByRole("button", { name: "Clear filters" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("honors explicit ?status=all on initial mount without snapping back to merged", async () => {
+    const { requestedUrls } = stubIssuesFetch(() => {
+      const payload: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            repo: "timfpark/fabrica",
+            issue_number: 401,
+            status: "open",
+          }),
+        ],
+        next_cursor: null,
+      };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues?status=all"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "#401" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Lifecycle status")).toHaveValue("all");
+    expect(requestedUrls[0]?.searchParams.get("status")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Clear filters" }),
+    ).toBeInTheDocument();
+  });
+
   it("hides the repo column in single-repo mode and sends status, agent, and role query filters", async () => {
     const { requestedUrls } = stubIssuesFetch(() => {
       const payload: IssuesListResponse = {
@@ -397,12 +565,12 @@ describe("IssuesPage (/issues)", () => {
       ).toBe(true);
     });
 
-    // Clearing local filters removes status and role from query params.
+    // Clearing local filters resets status back to default (`merged`) and removes `role`.
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
 
     await waitFor(() => {
       const last = requestedUrls[requestedUrls.length - 1];
-      expect(last?.searchParams.get("status")).toBeNull();
+      expect(last?.searchParams.get("status")).toBe("merged");
       expect(last?.searchParams.get("role")).toBeNull();
     });
   });
@@ -698,7 +866,7 @@ describe("IssuesPage (/issues)", () => {
     };
 
     stubIssuesFetch((url) => {
-      if (url.searchParams.get("status") === "merged") {
+      if (url.searchParams.get("status") === "closed") {
         return new Response(JSON.stringify({ message: "boom" }), {
           status: 500,
           headers: { "Content-Type": "application/json" },
@@ -737,7 +905,7 @@ describe("IssuesPage (/issues)", () => {
 
     // Switching status to a failing scope clears stale rows and pagination cursor.
     fireEvent.change(screen.getByLabelText("Lifecycle status"), {
-      target: { value: "merged" },
+      target: { value: "closed" },
     });
 
     expect(
@@ -756,7 +924,7 @@ describe("IssuesPage (/issues)", () => {
 
     // Reset status so initial rows and cursor load again before testing repo switch.
     fireEvent.change(screen.getByLabelText("Lifecycle status"), {
-      target: { value: "" },
+      target: { value: "merged" },
     });
     expect(
       await screen.findByRole("link", { name: "#150" }),
