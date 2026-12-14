@@ -14,14 +14,15 @@ use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
-    actionable_unresolved_review_threads, active_changes_requested_reviews,
+    RerunCheckBaseline, actionable_unresolved_review_threads, active_changes_requested_reviews,
     are_changes_requested_already_addressed, are_required_approvals_met,
     build_stage5a_feedback_entries, check_run_duration_ms, classify_ci_failure,
     count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
-    is_pr_behind_or_conflicted, select_aggregate_ci_failure_class, summarize_check_runs,
+    is_post_rerun_snapshot_stale, is_pr_behind_or_conflicted, latest_check_runs_by_name,
+    select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -146,6 +147,7 @@ impl IssueAgentRunner {
         let mut seen_completed_checks: HashSet<(String, u64, u32)> = HashSet::new();
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
+        let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut prev_stage: Option<Stage> = None;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
@@ -708,16 +710,44 @@ impl IssueAgentRunner {
             let mut ci_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::CiFix));
             ci_corr.head_sha = Some(current_head_sha.clone());
 
+            let post_rerun_baselines = pending_post_rerun
+                .take()
+                .filter(|exp| exp.head_sha.eq_ignore_ascii_case(&current_head_sha))
+                .map_or_default(|exp| exp.baselines);
+
             let ci_summary = match self
-                .watch_pr_ci_until_terminal(&current_head_sha, &ci_corr, &mut seen_completed_checks)
-                .await?
+                .watch_pr_ci_until_terminal(
+                    &current_head_sha,
+                    &ci_corr,
+                    &mut seen_completed_checks,
+                    &post_rerun_baselines,
+                )
+                .await
             {
                 CiWatchOutcome::Completed(summary) => summary,
                 CiWatchOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
                 }
-                CiWatchOutcome::TimedOut { elapsed_secs } => {
+                CiWatchOutcome::TimedOut {
+                    elapsed_secs,
+                    last_poll_error,
+                    waiting_for_rerun,
+                } => {
+                    let detail = match last_poll_error {
+                        Some(err) => format!(
+                            "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s; last check-runs API error: {err}).",
+                            self.config.polling.ci_timeout_seconds, elapsed_secs
+                        ),
+                        None if waiting_for_rerun => format!(
+                            "CI checks on PR #{pr_number} ({current_head_sha}) did not advance past the pre-rerun terminal snapshot within polling.ci_timeout_seconds ({}s; elapsed {}s).",
+                            self.config.polling.ci_timeout_seconds, elapsed_secs
+                        ),
+                        None => format!(
+                            "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s).",
+                            self.config.polling.ci_timeout_seconds, elapsed_secs
+                        ),
+                    };
                     let _ = worktree.cleanup();
                     return self
                         .escalate_pr_to_human(
@@ -725,10 +755,7 @@ impl IssueAgentRunner {
                             pr_number,
                             Stage::CiFix,
                             "ci_timeout",
-                            &format!(
-                                "CI checks on PR #{pr_number} ({current_head_sha}) did not complete within polling.ci_timeout_seconds ({}s; elapsed {}s).",
-                                self.config.polling.ci_timeout_seconds, elapsed_secs
-                            ),
+                            &detail,
                             &issue_budget,
                         )
                         .await;
@@ -1145,13 +1172,63 @@ impl IssueAgentRunner {
                                 .iter()
                                 .filter_map(|c| c.run_id)
                                 .collect();
+                            let missing_run_id_checks: Vec<&str> = ci_summary
+                                .failed_checks
+                                .iter()
+                                .filter(|c| c.run_id.is_none())
+                                .map(|c| c.name.as_str())
+                                .collect();
+                            if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
+                                let detail = format!(
+                                    "`{}` recovered for check(s) {}, but no workflow run ID was available for `gh run rerun --failed` on: {}; escalated without consuming ci_fix_attempts.",
+                                    self.ctx.default_branch,
+                                    failing_names.join(", "),
+                                    missing_run_id_checks.join(", ")
+                                );
+                                let _ = worktree.cleanup();
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        pr_number,
+                                        Stage::CiFix,
+                                        "ci_inherited_rerun_unavailable",
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+
                             for run_id in unique_runs {
-                                let _ = self
+                                if let Err(err) = self
                                     .ports
                                     .github
                                     .rerun_failed_workflow(&self.ctx.repo, run_id)
-                                    .await;
+                                    .await
+                                {
+                                    let detail = format!(
+                                        "`{}` recovered for check(s) {}, but rerunning PR workflow run {run_id} failed ({err}); escalated without consuming ci_fix_attempts.",
+                                        self.ctx.default_branch,
+                                        failing_names.join(", ")
+                                    );
+                                    let _ = worktree.cleanup();
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            pr_number,
+                                            Stage::CiFix,
+                                            "ci_inherited_rerun_failed",
+                                            &detail,
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
                             }
+                            pending_post_rerun = Some(PostRerunExpectation {
+                                head_sha: current_head_sha.clone(),
+                                baselines: RerunCheckBaseline::from_check_runs(
+                                    &ci_summary.failed_checks,
+                                ),
+                            });
                             continue;
                         }
 
@@ -1221,7 +1298,13 @@ impl IssueAgentRunner {
                             .iter()
                             .filter_map(|c| c.run_id)
                             .collect();
-                        if unique_runs.is_empty() {
+                        let missing_run_id_checks: Vec<&str> = ci_summary
+                            .failed_checks
+                            .iter()
+                            .filter(|c| c.run_id.is_none())
+                            .map(|c| c.name.as_str())
+                            .collect();
+                        if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
                             let _ = worktree.cleanup();
                             return self
                                 .escalate_pr_to_human(
@@ -1243,6 +1326,12 @@ impl IssueAgentRunner {
                         }
                         infra_reruns_by_head
                             .insert(current_head_sha.clone(), current_reruns.saturating_add(1));
+                        pending_post_rerun = Some(PostRerunExpectation {
+                            head_sha: current_head_sha.clone(),
+                            baselines: RerunCheckBaseline::from_check_runs(
+                                &ci_summary.failed_checks,
+                            ),
+                        });
                         continue;
                     }
                     CiFailureClass::Unknown => {
@@ -1792,107 +1881,132 @@ impl IssueAgentRunner {
         head_sha: &str,
         corr: &CorrelationContext,
         seen_completed: &mut HashSet<(String, u64, u32)>,
-    ) -> Result<CiWatchOutcome, AgentError> {
+        post_rerun_baselines: &[RerunCheckBaseline],
+    ) -> CiWatchOutcome {
         let watch_start = self.ports.runtime.now_utc();
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
         let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
 
         loop {
             if self.ports.runtime.is_shutdown() {
-                return Ok(CiWatchOutcome::Cancelled);
+                return CiWatchOutcome::Cancelled;
             }
 
-            let checks = self
+            let (last_poll_error, waiting_for_rerun) = match self
                 .ports
                 .github
                 .get_check_runs(&self.ctx.repo, head_sha)
-                .await?;
-            let now = self.ports.runtime.now_utc();
+                .await
+            {
+                Ok(checks) => {
+                    let now = self.ports.runtime.now_utc();
 
-            // Emit deduplicated `ci.check.completed` events per `(head_sha, check_run_id, run_attempt)`.
-            for check in &checks {
-                if !is_check_completed(check) {
-                    continue;
-                }
-                let key = (head_sha.to_string(), check.id, check.run_attempt);
-                if seen_completed.insert(key) {
-                    self.emit_ci_check_completed(corr, check, "pr");
-                }
-            }
+                    for check in latest_check_runs_by_name(&checks) {
+                        if !is_check_completed(check) {
+                            observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
+                        }
+                    }
 
-            let summary = summarize_check_runs(&checks);
-            if summary.all_terminal {
-                let earliest_start = checks
-                    .iter()
-                    .filter_map(|c| c.started_at)
-                    .min()
-                    .unwrap_or(watch_start);
-                let wait_origin = earliest_start.min(watch_start);
-                let wait_ms =
-                    u64::try_from(now.signed_duration_since(wait_origin).num_milliseconds())
+                    // Emit deduplicated `ci.check.completed` events per `(head_sha, check_run_id, run_attempt)`.
+                    for check in &checks {
+                        if !is_check_completed(check) {
+                            continue;
+                        }
+                        let key = (head_sha.to_string(), check.id, check.run_attempt);
+                        if seen_completed.insert(key) {
+                            self.emit_ci_check_completed(corr, check, "pr");
+                        }
+                    }
+
+                    let summary = summarize_check_runs(&checks);
+                    let waiting_for_rerun = is_post_rerun_snapshot_stale(
+                        post_rerun_baselines,
+                        &checks,
+                        &observed_non_terminal,
+                    );
+                    if summary.all_terminal && !waiting_for_rerun {
+                        let earliest_start = checks
+                            .iter()
+                            .filter_map(|c| c.started_at)
+                            .min()
+                            .unwrap_or(watch_start);
+                        let wait_origin = earliest_start.min(watch_start);
+                        let wait_ms = u64::try_from(
+                            now.signed_duration_since(wait_origin).num_milliseconds(),
+                        )
                         .unwrap_or(0);
 
-                let outcome_str = match summary.status {
-                    CiCheckStatus::Passed => "passed",
-                    CiCheckStatus::Failed => {
-                        let all_cancelled = !summary.failed_checks.is_empty()
-                            && summary.failed_checks.iter().all(|c| {
-                                c.conclusion
-                                    .as_deref()
-                                    .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-                            });
-                        if all_cancelled { "cancelled" } else { "failed" }
+                        let outcome_str = match summary.status {
+                            CiCheckStatus::Passed => "passed",
+                            CiCheckStatus::Failed => {
+                                let all_cancelled = !summary.failed_checks.is_empty()
+                                    && summary.failed_checks.iter().all(|c| {
+                                        c.conclusion.as_deref().is_some_and(|con| {
+                                            con.eq_ignore_ascii_case("cancelled")
+                                        })
+                                    });
+                                if all_cancelled { "cancelled" } else { "failed" }
+                            }
+                            CiCheckStatus::Pending => "failed",
+                        };
+
+                        let level = if summary.status == CiCheckStatus::Passed {
+                            LogLevel::Info
+                        } else {
+                            LogLevel::Warn
+                        };
+                        let mut fields = Map::new();
+                        fields.insert("branch_context".to_string(), json!("pr"));
+                        fields.insert("outcome".to_string(), json!(outcome_str));
+                        fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
+                        fields.insert("check_count".to_string(), json!(summary.total_checks));
+                        fields.insert(
+                            "failed_count".to_string(),
+                            json!(summary.failed_checks.len()),
+                        );
+                        self.ports.telemetry.emit(LogRecord::new(
+                            level,
+                            events::CI_RUN_COMPLETED,
+                            corr,
+                            now,
+                            fields,
+                        ));
+
+                        let mut labels = BTreeMap::new();
+                        labels.insert("repo".to_string(), corr.repo.clone());
+                        labels.insert("agent".to_string(), corr.agent.clone());
+                        labels.insert("branch_context".to_string(), "pr".to_string());
+                        labels.insert("outcome".to_string(), outcome_str.to_string());
+                        #[allow(clippy::cast_precision_loss)]
+                        self.ports.metrics.record(MetricRecord::histogram(
+                            METRIC_CI_WAIT_MS,
+                            wait_ms as f64,
+                            labels,
+                            now,
+                        ));
+
+                        return CiWatchOutcome::Completed(summary);
                     }
-                    CiCheckStatus::Pending => "failed",
-                };
+                    (None, waiting_for_rerun)
+                }
+                Err(err) => (Some(err.to_string()), false),
+            };
 
-                let level = if summary.status == CiCheckStatus::Passed {
-                    LogLevel::Info
-                } else {
-                    LogLevel::Warn
-                };
-                let mut fields = Map::new();
-                fields.insert("branch_context".to_string(), json!("pr"));
-                fields.insert("outcome".to_string(), json!(outcome_str));
-                fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
-                fields.insert("check_count".to_string(), json!(summary.total_checks));
-                fields.insert(
-                    "failed_count".to_string(),
-                    json!(summary.failed_checks.len()),
-                );
-                self.ports.telemetry.emit(LogRecord::new(
-                    level,
-                    events::CI_RUN_COMPLETED,
-                    corr,
-                    now,
-                    fields,
-                ));
-
-                let mut labels = BTreeMap::new();
-                labels.insert("repo".to_string(), corr.repo.clone());
-                labels.insert("agent".to_string(), corr.agent.clone());
-                labels.insert("branch_context".to_string(), "pr".to_string());
-                labels.insert("outcome".to_string(), outcome_str.to_string());
-                #[allow(clippy::cast_precision_loss)]
-                self.ports.metrics.record(MetricRecord::histogram(
-                    METRIC_CI_WAIT_MS,
-                    wait_ms as f64,
-                    labels,
-                    now,
-                ));
-
-                return Ok(CiWatchOutcome::Completed(summary));
-            }
-
+            let now = self.ports.runtime.now_utc();
             let elapsed_ms = now.signed_duration_since(watch_start).num_milliseconds();
-            let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
             if elapsed_ms >= timeout_ms {
                 let elapsed_secs = u64::try_from(elapsed_ms.max(0)).unwrap_or(0) / 1000;
-                return Ok(CiWatchOutcome::TimedOut { elapsed_secs });
+                return CiWatchOutcome::TimedOut {
+                    elapsed_secs,
+                    last_poll_error,
+                    waiting_for_rerun,
+                };
             }
 
             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
-                return Ok(CiWatchOutcome::Cancelled);
+                return CiWatchOutcome::Cancelled;
             }
         }
     }
@@ -2146,10 +2260,19 @@ impl IssueAgentRunner {
     }
 }
 
+struct PostRerunExpectation {
+    head_sha: String,
+    baselines: Vec<RerunCheckBaseline>,
+}
+
 enum CiWatchOutcome {
     Completed(fabrica_core::convergence::CiChecksSummary),
     Cancelled,
-    TimedOut { elapsed_secs: u64 },
+    TimedOut {
+        elapsed_secs: u64,
+        last_poll_error: Option<String>,
+        waiting_for_rerun: bool,
+    },
 }
 
 enum MainBaselineWatchOutcome {
