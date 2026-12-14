@@ -1827,6 +1827,16 @@ pub trait TelemetryStore: Send + Sync {
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>>;
 
+    /// Deletes the `issue_lifecycles` row keyed by `(repo, issue_number)`.
+    ///
+    /// Returns `Ok(true)` if a row existed and was deleted, or `Ok(false)` if no row
+    /// matched.
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>>;
+
     fn upsert_issue_participants<'a>(
         &'a self,
         participants: &'a [IssueParticipantRecord],
