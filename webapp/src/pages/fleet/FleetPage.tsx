@@ -11,13 +11,20 @@ import { FleetAgentCard } from "./FleetAgentCard";
 import {
   appendLiveTailEvent,
   countByFleetStatus,
+  filterLiveTailEventsByScope,
+  filterRecentEscalationsByScope,
   FLEET_STATUS_ORDER,
+  fleetAgentKey,
   isEscalationEvent,
   matchesFleetScope,
   sortFleetAgents,
   upsertFleetAgent,
 } from "./fleetHelpers";
-import type { FleetAgentView } from "./fleetHelpers";
+import type {
+  FleetAgentView,
+  FleetScopeFilter,
+  RecentEscalationEntry,
+} from "./fleetHelpers";
 import styles from "./FleetPage.module.css";
 import { LiveEventTail } from "./LiveEventTail";
 
@@ -67,6 +74,11 @@ export function FleetPage() {
     subscribeToRefresh,
   } = useShell();
 
+  const scope = useMemo<FleetScopeFilter>(
+    () => ({ repo: filters.repo, agent: filters.agent }),
+    [filters.repo, filters.agent],
+  );
+
   const [agents, setAgents] = useState<ReadonlyArray<FleetAgentView>>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -74,8 +86,17 @@ export function FleetPage() {
     ReadonlyArray<TelemetryStreamEvent>
   >([]);
   const [recentEscalations, setRecentEscalations] = useState<
-    Readonly<Record<string, string>>
+    Readonly<Record<string, RecentEscalationEntry>>
   >({});
+  const [trackedScope, setTrackedScope] = useState<FleetScopeFilter>(scope);
+
+  if (trackedScope.repo !== scope.repo || trackedScope.agent !== scope.agent) {
+    setTrackedScope(scope);
+    setTailEvents((previous) => filterLiveTailEventsByScope(previous, scope));
+    setRecentEscalations((previous) =>
+      filterRecentEscalationsByScope(previous, scope),
+    );
+  }
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
@@ -120,7 +141,6 @@ export function FleetPage() {
   }, [subscribeToRefresh, loadFleet]);
 
   useEffect(() => {
-    const scope = { repo: filters.repo, agent: filters.agent };
     return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
@@ -141,16 +161,20 @@ export function FleetPage() {
             appendLiveTailEvent(previous, frame.data),
           );
           if (isEscalationEvent(record.event)) {
-            const key = `${record.repo}::${record.agent}`;
+            const key = fleetAgentKey(record.repo, record.agent);
             setRecentEscalations((previous) => ({
               ...previous,
-              [key]: record.event,
+              [key]: {
+                repo: record.repo,
+                agent: record.agent,
+                event: record.event,
+              },
             }));
           }
         }
       }
     });
-  }, [subscribeToStream, filters.repo, filters.agent]);
+  }, [subscribeToStream, scope]);
 
   const statusCounts = useMemo(() => countByFleetStatus(agents), [agents]);
   const sortedAgents = useMemo(() => sortFleetAgents(agents), [agents]);
@@ -234,7 +258,7 @@ export function FleetPage() {
           ) : null}
           <div className={styles["agentGrid"]}>
             {sortedAgents.map((entry) => {
-              const key = `${entry.repo}::${entry.agent}`;
+              const key = fleetAgentKey(entry.repo, entry.agent);
               return (
                 <FleetAgentCard
                   key={key}
@@ -242,7 +266,7 @@ export function FleetPage() {
                   showRepoBadge={showRepoBadge}
                   searchParams={searchParams}
                   onSelectRepo={setRepo}
-                  recentEscalation={recentEscalations[key] ?? null}
+                  recentEscalation={recentEscalations[key]?.event ?? null}
                 />
               );
             })}
@@ -252,6 +276,7 @@ export function FleetPage() {
 
       <LiveEventTail
         events={tailEvents}
+        scope={scope}
         showRepoBadge={showRepoBadge}
         searchParams={searchParams}
         onSelectRepo={setRepo}
