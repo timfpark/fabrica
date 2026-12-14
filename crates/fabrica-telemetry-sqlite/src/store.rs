@@ -709,7 +709,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut resp = IngestResponse::default();
                 let mut accepted_event_ids = Vec::new();
                 let mut accepted_event_seqs = Vec::new();
-                let mut fleet_records: Vec<&LogRecord> = Vec::new();
+                let mut fleet_records: Vec<(&LogRecord, i64)> = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -779,7 +779,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ) && !record.repo.trim().is_empty()
                         && !record.agent.trim().is_empty()
                     {
-                        fleet_records.push(record);
+                        fleet_records.push((record, seq));
                     }
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
@@ -787,7 +787,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     project_execution_baseline(&tx, record)?;
                 }
 
-                project_fleet_batch(&tx, &fleet_records)?;
+                let updated_fleet_states = project_fleet_batch(&tx, &fleet_records)?;
 
                 tx.commit().map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -799,6 +799,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                     response: resp,
                     accepted_event_ids,
                     accepted_event_seqs,
+                    projections_applied: true,
+                    updated_fleet_states,
                 })
             })
             .await
