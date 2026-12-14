@@ -33,6 +33,14 @@ interface FleetSnapshotResult {
   readonly errorMessage: string | null;
 }
 
+interface FleetSnapshotState {
+  readonly key: string;
+  readonly agents: ReadonlyArray<FleetAgentView>;
+  readonly errorMessage: string | null;
+}
+
+const EMPTY_AGENTS: ReadonlyArray<FleetAgentView> = [];
+
 async function fetchFleetSnapshot(
   repo: string | null,
   agent: string | null,
@@ -78,10 +86,14 @@ export function FleetPage() {
     () => ({ repo: filters.repo, agent: filters.agent }),
     [filters.repo, filters.agent],
   );
+  const currentScopeKey = useMemo(
+    () => JSON.stringify([filters.repo, filters.agent]),
+    [filters.repo, filters.agent],
+  );
 
-  const [agents, setAgents] = useState<ReadonlyArray<FleetAgentView>>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [snapshotState, setSnapshotState] = useState<FleetSnapshotState | null>(
+    null,
+  );
   const [tailEvents, setTailEvents] = useState<
     ReadonlyArray<TelemetryStreamEvent>
   >([]);
@@ -98,19 +110,40 @@ export function FleetPage() {
     );
   }
 
+  const isCurrentLoaded = snapshotState?.key === currentScopeKey;
+  const activeAgents = isCurrentLoaded ? snapshotState.agents : EMPTY_AGENTS;
+  const activeErrorMessage = isCurrentLoaded
+    ? snapshotState.errorMessage
+    : null;
+  const isLoading = !isCurrentLoaded;
+
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
 
   const applySnapshot = useCallback(
-    (requestSeq: number, snapshot: FleetSnapshotResult): void => {
+    (
+      requestSeq: number,
+      targetKey: string,
+      snapshot: FleetSnapshotResult,
+    ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      if (snapshot.agents !== null) {
-        setAgents(snapshot.agents);
-      }
-      setErrorMessage(snapshot.errorMessage);
-      setIsLoading(false);
+      setSnapshotState((prev) => {
+        if (snapshot.agents !== null) {
+          return {
+            key: targetKey,
+            agents: snapshot.agents,
+            errorMessage: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          agents: isSameKey ? prev.agents : EMPTY_AGENTS,
+          errorMessage: snapshot.errorMessage,
+        };
+      });
     },
     [],
   );
@@ -118,16 +151,18 @@ export function FleetPage() {
   const loadFleet = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     return fetchFleetSnapshot(filters.repo, filters.agent).then((snapshot) => {
-      applySnapshot(requestSeq, snapshot);
+      applySnapshot(requestSeq, targetKey, snapshot);
     });
-  }, [filters.repo, filters.agent, applySnapshot]);
+  }, [currentScopeKey, filters.repo, filters.agent, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;
     void loadFleet();
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, [loadFleet]);
 
@@ -141,13 +176,20 @@ export function FleetPage() {
   }, [subscribeToRefresh, loadFleet]);
 
   useEffect(() => {
+    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
         if (matchesFleetScope(updated, scope)) {
-          setAgents((previous) => upsertFleetAgent(previous, updated, scope));
-          setErrorMessage(null);
-          setIsLoading(false);
+          setSnapshotState((prev) => {
+            if (prev === null || prev.key !== targetKey) {
+              return prev;
+            }
+            return {
+              ...prev,
+              agents: upsertFleetAgent(prev.agents, updated, scope),
+            };
+          });
         }
         return;
       }
@@ -174,17 +216,27 @@ export function FleetPage() {
         }
       }
     });
-  }, [subscribeToStream, scope]);
+  }, [subscribeToStream, scope, currentScopeKey]);
 
-  const statusCounts = useMemo(() => countByFleetStatus(agents), [agents]);
-  const sortedAgents = useMemo(() => sortFleetAgents(agents), [agents]);
+  const statusCounts = useMemo(
+    () => countByFleetStatus(activeAgents),
+    [activeAgents],
+  );
+  const sortedAgents = useMemo(
+    () => sortFleetAgents(activeAgents),
+    [activeAgents],
+  );
   const showRepoBadge = filters.repo === null;
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setSnapshotState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.agents.length > 0
+        ? { ...prev, errorMessage: null }
+        : null,
+    );
     void loadFleet();
     void telemetry.refresh();
-  }, [loadFleet, telemetry]);
+  }, [currentScopeKey, loadFleet, telemetry]);
 
   const handleClearTail = useCallback(() => {
     setTailEvents([]);
@@ -220,17 +272,17 @@ export function FleetPage() {
         ))}
       </section>
 
-      {isLoading && agents.length === 0 ? (
+      {isLoading ? (
         <StateNotice
           kind="loading"
           title="Loading live agent fleet"
           description="Fetching active runner snapshots from /v1/fleet/agents."
         />
-      ) : errorMessage !== null && agents.length === 0 ? (
+      ) : activeErrorMessage !== null && activeAgents.length === 0 ? (
         <StateNotice
           kind="error"
           title="Unable to load live agent fleet"
-          description={errorMessage}
+          description={activeErrorMessage}
           onRetry={handleRetry}
         />
       ) : sortedAgents.length === 0 ? (
@@ -248,11 +300,11 @@ export function FleetPage() {
           className={styles["fleetSection"]}
           aria-label="Active fleet agents"
         >
-          {errorMessage !== null ? (
+          {activeErrorMessage !== null ? (
             <StateNotice
               kind="error"
               title="Fleet refresh failed"
-              description={errorMessage}
+              description={activeErrorMessage}
               onRetry={handleRetry}
             />
           ) : null}
