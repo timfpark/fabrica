@@ -1080,6 +1080,19 @@ mod tests {
             self.inner.list_events_by_names(event_names, query)
         }
 
+        fn list_events_for_work_items<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            work_items: &'a [fabrica_core::telemetry_api::EventWorkItemFilter],
+            to: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<fabrica_core::telemetry_api::StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.inner
+                .list_events_for_work_items(event_names, work_items, to)
+        }
+
         fn get_issue_lifecycle<'a>(
             &'a self,
             repo: &'a str,

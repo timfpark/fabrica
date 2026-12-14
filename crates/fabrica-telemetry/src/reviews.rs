@@ -3,11 +3,12 @@ use fabrica_core::output::ReviewVerdict;
 use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{LogRecord, event_fields, events};
 use fabrica_core::telemetry_api::{
-    ReviewEffectivenessGroup, ReviewsEffectivenessResponse, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, compute_duration_distribution,
+    EventWorkItemFilter, ReviewEffectivenessGroup, ReviewsEffectivenessResponse,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    compute_duration_distribution,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 const UNKNOWN_MODEL: &str = "unknown";
@@ -40,33 +41,170 @@ impl<S: TelemetryStore + ?Sized> ReviewEffectivenessService<S> {
         let normalized_repo = normalize_opt_string(range.repo.as_deref());
         let normalized_agent = normalize_opt_string(range.agent.as_deref());
 
-        // Fetch context events up to `to` without `from` or `agent` filters so author models,
-        // author identities, and preceding PR review claims remain resolvable across window
-        // boundaries and when slicing by either author or reviewer agent.
-        let context_range = TimeRangeQuery {
+        // Step 1: Fetch only in-window `review.submitted` events bounded by `[from, to]` and
+        // optional `repo` (leaving `agent` unset so author-filtered slices still discover PRs
+        // authored by the requested agent).
+        let review_range = TimeRangeQuery {
             repo: normalized_repo,
             agent: None,
-            from: None,
+            from: range.from,
             to: range.to,
         };
-        let event_names = [
-            events::REVIEW_SUBMITTED,
-            events::FEEDBACK_COMPLETED,
-            events::WORK_CLAIMED,
-            events::COPILOT_COMPLETED,
-            events::PR_OPENED,
-        ];
-        let stored_events = self
+        let in_window_reviews = self
             .store
-            .list_events_by_names(&event_names, &context_range)
+            .list_events_by_names(&[events::REVIEW_SUBMITTED], &review_range)
             .await?;
 
+        if in_window_reviews.is_empty() {
+            return Ok(ReviewsEffectivenessResponse { groups: Vec::new() });
+        }
+
+        // Step 2: Load supporting context events up to `to` only for the work items referenced
+        // by in-window reviews, avoiding unbounded full-history scans of unrelated work items.
+        let initial_targets = collect_work_item_filters(&in_window_reviews);
+        let mut combined_events = in_window_reviews;
+
+        if !initial_targets.is_empty() {
+            let context_event_names: &[&str] = if range.from.is_some() {
+                // Include `review.submitted` to recover pre-window reviews on the same work items
+                // for accurate `first_pass_approved` status and feedback attribution.
+                &[
+                    events::REVIEW_SUBMITTED,
+                    events::FEEDBACK_COMPLETED,
+                    events::WORK_CLAIMED,
+                    events::COPILOT_COMPLETED,
+                    events::PR_OPENED,
+                ]
+            } else {
+                // Step 1 already loaded all `review.submitted` events up to `to`.
+                &[
+                    events::FEEDBACK_COMPLETED,
+                    events::WORK_CLAIMED,
+                    events::COPILOT_COMPLETED,
+                    events::PR_OPENED,
+                ]
+            };
+
+            let context_events = self
+                .store
+                .list_events_for_work_items(context_event_names, &initial_targets, range.to)
+                .await?;
+
+            // If an in-window review carried `pr_number` without `issue_trace_id` / `issue_number`,
+            // PR-linked events (such as `pr.opened`) can reveal the underlying issue/trace keys
+            // needed to resolve earlier Stage 3 `copilot.completed` author metadata.
+            let linked_targets = collect_linked_author_filters(&initial_targets, &context_events);
+            merge_events_dedup(&mut combined_events, context_events);
+
+            if !linked_targets.is_empty() {
+                let linked_events = self
+                    .store
+                    .list_events_for_work_items(
+                        &[
+                            events::COPILOT_COMPLETED,
+                            events::PR_OPENED,
+                            events::FEEDBACK_COMPLETED,
+                        ],
+                        &linked_targets,
+                        range.to,
+                    )
+                    .await?;
+                merge_events_dedup(&mut combined_events, linked_events);
+            }
+        }
+
         Ok(compute_reviews_effectiveness(
-            &stored_events,
+            &combined_events,
             normalized_agent.as_deref(),
             range.from,
             range.to,
         ))
+    }
+}
+
+fn collect_work_item_filters(events: &[StoredTelemetryEvent]) -> Vec<EventWorkItemFilter> {
+    let mut filters = BTreeSet::new();
+    for stored in events {
+        let rec = &stored.record;
+        if let Some(pr_number) = rec.pr_number {
+            filters.insert(EventWorkItemFilter::Pr {
+                repo: rec.repo.clone(),
+                pr_number,
+            });
+        }
+        if let Some(trace) = non_empty_opt(rec.issue_trace_id.as_deref()) {
+            filters.insert(EventWorkItemFilter::IssueTrace {
+                repo: rec.repo.clone(),
+                issue_trace_id: trace.to_string(),
+            });
+        }
+        if let Some(issue_number) = rec.issue_number {
+            filters.insert(EventWorkItemFilter::Issue {
+                repo: rec.repo.clone(),
+                issue_number,
+            });
+        }
+    }
+    filters.into_iter().collect()
+}
+
+fn collect_linked_author_filters(
+    initial_targets: &[EventWorkItemFilter],
+    context_events: &[StoredTelemetryEvent],
+) -> Vec<EventWorkItemFilter> {
+    let initial_set: HashSet<&EventWorkItemFilter> = initial_targets.iter().collect();
+    let initial_prs: HashSet<(&str, u64)> = initial_targets
+        .iter()
+        .filter_map(|filter| match filter {
+            EventWorkItemFilter::Pr { repo, pr_number } => Some((repo.as_str(), *pr_number)),
+            EventWorkItemFilter::IssueTrace { .. } | EventWorkItemFilter::Issue { .. } => None,
+        })
+        .collect();
+
+    if initial_prs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut discovered = BTreeSet::new();
+    for stored in context_events {
+        let rec = &stored.record;
+        let Some(pr_number) = rec.pr_number else {
+            continue;
+        };
+        if !initial_prs.contains(&(rec.repo.as_str(), pr_number)) {
+            continue;
+        }
+        if let Some(trace) = non_empty_opt(rec.issue_trace_id.as_deref()) {
+            let candidate = EventWorkItemFilter::IssueTrace {
+                repo: rec.repo.clone(),
+                issue_trace_id: trace.to_string(),
+            };
+            if !initial_set.contains(&candidate) {
+                discovered.insert(candidate);
+            }
+        }
+        if let Some(issue_number) = rec.issue_number {
+            let candidate = EventWorkItemFilter::Issue {
+                repo: rec.repo.clone(),
+                issue_number,
+            };
+            if !initial_set.contains(&candidate) {
+                discovered.insert(candidate);
+            }
+        }
+    }
+    discovered.into_iter().collect()
+}
+
+fn merge_events_dedup(
+    combined: &mut Vec<StoredTelemetryEvent>,
+    additional: Vec<StoredTelemetryEvent>,
+) {
+    let mut seen_seqs: HashSet<i64> = combined.iter().map(|ev| ev.seq).collect();
+    for ev in additional {
+        if seen_seqs.insert(ev.seq) {
+            combined.push(ev);
+        }
     }
 }
 
@@ -1319,5 +1457,616 @@ mod tests {
         assert_eq!(g.disputed_count, 0);
         assert_eq!(g.deferred_count, 1);
         assert!((g.first_pass_approval_rate - 0.0).abs() < 1e-9);
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedNameQuery {
+        event_names: Vec<String>,
+        query: TimeRangeQuery,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedWorkItemQuery {
+        event_names: Vec<String>,
+        work_items: Vec<EventWorkItemFilter>,
+        to: Option<DateTime<Utc>>,
+    }
+
+    struct SpyTelemetryStore {
+        inner: Arc<InMemoryTelemetryStore>,
+        name_queries: std::sync::Mutex<Vec<RecordedNameQuery>>,
+        work_item_queries: std::sync::Mutex<Vec<RecordedWorkItemQuery>>,
+    }
+
+    impl SpyTelemetryStore {
+        fn new(inner: Arc<InMemoryTelemetryStore>) -> Self {
+            Self {
+                inner,
+                name_queries: std::sync::Mutex::new(Vec::new()),
+                work_item_queries: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn name_queries(&self) -> Vec<RecordedNameQuery> {
+            self.name_queries.lock().unwrap().clone()
+        }
+
+        fn work_item_queries(&self) -> Vec<RecordedWorkItemQuery> {
+            self.work_item_queries.lock().unwrap().clone()
+        }
+    }
+
+    impl TelemetryStore for SpyTelemetryStore {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        fn schema_version(
+            &self,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+            self.inner.schema_version()
+        }
+
+        fn ingest_events<'a>(
+            &'a self,
+            events: &'a [LogRecord],
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::IngestEventsOutcome, TelemetryStoreError>,
+        > {
+            self.inner.ingest_events(events)
+        }
+
+        fn ingest_metrics<'a>(
+            &'a self,
+            metrics: &'a [fabrica_core::telemetry::MetricRecord],
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::IngestResponse, TelemetryStoreError>,
+        > {
+            self.inner.ingest_metrics(metrics)
+        }
+
+        fn upsert_github_timeline_events<'a>(
+            &'a self,
+            events: &'a [fabrica_core::telemetry_api::StoredGitHubTimelineEvent],
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<usize, TelemetryStoreError>>
+        {
+            self.inner.upsert_github_timeline_events(events)
+        }
+
+        fn get_fleet_state<'a>(
+            &'a self,
+            repo: &'a str,
+            agent: &'a str,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Option<fabrica_core::telemetry_api::AgentFleetStateRecord>, TelemetryStoreError>,
+        > {
+            self.inner.get_fleet_state(repo, agent)
+        }
+
+        fn upsert_fleet_state<'a>(
+            &'a self,
+            state: &'a fabrica_core::telemetry_api::AgentFleetStateRecord,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<(), TelemetryStoreError>> {
+            self.inner.upsert_fleet_state(state)
+        }
+
+        fn list_fleet_agents<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<fabrica_core::telemetry_api::AgentFleetStateRecord>, TelemetryStoreError>,
+        > {
+            self.inner.list_fleet_agents(repo, agent)
+        }
+
+        fn latest_event_seq(
+            &self,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+            self.inner.latest_event_seq()
+        }
+
+        fn list_events_after_seq<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+            after_seq: i64,
+            limit: usize,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.inner
+                .list_events_after_seq(repo, agent, after_seq, limit)
+        }
+
+        fn list_agent_events<'a>(
+            &'a self,
+            query: &'a TimeRangeQuery,
+            pagination: &'a fabrica_core::telemetry_api::PaginationQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::EventsPageResponse, TelemetryStoreError>,
+        > {
+            self.inner.list_agent_events(query, pagination)
+        }
+
+        fn list_events_by_names<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            query: &'a TimeRangeQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.name_queries.lock().unwrap().push(RecordedNameQuery {
+                event_names: event_names.iter().map(|s| (*s).to_string()).collect(),
+                query: query.clone(),
+            });
+            self.inner.list_events_by_names(event_names, query)
+        }
+
+        fn list_events_for_work_items<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            work_items: &'a [EventWorkItemFilter],
+            to: Option<DateTime<Utc>>,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.work_item_queries
+                .lock()
+                .unwrap()
+                .push(RecordedWorkItemQuery {
+                    event_names: event_names.iter().map(|s| (*s).to_string()).collect(),
+                    work_items: work_items.to_vec(),
+                    to,
+                });
+            self.inner
+                .list_events_for_work_items(event_names, work_items, to)
+        }
+
+        fn get_issue_events<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_trace_id: &'a str,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>,
+        > {
+            self.inner.get_issue_events(repo, issue_trace_id)
+        }
+
+        fn get_issue_github_timeline<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<
+                Vec<fabrica_core::telemetry_api::StoredGitHubTimelineEvent>,
+                TelemetryStoreError,
+            >,
+        > {
+            self.inner.get_issue_github_timeline(repo, issue_number)
+        }
+
+        fn get_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Option<fabrica_core::telemetry_api::IssueLifecycleSummary>, TelemetryStoreError>,
+        > {
+            self.inner.get_issue_lifecycle(repo, issue_number)
+        }
+
+        fn list_issue_lifecycles<'a>(
+            &'a self,
+            query: &'a fabrica_core::telemetry_api::IssuesQuery,
+            pagination: &'a fabrica_core::telemetry_api::PaginationQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::IssuesListResponse, TelemetryStoreError>,
+        > {
+            self.inner.list_issue_lifecycles(query, pagination)
+        }
+
+        fn list_known_repos(
+            &self,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>>
+        {
+            self.inner.list_known_repos()
+        }
+
+        fn upsert_issue_lifecycle<'a>(
+            &'a self,
+            summary: &'a fabrica_core::telemetry_api::IssueLifecycleSummary,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<(), TelemetryStoreError>> {
+            self.inner.upsert_issue_lifecycle(summary)
+        }
+
+        fn delete_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+            self.inner.delete_issue_lifecycle(repo, issue_number)
+        }
+
+        fn upsert_issue_participants<'a>(
+            &'a self,
+            participants: &'a [fabrica_core::telemetry_api::IssueParticipantRecord],
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<usize, TelemetryStoreError>>
+        {
+            self.inner.upsert_issue_participants(participants)
+        }
+
+        fn list_issue_participants<'a>(
+            &'a self,
+            query: &'a TimeRangeQuery,
+            role: Option<fabrica_core::telemetry_api::AgentIssueRole>,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<fabrica_core::telemetry_api::IssueParticipantRecord>, TelemetryStoreError>,
+        > {
+            self.inner.list_issue_participants(query, role)
+        }
+
+        fn insert_execution_baselines<'a>(
+            &'a self,
+            baselines: &'a [fabrica_core::telemetry_api::ExecutionBaselineRecord],
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<usize, TelemetryStoreError>>
+        {
+            self.inner.insert_execution_baselines(baselines)
+        }
+
+        fn query_execution_baselines<'a>(
+            &'a self,
+            source: Option<&'a str>,
+            query: &'a TimeRangeQuery,
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<Vec<fabrica_core::telemetry_api::ExecutionBaselineRecord>, TelemetryStoreError>,
+        > {
+            self.inner.query_execution_baselines(source, query)
+        }
+    }
+
+    #[tokio::test]
+    async fn windowed_query_bounds_review_scan_and_scopes_context_to_reviewed_work_items() {
+        let backing = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(backing.clone());
+
+        // Unrelated historical work item (issue 1 / PR 10) completed long before the window.
+        // Active work item (issue 2 / PR 20) was authored and claimed before `from`, then
+        // reviewed inside `[from, to]`.
+        let events = vec![
+            copilot_completed(
+                "old-impl-1",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                Stage::Implementation,
+                1,
+                None,
+                "claude-sonnet-4",
+                dt("2026-11-01T09:00:00Z"),
+            ),
+            pr_opened(
+                "old-pr-10",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                1,
+                10,
+                dt("2026-11-01T09:05:00Z"),
+            ),
+            pr_review_claim(
+                "old-rclaim-10",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                1,
+                10,
+                99_000,
+                dt("2026-11-01T09:10:00Z"),
+            ),
+            review_submitted(
+                "old-rev-10",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                1,
+                10,
+                "approve",
+                0,
+                0,
+                "gpt-5-codex",
+                dt("2026-11-01T09:15:00Z"),
+            ),
+            // PR 20 authored & claimed just before `from`, reviewed inside `[from, to]`
+            copilot_completed(
+                "cur-impl-2",
+                "octo/alpha",
+                "octo-agent-carlos[bot]",
+                Stage::Implementation,
+                2,
+                None,
+                "gemini-2.5-pro",
+                dt("2026-12-10T23:40:00Z"),
+            ),
+            pr_opened(
+                "cur-pr-20",
+                "octo/alpha",
+                "octo-agent-carlos[bot]",
+                2,
+                20,
+                dt("2026-12-10T23:50:00Z"),
+            ),
+            pr_review_claim(
+                "cur-rclaim-20",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                2,
+                20,
+                14_000,
+                dt("2026-12-10T23:58:00Z"),
+            ),
+            review_submitted(
+                "cur-rev-20",
+                "octo/alpha",
+                "octo-agent-beatriz[bot]",
+                2,
+                20,
+                "approve",
+                0,
+                1,
+                "claude-opus-4",
+                dt("2026-12-11T00:05:00Z"),
+            ),
+        ];
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        let spy = Arc::new(SpyTelemetryStore::new(backing.clone()));
+        let service = ReviewEffectivenessService::new(spy.clone());
+
+        let from = dt("2026-12-11T00:00:00Z");
+        let to = dt("2026-12-12T00:00:00Z");
+        let resp = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                repo: Some("octo/alpha".to_string()),
+                agent: Some("octo-agent-carlos[bot]".to_string()),
+                from: Some(from),
+                to: Some(to),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.groups.len(), 1);
+        let g = &resp.groups[0];
+        assert_eq!(g.author_model, "gemini-2.5-pro");
+        assert_eq!(g.reviewer_model, "claude-opus-4");
+        assert_eq!(g.review_count, 1);
+        assert_eq!(g.non_blocking_findings, 1);
+        assert!((g.first_pass_approval_rate - 1.0).abs() < 1e-9);
+        assert_eq!(g.review_queue_wait_ms.p50_ms, Some(14_000.0));
+
+        // Step 1 must query ONLY `review.submitted` bounded by `[from, to]`.
+        let name_queries = spy.name_queries();
+        assert_eq!(name_queries.len(), 1);
+        assert_eq!(name_queries[0].event_names, vec![events::REVIEW_SUBMITTED]);
+        assert_eq!(name_queries[0].query.from, Some(from));
+        assert_eq!(name_queries[0].query.to, Some(to));
+        assert_eq!(name_queries[0].query.repo.as_deref(), Some("octo/alpha"));
+        assert_eq!(name_queries[0].query.agent, None);
+
+        // Step 2 must query supporting context ONLY for PR 20 / issue 2 / trace-2 (never PR 10 / issue 1).
+        let work_item_queries = spy.work_item_queries();
+        assert_eq!(work_item_queries.len(), 1);
+        assert_eq!(work_item_queries[0].to, Some(to));
+        assert_eq!(
+            work_item_queries[0].event_names,
+            vec![
+                events::REVIEW_SUBMITTED,
+                events::FEEDBACK_COMPLETED,
+                events::WORK_CLAIMED,
+                events::COPILOT_COMPLETED,
+                events::PR_OPENED,
+            ]
+        );
+        assert!(
+            work_item_queries[0]
+                .work_items
+                .contains(&EventWorkItemFilter::Pr {
+                    repo: "octo/alpha".to_string(),
+                    pr_number: 20,
+                })
+        );
+        assert!(
+            work_item_queries[0]
+                .work_items
+                .contains(&EventWorkItemFilter::Issue {
+                    repo: "octo/alpha".to_string(),
+                    issue_number: 2,
+                })
+        );
+        assert!(
+            work_item_queries[0]
+                .work_items
+                .contains(&EventWorkItemFilter::IssueTrace {
+                    repo: "octo/alpha".to_string(),
+                    issue_trace_id: compute_issue_trace_id("octo/alpha", 2),
+                })
+        );
+        assert!(!work_item_queries[0].work_items.iter().any(|f| matches!(
+            f,
+            EventWorkItemFilter::Pr { pr_number: 10, .. }
+                | EventWorkItemFilter::Issue {
+                    issue_number: 1,
+                    ..
+                }
+        )));
+
+        // Empty window short-circuits without issuing any context query.
+        let empty_spy = Arc::new(SpyTelemetryStore::new(backing));
+        let empty_service = ReviewEffectivenessService::new(empty_spy.clone());
+        let empty_resp = empty_service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                from: Some(dt("2026-12-20T00:00:00Z")),
+                to: Some(dt("2026-12-21T00:00:00Z")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.groups.len(), 0);
+        assert_eq!(empty_spy.name_queries().len(), 1);
+        assert_eq!(empty_spy.work_item_queries().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn pr_only_review_resolves_cross_window_author_via_pr_opened_link() {
+        let backing = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(backing.clone());
+
+        // `review.submitted` carries only `pr_number` (omitting `issue_number` & `issue_trace_id`);
+        // `pr.opened` links PR 400 -> issue 40 / trace-40, and Stage 3 `copilot.completed` has
+        // `pr_number = None`.
+        let mut rev_fields = Map::new();
+        rev_fields.insert(event_fields::VERDICT.to_string(), json!("approve"));
+        rev_fields.insert("blocking_count".to_string(), json!(0));
+        rev_fields.insert("non_blocking_count".to_string(), json!(0));
+        rev_fields.insert("model".to_string(), json!("gpt-5-codex"));
+        let pr_only_review = make_record(
+            "rev-400-1",
+            events::REVIEW_SUBMITTED,
+            "octo/alpha",
+            "octo-agent-beatriz[bot]",
+            Some(Stage::Review),
+            None,
+            Some(400),
+            dt("2026-12-11T10:30:00Z"),
+            rev_fields,
+        );
+
+        let events = vec![
+            copilot_completed(
+                "impl-40",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                Stage::Implementation,
+                40,
+                None,
+                "claude-sonnet-4",
+                dt("2026-12-10T09:00:00Z"),
+            ),
+            pr_opened(
+                "pr-400",
+                "octo/alpha",
+                "octo-agent-alejandro[bot]",
+                40,
+                400,
+                dt("2026-12-10T09:10:00Z"),
+            ),
+            pr_only_review,
+        ];
+        ingestion
+            .ingest_events(IngestEventsRequest { events })
+            .await
+            .unwrap();
+
+        let spy = Arc::new(SpyTelemetryStore::new(backing));
+        let service = ReviewEffectivenessService::new(spy.clone());
+
+        let resp = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                agent: Some("octo-agent-alejandro[bot]".to_string()),
+                from: Some(dt("2026-12-11T00:00:00Z")),
+                to: Some(dt("2026-12-11T23:59:59Z")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.groups.len(), 1);
+        assert_eq!(resp.groups[0].author_model, "claude-sonnet-4");
+        assert_eq!(resp.groups[0].reviewer_model, "gpt-5-codex");
+        assert_eq!(resp.groups[0].review_count, 1);
+
+        // Two targeted work-item queries: initial PR-only lookup, then linked trace/issue lookup.
+        let work_item_queries = spy.work_item_queries();
+        assert_eq!(work_item_queries.len(), 2);
+        assert_eq!(
+            work_item_queries[0].work_items,
+            vec![EventWorkItemFilter::Pr {
+                repo: "octo/alpha".to_string(),
+                pr_number: 400,
+            }]
+        );
+        assert!(
+            work_item_queries[1]
+                .work_items
+                .contains(&EventWorkItemFilter::Issue {
+                    repo: "octo/alpha".to_string(),
+                    issue_number: 40,
+                })
+        );
+        assert!(
+            work_item_queries[1]
+                .work_items
+                .contains(&EventWorkItemFilter::IssueTrace {
+                    repo: "octo/alpha".to_string(),
+                    issue_trace_id: compute_issue_trace_id("octo/alpha", 40),
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn review_without_correlation_keys_aggregates_without_work_item_query() {
+        let backing = Arc::new(InMemoryTelemetryStore::new());
+        let ingestion = TelemetryIngestionService::new(backing.clone());
+
+        let mut rev_fields = Map::new();
+        rev_fields.insert(event_fields::VERDICT.to_string(), json!("approve"));
+        rev_fields.insert("author_model".to_string(), json!("claude-sonnet-4"));
+        rev_fields.insert("model".to_string(), json!("gpt-5-codex"));
+        let orphan_review = make_record(
+            "rev-orphan-1",
+            events::REVIEW_SUBMITTED,
+            "octo/alpha",
+            "octo-agent-beatriz[bot]",
+            Some(Stage::Review),
+            None,
+            None,
+            dt("2026-12-11T10:30:00Z"),
+            rev_fields,
+        );
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![orphan_review],
+            })
+            .await
+            .unwrap();
+
+        let spy = Arc::new(SpyTelemetryStore::new(backing));
+        let service = ReviewEffectivenessService::new(spy.clone());
+        let resp = service
+            .get_reviews_effectiveness(&TimeRangeQuery {
+                from: Some(dt("2026-12-11T00:00:00Z")),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.groups.len(), 1);
+        assert_eq!(resp.groups[0].author_model, "claude-sonnet-4");
+        assert_eq!(resp.groups[0].reviewer_model, "gpt-5-codex");
+        assert_eq!(resp.groups[0].review_count, 1);
+        assert_eq!(spy.work_item_queries().len(), 0);
     }
 }
