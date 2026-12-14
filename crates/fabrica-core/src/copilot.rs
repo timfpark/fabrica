@@ -3,9 +3,9 @@ use crate::prompt::{PromptOverrides, ScopedGuideSources};
 use crate::secret::SecretString;
 use crate::stage::{Stage, WorkspaceMode};
 use crate::telemetry::{
-    CacheState, CommandCategory, CommandClassifier, OtelCorrelationContext, bound_command_for_log,
-    build_otel_resource_attributes, build_traceparent, compute_command_fingerprint, is_gh_command,
-    sha256_hex,
+    CacheState, CommandCategory, CommandClassifier, CopilotUsage, OtelCorrelationContext,
+    bound_command_for_log, build_otel_resource_attributes, build_traceparent,
+    compute_command_fingerprint, is_gh_command, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -397,6 +397,7 @@ pub struct CopilotStreamTracker {
     last_failure_signature: Option<String>,
     consecutive_failures: u32,
     final_assistant_message: Option<String>,
+    stdout_usage: Option<CopilotUsage>,
     stream_errors: Vec<String>,
     totals: LocalTimingTotals,
 }
@@ -411,6 +412,7 @@ impl CopilotStreamTracker {
             last_failure_signature: None,
             consecutive_failures: 0,
             final_assistant_message: None,
+            stdout_usage: None,
             stream_errors: Vec::new(),
             totals: LocalTimingTotals::default(),
         }
@@ -418,6 +420,10 @@ impl CopilotStreamTracker {
 
     pub fn final_assistant_message(&self) -> Option<&str> {
         self.final_assistant_message.as_deref()
+    }
+
+    pub const fn stdout_usage(&self) -> Option<&CopilotUsage> {
+        self.stdout_usage.as_ref()
     }
 
     pub fn stream_errors(&self) -> &[String] {
@@ -458,6 +464,12 @@ impl CopilotStreamTracker {
                     && !content.trim().is_empty()
                 {
                     self.final_assistant_message = Some(content.to_string());
+                }
+                if let Some(usage_val) = data.get("usage").or_else(|| value.get("usage")) {
+                    let parsed = CopilotUsage::from_json_value(usage_val);
+                    if !parsed.is_empty() {
+                        self.stdout_usage = Some(parsed);
+                    }
                 }
                 Vec::new()
             }
@@ -1210,5 +1222,34 @@ mod tests {
         assert!(!budget.is_exceeded());
         budget.record_spend(4.5);
         assert!(budget.is_exceeded());
+    }
+
+    #[test]
+    fn stream_tracker_extracts_stdout_result_usage_fallback() {
+        let classifier = CommandClassifier::from_config(&CommandPatternsConfig::default());
+        let mut tracker = CopilotStreamTracker::new(classifier, 3);
+        assert_eq!(tracker.stdout_usage(), None);
+
+        // Redacted Copilot CLI 1.0.125 result JSONL event
+        tracker.process_line(
+            r#"{"type":"result","timestamp":"2026-12-13T22:41:43.692Z","sessionId":"00000000-0000-0000-0000-000000000006","exitCode":0,"usage":{"premiumRequests":1,"totalApiDurationMs":1675,"sessionDurationMs":4608,"codeChanges":{"linesAdded":0,"linesRemoved":0,"filesModified":[]}}}"#,
+            1000,
+        );
+        let usage = tracker
+            .stdout_usage()
+            .expect("stdout result usage should be extracted");
+        assert_eq!(usage.premium_requests, Some(1.0));
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.ai_credits, None);
+
+        // Fractional premiumRequests value is preserved
+        tracker.process_line(
+            r#"{"type":"result","exitCode":0,"usage":{"premiumRequests":0.33}}"#,
+            2000,
+        );
+        assert_eq!(
+            tracker.stdout_usage().and_then(|u| u.premium_requests),
+            Some(0.33)
+        );
     }
 }
