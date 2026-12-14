@@ -17,7 +17,7 @@ use fabrica_core::completion::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CiCheckStatus, PrReview, PrReviewThread, are_required_approvals_met,
-    count_distinct_peer_approvals, summarize_check_runs,
+    build_stage7_followup_review_entries, count_distinct_peer_approvals, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
@@ -29,7 +29,6 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 
 pub(crate) struct Stage6Context {
     pub issue: AgentIssue,
@@ -591,6 +590,7 @@ impl IssueAgentRunner {
                 &diff_snapshot.diff_stat,
                 &diff_snapshot.changed_files,
                 &s6.issue_comment_entries,
+                &s6.reviews,
                 &s6.threads,
                 &s6.pr_comments,
                 &mut s6.issue_budget,
@@ -736,6 +736,7 @@ impl IssueAgentRunner {
         pr_diff_stat: &str,
         changed_files: &[String],
         issue_comment_entries: &[CommentEntry],
+        reviews: &[PrReview],
         threads: &[PrReviewThread],
         pr_comments: &[PrConversationComment],
         issue_budget: &mut IssueCreditBudget,
@@ -768,32 +769,7 @@ impl IssueAgentRunner {
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
         let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
 
-        let mut review_entries: Vec<CommentEntry> = Vec::new();
-        for thread in threads {
-            let loc = match (&thread.path, thread.line) {
-                (Some(p), Some(l)) => format!("{p}:{l}"),
-                (Some(p), None) => p.clone(),
-                _ => "(general)".to_string(),
-            };
-            let mut body = String::new();
-            let _ = writeln!(body, "Review thread `{}` ({loc}):", thread.id);
-            for c in &thread.comments {
-                let _ = writeln!(body, "- @{}: {}", c.author, c.body);
-            }
-            review_entries.push(CommentEntry {
-                id: thread.id.clone(),
-                resolved: thread.is_resolved,
-                body,
-            });
-        }
-        // Include PR conversation comments (including conflict-resolution & CI notes) in Stage 7 context.
-        for c in pr_comments {
-            review_entries.push(CommentEntry {
-                id: format!("pr-comment:{}", c.id),
-                resolved: true,
-                body: format!("PR comment by @{}: {}", c.author_login, c.body),
-            });
-        }
+        let review_entries = build_stage7_followup_review_entries(threads, reviews, pr_comments);
 
         let prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),

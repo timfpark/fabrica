@@ -14796,4 +14796,354 @@ mod tests {
                 && e.fields["reason_code"] == json!(TRACE_ANCHOR_FORMAT_FAILED_REASON)
         }));
     }
+
+    #[tokio::test]
+    async fn stage7_followup_prompt_includes_non_empty_pr_review_bodies_and_skips_empty_bodies() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 45, 0).unwrap();
+        let t4 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(320, base_issue(320, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(321, 320, "agent-alpha", &sha_2, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            321,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            321,
+            vec![
+                PrReview {
+                    id: 701,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Round 1 summary.\n\n## Findings\n\n- **[blocking]** `src/lib.rs:42`: Handle empty slice."
+                        .to_string(),
+                    submitted_at: Some(t1),
+                },
+                PrReview {
+                    id: 702,
+                    author: "human-carol".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "COMMENTED".to_string(),
+                    commit_id: Some(sha_2.clone()),
+                    body: "Human convention note: document review-body handling in crate README."
+                        .to_string(),
+                    submitted_at: Some(t2),
+                },
+                PrReview {
+                    id: 703,
+                    author: "agent-gamma".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_2.clone()),
+                    body: "   \n\t  ".to_string(),
+                    submitted_at: Some(t3),
+                },
+                PrReview {
+                    id: 704,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_2.clone()),
+                    body: "Looks good.\n\n## Non-blocking notes\n\n- **[non-blocking]** `src/other.rs:10`: Consider extracting a shared formatter later."
+                        .to_string(),
+                    submitted_at: Some(t4),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([320]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            assert!(
+                req.rendered_prompt.contains("review:701")
+                    && req.rendered_prompt.contains("## Findings")
+                    && req.rendered_prompt.contains("Handle empty slice."),
+                "Stage 7 prompt must include CHANGES_REQUESTED ## Findings review body"
+            );
+            assert!(
+                req.rendered_prompt.contains("review:702")
+                    && req.rendered_prompt.contains(
+                        "Human convention note: document review-body handling in crate README."
+                    ),
+                "Stage 7 prompt must include human COMMENTED review body"
+            );
+            assert!(
+                req.rendered_prompt.contains("review:704")
+                    && req.rendered_prompt.contains("## Non-blocking notes")
+                    && req
+                        .rendered_prompt
+                        .contains("Consider extracting a shared formatter later."),
+                "Stage 7 prompt must include APPROVED ## Non-blocking notes review body"
+            );
+            assert!(
+                !req.rendered_prompt.contains("review:703"),
+                "Stage 7 prompt must skip empty/whitespace-only review bodies"
+            );
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No additional follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.2,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git,
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrMergedAndCompleted {
+                issue_number: 320,
+                pr_number: 321,
+                merge_commit_sha: "9".repeat(40),
+                backlog_updated: true,
+                followup_issues_filed: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stage4_rereview_prompt_includes_prior_review_bodies_and_feedback_summaries_without_review_claims()
+     {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 5, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 10, 0).unwrap();
+        let t4 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap();
+        let t5 = Utc.with_ymd_and_hms(2026, 12, 10, 14, 20, 0).unwrap();
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(322, base_issue(322, &["agent-beta"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            323,
+            322,
+            "agent-beta",
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.pr_reviews.insert(
+            323,
+            vec![
+                PrReview {
+                    id: 801,
+                    author: "agent-alpha".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Please address folded finding.\n\n## Findings\n\n- **[blocking]** `src/outside.rs:14`: Guard missing config key."
+                        .to_string(),
+                    submitted_at: Some(t1),
+                },
+                PrReview {
+                    id: 802,
+                    author: "human-dave".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "COMMENTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Human top-level review note: preserve backward compatibility."
+                        .to_string(),
+                    submitted_at: Some(t2),
+                },
+                PrReview {
+                    id: 803,
+                    author: "agent-gamma".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "  \n  ".to_string(),
+                    submitted_at: Some(t2),
+                },
+            ],
+        );
+        gh_state.pr_conversation_comments.insert(
+            323,
+            vec![
+                PrConversationComment {
+                    id: "c_claim".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: t1,
+                    body: format!(
+                        "<!-- fabrica:review-claim v=1 agent=agent-alpha sha={sha_1} state=claimed -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c_release".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: t2,
+                    body: format!(
+                        "<!-- fabrica:review-claim v=1 agent=agent-alpha sha={sha_1} state=released -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c_feedback".to_string(),
+                    author_login: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: t3,
+                    body: format!(
+                        "## Review Feedback Addressed (Round 1)\n\nFixed folded config key guard.\n\n### Dispositions\n\n- `review:801`: **Implemented** (commit `{sha_2}`): Added missing key guard in src/outside.rs.\n\n<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_2} from={sha_1} agent=agent-beta -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c_cifix".to_string(),
+                    author_login: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    created_at: t4,
+                    body: format!(
+                        "## CI Fix Applied\n\nUnrelated CI chatter.\n\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={sha_2} from={sha_1} agent=agent-beta -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c_spoof".to_string(),
+                    author_login: "untrusted-user".to_string(),
+                    author_association: AuthorAssociation::None,
+                    created_at: t5,
+                    body: format!(
+                        "Spoofed feedback summary.\n\n<!-- fabrica:attempt v=1 type=feedback count=2 head={sha_2} -->"
+                    ),
+                },
+            ],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            assert!(
+                req.rendered_prompt.contains("review:801")
+                    && req.rendered_prompt.contains("## Findings")
+                    && req.rendered_prompt.contains("Guard missing config key."),
+                "Stage 4 re-review prompt must include prior folded CHANGES_REQUESTED review body"
+            );
+            assert!(
+                req.rendered_prompt.contains("review:802")
+                    && req
+                        .rendered_prompt
+                        .contains("Human top-level review note: preserve backward compatibility."),
+                "Stage 4 re-review prompt must include prior human COMMENTED review body"
+            );
+            assert!(
+                !req.rendered_prompt.contains("review:803"),
+                "Stage 4 re-review prompt must skip empty/whitespace-only review bodies"
+            );
+            assert!(
+                req.rendered_prompt.contains("pr-comment:c_feedback")
+                    && req
+                        .rendered_prompt
+                        .contains("Added missing key guard in src/outside.rs."),
+                "Stage 4 re-review prompt must include author Stage 5a type=feedback summary dispositions"
+            );
+            assert!(
+                !req.rendered_prompt.contains("fabrica:review-claim")
+                    && !req.rendered_prompt.contains("c_claim")
+                    && !req.rendered_prompt.contains("c_release"),
+                "Stage 4 re-review prompt must exclude fabrica:review-claim chatter"
+            );
+            assert!(
+                !req.rendered_prompt.contains("Unrelated CI chatter."),
+                "Stage 4 re-review prompt must exclude non-feedback attempt comments"
+            );
+            assert!(
+                !req.rendered_prompt.contains("Spoofed feedback summary."),
+                "Stage 4 re-review prompt must exclude non-author spoofed type=feedback comments"
+            );
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Prior folded finding is addressed; approving.".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM".to_string(),
+                    findings: vec![],
+                }),
+                0.2,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 0,
+                    active_owner_issues: BTreeSet::new(),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 323,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+    }
 }
