@@ -25,7 +25,7 @@ estimated_reading_time: 2
 | [run-agent](./run-agent)       | Runs a local agent, pulling `main` and rebuilding between phases on `main` update  | During active local development prior to switching to versioned releases          |
 | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials | When running the local Observability Web UI and telemetry API alongside agents    |
 | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` | When running or iterating on the Observability Web UI with HMR against local API  |
-| [check](./check)               | Validates branch, Conventional Commits, Markdown, and Cargo fmt/build/clippy/test  | Before committing changes or opening a pull request                               |
+| [check](./check)               | Validates branch, commits, Markdown, ADR integrity, webapp, and Cargo              | Before committing changes or opening a pull request                               |
 | [pr](./pr)                     | Runs `tools/check`, creates a Conventional Commit, pushes the branch, opens a PR   | When branch changes are ready to commit and submit for review                     |
 
 See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage examples for each script.
