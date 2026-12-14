@@ -17,12 +17,18 @@ import {
   INITIAL_LIVE_TAIL_FILTERS,
   LOG_LEVEL_OPTIONS,
   MAX_LIVE_TAIL_EVENTS,
+  reconcileLiveTailFilters,
 } from "./fleetHelpers";
-import type { LiveTailFilterState, LogLevel } from "./fleetHelpers";
+import type {
+  FleetScopeFilter,
+  LiveTailFilterState,
+  LogLevel,
+} from "./fleetHelpers";
 import styles from "./LiveEventTail.module.css";
 
 export interface LiveEventTailProps {
   readonly events: ReadonlyArray<TelemetryStreamEvent>;
+  readonly scope: FleetScopeFilter;
   readonly showRepoBadge: boolean;
   readonly searchParams: URLSearchParams;
   readonly onSelectRepo: (repo: string) => void;
@@ -42,6 +48,7 @@ function levelClassName(level: LogLevel): string | undefined {
 
 export function LiveEventTail({
   events,
+  scope,
   showRepoBadge,
   searchParams,
   onSelectRepo,
@@ -51,6 +58,15 @@ export function LiveEventTail({
   const [tailFilters, setTailFilters] = useState<LiveTailFilterState>(
     INITIAL_LIVE_TAIL_FILTERS,
   );
+  const [trackedScope, setTrackedScope] = useState<FleetScopeFilter>(scope);
+
+  if (trackedScope.repo !== scope.repo || trackedScope.agent !== scope.agent) {
+    setTrackedScope(scope);
+    const reconciled = reconcileLiveTailFilters(tailFilters, scope, events);
+    if (reconciled !== tailFilters) {
+      setTailFilters(reconciled);
+    }
+  }
 
   const repoOptions = useMemo(() => {
     const set = new Set<string>();
