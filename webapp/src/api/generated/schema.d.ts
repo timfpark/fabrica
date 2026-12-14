@@ -703,6 +703,7 @@ export interface components {
             duration_ms: number;
             /** Format: date-time */
             end_at: string;
+            stage?: null | components["schemas"]["StageId"];
             /** Format: date-time */
             start_at: string;
         };

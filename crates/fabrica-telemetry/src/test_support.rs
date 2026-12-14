@@ -380,8 +380,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .filter(|item| query.range.repo.as_deref().is_none_or(|r| item.repo == r))
                 .filter(|item| query.status.is_none_or(|s| item.status == s))
                 .filter(|item| {
-                    query.range.from.is_none_or(|from| item.updated_at >= from)
-                        && query.range.to.is_none_or(|to| item.updated_at <= to)
+                    let recency = item.effective_recency_at();
+                    query.range.from.is_none_or(|from| recency >= from)
+                        && query.range.to.is_none_or(|to| recency <= to)
                 })
                 .filter(|item| {
                     let Some(agent) = query.range.agent.as_deref() else {
@@ -410,17 +411,18 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .collect();
 
             matched.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
+                b.effective_recency_at()
+                    .cmp(&a.effective_recency_at())
                     .then_with(|| a.repo.cmp(&b.repo))
                     .then_with(|| b.issue_number.cmp(&a.issue_number))
             });
 
             if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
                 matched.retain(|item| {
-                    item.updated_at < cur_ts
-                        || (item.updated_at == cur_ts && item.repo > cur_repo)
-                        || (item.updated_at == cur_ts
+                    let recency = item.effective_recency_at();
+                    recency < cur_ts
+                        || (recency == cur_ts && item.repo > cur_repo)
+                        || (recency == cur_ts
                             && item.repo == cur_repo
                             && item.issue_number < cur_issue)
                 });
@@ -432,7 +434,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 matched.last().map(|i| {
                     format!(
                         "{}|{}|{}",
-                        i.updated_at.to_rfc3339(),
+                        i.effective_recency_at().to_rfc3339(),
                         i.repo,
                         i.issue_number
                     )
@@ -982,5 +984,120 @@ mod tests {
                 "octo/gamma".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn list_issue_lifecycles_orders_filters_and_paginates_by_effective_recency() {
+        let store = InMemoryTelemetryStore::new();
+        let t1 = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t4 = DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let bumped_now = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make = |num: u64,
+                    status: IssueLifecycleStatus,
+                    merged_at: Option<DateTime<Utc>>,
+                    closed_at: Option<DateTime<Utc>>,
+                    updated_at: DateTime<Utc>| IssueLifecycleSummary {
+            repo: "octo/demo".to_string(),
+            issue_number: num,
+            issue_trace_id: format!("trace-{num}"),
+            status,
+            owner_agent: None,
+            pr_number: None,
+            issue_created_at: Some(t1),
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at,
+            closed_at,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at,
+        };
+
+        for item in [
+            make(
+                1,
+                IssueLifecycleStatus::Merged,
+                Some(t1),
+                Some(t1),
+                bumped_now,
+            ),
+            make(2, IssueLifecycleStatus::Closed, None, Some(t2), bumped_now),
+            make(3, IssueLifecycleStatus::InProgress, None, None, t3),
+            make(4, IssueLifecycleStatus::Merged, Some(t4), Some(t4), t4),
+        ] {
+            store.upsert_issue_lifecycle(&item).await.unwrap();
+        }
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = store
+                .list_issue_lifecycles(
+                    &IssuesQuery::default(),
+                    &PaginationQuery {
+                        limit: Some(1),
+                        cursor,
+                    },
+                )
+                .await
+                .unwrap();
+            seen.extend(page.issues.into_iter().map(|i| i.issue_number));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, vec![4, 3, 2, 1]);
+
+        let windowed = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        from: Some(t2),
+                        to: Some(t3),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        let windowed_nums: Vec<u64> = windowed
+            .issues
+            .into_iter()
+            .map(|i| i.issue_number)
+            .collect();
+        assert_eq!(windowed_nums, vec![3, 2]);
     }
 }

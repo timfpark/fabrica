@@ -1464,6 +1464,120 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .await
         .unwrap();
     assert!(remaining_repo_a.issues.iter().all(|i| i.issue_number != 99));
+
+    // -------------------------------------------------------------------------
+    // 10. Effective recency COALESCE(merged_at, closed_at, updated_at) ordering,
+    //     time-window filtering, and keyset pagination
+    // -------------------------------------------------------------------------
+    let recency_repo = "octo/recency-order";
+    let r_t1 = dt("2026-12-01T10:00:00Z");
+    let r_t2 = dt("2026-12-02T10:00:00Z");
+    let r_t3 = dt("2026-12-03T10:00:00Z");
+    let r_t4 = dt("2026-12-04T10:00:00Z");
+    let r_reconcile_now = dt("2026-12-13T10:00:00Z");
+
+    // Older merged issue whose `updated_at` was bumped by a later reconciliation sweep.
+    let mut older_merged_bumped = make_lifecycle(
+        recency_repo,
+        501,
+        IssueLifecycleStatus::Merged,
+        Some(agent_a),
+        r_reconcile_now,
+    );
+    older_merged_bumped.merged_at = Some(r_t1);
+    older_merged_bumped.closed_at = Some(r_t1);
+
+    // Closed (unmerged) issue at r_t2 with bumped `updated_at`.
+    let mut closed_issue = make_lifecycle(
+        recency_repo,
+        502,
+        IssueLifecycleStatus::Closed,
+        Some(agent_a),
+        r_reconcile_now,
+    );
+    closed_issue.merged_at = None;
+    closed_issue.closed_at = Some(r_t2);
+
+    // Active issue with no merged_at/closed_at whose `updated_at` is r_t3.
+    let mut active_issue = make_lifecycle(
+        recency_repo,
+        503,
+        IssueLifecycleStatus::InProgress,
+        Some(agent_a),
+        r_t3,
+    );
+    active_issue.merged_at = None;
+    active_issue.closed_at = None;
+
+    // Most recently merged issue at r_t4 (earlier `updated_at` than r_reconcile_now).
+    let mut newest_merged = make_lifecycle(
+        recency_repo,
+        504,
+        IssueLifecycleStatus::Merged,
+        Some(agent_a),
+        r_t4,
+    );
+    newest_merged.merged_at = Some(r_t4);
+    newest_merged.closed_at = Some(r_t4);
+
+    for lc in [
+        &older_merged_bumped,
+        &closed_issue,
+        &active_issue,
+        &newest_merged,
+    ] {
+        store.upsert_issue_lifecycle(lc).await.unwrap();
+    }
+
+    // Paginate 1 item per page to validate keyset cursor encoding/decoding on effective recency.
+    let mut ordered = Vec::new();
+    let mut rec_cursor = None;
+    loop {
+        let page = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some(recency_repo.to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: rec_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        for item in page.issues {
+            ordered.push(item.issue_number);
+        }
+        rec_cursor = page.next_cursor;
+        if rec_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(ordered, vec![504, 503, 502, 501]);
+
+    // Time-window [r_t2, r_t3] must match #503 (updated_at=r_t3) and #502 (closed_at=r_t2),
+    // excluding #501 even though its `updated_at` is r_reconcile_now.
+    let windowed = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some(recency_repo.to_string()),
+                    from: Some(r_t2),
+                    to: Some(r_t3),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    let windowed_nums: Vec<u64> = windowed.issues.iter().map(|i| i.issue_number).collect();
+    assert_eq!(windowed_nums, vec![503, 502]);
 }
 
 #[tokio::test]

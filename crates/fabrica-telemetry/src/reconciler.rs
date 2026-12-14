@@ -1073,6 +1073,24 @@ pub(crate) fn materialize_issue_lifecycle(
         &sorted_runner,
     );
 
+    let latest_runner_at = sorted_runner.last().map(|e| e.ts);
+    let latest_github_at = sorted_github.last().map(|e| e.occurred_at);
+    let updated_at = [
+        latest_runner_at,
+        merged_at,
+        closed_at,
+        handoff_at,
+        pr_opened_at,
+        first_claimed_at,
+        triage_completed_at,
+        issue_created_at,
+        latest_github_at,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(now);
+
     let decomposition_created_at = issue_created_at.unwrap_or(now);
     let breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
         issue_created_at: decomposition_created_at,
@@ -1151,7 +1169,7 @@ pub(crate) fn materialize_issue_lifecycle(
         total_ai_credits,
         total_input_tokens,
         total_output_tokens,
-        updated_at: now,
+        updated_at,
     }
 }
 
@@ -3338,5 +3356,120 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn materialize_issue_lifecycle_derives_updated_at_from_actual_activity_not_reconciliation_now()
+    {
+        let created = dt("2026-12-10T08:00:00Z");
+        let claimed = dt("2026-12-10T09:00:00Z");
+        let merged = dt("2026-12-10T10:30:00Z");
+        let later_now = dt("2026-12-13T18:00:00Z");
+        let much_later_now = dt("2026-12-14T22:00:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-318".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(318),
+            pr_number: Some(400),
+            ..Default::default()
+        };
+        let runner_events = vec![LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            &corr,
+            claimed,
+            Map::new(),
+        )];
+        let pr_snap = GitHubPrSnapshot {
+            number: 400,
+            state: "closed".to_string(),
+            created_at: dt("2026-12-10T10:00:00Z"),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            merged_by: Some("octo-agent-alejandro[bot]".to_string()),
+            merge_commit_sha: Some("sha-400".to_string()),
+            updated_at: merged,
+        };
+        let issue_snap = GitHubIssueSnapshot {
+            number: 318,
+            state: "closed".to_string(),
+            state_reason: Some("completed".to_string()),
+            labels: vec![],
+            created_at: created,
+            closed_at: Some(merged),
+            updated_at: merged,
+        };
+
+        let first = materialize_issue_lifecycle(
+            "octo/demo",
+            318,
+            "trace-octo-demo-318",
+            &runner_events,
+            &[],
+            Some(&issue_snap),
+            Some(&pr_snap),
+            None,
+            later_now,
+        );
+        assert_eq!(first.updated_at, merged);
+
+        // Re-reconciling the unchanged issue at a later `now` must not advance `updated_at`.
+        let second = materialize_issue_lifecycle(
+            "octo/demo",
+            318,
+            "trace-octo-demo-318",
+            &runner_events,
+            &[],
+            Some(&issue_snap),
+            Some(&pr_snap),
+            Some(&first),
+            much_later_now,
+        );
+        assert_eq!(second.updated_at, merged);
+
+        // A later reconciled GitHub timeline event advances `updated_at` to that event's timestamp.
+        let gh_follow = dt("2026-12-10T11:00:00Z");
+        let gh_events = vec![StoredGitHubTimelineEvent {
+            repo: "octo/demo".to_string(),
+            entity_type: "issue".to_string(),
+            entity_number: 318,
+            pr_number: Some(400),
+            github_event_id: "gh-ev-1".to_string(),
+            event_type: "commented".to_string(),
+            actor: Some("timfpark".to_string()),
+            label_name: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: gh_follow,
+        }];
+        let third = materialize_issue_lifecycle(
+            "octo/demo",
+            318,
+            "trace-octo-demo-318",
+            &runner_events,
+            &gh_events,
+            Some(&issue_snap),
+            Some(&pr_snap),
+            Some(&second),
+            much_later_now,
+        );
+        assert_eq!(third.updated_at, gh_follow);
+
+        // When no lifecycle or event timestamps exist at all, fall back to `now`.
+        let fallback = materialize_issue_lifecycle(
+            "octo/demo",
+            999,
+            "trace-octo-demo-999",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            later_now,
+        );
+        assert_eq!(fallback.updated_at, later_now);
     }
 }

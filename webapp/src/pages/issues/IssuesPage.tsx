@@ -19,23 +19,23 @@ import {
 } from "../../components";
 import { cx } from "../../lib/cx";
 import type { TimeBounds } from "../../lib/filters";
-import {
-  formatCompactUtc,
-  formatDurationMs,
-  formatRelativeTime,
-} from "../../lib/format";
+import { formatDurationMs, formatRelativeTime } from "../../lib/format";
 import { isPositiveInteger } from "../../lib/githubLinks";
 import { buildAgentPath, buildIssuePath } from "../../lib/routes";
 import { useShell } from "../../shell/ShellContext";
 import { formatAiCredits } from "../agents/agentHelpers";
 import {
   AGENT_ROLE_OPTIONS,
+  ALL_ISSUE_STATUSES_PARAM,
   appendPaginatedIssues,
+  DEFAULT_ISSUE_STATUS_FILTER,
   DEFAULT_ISSUES_LIMIT,
   formatIssueLifecycleStatus,
+  getEffectiveIssueRecency,
   isAgentRoleFilter,
   isIssueLifecycleStatus,
   ISSUE_STATUS_OPTIONS,
+  resolveIssueStatusFilter,
   updateVisibleIssueSummary,
 } from "./issueHelpers";
 import type {
@@ -151,11 +151,8 @@ export function IssuesPage() {
   const roleSelectId = useId();
 
   const rawStatus = searchParams.get("status");
-  const statusFilter: IssueLifecycleStatus | null = isIssueLifecycleStatus(
-    rawStatus,
-  )
-    ? rawStatus
-    : null;
+  const statusFilter: IssueLifecycleStatus | null =
+    resolveIssueStatusFilter(rawStatus);
 
   const rawRole = searchParams.get("role");
   const roleFilter: AgentRoleFilter = isAgentRoleFilter(rawRole)
@@ -326,7 +323,11 @@ export function IssuesPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          if (isIssueLifecycleStatus(nextValue)) {
+          if (nextValue === ALL_ISSUE_STATUSES_PARAM || nextValue === "") {
+            next.set("status", ALL_ISSUE_STATUSES_PARAM);
+          } else if (nextValue === DEFAULT_ISSUE_STATUS_FILTER) {
+            next.delete("status");
+          } else if (isIssueLifecycleStatus(nextValue)) {
             next.set("status", nextValue);
           } else {
             next.delete("status");
@@ -462,7 +463,8 @@ export function IssuesPage() {
   }, [currentScopeKey, loadIssues, telemetry]);
 
   const showRepoColumn = filters.repo === null;
-  const hasLocalFilters = statusFilter !== null || roleFilter !== "any";
+  const hasLocalFilters =
+    statusFilter !== DEFAULT_ISSUE_STATUS_FILTER || roleFilter !== "any";
 
   return (
     <div className={styles["page"]}>
@@ -489,10 +491,10 @@ export function IssuesPage() {
             id={statusSelectId}
             aria-label="Lifecycle status"
             className={styles["filterSelect"]}
-            value={statusFilter ?? ""}
+            value={statusFilter ?? ALL_ISSUE_STATUSES_PARAM}
             onChange={(event) => handleStatusChange(event.target.value)}
           >
-            <option value="">All statuses</option>
+            <option value={ALL_ISSUE_STATUSES_PARAM}>All statuses</option>
             {ISSUE_STATUS_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -605,6 +607,7 @@ export function IssuesPage() {
                 const prNumber = issue.pr_number ?? null;
                 const hasValidPr =
                   prNumber !== null && isPositiveInteger(prNumber);
+                const recency = getEffectiveIssueRecency(issue);
                 return (
                   <tr
                     key={
@@ -700,11 +703,11 @@ export function IssuesPage() {
                     </td>
                     <td>
                       <time
-                        dateTime={issue.updated_at}
-                        title={formatCompactUtc(issue.updated_at)}
+                        dateTime={recency.timestamp}
+                        title={recency.tooltip}
                         className={styles["updatedTime"]}
                       >
-                        {formatRelativeTime(issue.updated_at)}
+                        {formatRelativeTime(recency.timestamp)}
                       </time>
                     </td>
                   </tr>

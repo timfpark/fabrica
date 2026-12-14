@@ -1,4 +1,5 @@
 import type { components } from "../../api/client";
+import { formatCompactUtc } from "../../lib/format";
 
 export type AgentRoleFilter = components["schemas"]["AgentRoleFilter"];
 export type IssueLifecycleStatus =
@@ -15,6 +16,8 @@ export type TimelineEntrySource = components["schemas"]["TimelineEntrySource"];
 
 export const DEFAULT_ISSUES_LIMIT = 50;
 export const MAX_DETAIL_VALUE_LENGTH = 160;
+export const DEFAULT_ISSUE_STATUS_FILTER: IssueLifecycleStatus = "merged";
+export const ALL_ISSUE_STATUSES_PARAM = "all";
 
 export const ISSUE_STATUS_OPTIONS: ReadonlyArray<{
   readonly value: IssueLifecycleStatus;
@@ -60,6 +63,56 @@ export function isIssueLifecycleStatus(
   value: string | null,
 ): value is IssueLifecycleStatus {
   return value !== null && ISSUE_STATUS_SET.has(value);
+}
+
+export function resolveIssueStatusFilter(
+  rawStatus: string | null,
+): IssueLifecycleStatus | null {
+  if (rawStatus === ALL_ISSUE_STATUSES_PARAM) {
+    return null;
+  }
+  if (isIssueLifecycleStatus(rawStatus)) {
+    return rawStatus;
+  }
+  return DEFAULT_ISSUE_STATUS_FILTER;
+}
+
+export interface EffectiveIssueRecency {
+  readonly timestamp: string;
+  readonly label: "Merged" | "Closed" | "Updated";
+  readonly tooltip: string;
+}
+
+export function getEffectiveIssueRecency(
+  issue: Pick<IssueLifecycleSummary, "merged_at" | "closed_at" | "updated_at">,
+): EffectiveIssueRecency {
+  if (
+    issue.merged_at !== undefined &&
+    issue.merged_at !== null &&
+    issue.merged_at.length > 0
+  ) {
+    return {
+      timestamp: issue.merged_at,
+      label: "Merged",
+      tooltip: `Merged ${formatCompactUtc(issue.merged_at)}`,
+    };
+  }
+  if (
+    issue.closed_at !== undefined &&
+    issue.closed_at !== null &&
+    issue.closed_at.length > 0
+  ) {
+    return {
+      timestamp: issue.closed_at,
+      label: "Closed",
+      tooltip: `Closed ${formatCompactUtc(issue.closed_at)}`,
+    };
+  }
+  return {
+    timestamp: issue.updated_at,
+    label: "Updated",
+    tooltip: `Updated ${formatCompactUtc(issue.updated_at)}`,
+  };
 }
 
 export function isAgentRoleFilter(

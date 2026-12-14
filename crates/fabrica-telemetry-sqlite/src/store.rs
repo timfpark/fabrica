@@ -1239,11 +1239,19 @@ impl TelemetryStore for SqliteTelemetryStore {
                 }
                 if let Some(from) = query.range.from {
                     values.push(SqlValue::Text(format_ts(from)));
-                    let _ = write!(sql, " AND l.updated_at >= ?{}", values.len());
+                    let _ = write!(
+                        sql,
+                        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ?{}",
+                        values.len()
+                    );
                 }
                 if let Some(to) = query.range.to {
                     values.push(SqlValue::Text(format_ts(to)));
-                    let _ = write!(sql, " AND l.updated_at <= ?{}", values.len());
+                    let _ = write!(
+                        sql,
+                        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ?{}",
+                        values.len()
+                    );
                 }
                 if let Some(agent) = query.range.agent {
                     let role_filter = query.role.unwrap_or(AgentRoleFilter::Any);
@@ -1307,9 +1315,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                     let _ = write!(
                         sql,
                         " AND (
-                            l.updated_at < ?{ts_idx}
-                            OR (l.updated_at = ?{ts_idx} AND l.repo > ?{repo_idx})
-                            OR (l.updated_at = ?{ts_idx} AND l.repo = ?{repo_idx} AND l.issue_number < ?{issue_idx})
+                            COALESCE(l.merged_at, l.closed_at, l.updated_at) < ?{ts_idx}
+                            OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo > ?{repo_idx})
+                            OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo = ?{repo_idx} AND l.issue_number < ?{issue_idx})
                         )"
                     );
                 }
@@ -1318,7 +1326,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 values.push(SqlValue::Integer(fetch_limit));
                 let _ = write!(
                     sql,
-                    " ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT ?{}",
+                    " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT ?{}",
                     values.len()
                 );
 
@@ -1349,9 +1357,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                     issues.truncate(limit);
                 }
                 let next_cursor = if has_more {
-                    issues
-                        .last()
-                        .map(|i| encode_lifecycle_cursor(i.updated_at, &i.repo, i.issue_number))
+                    issues.last().map(|i| {
+                        encode_lifecycle_cursor(i.effective_recency_at(), &i.repo, i.issue_number)
+                    })
                 } else {
                     None
                 };

@@ -108,3 +108,44 @@ export function formatPercent(
   const clamped = Math.max(0, ratio);
   return `${(clamped * 100).toFixed(decimals)}%`;
 }
+
+const KNOWN_STAGE_LABELS: Readonly<Record<string, string>> = {
+  selection: "Stage 1 · Selection",
+  claiming: "Stage 1 · Claiming",
+  readiness: "Stage 2 · Readiness",
+  implementation: "Stage 3 · Implementation",
+  review: "Stage 4 · Review",
+  feedback: "Stage 5 · Feedback",
+  ci_fix: "Stage 5 · CI Fix",
+  conflict_resolution: "Stage 5 · Conflict Resolution",
+  merge: "Stage 6 · Merge Gate",
+  merge_gate: "Stage 6 · Merge Gate",
+  followup: "Stage 7 · Follow-up",
+  idle: "Idle",
+  draining: "Draining",
+};
+
+export function formatStageLabel(
+  stage: string | null | undefined,
+  status?: string,
+): string {
+  if (stage !== undefined && stage !== null) {
+    const trimmed = stage.trim();
+    if (trimmed.length > 0) {
+      const normalized = trimmed.toLowerCase();
+      const known = KNOWN_STAGE_LABELS[normalized];
+      if (known !== undefined) {
+        return known;
+      }
+      return trimmed
+        .split("_")
+        .filter((part) => part.length > 0)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(" ");
+    }
+  }
+  if (status === "idle") {
+    return "Idle";
+  }
+  return "—";
+}
