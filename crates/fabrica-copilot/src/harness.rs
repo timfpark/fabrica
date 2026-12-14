@@ -280,7 +280,7 @@ impl CopilotStageHarness {
             return Err(HarnessError::Cancelled);
         }
 
-        let mut total_usage = read_usage_file(ephemeral.usage_file());
+        let mut total_usage = self.resolve_usage(ephemeral.usage_file(), &raw, &corr);
         let mut total_duration_ms = raw.duration_ms;
 
         if let Some(ref usage) = total_usage
@@ -529,7 +529,7 @@ impl CopilotStageHarness {
                 cancelled: true,
             });
         }
-        let usage = read_usage_file(repair_ephemeral.usage_file());
+        let usage = self.resolve_usage(repair_ephemeral.usage_file(), &raw, &repair_corr);
 
         let parsed = if !raw.timed_out && raw.thrashing_alert.is_none() && raw.exit_code == Some(0)
         {
@@ -715,6 +715,7 @@ impl CopilotStageHarness {
             cancelled,
             thrashing_alert,
             final_assistant_message: tracker.final_assistant_message().map(ToString::to_string),
+            stdout_usage: tracker.stdout_usage().cloned(),
             stream_errors: tracker.stream_errors().to_vec(),
             timing_totals: tracker.timing_totals().clone(),
             observed_commands,
@@ -901,6 +902,59 @@ impl CopilotStageHarness {
         ));
     }
 
+    fn resolve_usage(
+        &self,
+        usage_path: &std::path::Path,
+        raw: &RawProcessRun,
+        corr: &CorrelationContext,
+    ) -> Option<CopilotUsage> {
+        match read_usage_file(usage_path) {
+            UsageReadOutcome::Available(usage) => Some(usage),
+            UsageReadOutcome::Unavailable { reason, detail } => {
+                let fallback = raw.stdout_usage.clone().filter(|u| !u.is_empty());
+                let used_stdout_fallback = fallback.is_some();
+                if raw.exit_code == Some(0)
+                    && !raw.timed_out
+                    && !raw.cancelled
+                    && raw.thrashing_alert.is_none()
+                {
+                    self.emit_usage_unavailable(
+                        corr,
+                        reason,
+                        used_stdout_fallback,
+                        detail.as_deref(),
+                    );
+                }
+                fallback
+            }
+        }
+    }
+
+    fn emit_usage_unavailable(
+        &self,
+        corr: &CorrelationContext,
+        reason: UsageUnavailableReason,
+        used_stdout_fallback: bool,
+        detail: Option<&str>,
+    ) {
+        let mut fields = Map::new();
+        fields.insert("reason".to_string(), json!(reason.as_str()));
+        fields.insert(
+            "used_stdout_fallback".to_string(),
+            json!(used_stdout_fallback),
+        );
+        if let Some(d) = detail {
+            fields.insert("detail".to_string(), json!(self.redact(d)));
+        }
+        self.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::COPILOT_USAGE_UNAVAILABLE,
+            corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_copilot_completed(
         &self,
@@ -1070,6 +1124,7 @@ struct RawProcessRun {
     cancelled: bool,
     thrashing_alert: Option<ThrashingAlert>,
     final_assistant_message: Option<String>,
+    stdout_usage: Option<CopilotUsage>,
     stream_errors: Vec<String>,
     timing_totals: LocalTimingTotals,
     observed_commands: Vec<ObservedCommandEvent>,
@@ -1123,9 +1178,62 @@ async fn teardown_process_group(
     let _ = tokio::time::timeout(Duration::from_secs(5), std::pin::Pin::from(child.wait())).await;
 }
 
-fn read_usage_file(path: &std::path::Path) -> Option<CopilotUsage> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    CopilotUsage::parse_json_str(&raw).ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageUnavailableReason {
+    MissingFile,
+    ReadError,
+    ParseError,
+    EmptyUsage,
+}
+
+impl UsageUnavailableReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingFile => "missing_file",
+            Self::ReadError => "read_error",
+            Self::ParseError => "parse_error",
+            Self::EmptyUsage => "empty_usage",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum UsageReadOutcome {
+    Available(CopilotUsage),
+    Unavailable {
+        reason: UsageUnavailableReason,
+        detail: Option<String>,
+    },
+}
+
+fn read_usage_file(path: &std::path::Path) -> UsageReadOutcome {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return UsageReadOutcome::Unavailable {
+                reason: UsageUnavailableReason::MissingFile,
+                detail: None,
+            };
+        }
+        Err(err) => {
+            return UsageReadOutcome::Unavailable {
+                reason: UsageUnavailableReason::ReadError,
+                detail: Some(err.to_string()),
+            };
+        }
+    };
+
+    match CopilotUsage::parse_json_str(&raw) {
+        Ok(usage) if !usage.is_empty() => UsageReadOutcome::Available(usage),
+        Ok(_) => UsageReadOutcome::Unavailable {
+            reason: UsageUnavailableReason::EmptyUsage,
+            detail: None,
+        },
+        Err(err) => UsageReadOutcome::Unavailable {
+            reason: UsageUnavailableReason::ParseError,
+            detail: Some(err.to_string()),
+        },
+    }
 }
 
 fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Option<CopilotUsage> {
@@ -1137,7 +1245,7 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
                 (Some(val), None) | (None, Some(val)) => Some(val),
                 (None, None) => None,
             };
-            let sum_credits = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
+            let sum_floats = |lhs: Option<f64>, rhs: Option<f64>| match (lhs, rhs) {
                 (Some(left), Some(right)) => Some(left + right),
                 (Some(val), None) | (None, Some(val)) => Some(val),
                 (None, None) => None,
@@ -1151,8 +1259,8 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
                     repair.cache_write_tokens,
                 ),
                 reasoning_tokens: sum_counts(primary.reasoning_tokens, repair.reasoning_tokens),
-                ai_credits: sum_credits(primary.ai_credits, repair.ai_credits),
-                premium_requests: sum_counts(primary.premium_requests, repair.premium_requests),
+                ai_credits: sum_floats(primary.ai_credits, repair.ai_credits),
+                premium_requests: sum_floats(primary.premium_requests, repair.premium_requests),
             })
         }
     }
@@ -1555,6 +1663,15 @@ sleep 30
                 .iter()
                 .any(|r| r.event == events::COPILOT_THRASHING_DETECTED)
         );
+        assert!(
+            !telemetry
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE),
+            "thrashing exit must suppress copilot.usage_unavailable"
+        );
     }
 
     #[cfg(unix)]
@@ -1667,6 +1784,476 @@ exit 0
             fabrica_core::diagnostics::parse_copilot_sandbox_settings(&settings)
                 .unwrap()
                 .is_compliant()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_parses_copilot_cli_1_0_usage_json_and_records_telemetry_and_metrics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+
+        let usage_fixture = r#"{"totalPremiumRequestCost":1,"totalUserRequests":1,"totalNanoAiu":4677850000,"aiCreditsStatus":"complete","modelMetrics":{"gpt-6.1-sol":{"requests":{"count":1,"cost":1},"usage":{"inputTokens":18692,"outputTokens":5,"cacheReadTokens":0,"cacheWriteTokens":18689,"reasoningTokens":0},"totalNanoAiu":4677850000,"aiCreditsStatus":"complete"}},"agentMetrics":{"main":{"totalNanoAiu":4677850000,"modelMetrics":{"gpt-6.1-sol":{"requests":{"count":1,"cost":1},"usage":{"inputTokens":18692,"outputTokens":5,"cacheReadTokens":0,"cacheWriteTokens":18689,"reasoningTokens":0},"totalNanoAiu":4677850000}}}}}"#;
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-usage-v1",
+            &format!(
+                r#"#!/bin/sh
+usage_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' '{usage_fixture}' > "$usage_file"
+printf '{{"type":"assistant.message","data":{{"content":"<!-- fabrica:output:start -->\\n```json\\n{{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Ready\\",\\"verdict\\":\\"ready\\"}}\\n```\\n<!-- fabrica:output:end -->"}}}}\n'
+printf '{{"type":"result","exitCode":0,"usage":{{"premiumRequests":1}}}}\n'
+exit 0
+"#
+            ),
+        );
+
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let metrics = Arc::new(CapturingMetrics::default());
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry.clone(),
+            metrics.clone(),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+
+        let cfg = FabricaConfig::default();
+        let req = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget = IssueCreditBudget::new(Some(20.0), 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Success);
+        let usage = res.usage.expect("usage should be extracted");
+        assert_eq!(usage.input_tokens, Some(18_692));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cache_read_tokens, Some(0));
+        assert_eq!(usage.cache_write_tokens, Some(18_689));
+        assert_eq!(usage.reasoning_tokens, Some(0));
+        assert!((usage.ai_credits.unwrap() - 4.677_85).abs() < 1e-9);
+        assert_eq!(usage.premium_requests, Some(1.0));
+        assert!((budget.spent() - 4.677_85).abs() < 1e-9);
+
+        let records = telemetry.0.lock().unwrap();
+        assert!(
+            !records
+                .iter()
+                .any(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE),
+            "should not emit copilot.usage_unavailable when usage.json is valid"
+        );
+        let completed = records
+            .iter()
+            .find(|r| r.event == events::COPILOT_COMPLETED)
+            .expect("copilot.completed event");
+        assert_eq!(completed.fields.get("input_tokens"), Some(&json!(18_692)));
+        assert_eq!(completed.fields.get("output_tokens"), Some(&json!(5)));
+        assert_eq!(completed.fields.get("cache_read_tokens"), Some(&json!(0)));
+        assert_eq!(
+            completed.fields.get("cache_write_tokens"),
+            Some(&json!(18_689))
+        );
+        assert_eq!(completed.fields.get("reasoning_tokens"), Some(&json!(0)));
+        assert!(
+            (completed
+                .fields
+                .get("ai_credits")
+                .and_then(Value::as_f64)
+                .unwrap()
+                - 4.677_85)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            completed
+                .fields
+                .get("premium_requests")
+                .and_then(Value::as_f64),
+            Some(1.0)
+        );
+
+        let recorded_metrics = metrics.0.lock().unwrap();
+        assert!(
+            recorded_metrics
+                .iter()
+                .any(|m| m.name == METRIC_COPILOT_CREDITS && (m.value - 4.677_85).abs() < 1e-9)
+        );
+        assert!(recorded_metrics.iter().any(|m| {
+            m.name == METRIC_COPILOT_TOKENS
+                && m.labels.get("token_type").map(String::as_str) == Some("input")
+                && (m.value - 18_692.0).abs() < 1e-6
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_falls_back_to_stdout_result_usage_and_emits_usage_unavailable_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-missing-usage",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\"}\n```\n<!-- fabrica:output:end -->"}}'
+printf '%s\n' '{"type":"result","exitCode":0,"usage":{"premiumRequests":1.5,"totalApiDurationMs":100}}'
+exit 0
+"#,
+        );
+
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+
+        let cfg = FabricaConfig::default();
+        let req = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Success);
+        let usage = res.usage.expect("stdout fallback usage should be recorded");
+        assert_eq!(usage.premium_requests, Some(1.5));
+        assert_eq!(usage.ai_credits, None);
+
+        let records = telemetry.0.lock().unwrap();
+        let warn = records
+            .iter()
+            .find(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE)
+            .expect("copilot.usage_unavailable warning should be emitted");
+        assert_eq!(warn.level, LogLevel::Warn);
+        assert_eq!(warn.fields.get("reason"), Some(&json!("missing_file")));
+        assert_eq!(warn.fields.get("used_stdout_fallback"), Some(&json!(true)));
+        assert!(!warn.fields.contains_key("detail"));
+
+        let completed = records
+            .iter()
+            .find(|r| r.event == events::COPILOT_COMPLETED)
+            .expect("copilot.completed event");
+        assert_eq!(
+            completed
+                .fields
+                .get("premium_requests")
+                .and_then(Value::as_f64),
+            Some(1.5)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_emits_usage_unavailable_for_parse_empty_and_read_errors_and_suppresses_on_nonzero()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        let verifier = || {
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            }))
+        };
+        let cfg = FabricaConfig::default();
+
+        // 1. parse_error
+        let parse_err_script = write_exec_script(
+            tmp.path(),
+            "fake-copilot-parse-err",
+            r#"#!/bin/sh
+usage_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  prev="$arg"
+done
+printf '{broken-json' > "$usage_file"
+printf '%s\n' '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\"}\n```\n<!-- fabrica:output:end -->"}}'
+exit 0
+"#,
+        );
+        let tel1 = Arc::new(CapturingTelemetry::default());
+        let h1 = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            tel1.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            verifier(),
+        )
+        .with_binaries(parse_err_script.display().to_string(), "gh");
+        let mut b1 = IssueCreditBudget::new(None, 0.0);
+        let res1 = h1
+            .execute_stage(
+                &cfg,
+                &base_request(tmp.path().to_path_buf(), copilot_home.clone()),
+                &mut b1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.outcome, StageOutcome::Success);
+        {
+            let records = tel1.0.lock().unwrap();
+            let warn = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE)
+                .expect("parse_error warning");
+            assert_eq!(warn.level, LogLevel::Warn);
+            assert_eq!(warn.fields.get("reason"), Some(&json!("parse_error")));
+            assert_eq!(warn.fields.get("used_stdout_fallback"), Some(&json!(false)));
+            assert!(
+                warn.fields
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            );
+        }
+
+        // 2. empty_usage
+        let empty_script = write_exec_script(
+            tmp.path(),
+            "fake-copilot-empty-usage",
+            r#"#!/bin/sh
+usage_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  prev="$arg"
+done
+printf '{"unknownKey":123}' > "$usage_file"
+printf '%s\n' '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\"}\n```\n<!-- fabrica:output:end -->"}}'
+exit 0
+"#,
+        );
+        let tel2 = Arc::new(CapturingTelemetry::default());
+        let h2 = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            tel2.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            verifier(),
+        )
+        .with_binaries(empty_script.display().to_string(), "gh");
+        let mut b2 = IssueCreditBudget::new(None, 0.0);
+        let res2 = h2
+            .execute_stage(
+                &cfg,
+                &base_request(tmp.path().to_path_buf(), copilot_home.clone()),
+                &mut b2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.outcome, StageOutcome::Success);
+        {
+            let records = tel2.0.lock().unwrap();
+            let warn = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE)
+                .expect("empty_usage warning");
+            assert_eq!(warn.fields.get("reason"), Some(&json!("empty_usage")));
+            assert_eq!(warn.fields.get("used_stdout_fallback"), Some(&json!(false)));
+        }
+
+        // 3. read_error (directory at usage_file path)
+        let read_err_script = write_exec_script(
+            tmp.path(),
+            "fake-copilot-read-err",
+            r#"#!/bin/sh
+usage_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  prev="$arg"
+done
+mkdir -p "$usage_file"
+printf '%s\n' '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\"}\n```\n<!-- fabrica:output:end -->"}}'
+exit 0
+"#,
+        );
+        let tel3 = Arc::new(CapturingTelemetry::default());
+        let h3 = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            tel3.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            verifier(),
+        )
+        .with_binaries(read_err_script.display().to_string(), "gh");
+        let mut b3 = IssueCreditBudget::new(None, 0.0);
+        let res3 = h3
+            .execute_stage(
+                &cfg,
+                &base_request(tmp.path().to_path_buf(), copilot_home.clone()),
+                &mut b3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res3.outcome, StageOutcome::Success);
+        {
+            let records = tel3.0.lock().unwrap();
+            let warn = records
+                .iter()
+                .find(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE)
+                .expect("read_error warning");
+            assert_eq!(warn.fields.get("reason"), Some(&json!("read_error")));
+            assert_eq!(warn.fields.get("used_stdout_fallback"), Some(&json!(false)));
+            assert!(
+                warn.fields
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            );
+        }
+
+        // 4. Non-zero exit suppresses copilot.usage_unavailable
+        let nonzero_script = write_exec_script(
+            tmp.path(),
+            "fake-copilot-nonzero",
+            "#!/bin/sh\necho 'HTTP 503 Service Unavailable' >&2\nexit 1\n",
+        );
+        let tel4 = Arc::new(CapturingTelemetry::default());
+        let h4 = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            tel4.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            verifier(),
+        )
+        .with_binaries(nonzero_script.display().to_string(), "gh");
+        let mut b4 = IssueCreditBudget::new(None, 0.0);
+        let res4 = h4
+            .execute_stage(
+                &cfg,
+                &base_request(tmp.path().to_path_buf(), copilot_home),
+                &mut b4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res4.outcome, StageOutcome::TransientError);
+        assert!(
+            !tel4
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE),
+            "non-zero exits must suppress copilot.usage_unavailable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harness_merges_fractional_usage_and_emits_usage_unavailable_on_repair_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        let counter_file = tmp.path().join("repair-usage-count");
+
+        // Primary writes valid usage.json (with fractional cost); repair pass exits 0 without usage.json
+        // but emits stdout result.usage.premiumRequests: 0.33.
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-repair-usage",
+            &format!(
+                r#"#!/bin/sh
+usage_file=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--usage-output-file" ]; then usage_file="$arg"; fi
+  prev="$arg"
+done
+cnt=0
+if [ -f "{0}" ]; then cnt=$(cat "{0}"); fi
+cnt=$((cnt + 1))
+echo "$cnt" > "{0}"
+if [ "$cnt" -eq 1 ]; then
+  printf '{{"totalPremiumRequestCost":1.0,"totalNanoAiu":2000000000,"aiCreditsStatus":"complete","modelMetrics":{{"gpt-6.1-sol":{{"requests":{{"count":1,"cost":1.0}},"usage":{{"inputTokens":1000,"outputTokens":50,"cacheReadTokens":100,"cacheWriteTokens":200,"reasoningTokens":10}}}}}}}}\n' > "$usage_file"
+  printf '{{"type":"assistant.message","data":{{"content":"Oops malformed"}}}}\n'
+else
+  printf '{{"type":"assistant.message","data":{{"content":"<!-- fabrica:output:start -->\\n```json\\n{{\\"schema_version\\":1,\\"stage\\":\\"readiness\\",\\"summary\\":\\"Repaired\\",\\"verdict\\":\\"ready\\"}}\\n```\\n<!-- fabrica:output:end -->"}}}}\n'
+  printf '{{"type":"result","exitCode":0,"usage":{{"premiumRequests":0.33}}}}\n'
+fi
+exit 0
+"#,
+                counter_file.display()
+            ),
+        );
+
+        let telemetry = Arc::new(CapturingTelemetry::default());
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            telemetry.clone(),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: true,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: false,
+                has_merge_head: false,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+
+        let cfg = FabricaConfig::default();
+        let req = base_request(tmp.path().to_path_buf(), copilot_home);
+        let mut budget = IssueCreditBudget::new(None, 0.0);
+
+        let res = harness
+            .execute_stage(&cfg, &req, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, StageOutcome::Success);
+        assert!(res.repaired);
+        let usage = res.usage.expect("merged usage");
+        assert_eq!(usage.input_tokens, Some(1_000));
+        assert!((usage.ai_credits.unwrap() - 2.0).abs() < 1e-9);
+        assert!((usage.premium_requests.unwrap() - 1.33).abs() < 1e-9);
+
+        let records = telemetry.0.lock().unwrap();
+        let warnings: Vec<_> = records
+            .iter()
+            .filter(|r| r.event == events::COPILOT_USAGE_UNAVAILABLE)
+            .collect();
+        assert_eq!(warnings.len(), 1, "only repair pass should emit warning");
+        assert_eq!(
+            warnings[0].fields.get("reason"),
+            Some(&json!("missing_file"))
+        );
+        assert_eq!(
+            warnings[0].fields.get("used_stdout_fallback"),
+            Some(&json!(true))
         );
     }
 }
