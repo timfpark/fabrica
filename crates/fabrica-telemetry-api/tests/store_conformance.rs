@@ -1446,7 +1446,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     );
 
     // -------------------------------------------------------------------------
-    // 9. delete_issue_lifecycle scoping and idempotency
+    // 9. delete_issue_lifecycle scoping, atomic participant cleanup, and idempotency
     // -------------------------------------------------------------------------
     assert!(!store.delete_issue_lifecycle(repo_a, 9999).await.unwrap());
 
@@ -1454,6 +1454,38 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     let keep_b = make_lifecycle(repo_b, 99, IssueLifecycleStatus::Open, None, t4);
     store.upsert_issue_lifecycle(&purge_a).await.unwrap();
     store.upsert_issue_lifecycle(&keep_b).await.unwrap();
+    store
+        .upsert_issue_participants(&[
+            IssueParticipantRecord {
+                repo: repo_a.to_string(),
+                issue_number: 99,
+                issue_trace_id: compute_issue_trace_id(repo_a, 99),
+                agent: agent_a.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: t3,
+                last_seen_at: t4,
+            },
+            IssueParticipantRecord {
+                repo: repo_a.to_string(),
+                issue_number: 99,
+                issue_trace_id: compute_issue_trace_id(repo_a, 99),
+                agent: agent_b.to_string(),
+                role: AgentIssueRole::Reviewer,
+                first_seen_at: t3,
+                last_seen_at: t4,
+            },
+            IssueParticipantRecord {
+                repo: repo_b.to_string(),
+                issue_number: 99,
+                issue_trace_id: compute_issue_trace_id(repo_b, 99),
+                agent: agent_a.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: t3,
+                last_seen_at: t4,
+            },
+        ])
+        .await
+        .unwrap();
 
     assert!(store.delete_issue_lifecycle(repo_a, 99).await.unwrap());
     assert!(
@@ -1494,6 +1526,72 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .await
         .unwrap();
     assert!(remaining_repo_a.issues.iter().all(|i| i.issue_number != 99));
+
+    // All issue_participants rows for (repo_a, 99) are atomically deleted, while
+    // (repo_b, 99) and other repo_a issues remain untouched.
+    let remaining_participants_a = store
+        .list_issue_participants(
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        remaining_participants_a
+            .iter()
+            .all(|p| p.issue_number != 99)
+    );
+    assert!(
+        remaining_participants_a
+            .iter()
+            .any(|p| p.issue_number == 10)
+    );
+    let remaining_participants_b = store
+        .list_issue_participants(
+            &TimeRangeQuery {
+                repo: Some(repo_b.to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        remaining_participants_b
+            .iter()
+            .any(|p| p.issue_number == 99)
+    );
+
+    // Deleting an issue with only issue_participants rows (no issue_lifecycles row)
+    // removes the participants and returns true on first call, false on repeat.
+    store
+        .upsert_issue_participants(&[IssueParticipantRecord {
+            repo: repo_a.to_string(),
+            issue_number: 100,
+            issue_trace_id: compute_issue_trace_id(repo_a, 100),
+            agent: agent_a.to_string(),
+            role: AgentIssueRole::Author,
+            first_seen_at: t3,
+            last_seen_at: t4,
+        }])
+        .await
+        .unwrap();
+    assert!(store.delete_issue_lifecycle(repo_a, 100).await.unwrap());
+    assert!(!store.delete_issue_lifecycle(repo_a, 100).await.unwrap());
+    let after_participant_only = store
+        .list_issue_participants(
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(after_participant_only.iter().all(|p| p.issue_number != 100));
 
     // -------------------------------------------------------------------------
     // 10. Effective recency COALESCE(merged_at, closed_at, updated_at) ordering,

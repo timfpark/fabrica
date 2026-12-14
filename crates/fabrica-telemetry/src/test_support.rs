@@ -484,10 +484,16 @@ impl TelemetryStore for InMemoryTelemetryStore {
             if let Some(msg) = state.fail_next_lifecycle_delete.take() {
                 return Err(TelemetryStoreError::Connection(msg));
             }
-            Ok(state
+            let removed_lifecycle = state
                 .lifecycles
                 .remove(&(repo.to_string(), issue_number))
-                .is_some())
+                .is_some();
+            let before_participants = state.participants.len();
+            state
+                .participants
+                .retain(|(r, n, _, _), _| !(r == repo && *n == issue_number));
+            let removed_participants = state.participants.len() < before_participants;
+            Ok(removed_lifecycle || removed_participants)
         })
     }
 
