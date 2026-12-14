@@ -3,8 +3,8 @@ use crate::agent::{
     LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
-    AuthorAssociation, PrConversationComment, is_valid_sha40, latest_author_feedback_marker_at,
-    strip_fenced_code_blocks,
+    AuthorAssociation, MarkerError, PrConversationComment, is_valid_marker_value, is_valid_sha40,
+    latest_author_feedback_marker_at, strip_fenced_code_blocks,
 };
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
@@ -868,13 +868,22 @@ pub struct ReviewClaimMarker {
 }
 
 impl ReviewClaimMarker {
-    pub fn format_comment_line(&self) -> String {
-        format!(
+    pub fn format_comment_line(&self) -> Result<String, MarkerError> {
+        if !is_valid_marker_value(&self.agent) {
+            return Err(MarkerError::InvalidFieldValue {
+                field: "agent",
+                value: self.agent.clone(),
+            });
+        }
+        if !is_valid_sha40(&self.sha) {
+            return Err(MarkerError::InvalidSha(self.sha.clone()));
+        }
+        Ok(format!(
             "<!-- fabrica:review-claim v=1 agent={} sha={} state={} -->",
-            self.agent.trim(),
-            self.sha.trim().to_ascii_lowercase(),
+            self.agent,
+            self.sha,
             self.state.as_str()
-        )
+        ))
     }
 }
 
@@ -2272,19 +2281,22 @@ index 1111111..2222222 100644
             sha: SHA_1.to_string(),
             state: ReviewClaimState::Claimed,
         }
-        .format_comment_line();
+        .format_comment_line()
+        .unwrap();
         let claim_carlos = ReviewClaimMarker {
             agent: "fabrica-carlos[bot]".to_string(),
             sha: SHA_1.to_string(),
             state: ReviewClaimState::Claimed,
         }
-        .format_comment_line();
+        .format_comment_line()
+        .unwrap();
         let release_beatriz = ReviewClaimMarker {
             agent: "fabrica-beatriz[bot]".to_string(),
             sha: SHA_1.to_string(),
             state: ReviewClaimState::Released,
         }
-        .format_comment_line();
+        .format_comment_line()
+        .unwrap();
 
         let comments = vec![
             // Spoofed in a code fence — ignored
@@ -2364,6 +2376,65 @@ index 1111111..2222222 100644
             active_review_claims(&with_release, SHA_1, t_expired, timeout),
             Vec::new()
         );
+    }
+
+    #[test]
+    fn review_claim_marker_format_comment_line_validates_agent_and_sha() {
+        let valid = ReviewClaimMarker {
+            agent: "timfpark-agent-beatriz[bot]".to_string(),
+            sha: SHA_1.to_string(),
+            state: ReviewClaimState::Claimed,
+        };
+        assert_eq!(
+            valid.format_comment_line().unwrap(),
+            format!(
+                "<!-- fabrica:review-claim v=1 agent=timfpark-agent-beatriz[bot] sha={SHA_1} state=claimed -->"
+            )
+        );
+
+        for bad_agent in [
+            "",
+            " agent[bot]",
+            "agent[bot] ",
+            "bad agent[bot]",
+            "agent\t[bot]",
+            "agent--bad[bot]",
+            "agent-->break",
+        ] {
+            let marker = ReviewClaimMarker {
+                agent: bad_agent.to_string(),
+                sha: SHA_1.to_string(),
+                state: ReviewClaimState::Claimed,
+            };
+            assert_eq!(
+                marker.format_comment_line(),
+                Err(MarkerError::InvalidFieldValue {
+                    field: "agent",
+                    value: bad_agent.to_string(),
+                }),
+                "expected invalid agent '{bad_agent}' to be rejected"
+            );
+        }
+
+        let uppercase_sha = "A".repeat(40);
+        for bad_sha in [
+            "",
+            "short",
+            uppercase_sha.as_str(),
+            " 0123456789abcdef0123456789abcdef01234567",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let marker = ReviewClaimMarker {
+                agent: "fabrica-beatriz[bot]".to_string(),
+                sha: bad_sha.to_string(),
+                state: ReviewClaimState::Released,
+            };
+            assert_eq!(
+                marker.format_comment_line(),
+                Err(MarkerError::InvalidSha(bad_sha.to_string())),
+                "expected invalid sha '{bad_sha}' to be rejected"
+            );
+        }
     }
 
     #[test]
