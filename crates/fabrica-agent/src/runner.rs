@@ -6279,6 +6279,350 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5a_synthesizes_only_active_changes_requested_reviews() {
+        let sha_old = "a".repeat(40);
+        let sha_mid = "b".repeat(40);
+        let sha_new = "c".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(72, 12, "agent-alpha", &sha_mid, &[], &[])];
+        gh_state.pr_reviews.insert(
+            72,
+            vec![
+                // Superseded peer CHANGES_REQUESTED (later approved on sha_mid).
+                PrReview {
+                    id: 101,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_old.clone()),
+                    body: "Historical peer feedback 1".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 102,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_old.clone()),
+                    body: "Historical peer feedback 2".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 30, 0).unwrap()),
+                },
+                PrReview {
+                    id: 103,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_mid.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()),
+                },
+                // Superseded earlier human CHANGES_REQUESTED followed by active latest review 202.
+                PrReview {
+                    id: 201,
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_old.clone()),
+                    body: "Superseded human review".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 10, 15, 0).unwrap()),
+                },
+                PrReview {
+                    id: 202,
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_old),
+                    body: "Active latest human review".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+                },
+            ],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        // Stage 5a produces a real commit (sha_mid -> sha_new) addressing review:202.
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_mid.clone(),
+            sha_new.clone(),
+            sha_new.clone(),
+            sha_new.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            assert_eq!(
+                req.validation_ctx.expected_unresolved_thread_ids,
+                vec!["review:202".to_string()],
+                "Stage 5a must synthesize only the active latest CHANGES_REQUESTED review"
+            );
+            assert!(req.rendered_prompt.contains("Active latest human review"));
+            assert!(!req.rendered_prompt.contains("Historical peer feedback 1"));
+            assert!(!req.rendered_prompt.contains("Superseded human review"));
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Addressed active human review.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:202".to_string(),
+                        action: DispositionAction::Implemented,
+                        rationale: "Applied requested change.".to_string(),
+                        commit_sha: Some("ccccccc".to_string()),
+                    }],
+                    commits_created: true,
+                    blocking_reason: None,
+                }),
+                0.4,
+            ))
+        })]);
+        let local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_review_rounds = 5;
+
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            local_checks,
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 72,
+                head_sha: sha_new,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_noop_with_active_changes_requested_and_peer_approvals_met_escalates_to_needs_human()
+     {
+        let sha_old = "a".repeat(40);
+        let sha_cur = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(73, 12, "agent-alpha", &sha_cur, &[], &[])];
+        gh_state.pr_reviews.insert(
+            73,
+            vec![
+                PrReview {
+                    id: 301,
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_old),
+                    body: "Please update docs".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 302,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_cur.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()),
+                },
+            ],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        // Unchanged HEAD SHA: Stage 5a creates zero commits.
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            assert_eq!(
+                req.validation_ctx.expected_unresolved_thread_ids,
+                vec!["review:301".to_string()]
+            );
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Already addressed in current HEAD; no new commits needed."
+                        .to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:301".to_string(),
+                        action: DispositionAction::Implemented,
+                        rationale: "Already addressed in prior commit.".to_string(),
+                        commit_sha: Some("bbbbbbb".to_string()),
+                    }],
+                    commits_created: false,
+                    blocking_reason: None,
+                }),
+                0.3,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "changes_requested_awaiting_reviewer".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(*git.pushed_branches.lock().unwrap(), Vec::<String>::new());
+
+        let guard = github.0.lock().unwrap();
+        let pr73 = guard.open_prs.iter().find(|p| p.number == 73).unwrap();
+        assert!(
+            !pr73.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW),
+            "must NOT re-apply needs-review on unchanged SHA when peer approvals are already met"
+        );
+        assert!(pr73.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 73 && body.contains("human-reviewer") && body.contains("re-review")
+            }),
+            "escalation comment should explain that the active CHANGES_REQUESTED reviewer must re-review, approve, or dismiss"
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::ESCALATION_TRIGGERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_noop_with_active_changes_requested_without_peer_approvals_reapplies_needs_review()
+     {
+        let sha_cur = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(74, 12, "agent-alpha", &sha_cur, &[], &[])];
+        // Active CHANGES_REQUESTED with zero approvals on sha_cur -> peer review is still needed.
+        gh_state.pr_reviews.insert(
+            74,
+            vec![PrReview {
+                id: 401,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "Consider refactoring".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Declined optional refactor.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:401".to_string(),
+                        action: DispositionAction::Declined,
+                        rationale: "Out of scope for this bug fix.".to_string(),
+                        commit_sha: None,
+                    }],
+                    commits_created: false,
+                    blocking_reason: None,
+                }),
+                0.2,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 74,
+                head_sha: sha_cur,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr74 = guard.open_prs.iter().find(|p| p.number == 74).unwrap();
+        assert!(pr74.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(!pr74.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
     async fn stage5b_ci_attribution_handles_pr_regression_inherited_flake_unknown_and_timeout() {
         let sha_fail = "c".repeat(40);
         let sha_fixed = "d".repeat(40);

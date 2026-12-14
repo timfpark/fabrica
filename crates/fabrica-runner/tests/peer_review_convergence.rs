@@ -2095,3 +2095,219 @@ fi
         assert!(st.closed_issues.contains(&40));
     }
 }
+
+#[tokio::test]
+async fn stage5a_filters_superseded_changes_requested_and_prevents_stage4_ping_pong_with_human_review()
+ {
+    let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    let review_counter_file = bin_tmp.path().join("review_count");
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot-no-ping-pong",
+        &r#"#!/bin/sh
+set -eu
+WORKDIR="$PWD"
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Feature\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "feat: implement story 50"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Done\",\"status\":\"completed\",\"commit_summary\":\"feat: implement story 50\",\"pr_title\":\"feat: implement story 50\",\"pr_summary_bullets\":[\"Add feature\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  COUNT=0
+  if [ -f "__COUNTER__" ]; then COUNT=$(cat "__COUNTER__"); fi
+  COUNT=$((COUNT + 1))
+  printf '%s' "$COUNT" > "__COUNTER__"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"Approved.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
+  # Verify superseded peer/human reviews were NOT synthesized into the feedback prompt.
+  if grep -q 'review:501' "$PROMPT_FILE" || grep -q 'review:502' "$PROMPT_FILE"; then
+    echo "ERROR: superseded CHANGES_REQUESTED reviews leaked into Stage 5a prompt" >&2
+    exit 98
+  fi
+  grep -q 'review:503' "$PROMPT_FILE"
+  # Make zero commits: feedback was already addressed in current HEAD.
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Already addressed in current HEAD.\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"review:503\",\"action\":\"implemented\",\"rationale\":\"Already fixed in HEAD.\",\"commit_sha\":null}],\"commits_created\":false,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  echo "ERROR: unexpected stage invocation" >&2
+  exit 97
+fi
+"#
+        .replace("__COUNTER__", &review_counter_file.display().to_string()),
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        50,
+        (
+            "Avoid Stage 4/5a ping-pong on human review".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 50 | #50 Avoid Stage 4/5a ping-pong on human review | `agent` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 600,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        resolved_threads: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let mut author = build_agent_runner(
+        "agent-adam",
+        "gho_synthetic_author_token_91111",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+    );
+    let mut peer = build_agent_runner(
+        "agent-betty",
+        "gho_synthetic_peer_token_92222",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        SharedBuffer::default(),
+        rx,
+    );
+
+    // 1. Author opens PR #100 on head_sha.
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened {
+            pr_number: 100,
+            branch,
+            ..
+        } => branch,
+        other => panic!("expected PrOpened(#100), got {other:?}"),
+    };
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let older_sha = "1".repeat(40);
+    {
+        let mut st = gh_state.lock().unwrap();
+        st.check_runs_by_sha.insert(
+            head_sha,
+            vec![json!({
+                "id": 1,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-10T21:00:00Z",
+                "completed_at": "2026-12-10T21:01:00Z"
+            })],
+        );
+        // Seed historical superseded reviews plus one active human CHANGES_REQUESTED review (503).
+        st.reviews.insert(
+            100,
+            vec![
+                json!({
+                    "id": 501,
+                    "user": { "login": "agent-betty", "type": "User" },
+                    "author_association": "MEMBER",
+                    "state": "CHANGES_REQUESTED",
+                    "commit_id": older_sha,
+                    "body": "Superseded peer review",
+                    "submitted_at": "2026-12-10T20:00:00Z"
+                }),
+                json!({
+                    "id": 502,
+                    "user": { "login": "maintainer-alice", "type": "User" },
+                    "author_association": "OWNER",
+                    "state": "CHANGES_REQUESTED",
+                    "commit_id": older_sha,
+                    "body": "Superseded human review",
+                    "submitted_at": "2026-12-10T20:10:00Z"
+                }),
+                json!({
+                    "id": 503,
+                    "user": { "login": "maintainer-alice", "type": "User" },
+                    "author_association": "OWNER",
+                    "state": "CHANGES_REQUESTED",
+                    "commit_id": older_sha,
+                    "body": "Active human review",
+                    "submitted_at": "2026-12-10T20:20:00Z"
+                }),
+            ],
+        );
+    }
+
+    // 2. Peer reviews PR #100 on head_sha, approves (superseding review:501), and removes needs-review.
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // 3. Author enters Stage 5a, sees ONLY active review:503, makes zero commits, and escalates
+    // cleanly to needs-human without re-applying needs-review.
+    assert_eq!(
+        author.run_once().await.unwrap(),
+        CycleOutcome::Escalated {
+            issue_number: 50,
+            reason_code: "changes_requested_awaiting_reviewer".to_string(),
+        }
+    );
+
+    // 4. Peer runs again and stays Idle — no duplicate Stage 4 review on the unchanged head_sha!
+    assert_eq!(peer.run_once().await.unwrap(), CycleOutcome::Idle);
+    assert_eq!(
+        std::fs::read_to_string(&review_counter_file)
+            .unwrap()
+            .trim(),
+        "1",
+        "peer must not re-review unchanged head_sha"
+    );
+
+    let st = gh_state.lock().unwrap();
+    let pr = st.prs.iter().find(|p| p.number == 100).unwrap();
+    assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+    assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+}
