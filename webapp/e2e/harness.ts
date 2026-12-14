@@ -13,7 +13,8 @@ export interface CspViolationRecord {
 
 declare global {
   interface Window {
-    fabricaCspViolations?: Array<CspViolationRecord>;
+    fabricaReportCspViolation?: (record: CspViolationRecord) => Promise<void>;
+    fabricaFlushCspViolations?: () => Promise<void>;
   }
 }
 
@@ -26,16 +27,33 @@ export interface BrowserGuards {
 
 /**
  * Installs document-level `securitypolicyviolation`, console error, and uncaught
- * page error listeners before any navigation occurs.
+ * page error listeners before any navigation occurs. CSP violations are reported
+ * to the test process via `page.exposeBinding` so captured records survive full
+ * page navigations and reloads.
  */
 export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
   const consoleErrors: Array<string> = [];
   const pageErrors: Array<string> = [];
+  const cspViolations: Array<CspViolationRecord> = [];
+
+  await page.exposeBinding(
+    "fabricaReportCspViolation",
+    (_source, record: CspViolationRecord) => {
+      cspViolations.push(record);
+    },
+  );
 
   await page.addInitScript(() => {
-    window.fabricaCspViolations = [];
+    const pendingReports: Array<Promise<void>> = [];
+    window.fabricaFlushCspViolations = async () => {
+      while (pendingReports.length > 0) {
+        const batch = pendingReports.splice(0, pendingReports.length);
+        await Promise.all(batch);
+      }
+    };
+
     document.addEventListener("securitypolicyviolation", (event) => {
-      window.fabricaCspViolations?.push({
+      const report = window.fabricaReportCspViolation?.({
         violatedDirective: event.violatedDirective,
         effectiveDirective: event.effectiveDirective,
         blockedURI: event.blockedURI,
@@ -44,6 +62,9 @@ export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
         columnNumber: event.columnNumber,
         disposition: event.disposition,
       });
+      if (report !== undefined) {
+        pendingReports.push(report.catch(() => undefined));
+      }
     });
   });
 
@@ -60,7 +81,10 @@ export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
   async function getCspViolations(): Promise<
     ReadonlyArray<CspViolationRecord>
   > {
-    return page.evaluate(() => window.fabricaCspViolations ?? []);
+    await page.evaluate(async () => {
+      await window.fabricaFlushCspViolations?.();
+    });
+    return [...cspViolations];
   }
 
   async function assertClean(context = "page"): Promise<void> {

@@ -145,6 +145,41 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await assertZeroInlineStyleAttributes(page, "/issues/101 Gantt chart");
     await guards.assertClean("/issues/101 Gantt chart");
   });
+
+  test("retains captured securitypolicyviolation events across full-page navigations", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Live Agent Fleet" }),
+    ).toBeVisible();
+
+    // Intentionally violate style-src 'self' to verify real browser CSP capture.
+    await page.evaluate(() => {
+      const probe = document.createElement("div");
+      document.body.appendChild(probe);
+      probe.setAttribute("style", "color: red");
+    });
+
+    await expect
+      .poll(async () => (await guards.getCspViolations()).length)
+      .toBeGreaterThanOrEqual(1);
+
+    // Navigate to a new document (re-running addInitScript) and confirm
+    // violations captured on the previous document remain preserved.
+    await page.goto("/agents", { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Agents" }),
+    ).toBeVisible();
+
+    const violations = await guards.getCspViolations();
+    expect(violations.length).toBeGreaterThanOrEqual(1);
+    expect(
+      violations.some((v) => v.effectiveDirective.startsWith("style-src")),
+    ).toBe(true);
+  });
 });
 
 test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
@@ -210,6 +245,7 @@ test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
       page.getByRole("heading", { level: 1, name: AGENT_ALEJANDRO }),
     ).toBeVisible();
     await expect(page.getByTestId("agent-event-count")).toBeVisible();
+    await guards.assertClean(`direct load ${directPath}`);
 
     // Reload preserves percent-encoded URL and renders activity without error.
     const reloadResponse = await page.reload({ waitUntil: "domcontentloaded" });
@@ -218,6 +254,7 @@ test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: AGENT_ALEJANDRO }),
     ).toBeVisible();
+    await guards.assertClean(`reload ${directPath}`);
 
     // Direct load with both %5Bbot%5D and ?repo= query parameter.
     const scopedBotPath = `/agents/${AGENT_BEATRIZ_ENCODED}?repo=${encodeURIComponent(REPO_BETA)}`;
@@ -231,7 +268,7 @@ test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
     ).toBeVisible();
     await expect(page.getByLabel("Repository")).toHaveValue(REPO_BETA);
 
-    await guards.assertClean("direct [bot] deep-link load");
+    await guards.assertClean(`direct load ${scopedBotPath}`);
   });
 });
 
@@ -379,9 +416,8 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
           page,
           `${colorScheme} ${route.name}`,
         );
+        await guards.assertClean(`${colorScheme} ${route.name}`);
       }
-
-      await guards.assertClean(`${colorScheme} theme sweep`);
     }
 
     expect(
