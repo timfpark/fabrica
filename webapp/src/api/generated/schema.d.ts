@@ -1520,8 +1520,14 @@ export interface operations {
                  * @example octo/demo
                  */
                 repo?: string;
-                /** @description Optional issue lifecycle status filter. */
-                status?: components["schemas"]["IssueLifecycleStatus"];
+                /**
+                 * @description Optional issue lifecycle status filter: a single `IssueLifecycleStatus` value (for example
+                 *     `escalated`) or a comma-separated list of distinct statuses (`open`, `in_progress`,
+                 *     `awaiting_review`, `awaiting_human_merge`, `merged`, `closed`, `escalated`; for example
+                 *     `in_progress,awaiting_review`). Empty or unknown status tokens return `400 Bad Request`.
+                 * @example in_progress,awaiting_review
+                 */
+                status?: string;
                 /**
                  * @description Optional agent login filter (for example `octo-agent-alejandro[bot]`).
                  * @example octo-agent-alejandro[bot]

@@ -5,7 +5,7 @@ use fabrica_core::telemetry_api::{
     IssueTimelineResponse, IssuesListResponse, IssuesQuery, PaginationQuery, StageBreakdownItem,
     StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
     TimeRangeQuery, TimelineDecompositionInput, TimelineEntry, TimelineEntrySource,
-    decompose_issue_timeline,
+    decompose_issue_timeline, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
                 from: query.range.from,
                 to: query.range.to,
             },
-            status: query.status,
+            statuses: normalize_issue_lifecycle_statuses(&query.statuses),
             role: query.role,
         };
         let normalized_pagination = PaginationQuery {
@@ -451,7 +451,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Any),
-                    status: None,
+                    statuses: Vec::new(),
                 },
                 &PaginationQuery::default(),
             )
@@ -467,7 +467,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Reviewer),
-                    status: None,
+                    statuses: Vec::new(),
                 },
                 &PaginationQuery::default(),
             )
@@ -485,7 +485,7 @@ mod tests {
                         ..Default::default()
                     },
                     role: Some(AgentRoleFilter::Author),
-                    status: None,
+                    statuses: Vec::new(),
                 },
                 &PaginationQuery::default(),
             )
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(author_b.issues[0].repo, "octo/beta");
         assert_eq!(author_b.issues[0].issue_number, 2);
 
-        // Single-repo + status filter.
+        // Single-repo + single status filter.
         let alpha_merged = service
             .list_issues(
                 &IssuesQuery {
@@ -503,7 +503,7 @@ mod tests {
                         repo: Some("octo/alpha".to_string()),
                         ..Default::default()
                     },
-                    status: Some(IssueLifecycleStatus::Merged),
+                    statuses: vec![IssueLifecycleStatus::Merged],
                     role: None,
                 },
                 &PaginationQuery::default(),
@@ -512,6 +512,41 @@ mod tests {
             .unwrap();
         assert_eq!(alpha_merged.issues.len(), 1);
         assert_eq!(alpha_merged.issues[0].issue_number, 1);
+
+        // Multi-status + duplicate normalization + cursor pagination (limit=1).
+        let in_flight_query = IssuesQuery {
+            statuses: vec![
+                IssueLifecycleStatus::InProgress,
+                IssueLifecycleStatus::AwaitingReview,
+                IssueLifecycleStatus::InProgress,
+            ],
+            ..Default::default()
+        };
+        let in_flight_p1 = service
+            .list_issues(
+                &in_flight_query,
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_flight_p1.issues.len(), 1);
+        assert_eq!(in_flight_p1.issues[0].issue_number, 3);
+        let in_flight_p2 = service
+            .list_issues(
+                &in_flight_query,
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: in_flight_p1.next_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_flight_p2.issues.len(), 1);
+        assert_eq!(in_flight_p2.issues[0].issue_number, 2);
+        assert!(in_flight_p2.next_cursor.is_none());
 
         // Empty window returns empty slice.
         let empty = service

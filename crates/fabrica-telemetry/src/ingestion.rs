@@ -1928,7 +1928,7 @@ mod tests {
                         agent: Some("agent-b[bot]".to_string()),
                         ..Default::default()
                     },
-                    status: None,
+                    statuses: Vec::new(),
                     role: Some(AgentRoleFilter::Any),
                 },
                 &PaginationQuery::default(),
@@ -1944,7 +1944,7 @@ mod tests {
                         agent: Some("agent-b[bot]".to_string()),
                         ..Default::default()
                     },
-                    status: None,
+                    statuses: Vec::new(),
                     role: Some(AgentRoleFilter::Reviewer),
                 },
                 &PaginationQuery::default(),
@@ -1961,7 +1961,7 @@ mod tests {
                         agent: Some("agent-b[bot]".to_string()),
                         ..Default::default()
                     },
-                    status: Some(IssueLifecycleStatus::Merged),
+                    statuses: vec![IssueLifecycleStatus::Merged],
                     role: Some(AgentRoleFilter::Author),
                 },
                 &PaginationQuery::default(),

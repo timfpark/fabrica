@@ -330,7 +330,7 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 repo: Some(repo.to_string()),
                 ..TimeRangeQuery::default()
             },
-            status: None,
+            statuses: Vec::new(),
             role: None,
         };
 
@@ -2486,7 +2486,7 @@ mod tests {
                         repo: Some("octo/demo".to_string()),
                         ..TimeRangeQuery::default()
                     },
-                    status: None,
+                    statuses: Vec::new(),
                     role: None,
                 },
                 &PaginationQuery::default(),
