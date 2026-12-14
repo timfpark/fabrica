@@ -8945,6 +8945,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5b_infra_flake_short_circuits_main_baseline_error_retries() {
+        let sha_fail = "c".repeat(40);
+
+        // Infra-only PR failures (both `startup_failure` and runner-shutdown log marker) with a
+        // failing default-branch `get_check_runs` call must short-circuit baseline error retries
+        // and trigger `rerun_failed_workflow` immediately with zero retry sleeps.
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            90,
+            12,
+            "agent-alpha",
+            &sha_fail,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        let startup_flake = make_check(
+            74,
+            "Rust CI",
+            "completed",
+            Some("startup_failure"),
+            Some(924),
+        );
+        let log_flake = make_check(
+            75,
+            "Webapp validation",
+            "completed",
+            Some("failure"),
+            Some(925),
+        );
+        gh_state.failed_run_logs.insert(
+            925,
+            "Error: The runner has received a shutdown signal.".to_string(),
+        );
+        let mut rust_pass = make_check(76, "Rust CI", "completed", Some("success"), Some(924));
+        rust_pass.run_attempt = 2;
+        let mut webapp_pass = make_check(
+            77,
+            "Webapp validation",
+            "completed",
+            Some("success"),
+            Some(925),
+        );
+        webapp_pass.run_attempt = 2;
+        gh_state.check_runs_sequence.insert(
+            sha_fail.clone(),
+            VecDeque::from([
+                // Stage 1 Tier 1 resume poll
+                vec![startup_flake.clone(), log_flake.clone()],
+                // Stage 5b initial poll -> both checks are InfraFlake -> triggers reruns
+                vec![startup_flake, log_flake],
+                // Post-rerun poll -> both checks pass on attempt 2
+                vec![rust_pass, webapp_pass],
+            ]),
+        );
+        gh_state.check_runs_error.insert(
+            "main".to_string(),
+            "HTTP 503 Service Unavailable".to_string(),
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let runtime = FakeRuntime::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.ci_timeout_seconds = 1800;
+        cfg.polling.ci_poll_interval_seconds = 30;
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime.clone(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 90,
+                head_sha: sha_fail,
+            }
+        );
+        assert!(
+            runtime.sleeps.lock().unwrap().is_empty(),
+            "expected zero retry sleeps when all failing PR checks are InfraFlake"
+        );
+        let g = github.0.lock().unwrap();
+        let main_polls = g
+            .check_runs_calls
+            .iter()
+            .filter(|r| r.as_str() == "main")
+            .count();
+        assert_eq!(main_polls, 1);
+        assert_eq!(g.rerun_workflows, vec![924, 925]);
+    }
+
+    #[tokio::test]
     async fn stage5b_inherited_from_main_recovery_requires_verified_passing_checks_and_retries_errors()
      {
         let sha_fail = "c".repeat(40);

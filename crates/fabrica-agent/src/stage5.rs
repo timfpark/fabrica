@@ -2088,6 +2088,12 @@ impl IssueAgentRunner {
                     }
                 }
                 Err(err) => {
+                    if !has_non_infra {
+                        return MainBaselineWatchOutcome::Ready {
+                            checks: Vec::new(),
+                            baseline_error: None,
+                        };
+                    }
                     let now = self.ports.runtime.now_utc();
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
                     if elapsed_ms >= timeout_ms {
