@@ -33,10 +33,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0004_phase_rework_subtotals",
         sql: include_str!("../migrations/0004_phase_rework_subtotals.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_issue_lifecycle_recency_indexes",
+        sql: include_str!("../migrations/0005_issue_lifecycle_recency_indexes.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

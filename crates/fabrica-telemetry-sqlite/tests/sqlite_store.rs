@@ -1546,6 +1546,103 @@ async fn migration_0004_phase_rework_subtotals_upgrades_v3_lifecycle_rows() {
 }
 
 #[tokio::test]
+async fn migration_0005_issue_lifecycle_recency_indexes_upgrades_v4_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v4.db");
+
+    // Seed a database at schema version 4 (0001..=0004) with existing issue_lifecycles rows.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .expect("create schema_migrations");
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .expect("apply 0001_init");
+        conn.execute_batch(include_str!("../migrations/0002_workflow.sql"))
+            .expect("apply 0002_workflow");
+        conn.execute_batch(include_str!("../migrations/0003_conwip_cap.sql"))
+            .expect("apply 0003_conwip_cap");
+        conn.execute_batch(include_str!(
+            "../migrations/0004_phase_rework_subtotals.sql"
+        ))
+        .expect("apply 0004_phase_rework_subtotals");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-12-14T00:00:00.000000000Z')",
+            [],
+        )
+        .expect("record v4");
+        conn.execute(
+            "INSERT INTO issue_lifecycles (
+                repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                merged_at, closed_at,
+                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                active_agent_execution_ms, remote_ci_wait_ms,
+                peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                rework_ms, rework_rounds, review_rounds, escalation_count,
+                total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+            ) VALUES (
+                'octo/alpha', 88, 'trace-88', 'merged', 'agent-v4[bot]', 188,
+                '2026-12-13T11:00:00.000000000Z', '2026-12-13T11:00:00.000000000Z',
+                0, 0, 1000, 500, 200, 0, 0,
+                0, 0, 1, 0, 1.0, 100, 50, '2026-12-14T01:00:00.000000000Z'
+            )",
+            [],
+        )
+        .expect("insert v4 lifecycle row");
+    }
+
+    let store = SqliteTelemetryStore::open(&db_path).expect("upgrade v4 db");
+    assert_eq!(
+        store.schema_version().await.expect("version 5"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
+
+    // Verify all four expression indexes exist in sqlite_master.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("inspect upgraded db");
+        for index_name in [
+            "idx_issue_lifecycles_recency",
+            "idx_issue_lifecycles_status_recency",
+            "idx_issue_lifecycles_repo_status_recency",
+            "idx_issue_lifecycles_repo_recency",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [index_name],
+                    |row| row.get(0),
+                )
+                .expect("query sqlite_master");
+            assert!(
+                exists,
+                "expected index {index_name} to exist after v4 -> v5 upgrade"
+            );
+        }
+    }
+
+    // Verify existing rows remain queryable by merged_at recency via the new indexes.
+    let listed = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    from: Some(dt("2026-12-13T10:00:00Z")),
+                    to: Some(dt("2026-12-13T12:00:00Z")),
+                    ..Default::default()
+                },
+                statuses: vec![IssueLifecycleStatus::Merged],
+                role: None,
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .expect("list upgraded lifecycles");
+    assert_eq!(listed.issues.len(), 1);
+    assert_eq!(listed.issues[0].issue_number, 88);
+}
+
+#[tokio::test]
 async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows() {
     use fabrica_core::telemetry_api::EventWorkItemFilter;
 
