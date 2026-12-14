@@ -12,12 +12,13 @@ use crate::projections::{
 use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    derive_issue_participant, normalize_issue_lifecycle_statuses,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
+    CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
+    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, derive_issue_participant,
+    normalize_issue_lifecycle_statuses,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -709,7 +710,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut resp = IngestResponse::default();
                 let mut accepted_event_ids = Vec::new();
                 let mut accepted_event_seqs = Vec::new();
-                let mut fleet_records: Vec<&LogRecord> = Vec::new();
+                let mut fleet_records: Vec<(&LogRecord, i64)> = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -779,7 +780,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ) && !record.repo.trim().is_empty()
                         && !record.agent.trim().is_empty()
                     {
-                        fleet_records.push(record);
+                        fleet_records.push((record, seq));
                     }
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
@@ -787,7 +788,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     project_execution_baseline(&tx, record)?;
                 }
 
-                project_fleet_batch(&tx, &fleet_records)?;
+                let updated_fleet_states = project_fleet_batch(&tx, &fleet_records)?;
 
                 tx.commit().map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -799,6 +800,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                     response: resp,
                     accepted_event_ids,
                     accepted_event_seqs,
+                    projections_applied: true,
+                    updated_fleet_states,
                 })
             })
             .await
@@ -1692,10 +1695,21 @@ impl TelemetryStore for SqliteTelemetryStore {
 
     fn query_execution_baselines<'a>(
         &'a self,
-        source: Option<&'a str>,
+        source: Option<BaselineSourceFilter<'a>>,
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
-        let source = source.map(ToOwned::to_owned);
+        enum OwnedSourceFilter {
+            Exact(String),
+            Family(&'static [&'static str]),
+        }
+
+        let source_filter = source.map(|filter| match filter {
+            BaselineSourceFilter::Exact(src) => OwnedSourceFilter::Exact(src.to_owned()),
+            BaselineSourceFilter::CommandFamily => {
+                OwnedSourceFilter::Family(COMMAND_BASELINE_SOURCES)
+            }
+            BaselineSourceFilter::CiFamily => OwnedSourceFilter::Family(CI_BASELINE_SOURCES),
+        });
         let query = query.clone();
         Box::pin(async move {
             self.with_conn(move |conn| {
@@ -1708,19 +1722,22 @@ impl TelemetryStore for SqliteTelemetryStore {
                      WHERE 1 = 1",
                 );
                 let mut values: Vec<SqlValue> = Vec::new();
-                if let Some(src) = source {
-                    match src.as_str() {
-                        "command" => {
-                            sql.push_str(
-                                " AND source IN ('command', 'runner_gate', 'copilot_tool')",
-                            );
-                        }
-                        "ci" => {
-                            sql.push_str(" AND source IN ('ci', 'ci_check', 'ci_run')");
-                        }
-                        _ => {
+                if let Some(filter) = source_filter {
+                    match filter {
+                        OwnedSourceFilter::Exact(src) => {
                             values.push(SqlValue::Text(src));
                             let _ = write!(sql, " AND source = ?{}", values.len());
+                        }
+                        OwnedSourceFilter::Family(sources) => {
+                            sql.push_str(" AND source IN (");
+                            for (idx, src) in sources.iter().enumerate() {
+                                if idx > 0 {
+                                    sql.push_str(", ");
+                                }
+                                values.push(SqlValue::Text((*src).to_string()));
+                                let _ = write!(sql, "?{}", values.len());
+                            }
+                            sql.push(')');
                         }
                     }
                 }

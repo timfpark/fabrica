@@ -13,9 +13,9 @@ use fabrica_core::telemetry::{
     RunnerStopReason, RunnerStoppedFields, compute_issue_trace_id, events, fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentIssueRole, AgentRoleFilter, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    TelemetryStore, TimeRangeQuery,
+    AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery, PaginationQuery,
+    StoredGitHubTimelineEvent, TelemetryStore, TimeRangeQuery,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION, PostgresTelemetryStore, acquire_ingest_seq_lock,
@@ -531,7 +531,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
 
     let baselines = store
         .query_execution_baselines(
-            Some("runner_gate"),
+            Some(BaselineSourceFilter::Exact("runner_gate")),
             &TimeRangeQuery {
                 repo: Some("octo/repo-a".to_string()),
                 ..Default::default()
@@ -542,6 +542,30 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
     assert_eq!(baselines.len(), 1);
     assert_eq!(baselines[0].agent, "octo-agent-alejandro[bot]");
     assert_eq!(baselines[0].duration_ms, 1500);
+
+    let cmd_family_baselines = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::CommandFamily),
+            &TimeRangeQuery {
+                repo: Some("octo/repo-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_family_baselines, baselines);
+
+    let exact_command_baselines = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("command")),
+            &TimeRangeQuery {
+                repo: Some("octo/repo-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_command_baselines, Vec::new());
     // Explicit baseline insert deduplicates by event_id
     assert_eq!(
         store
