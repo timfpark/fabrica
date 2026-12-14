@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useSearchParams } from "react-router";
 import { apiClient } from "../../api/client";
 import { SSE_EVENT_LIFECYCLE_UPDATED } from "../../api/stream";
@@ -43,6 +50,19 @@ interface IssuesFetchResult {
   readonly data: IssuesListResponse | null;
   readonly errorMessage: string | null;
 }
+
+interface IssuesPageState {
+  readonly key: string;
+  readonly snapshotSeq: number;
+  readonly issues: ReadonlyArray<IssueLifecycleSummary>;
+  readonly nextCursor: string | null;
+  readonly snapshotBounds: TimeBounds | null;
+  readonly isLoadingMore: boolean;
+  readonly errorMessage: string | null;
+  readonly loadMoreError: string | null;
+}
+
+const EMPTY_ISSUES: ReadonlyArray<IssueLifecycleSummary> = [];
 
 const STATUS_BADGE_CLASSES: Readonly<
   Record<IssueLifecycleStatus, string | undefined>
@@ -142,38 +162,89 @@ export function IssuesPage() {
     ? rawRole
     : "any";
 
-  const [issues, setIssues] = useState<ReadonlyArray<IssueLifecycleSummary>>(
-    [],
+  const currentScopeKey = useMemo(
+    () =>
+      JSON.stringify([
+        filters.repo,
+        statusFilter,
+        filters.agent,
+        roleFilter,
+        filters.window,
+        filters.from,
+        filters.to,
+      ]),
+    [
+      filters.repo,
+      statusFilter,
+      filters.agent,
+      roleFilter,
+      filters.window,
+      filters.from,
+      filters.to,
+    ],
   );
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+
+  const [pageState, setPageState] = useState<IssuesPageState | null>(null);
+
+  const isCurrentLoaded = pageState?.key === currentScopeKey;
+  const activeSnapshotSeq = isCurrentLoaded ? pageState.snapshotSeq : 0;
+  const activeIssues = isCurrentLoaded ? pageState.issues : EMPTY_ISSUES;
+  const activeNextCursor = isCurrentLoaded ? pageState.nextCursor : null;
+  const activeSnapshotBounds = isCurrentLoaded
+    ? pageState.snapshotBounds
+    : null;
+  const activeIsLoadingMore = isCurrentLoaded ? pageState.isLoadingMore : false;
+  const activeErrorMessage = isCurrentLoaded ? pageState.errorMessage : null;
+  const activeLoadMoreError = isCurrentLoaded ? pageState.loadMoreError : null;
+  const isLoading = !isCurrentLoaded;
 
   const activeRef = useRef<boolean>(true);
+  const currentScopeKeyRef = useRef<string>(currentScopeKey);
   const requestSeqRef = useRef<number>(0);
+  const appliedSnapshotSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
-  const snapshotBoundsRef = useRef<TimeBounds | null>(null);
 
   const applyFirstPage = useCallback(
     (
       requestSeq: number,
+      targetKey: string,
       bounds: TimeBounds,
       result: IssuesFetchResult,
     ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      if (result.data !== null) {
-        setIssues(result.data.issues);
-        setNextCursor(result.data.next_cursor ?? null);
-        snapshotBoundsRef.current = bounds;
-        setIsLoadingMore(false);
-        setLoadMoreError(null);
+      const { data, errorMessage } = result;
+      let nextSnapshotSeq: number | null = null;
+      if (data !== null) {
+        appliedSnapshotSeqRef.current += 1;
+        nextSnapshotSeq = appliedSnapshotSeqRef.current;
       }
-      setErrorMessage(result.errorMessage);
-      setIsLoading(false);
+      setPageState((prev) => {
+        if (data !== null && nextSnapshotSeq !== null) {
+          return {
+            key: targetKey,
+            snapshotSeq: nextSnapshotSeq,
+            issues: data.issues,
+            nextCursor: data.next_cursor ?? null,
+            snapshotBounds: bounds,
+            isLoadingMore: false,
+            errorMessage: null,
+            loadMoreError: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          snapshotSeq: isSameKey ? prev.snapshotSeq : 0,
+          issues: isSameKey ? prev.issues : EMPTY_ISSUES,
+          nextCursor: isSameKey ? prev.nextCursor : null,
+          snapshotBounds: isSameKey ? prev.snapshotBounds : null,
+          isLoadingMore: isSameKey ? prev.isLoadingMore : false,
+          errorMessage,
+          loadMoreError: isSameKey ? prev.loadMoreError : null,
+        };
+      });
     },
     [],
   );
@@ -181,6 +252,7 @@ export function IssuesPage() {
   const loadIssues = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     const bounds = getTimeBounds();
     return fetchIssuesPage({
       repo: filters.repo,
@@ -191,9 +263,10 @@ export function IssuesPage() {
       to: bounds.to,
       cursor: null,
     }).then((result) => {
-      applyFirstPage(requestSeq, bounds, result);
+      applyFirstPage(requestSeq, targetKey, bounds, result);
     });
   }, [
+    currentScopeKey,
     filters.repo,
     statusFilter,
     filters.agent,
@@ -204,11 +277,14 @@ export function IssuesPage() {
 
   useEffect(() => {
     activeRef.current = true;
+    currentScopeKeyRef.current = currentScopeKey;
     void loadIssues();
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
+      appliedSnapshotSeqRef.current += 1;
     };
-  }, [loadIssues]);
+  }, [currentScopeKey, loadIssues]);
 
   useEffect(() => {
     return subscribeToRefresh((reason) => {
@@ -220,6 +296,7 @@ export function IssuesPage() {
   }, [subscribeToRefresh, loadIssues]);
 
   useEffect(() => {
+    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type !== SSE_EVENT_LIFECYCLE_UPDATED) {
         return;
@@ -228,9 +305,21 @@ export function IssuesPage() {
       if (filters.repo !== null && updated.repo !== filters.repo) {
         return;
       }
-      setIssues((previous) => updateVisibleIssueSummary(previous, updated));
+      setPageState((prev) => {
+        if (prev === null || prev.key !== targetKey) {
+          return prev;
+        }
+        const nextIssues = updateVisibleIssueSummary(prev.issues, updated);
+        if (nextIssues === prev.issues) {
+          return prev;
+        }
+        return {
+          ...prev,
+          issues: nextIssues,
+        };
+      });
     });
-  }, [subscribeToStream, filters.repo]);
+  }, [subscribeToStream, filters.repo, currentScopeKey]);
 
   const handleStatusChange = useCallback(
     (nextValue: string): void => {
@@ -281,15 +370,30 @@ export function IssuesPage() {
   }, [setSearchParams]);
 
   const handleLoadMore = useCallback((): void => {
-    if (nextCursor === null || nextCursor.length === 0 || isLoadingMore) {
+    if (
+      !isCurrentLoaded ||
+      activeSnapshotSeq === 0 ||
+      activeSnapshotSeq !== appliedSnapshotSeqRef.current ||
+      activeNextCursor === null ||
+      activeNextCursor.length === 0 ||
+      activeIsLoadingMore
+    ) {
       return;
     }
-    const requestSeq = requestSeqRef.current;
+    const targetKey = currentScopeKey;
+    const snapshotSeq = activeSnapshotSeq;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
-    const bounds = snapshotBoundsRef.current ?? getTimeBounds();
-    setIsLoadingMore(true);
-    setLoadMoreError(null);
+    const bounds = activeSnapshotBounds ?? getTimeBounds();
+    const cursor = activeNextCursor;
+
+    setPageState((prev) =>
+      prev !== null &&
+      prev.key === targetKey &&
+      prev.snapshotSeq === snapshotSeq
+        ? { ...prev, isLoadingMore: true, loadMoreError: null }
+        : prev,
+    );
 
     void fetchIssuesPage({
       repo: filters.repo,
@@ -298,35 +402,48 @@ export function IssuesPage() {
       role: roleFilter,
       from: bounds.from,
       to: bounds.to,
-      cursor: nextCursor,
+      cursor,
     }).then((result) => {
-      if (!activeRef.current) {
+      if (
+        !activeRef.current ||
+        currentScopeKeyRef.current !== targetKey ||
+        appliedSnapshotSeqRef.current !== snapshotSeq
+      ) {
         return;
       }
-      if (requestSeqRef.current !== requestSeq) {
-        if (loadMoreSeqRef.current === loadMoreSeq) {
-          setIsLoadingMore(false);
+      const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
+      const { data, errorMessage } = result;
+      setPageState((prev) => {
+        if (
+          prev === null ||
+          prev.key !== targetKey ||
+          prev.snapshotSeq !== snapshotSeq
+        ) {
+          return prev;
         }
-        return;
-      }
-      if (result.data !== null) {
-        setIssues((previous) =>
-          appendPaginatedIssues(previous, result.data!.issues),
-        );
-        setNextCursor(result.data.next_cursor ?? null);
-        setLoadMoreError(null);
-      } else {
-        setLoadMoreError(
-          result.errorMessage ?? "Unable to load more issue lifecycles",
-        );
-      }
-      if (loadMoreSeqRef.current === loadMoreSeq) {
-        setIsLoadingMore(false);
-      }
+        if (data !== null) {
+          return {
+            ...prev,
+            issues: appendPaginatedIssues(prev.issues, data.issues),
+            nextCursor: data.next_cursor ?? null,
+            loadMoreError: null,
+            isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
+          };
+        }
+        return {
+          ...prev,
+          loadMoreError: errorMessage ?? "Unable to load more issue lifecycles",
+          isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
+        };
+      });
     });
   }, [
-    nextCursor,
-    isLoadingMore,
+    isCurrentLoaded,
+    activeSnapshotSeq,
+    activeNextCursor,
+    activeIsLoadingMore,
+    currentScopeKey,
+    activeSnapshotBounds,
     filters.repo,
     statusFilter,
     filters.agent,
@@ -335,10 +452,14 @@ export function IssuesPage() {
   ]);
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setPageState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.issues.length > 0
+        ? { ...prev, errorMessage: null }
+        : null,
+    );
     void loadIssues();
     void telemetry.refresh();
-  }, [loadIssues, telemetry]);
+  }, [currentScopeKey, loadIssues, telemetry]);
 
   const showRepoColumn = filters.repo === null;
   const hasLocalFilters = statusFilter !== null || roleFilter !== "any";
@@ -410,20 +531,20 @@ export function IssuesPage() {
         ) : null}
       </section>
 
-      {isLoading && issues.length === 0 ? (
+      {isLoading ? (
         <StateNotice
           kind="loading"
           title="Loading issues"
           description="Fetching tracked issue lifecycles from /v1/issues."
         />
-      ) : errorMessage !== null && issues.length === 0 ? (
+      ) : activeErrorMessage !== null && activeIssues.length === 0 ? (
         <StateNotice
           kind="error"
           title="Unable to load issues"
-          description={errorMessage}
+          description={activeErrorMessage}
           onRetry={handleRetry}
         />
-      ) : issues.length === 0 ? (
+      ) : activeIssues.length === 0 ? (
         <StateNotice
           kind="empty"
           title="No issues match this scope"
@@ -439,17 +560,17 @@ export function IssuesPage() {
           subtitle="Select an issue to inspect its chronological runner + GitHub trace and stage breakdown"
           actions={
             <span className={styles["countBadge"]}>
-              {`${issues.length} ${issues.length === 1 ? "issue" : "issues"}`}
+              {`${activeIssues.length} ${activeIssues.length === 1 ? "issue" : "issues"}`}
             </span>
           }
           flush
         >
-          {errorMessage !== null ? (
+          {activeErrorMessage !== null ? (
             <div className={styles["errorBannerWrap"]}>
               <StateNotice
                 kind="error"
                 title="Issues refresh failed"
-                description={errorMessage}
+                description={activeErrorMessage}
                 onRetry={handleRetry}
               />
             </div>
@@ -479,7 +600,7 @@ export function IssuesPage() {
               </tr>
             </thead>
             <tbody>
-              {issues.map((issue) => {
+              {activeIssues.map((issue) => {
                 const ownerAgent = issue.owner_agent ?? null;
                 const prNumber = issue.pr_number ?? null;
                 const hasValidPr =
@@ -592,26 +713,28 @@ export function IssuesPage() {
             </tbody>
           </DataTable>
 
-          {loadMoreError !== null ? (
+          {activeLoadMoreError !== null ? (
             <div className={styles["errorBannerWrap"]}>
               <StateNotice
                 kind="error"
                 title="Unable to load more issues"
-                description={loadMoreError}
+                description={activeLoadMoreError}
                 onRetry={handleLoadMore}
               />
             </div>
           ) : null}
 
-          {nextCursor !== null && nextCursor.length > 0 ? (
+          {activeNextCursor !== null && activeNextCursor.length > 0 ? (
             <div className={styles["paginationFooter"]}>
               <button
                 type="button"
                 className={styles["loadMoreButton"]}
                 onClick={handleLoadMore}
-                disabled={isLoadingMore}
+                disabled={activeIsLoadingMore}
               >
-                {isLoadingMore ? "Loading more issues…" : "Load more issues"}
+                {activeIsLoadingMore
+                  ? "Loading more issues…"
+                  : "Load more issues"}
               </button>
             </div>
           ) : null}

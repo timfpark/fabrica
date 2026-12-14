@@ -471,43 +471,55 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
       get: () => visibilityState,
     });
 
-    stubFetch(() => ({
-      agents: [
-        makeAgent({
-          stage_started_at: "2026-12-13T09:59:50.000Z",
-          last_seen_at: "2026-12-13T09:59:58.000Z",
-        }),
-      ],
-    }));
+    try {
+      stubFetch(() => ({
+        agents: [
+          makeAgent({
+            stage_started_at: "2026-12-13T09:59:50.000Z",
+            last_seen_at: "2026-12-13T09:59:58.000Z",
+          }),
+        ],
+      }));
 
-    render(
-      <MemoryRouter initialEntries={["/"]}>
-        <App />
-      </MemoryRouter>,
-    );
+      render(
+        <MemoryRouter initialEntries={["/"]}>
+          <App />
+        </MemoryRouter>,
+      );
 
-    const timerEl = await screen.findByTestId("elapsed-stage-timer");
-    expect(timerEl).toHaveTextContent("10s");
+      const timerEl = await screen.findByTestId("elapsed-stage-timer");
+      // Wait for Node's Check phase so React's scheduler-queued passive effects
+      // (useElapsedTimer's setInterval registration) flush before advancing fake timers.
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      });
+      expect(timerEl).toHaveTextContent("10s");
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
 
-    act(() => {
-      vi.advanceTimersByTime(5_000);
-    });
-    expect(timerEl).toHaveTextContent("15s");
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(timerEl).toHaveTextContent("15s");
 
-    // Hide tab -> timer pauses
-    act(() => {
-      visibilityState = "hidden";
-      document.dispatchEvent(new Event("visibilitychange"));
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(timerEl).toHaveTextContent("15s");
+      // Hide tab -> timer pauses
+      act(() => {
+        visibilityState = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(timerEl).toHaveTextContent("15s");
 
-    // Show tab -> timer immediately catches up to 25s
-    act(() => {
-      visibilityState = "visible";
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-    expect(timerEl).toHaveTextContent("25s");
+      // Show tab -> timer immediately catches up to 25s
+      act(() => {
+        visibilityState = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(timerEl).toHaveTextContent("25s");
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+    }
   });
 
   it("recovers fleet state via REST snapshot on stream.resync_required", async () => {

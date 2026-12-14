@@ -286,7 +286,66 @@ describe("PhaseGanttTimeline component", () => {
     expect(within(table).getAllByRole("row")).toHaveLength(6); // 1 header + 5 data rows
   });
 
-  it("synchronizes docked span inspector on SVG hover, keyboard Enter/Space, and companion table click/focus", () => {
+  it("keeps role='img' SVG free of focusable descendants and exposes keyboard-accessible span controls in the companion table", () => {
+    render(
+      <PhaseGanttTimeline
+        phaseSpans={makeFullLifecycleSpans()}
+        entries={makeFullLifecycleEntries()}
+        traceId="trace-timfpark-fabrica-166"
+      />,
+    );
+
+    const svg = screen.getByRole("img", {
+      name: /Horizontal wall-clock phase-span timeline with 5 spans/,
+    });
+
+    // ARIA 1.2: role="img" makes descendants presentational, so no focusable or interactive descendants may sit inside <svg>.
+    expect(
+      svg.querySelectorAll(
+        "[tabindex], a[href], button, input, select, textarea, [contenteditable], [role='button']",
+      ),
+    ).toHaveLength(0);
+
+    for (let index = 0; index < 5; index += 1) {
+      const bar = screen.getByTestId(`gantt-bar-${index}`);
+      expect(bar).not.toHaveAttribute("tabindex");
+      expect(bar).not.toHaveAttribute("aria-label");
+      expect(bar.querySelector("title")).not.toBeNull();
+    }
+
+    // Companion table provides keyboard-focusable native <button> controls with aria-pressed for every span.
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    const buttons = within(table).getAllByRole("button");
+    expect(buttons).toHaveLength(5);
+
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    for (const button of buttons) {
+      expect(button).toHaveAttribute("aria-pressed", "false");
+    }
+
+    // Focusing a table button previews the span in the live inspector; blurring restores summary.
+    const humanButton = screen.getByRole("button", {
+      name: "Inspect span #5: Human wait",
+    });
+    fireEvent.focus(humanButton);
+    expect(inspector).toHaveTextContent("Span #5 · Human wait");
+    expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
+
+    fireEvent.blur(humanButton);
+    expect(inspector).toHaveTextContent("5 phase spans");
+
+    // Activating the button pins the span and updates aria-pressed.
+    fireEvent.click(humanButton);
+    expect(humanButton).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("Span #5 · Human wait");
+
+    // Activating again toggles the pin off.
+    fireEvent.click(humanButton);
+    expect(humanButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("5 phase spans");
+  });
+
+  it("synchronizes docked span inspector on SVG hover/click and companion table controls", () => {
     render(
       <PhaseGanttTimeline
         phaseSpans={makeFullLifecycleSpans()}
@@ -311,9 +370,13 @@ describe("PhaseGanttTimeline component", () => {
     fireEvent.mouseLeave(ciBar);
     expect(inspector).toHaveTextContent("5 phase spans");
 
-    // Keyboard Enter on the human_wait SVG bar pins it in the inspector.
+    // Clicking the human_wait SVG bar pins it in the inspector and syncs table aria-pressed state.
     const humanBar = screen.getByTestId("gantt-bar-4");
-    fireEvent.keyDown(humanBar, { key: "Enter" });
+    const humanButton = screen.getByRole("button", {
+      name: "Inspect span #5: Human wait",
+    });
+    fireEvent.click(humanBar);
+    expect(humanButton).toHaveAttribute("aria-pressed", "true");
     expect(inspector).toHaveTextContent("Span #5 · Human wait");
     expect(inspector).toHaveTextContent("Human pause: pr.handoff_human_merge");
 
@@ -322,6 +385,7 @@ describe("PhaseGanttTimeline component", () => {
       name: "Inspect span #1: Pre-claim triage wait",
     });
     fireEvent.click(triageButton);
+    expect(humanButton).toHaveAttribute("aria-pressed", "false");
     expect(triageButton).toHaveAttribute("aria-pressed", "true");
     expect(inspector).toHaveTextContent("Span #1 · Pre-claim triage wait");
     expect(inspector).toHaveTextContent("Human pause: needs-triage");
