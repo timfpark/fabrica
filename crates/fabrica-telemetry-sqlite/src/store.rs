@@ -1777,6 +1777,31 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        let repo = repo.to_owned();
+        Box::pin(async move {
+            let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
+            self.with_conn(move |conn| {
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM issue_lifecycles WHERE repo = ?1 AND issue_number = ?2",
+                        params![repo, issue_i64],
+                    )
+                    .map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed deleting issue_lifecycles: {err}"
+                        ))
+                    })?;
+                Ok(deleted > 0)
+            })
+            .await
+        })
+    }
+
     fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
         Box::pin(async move {
             self.with_conn(move |conn| {

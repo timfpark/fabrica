@@ -33,6 +33,7 @@ struct StoreState {
     participants: BTreeMap<(String, u64, String, AgentIssueRole), IssueParticipantRecord>,
     fail_next_github_timeline_upsert: Option<String>,
     fail_next_lifecycle_upsert: Option<String>,
+    fail_next_lifecycle_delete: Option<String>,
 }
 
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
@@ -69,6 +70,10 @@ impl InMemoryTelemetryStore {
 
     pub(crate) fn fail_next_lifecycle_upsert(&self, msg: impl Into<String>) {
         self.inner.lock().unwrap().fail_next_lifecycle_upsert = Some(msg.into());
+    }
+
+    pub(crate) fn fail_next_lifecycle_delete(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_lifecycle_delete = Some(msg.into());
     }
 }
 
@@ -449,6 +454,23 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 summary.clone(),
             );
             Ok(())
+        })
+    }
+
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(msg) = state.fail_next_lifecycle_delete.take() {
+                return Err(TelemetryStoreError::Connection(msg));
+            }
+            Ok(state
+                .lifecycles
+                .remove(&(repo.to_string(), issue_number))
+                .is_some())
         })
     }
 
