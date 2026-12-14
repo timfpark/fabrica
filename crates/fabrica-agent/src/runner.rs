@@ -11,6 +11,7 @@ use fabrica_core::agent::{
     is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
     resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
+use fabrica_core::attempt::AttemptMarker;
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
@@ -45,6 +46,8 @@ use std::time::Duration;
 const MAX_TRANSIENT_STAGE_RETRIES: u32 = 3;
 const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
+pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
+pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_REASON: &str = "attempt_marker_format_failed";
 
 enum ClosedBacklogReconcileOutcome {
     Shutdown,
@@ -2553,6 +2556,38 @@ impl IssueAgentRunner {
             self.ports.runtime.now_utc(),
             fields,
         ));
+    }
+
+    pub(crate) fn format_attempt_marker_or_log(
+        &self,
+        marker: &AttemptMarker,
+        corr: &CorrelationContext,
+    ) -> Result<String, String> {
+        match marker.format_comment_line() {
+            Ok(line) => Ok(line),
+            Err(err) => {
+                let err_msg = self.redact(&err.to_string());
+                let mut fields = Map::new();
+                fields.insert(
+                    "attempt_type".to_string(),
+                    json!(marker.attempt_type.as_str()),
+                );
+                fields.insert("count".to_string(), json!(marker.count));
+                fields.insert("error".to_string(), json!(err_msg));
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Error,
+                    ATTEMPT_MARKER_FORMAT_FAILED_EVENT,
+                    corr,
+                    self.ports.runtime.now_utc(),
+                    fields,
+                ));
+                Err(format!(
+                    "Failed to format canonical `fabrica:attempt` marker (type=`{}`, count={}): {err_msg}",
+                    marker.attempt_type.as_str(),
+                    marker.count
+                ))
+            }
+        }
     }
 
     pub(crate) fn emit_escalation_triggered(
@@ -13329,6 +13364,543 @@ mod tests {
             e.event == events::WORK_CLAIM_LOST
                 && e.issue_number == Some(45)
                 && e.fields["reason"] == json!("already_claimed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage4_attempt_marker_format_error_escalates_without_posting_markerless_comment() {
+        let sha = "4".repeat(40);
+        let invalid_agent = "agent--invalid";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-beta"], &[]));
+        gh_state.open_prs = vec![make_pr(
+            61,
+            12,
+            "agent-beta",
+            &sha,
+            &[LABEL_NEEDS_REVIEW],
+            &[invalid_agent],
+        )];
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            Ok(StageRunResult {
+                session_id: "s-thrash".to_string(),
+                outcome: StageOutcome::ToolThrashing,
+                exit_code: Some(1),
+                parsed_output: None,
+                repaired: false,
+                duration_ms: 100,
+                timing_totals: LocalTimingTotals::default(),
+                usage: None,
+                thrashing_alert: None,
+                retained_log_dir: None,
+                detail: Some("repeated identical failing tool calls".to_string()),
+                issue_budget_exceeded: false,
+                cancelled: false,
+                observed_commands: vec![],
+            })
+        })]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.limits.max_review_failures = 3;
+        let mut ctx = test_ctx();
+        ctx.agent_login = invalid_agent.to_string();
+        let mut runner = IssueAgentRunner::new(
+            cfg,
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 0,
+                        active_owner_issues: BTreeSet::new(),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: git.clone(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewFailed {
+                pr_number: 61,
+                escalated: true,
+                reason_code: "attempt_marker_format_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            !g.posted_comments
+                .iter()
+                .any(|(n, c)| *n == 61 && c.contains("## Peer Code Review Failure")),
+            "must never post a markerless review failure comment"
+        );
+        assert!(g.posted_comments.iter().any(|(n, c)| {
+            *n == 61
+                && c.contains("## Human Escalation Required")
+                && c.contains("attempt_marker_format_failed")
+        }));
+        let pr61 = g.open_prs.iter().find(|p| p.number == 61).unwrap();
+        assert_eq!(pr61.assignees.len(), 0);
+        assert!(!pr61.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr61.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            g.issues
+                .get(&12)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_HUMAN)
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == "attempt_marker.format_failed"
+                && e.level == LogLevel::Error
+                && e.fields["attempt_type"] == json!("review_failure")
+                && e.fields["count"] == json!(1)
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event == events::ESCALATION_TRIGGERED
+                && e.fields["reason_code"] == json!("attempt_marker_format_failed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage5a_attempt_marker_format_error_escalates_without_posting_markerless_comment() {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+        let invalid_agent = "agent--invalid";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &[invalid_agent], &[]));
+        gh_state.open_prs = vec![make_pr(70, 12, invalid_agent, &sha_before, &[], &[])];
+        gh_state.pr_reviews.insert(
+            70,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_before.clone()),
+                body: "Please fix edge case".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            70,
+            vec![PrReviewThread {
+                id: "PRRT_1".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Fixed bug.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![
+                        FeedbackDisposition {
+                            thread_id: "PRRT_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Fixed edge case.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                        FeedbackDisposition {
+                            thread_id: "review:1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Addressed review body.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                    ],
+                    commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.8,
+            ))
+        })]);
+
+        let mut ctx = test_ctx();
+        ctx.agent_login = invalid_agent.to_string();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: git.clone(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "attempt_marker_format_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            !g.posted_comments
+                .iter()
+                .any(|(n, c)| *n == 70 && c.contains("## Review Feedback Addressed")),
+            "must never post a markerless feedback summary comment"
+        );
+        assert!(g.posted_comments.iter().any(|(n, c)| {
+            *n == 70
+                && c.contains("## Human Escalation Required")
+                && c.contains("attempt_marker_format_failed")
+        }));
+        let pr70 = g.open_prs.iter().find(|p| p.number == 70).unwrap();
+        assert!(!pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            g.issues
+                .get(&12)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_HUMAN)
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == "attempt_marker.format_failed"
+                && e.level == LogLevel::Error
+                && e.fields["attempt_type"] == json!("feedback")
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event == events::ESCALATION_TRIGGERED
+                && e.fields["reason_code"] == json!("attempt_marker_format_failed")
+        }));
+        assert!(!evs.iter().any(|e| e.event == events::FEEDBACK_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage5b_ci_fix_attempt_marker_format_error_escalates_without_posting_markerless_comment()
+     {
+        let sha_fail = "c".repeat(40);
+        let sha_fixed = "d".repeat(40);
+        let invalid_agent = "agent--invalid";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &[invalid_agent], &[]));
+        gh_state.open_prs = vec![make_pr(
+            80,
+            12,
+            invalid_agent,
+            &sha_fail,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_fail.clone(),
+            vec![make_check(
+                10,
+                "Rust CI",
+                "completed",
+                Some("failure"),
+                Some(901),
+            )],
+        );
+        gh_state.check_runs.insert(
+            "main".to_string(),
+            vec![make_check(
+                11,
+                "Rust CI",
+                "completed",
+                Some("success"),
+                Some(900),
+            )],
+        );
+        gh_state
+            .failed_run_logs
+            .insert(901, "assertion left == right failed".to_string());
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::CiFix);
+            Ok(ok_stage_result(
+                StageOutput::CiFix(CiFixOutput {
+                    schema_version: 1,
+                    stage: Stage::CiFix,
+                    summary: "Fixed failing assertion.".to_string(),
+                    status: CiFixStatus::Fixed,
+                    root_cause: Some("Off-by-one".to_string()),
+                    failing_checks: vec!["Rust CI".to_string()],
+                    changes_summary: Some("Fixed boundary check".to_string()),
+                    tests_run: vec![],
+                    blocking_reason: None,
+                }),
+                0.6,
+            ))
+        })]);
+
+        let mut ctx = test_ctx();
+        ctx.agent_login = invalid_agent.to_string();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: git.clone(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "attempt_marker_format_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            !g.posted_comments
+                .iter()
+                .any(|(n, c)| *n == 80 && c.contains("## CI Fix Applied")),
+            "must never post a markerless ci_fix comment"
+        );
+        assert!(g.posted_comments.iter().any(|(n, c)| {
+            *n == 80
+                && c.contains("## Human Escalation Required")
+                && c.contains("attempt_marker_format_failed")
+        }));
+        let pr80 = g.open_prs.iter().find(|p| p.number == 80).unwrap();
+        assert!(!pr80.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr80.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            g.issues
+                .get(&12)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_HUMAN)
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == "attempt_marker.format_failed"
+                && e.level == LogLevel::Error
+                && e.fields["attempt_type"] == json!("ci_fix")
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event == events::ESCALATION_TRIGGERED
+                && e.fields["reason_code"] == json!("attempt_marker_format_failed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage5c_sync_attempt_marker_format_error_escalates_without_posting_markerless_comment()
+    {
+        let sha_1 = "e".repeat(40);
+        let sha_2 = "f".repeat(40);
+        let invalid_sha = "not-a-valid-40-char-sha".to_string();
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(90, 12, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.pr_mergeable.insert(
+            90,
+            (
+                Some(false),
+                Some("dirty".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        gh_state.pr_reviews.insert(
+            90,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+        *git.merge_results.lock().unwrap() = VecDeque::from([MergeOriginMainResult::Conflicts {
+            conflict_files: vec!["docs/adrs/README.md".to_string()],
+        }]);
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_1.clone(), sha_2.clone(), invalid_sha]);
+
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::ConflictResolution);
+            Ok(ok_stage_result(
+                StageOutput::ConflictResolution(ConflictResolutionOutput {
+                    schema_version: 1,
+                    stage: Stage::ConflictResolution,
+                    summary: "Resolved ADR table conflict.".to_string(),
+                    status: ConflictResolutionStatus::Resolved,
+                    resolved_files: vec![ResolvedFile {
+                        path: "docs/adrs/README.md".to_string(),
+                        resolution_summary: "Preserved both ADR entries.".to_string(),
+                    }],
+                    tests_run: vec![],
+                    blocking_reason: None,
+                }),
+                0.7,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "attempt_marker_format_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            !g.posted_comments
+                .iter()
+                .any(|(n, c)| *n == 90 && c.contains("## Synced Branch with")),
+            "must never post a markerless sync comment"
+        );
+        assert!(g.posted_comments.iter().any(|(n, c)| {
+            *n == 90
+                && c.contains("## Human Escalation Required")
+                && c.contains("attempt_marker_format_failed")
+        }));
+        let pr90 = g.open_prs.iter().find(|p| p.number == 90).unwrap();
+        assert!(!pr90.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr90.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            g.issues
+                .get(&12)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_HUMAN)
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == "attempt_marker.format_failed"
+                && e.level == LogLevel::Error
+                && e.fields["attempt_type"] == json!("sync")
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event == events::ESCALATION_TRIGGERED
+                && e.fields["reason_code"] == json!("attempt_marker_format_failed")
         }));
     }
 }

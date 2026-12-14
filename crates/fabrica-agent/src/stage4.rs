@@ -1,7 +1,10 @@
-use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
+use crate::runner::{
+    ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
+    StageAttemptOutcome,
+};
 use fabrica_core::agent::{
     AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
-    extract_pr_linked_issues, extract_subsystems_from_issue_body,
+    extract_pr_linked_issues, extract_subsystems_from_issue_body, format_escalation_comment,
 };
 use fabrica_core::attempt::{
     AttemptMarker, AttemptType, compute_pr_attempt_counts, parse_trace_anchor,
@@ -487,7 +490,71 @@ impl IssueAgentRunner {
             at: Some(now),
             credits,
         };
-        let marker_line = marker.format_comment_line().unwrap_or_default();
+        let marker_line = match self.format_attempt_marker_or_log(&marker, &corr) {
+            Ok(line) => line,
+            Err(marker_err_detail) => {
+                // Apply `needs-human` before releasing the peer review claim to avoid a reclaim race.
+                let label_res = self
+                    .ports
+                    .github
+                    .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_HUMAN.to_string()])
+                    .await;
+                if label_res.is_ok() {
+                    let _ = self
+                        .ports
+                        .github
+                        .remove_issue_label(&self.ctx.repo, pr.number, LABEL_NEEDS_REVIEW)
+                        .await;
+                    if let Some(issue_num) = linked_issue_number {
+                        let _ = self
+                            .ports
+                            .github
+                            .add_issue_labels(
+                                &self.ctx.repo,
+                                issue_num,
+                                &[LABEL_NEEDS_HUMAN.to_string()],
+                            )
+                            .await;
+                    }
+                }
+                self.release_peer_review_claim(pr.number, head_sha).await;
+                label_res?;
+
+                let esc_detail = if detail.trim().is_empty() {
+                    format!("{marker_err_detail}\n\nOriginal Stage 4 failure: `{reason_code}`.")
+                } else {
+                    format!(
+                        "{marker_err_detail}\n\nOriginal Stage 4 failure (`{reason_code}`): {}",
+                        detail.trim()
+                    )
+                };
+                let esc_comment = self.redact(&format_escalation_comment(
+                    ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                    Stage::Review,
+                    &esc_detail,
+                    0,
+                    credits.unwrap_or(0.0),
+                    self.config.limits.max_credits_per_issue,
+                ));
+                self.ports
+                    .github
+                    .comment_issue(&self.ctx.repo, pr.number, &esc_comment)
+                    .await?;
+
+                self.emit_escalation_triggered(
+                    &corr,
+                    LABEL_NEEDS_HUMAN,
+                    ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                    None,
+                );
+
+                return Ok(CycleOutcome::PeerReviewFailed {
+                    pr_number: pr.number,
+                    escalated: true,
+                    reason_code: ATTEMPT_MARKER_FORMAT_FAILED_REASON.to_string(),
+                });
+            }
+        };
         let failure_comment = self.redact(&format_review_failure_comment(
             reason_code,
             detail,
