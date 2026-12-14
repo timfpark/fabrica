@@ -1817,6 +1817,36 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
     assert_eq!(page2.recent_events.len(), 3);
     assert!(page2.recent_events[0].seq < page1.recent_events.last().unwrap().seq);
 
+    // 5. Malformed query/path parameters return 400 application/json ApiErrorResponse
+    for (path, expected_error) in [
+        ("/v1/agents?from=not-a-timestamp", "invalid_query"),
+        ("/v1/agents/agent-a/activity?limit=abc", "invalid_query"),
+        ("/v1/agents/%FF/activity", "invalid_path"),
+    ] {
+        let resp = client
+            .get(format!("{base_url}{path}"))
+            .bearer_auth("agents-read")
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("GET {path} failed: {err}"));
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected application/json for {path}, got {content_type:?}"
+        );
+        let err: ApiErrorResponse = resp
+            .json()
+            .await
+            .unwrap_or_else(|parse_err| panic!("expected JSON error for {path}: {parse_err}"));
+        assert_eq!(err.error, expected_error, "{path}");
+        assert!(!err.message.trim().is_empty(), "{path}");
+    }
+
     server_handle.abort();
 }
 
