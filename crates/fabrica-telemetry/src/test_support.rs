@@ -127,6 +127,8 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 },
                 accepted_event_ids,
                 accepted_event_seqs,
+                projections_applied: false,
+                updated_fleet_states: Vec::new(),
             })
         })
     }

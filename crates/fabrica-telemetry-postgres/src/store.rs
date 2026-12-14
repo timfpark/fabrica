@@ -260,33 +260,42 @@ async fn get_fleet_state_for_update_tx(
     row.as_ref().map(row_to_fleet_state).transpose()
 }
 
+#[derive(Default)]
+struct FleetBatchGroup<'a> {
+    records: Vec<&'a LogRecord>,
+    max_seq: Option<i64>,
+}
+
 async fn project_fleet_batch_tx(
     tx: &mut Transaction<'_, Postgres>,
-    records: &[&LogRecord],
-) -> Result<(), TelemetryStoreError> {
+    records: &[(&LogRecord, i64)],
+) -> Result<Vec<(AgentFleetStateRecord, Option<i64>)>, TelemetryStoreError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
-    let mut by_key: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
-    for &record in records {
+    let mut by_key: BTreeMap<(&str, &str), FleetBatchGroup<'_>> = BTreeMap::new();
+    for &(record, seq) in records {
         if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
             continue;
         }
-        by_key
+        let entry = by_key
             .entry((record.repo.as_str(), record.agent.as_str()))
-            .or_default()
-            .push(record);
+            .or_default();
+        entry.records.push(record);
+        entry.max_seq = Some(entry.max_seq.map_or(seq, |prev| prev.max(seq)));
     }
 
+    let mut updated_states = Vec::new();
     for ((repo, agent), mut group) in by_key {
         let existing = get_fleet_state_for_update_tx(tx, repo, agent).await?;
-        if let Some(updated) = project_fleet_events(existing.as_ref(), &mut group) {
+        if let Some(updated) = project_fleet_events(existing.as_ref(), &mut group.records) {
             upsert_fleet_state_exec(&mut **tx, &updated).await?;
+            updated_states.push((updated, group.max_seq));
         }
     }
 
-    Ok(())
+    Ok(updated_states)
 }
 
 async fn upsert_participant_tx(
@@ -391,7 +400,10 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
         Box::pin(async move {
             if events.is_empty() {
-                return Ok(IngestEventsOutcome::default());
+                return Ok(IngestEventsOutcome {
+                    projections_applied: true,
+                    ..IngestEventsOutcome::default()
+                });
             }
 
             let mut tx = self.pool.begin().await.map_err(|e| {
@@ -403,7 +415,7 @@ impl TelemetryStore for PostgresTelemetryStore {
             let mut response = IngestResponse::default();
             let mut accepted_event_ids = Vec::new();
             let mut accepted_event_seqs = Vec::new();
-            let mut fleet_records: Vec<&LogRecord> = Vec::new();
+            let mut fleet_records: Vec<(&LogRecord, i64)> = Vec::new();
 
             for record in events {
                 if record.event_id.trim().is_empty()
@@ -482,7 +494,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 ) && !record.repo.trim().is_empty()
                     && !record.agent.trim().is_empty()
                 {
-                    fleet_records.push(record);
+                    fleet_records.push((record, seq));
                 }
                 if let Some(participant) = extract_issue_participant(record) {
                     upsert_participant_tx(&mut tx, &participant).await?;
@@ -492,7 +504,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                 }
             }
 
-            project_fleet_batch_tx(&mut tx, &fleet_records).await?;
+            let updated_fleet_states = project_fleet_batch_tx(&mut tx, &fleet_records).await?;
 
             tx.commit().await.map_err(|e| {
                 TelemetryStoreError::Query(format!("failed to commit ingest_events tx: {e}"))
@@ -502,6 +514,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                 response,
                 accepted_event_ids,
                 accepted_event_seqs,
+                projections_applied: true,
+                updated_fleet_states,
             })
         })
     }

@@ -2,41 +2,51 @@ use crate::convert::{agent_role_to_str, format_ts, u64_to_i64};
 use crate::store::{get_fleet_state_conn, upsert_fleet_state_conn};
 use fabrica_core::telemetry::LogRecord;
 use fabrica_core::telemetry_api::{
-    ExecutionBaselineRecord, IssueParticipantRecord, TelemetryStoreError,
+    AgentFleetStateRecord, ExecutionBaselineRecord, IssueParticipantRecord, TelemetryStoreError,
     project_execution_baseline as core_project_execution_baseline, project_fleet_events,
 };
 use rusqlite::{Transaction, params};
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+struct FleetBatchGroup<'a> {
+    records: Vec<&'a LogRecord>,
+    max_seq: Option<i64>,
+}
+
 /// Projects accepted `runner.heartbeat` and `runner.stopped` events into `agent_fleet_state`
-/// inside an active SQLite transaction using `fabrica-core`'s canonical fleet projector.
+/// inside an active SQLite transaction using `fabrica-core`'s canonical fleet projector,
+/// returning each updated snapshot paired with the max accepted `seq` for its `(repo, agent)`.
 pub fn project_fleet_batch(
     tx: &Transaction<'_>,
-    records: &[&LogRecord],
-) -> Result<(), TelemetryStoreError> {
+    records: &[(&LogRecord, i64)],
+) -> Result<Vec<(AgentFleetStateRecord, Option<i64>)>, TelemetryStoreError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
-    let mut by_key: BTreeMap<(&str, &str), Vec<&LogRecord>> = BTreeMap::new();
-    for &record in records {
+    let mut by_key: BTreeMap<(&str, &str), FleetBatchGroup<'_>> = BTreeMap::new();
+    for &(record, seq) in records {
         if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
             continue;
         }
-        by_key
+        let entry = by_key
             .entry((record.repo.as_str(), record.agent.as_str()))
-            .or_default()
-            .push(record);
+            .or_default();
+        entry.records.push(record);
+        entry.max_seq = Some(entry.max_seq.map_or(seq, |prev| prev.max(seq)));
     }
 
+    let mut updated_states = Vec::new();
     for ((repo, agent), mut group) in by_key {
         let existing = get_fleet_state_conn(tx, repo, agent)?;
-        if let Some(updated) = project_fleet_events(existing.as_ref(), &mut group) {
+        if let Some(updated) = project_fleet_events(existing.as_ref(), &mut group.records) {
             upsert_fleet_state_conn(tx, &updated)?;
+            updated_states.push((updated, group.max_seq));
         }
     }
 
-    Ok(())
+    Ok(updated_states)
 }
 
 /// Upserts a single [`IssueParticipantRecord`] within an active transaction.

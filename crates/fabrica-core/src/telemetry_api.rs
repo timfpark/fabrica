@@ -47,6 +47,17 @@ pub struct IngestEventsOutcome {
     pub accepted_event_ids: Vec<String>,
     /// `(event_id, seq)` pairs for newly inserted records in insertion order.
     pub accepted_event_seqs: Vec<(String, i64)>,
+    /// `true` when the store atomically projected `agent_fleet_state`,
+    /// `issue_participants`, and `execution_baselines` inside `ingest_events`.
+    ///
+    /// When `true`, callers such as `TelemetryIngestionService` skip redundant
+    /// post-ingest re-projection and publish live SSE `fleet.updated` notifications
+    /// directly from [`Self::updated_fleet_states`].
+    pub projections_applied: bool,
+    /// Committed `(state, max_seq)` fleet snapshots updated atomically during
+    /// `ingest_events`, carrying the maximum accepted `telemetry_events.seq` for each
+    /// updated `(repo, agent)` key.
+    pub updated_fleet_states: Vec<(AgentFleetStateRecord, Option<i64>)>,
 }
 
 // ---------- Fleet liveness model (ADR 0007 Section 2) ----------
@@ -2319,9 +2330,13 @@ pub trait TelemetryStore: Send + Sync {
     /// Persists validated [`LogRecord`] events idempotently by `event_id`
     /// (`ON CONFLICT DO NOTHING`) and returns the newly inserted `event_id`s.
     ///
-    /// Adapters may persist raw events and their projections atomically within a single
-    /// storage transaction; otherwise callers rely on [`TelemetryStore`] projection methods
-    /// and re-projection on retry or recovery.
+    /// Adapters that persist raw events and their `agent_fleet_state`, `issue_participants`,
+    /// and `execution_baselines` projections atomically within a single storage transaction
+    /// should set [`IngestEventsOutcome::projections_applied`] to `true` and populate
+    /// [`IngestEventsOutcome::updated_fleet_states`] with each committed fleet snapshot and
+    /// its max accepted `seq`. Non-transactional adapters leave `projections_applied` as
+    /// `false` so callers run [`TelemetryStore`] projection methods and retry/recovery
+    /// re-projection.
     fn ingest_events<'a>(
         &'a self,
         events: &'a [LogRecord],
