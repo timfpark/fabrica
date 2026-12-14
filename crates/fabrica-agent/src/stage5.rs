@@ -13,9 +13,9 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
     actionable_unresolved_review_threads, active_changes_requested_reviews,
-    are_required_approvals_met, check_run_duration_ms, classify_ci_failure,
-    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
-    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
+    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
+    format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_pending_main_baseline_for_failures,
     is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
     summarize_check_runs,
@@ -33,7 +33,6 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Write as _;
 use std::time::Duration;
 
 const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
@@ -232,47 +231,11 @@ impl IssueAgentRunner {
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
 
-                let mut thread_entries: Vec<CommentEntry> = Vec::new();
-                let mut expected_ids: Vec<String> = Vec::new();
-                let mut real_thread_ids: HashSet<String> = HashSet::new();
-
-                for thread in &unresolved_threads {
-                    real_thread_ids.insert(thread.id.clone());
-                    expected_ids.push(thread.id.clone());
-                    let mut body = String::new();
-                    let loc = match (&thread.path, thread.line) {
-                        (Some(p), Some(l)) => format!("{p}:{l}"),
-                        (Some(p), None) => p.clone(),
-                        _ => "(general)".to_string(),
-                    };
-                    let _ = writeln!(body, "Thread `{}` ({loc}):", thread.id);
-                    for c in &thread.comments {
-                        let _ = writeln!(body, "- @{}: {}", c.author, c.body);
-                    }
-                    thread_entries.push(CommentEntry {
-                        id: thread.id.clone(),
-                        resolved: false,
-                        body,
-                    });
-                }
-
-                // If `CHANGES_REQUESTED` was posted without inline threads (e.g. folded into body),
-                // synthesize review-level entries only for each reviewer's active latest
-                // `CHANGES_REQUESTED` review (never superseded historical reviews).
-                if thread_entries.is_empty() && changes_requested {
-                    for rev in &active_changes_requested {
-                        let syn_id = format!("review:{}", rev.id);
-                        expected_ids.push(syn_id.clone());
-                        thread_entries.push(CommentEntry {
-                            id: syn_id.clone(),
-                            resolved: false,
-                            body: format!(
-                                "Review `{syn_id}` by @{} (CHANGES_REQUESTED):\n{}",
-                                rev.author, rev.body
-                            ),
-                        });
-                    }
-                }
+                let feedback_entries =
+                    build_stage5a_feedback_entries(&unresolved_threads, &active_changes_requested);
+                let thread_entries = feedback_entries.thread_entries;
+                let expected_ids = feedback_entries.expected_ids;
+                let real_thread_ids = feedback_entries.real_thread_ids;
 
                 let prior_head_sha = self
                     .ports

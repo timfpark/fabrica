@@ -5907,7 +5907,11 @@ mod tests {
             assert_eq!(req.stage, Stage::Feedback);
             assert_eq!(
                 req.validation_ctx.expected_unresolved_thread_ids,
-                vec!["PRRT_1".to_string(), "PRRT_2".to_string()]
+                vec![
+                    "PRRT_1".to_string(),
+                    "PRRT_2".to_string(),
+                    "review:1".to_string(),
+                ]
             );
             Ok(ok_stage_result(
                 StageOutput::Feedback(FeedbackOutput {
@@ -5927,6 +5931,12 @@ mod tests {
                             action: DispositionAction::Deferred,
                             rationale: "Out of scope for this story.".to_string(),
                             commit_sha: None,
+                        },
+                        FeedbackDisposition {
+                            thread_id: "review:1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Addressed inline findings from review.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
                         },
                     ],
                     commits_created: true,
@@ -6455,6 +6465,298 @@ mod tests {
                 pr_number: 72,
                 head_sha: sha_new,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_includes_folded_findings_review_body_alongside_inline_threads() {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(78, 12, "agent-alpha", &sha_before, &[], &[])];
+        gh_state.pr_reviews.insert(
+            78,
+            vec![PrReview {
+                id: 501,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_before.clone()),
+                body: "Please fix the issues below.\n\n## Findings\n\n- **[blocking]** `src/other.rs:42`: Missing guard on folded file."
+                    .to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            78,
+            vec![PrReviewThread {
+                id: "PRRT_INLINE_1".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "PRRC_1".to_string(),
+                    database_id: Some(1),
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    body: "Handle zero-length input.".to_string(),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+                }],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            assert_eq!(
+                req.validation_ctx.expected_unresolved_thread_ids,
+                vec!["PRRT_INLINE_1".to_string(), "review:501".to_string()],
+                "Stage 5a must include both inline threads and non-empty CHANGES_REQUESTED review bodies"
+            );
+            assert!(req.rendered_prompt.contains("Handle zero-length input."));
+            assert!(req.rendered_prompt.contains("## Findings"));
+            assert!(
+                req.rendered_prompt
+                    .contains("Missing guard on folded file.")
+            );
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Addressed inline thread and folded finding.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![
+                        FeedbackDisposition {
+                            thread_id: "PRRT_INLINE_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Handled empty input.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                        FeedbackDisposition {
+                            thread_id: "review:501".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Added guard in src/other.rs:42.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                    ],
+                    commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.5,
+            ))
+        })]);
+        let local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            local_checks,
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 78,
+                head_sha: sha_after,
+            }
+        );
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.thread_replies.len(), 1);
+        assert_eq!(guard.thread_replies[0].1, "PRRT_INLINE_1");
+        assert_eq!(
+            guard.resolved_threads,
+            vec![(78, "PRRT_INLINE_1".to_string())]
+        );
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 78
+                    && body.contains("`review:501`")
+                    && body.contains("Added guard in src/other.rs:42.")
+            }),
+            "synthetic review:501 disposition must be recorded in the PR summary comment"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_includes_second_reviewer_body_only_changes_requested_and_skips_empty_body() {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(79, 12, "agent-alpha", &sha_before, &[], &[])];
+        gh_state.pr_reviews.insert(
+            79,
+            vec![
+                // Reviewer A left an inline-only review with a whitespace-only body -> must NOT create review:601.
+                PrReview {
+                    id: 601,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_before.clone()),
+                    body: "   \n\t ".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+                },
+                // Reviewer B left a body-only CHANGES_REQUESTED review -> MUST create review:602.
+                PrReview {
+                    id: 602,
+                    author: "human-maintainer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_before.clone()),
+                    body: "Please also document the concurrency invariant.".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.pr_review_threads.insert(
+            79,
+            vec![PrReviewThread {
+                id: "PRRT_A_1".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(14),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "PRRC_A_1".to_string(),
+                    database_id: Some(2),
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    body: "Avoid unwrap here.".to_string(),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+                }],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            assert_eq!(
+                req.validation_ctx.expected_unresolved_thread_ids,
+                vec!["PRRT_A_1".to_string(), "review:602".to_string()],
+                "Stage 5a must include Reviewer B's body-only review and skip Reviewer A's empty-body review"
+            );
+            assert!(req.rendered_prompt.contains("Avoid unwrap here."));
+            assert!(
+                req.rendered_prompt
+                    .contains("Please also document the concurrency invariant.")
+            );
+            assert!(!req.rendered_prompt.contains("review:601"));
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Addressed Reviewer A inline thread and Reviewer B review body."
+                        .to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![
+                        FeedbackDisposition {
+                            thread_id: "PRRT_A_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Replaced unwrap with error propagation.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                        FeedbackDisposition {
+                            thread_id: "review:602".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Documented concurrency invariant.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                    ],
+                    commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.5,
+            ))
+        })]);
+        let local_checks = FakeLocalChecks::new(vec![gate_result(true, 0, "")]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            local_checks,
+            FakeRuntime::new(),
+            telemetry,
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 79,
+                head_sha: sha_after,
+            }
+        );
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.thread_replies.len(), 1);
+        assert_eq!(guard.thread_replies[0].1, "PRRT_A_1");
+        assert_eq!(guard.resolved_threads, vec![(79, "PRRT_A_1".to_string())]);
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 79
+                    && body.contains("`review:602`")
+                    && body.contains("Documented concurrency invariant.")
+            }),
+            "Reviewer B's synthetic review:602 disposition must appear in the summary comment"
         );
     }
 

@@ -9,6 +9,7 @@ use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
     FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
 };
+use crate::prompt::CommentEntry;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -608,6 +609,74 @@ pub fn actionable_unresolved_review_threads(
         .filter(|t| is_review_thread_actionable(pr_author, t))
         .cloned()
         .collect()
+}
+
+/// Stage 5a feedback prompt entries combining actionable unresolved inline review threads
+/// with synthetic `review:<id>` entries for active `CHANGES_REQUESTED` reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackReviewEntries {
+    pub thread_entries: Vec<CommentEntry>,
+    pub expected_ids: Vec<String>,
+    pub real_thread_ids: BTreeSet<String>,
+}
+
+/// Builds Stage 5a `review_threads` prompt entries, expected disposition IDs, and the set of real
+/// inline review thread IDs.
+///
+/// Every actionable unresolved inline thread is included, and a synthetic `review:<id>` entry is
+/// synthesized for every active `CHANGES_REQUESTED` review whose `body` is non-empty after
+/// trimming (skipping only empty or whitespace-only bodies), even when unresolved inline threads
+/// also exist. This ensures neither Stage 4 folded `## Findings` nor top-level human review
+/// instructions are silently dropped.
+pub fn build_stage5a_feedback_entries(
+    unresolved_threads: &[PrReviewThread],
+    active_changes_requested: &[&PrReview],
+) -> FeedbackReviewEntries {
+    let mut thread_entries = Vec::new();
+    let mut expected_ids = Vec::new();
+    let mut real_thread_ids = BTreeSet::new();
+
+    for thread in unresolved_threads {
+        real_thread_ids.insert(thread.id.clone());
+        expected_ids.push(thread.id.clone());
+        let mut body = String::new();
+        let loc = match (&thread.path, thread.line) {
+            (Some(p), Some(l)) => format!("{p}:{l}"),
+            (Some(p), None) => p.clone(),
+            _ => "(general)".to_string(),
+        };
+        let _ = writeln!(body, "Thread `{}` ({loc}):", thread.id);
+        for c in &thread.comments {
+            let _ = writeln!(body, "- @{}: {}", c.author, c.body);
+        }
+        thread_entries.push(CommentEntry {
+            id: thread.id.clone(),
+            resolved: false,
+            body,
+        });
+    }
+
+    for rev in active_changes_requested {
+        if rev.body.trim().is_empty() {
+            continue;
+        }
+        let syn_id = format!("review:{}", rev.id);
+        expected_ids.push(syn_id.clone());
+        thread_entries.push(CommentEntry {
+            id: syn_id.clone(),
+            resolved: false,
+            body: format!(
+                "Review `{syn_id}` by @{} (CHANGES_REQUESTED):\n{}",
+                rev.author, rev.body
+            ),
+        });
+    }
+
+    FeedbackReviewEntries {
+        thread_entries,
+        expected_ids,
+        real_thread_ids,
+    }
 }
 
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
@@ -1654,6 +1723,116 @@ mod tests {
             Vec::<&PrReview>::new()
         );
         assert!(!has_active_changes_requested("agent-author", &cleared));
+    }
+
+    #[test]
+    fn build_stage5a_feedback_entries_includes_folded_findings_and_multi_reviewer_bodies_and_skips_empty_bodies()
+     {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+
+        // Scenario 1: Single reviewer with both an inline thread and folded `## Findings` in body.
+        let inline_thread = PrReviewThread {
+            id: "PRRT_1".to_string(),
+            is_resolved: false,
+            is_outdated: false,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            comments: vec![PrReviewThreadComment {
+                id: "PRRC_1".to_string(),
+                database_id: Some(1),
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                body: "Fix inline bug.".to_string(),
+                created_at: Some(t1),
+            }],
+        };
+        let mixed_review = PrReview {
+            id: 101,
+            author: "agent-peer".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Summary\n\n## Findings\n\n- **[blocking]** `src/other.rs:9`: Folded issue."
+                .to_string(),
+            submitted_at: Some(t1),
+        };
+        let entries =
+            build_stage5a_feedback_entries(std::slice::from_ref(&inline_thread), &[&mixed_review]);
+        assert_eq!(
+            entries.expected_ids,
+            vec!["PRRT_1".to_string(), "review:101".to_string()]
+        );
+        assert_eq!(
+            entries.real_thread_ids,
+            BTreeSet::from(["PRRT_1".to_string()])
+        );
+        assert_eq!(entries.thread_entries.len(), 2);
+        assert_eq!(entries.thread_entries[0].id, "PRRT_1");
+        assert!(entries.thread_entries[0].body.contains("Fix inline bug."));
+        assert_eq!(entries.thread_entries[1].id, "review:101");
+        assert!(entries.thread_entries[1].body.contains("## Findings"));
+        assert!(entries.thread_entries[1].body.contains("Folded issue."));
+
+        // Scenario 2: Multi-reviewer — Reviewer A has inline thread + empty/whitespace body,
+        // Reviewer B has non-empty body-only CHANGES_REQUESTED.
+        let empty_body_review = PrReview {
+            id: 201,
+            author: "agent-peer".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: String::new(),
+            submitted_at: Some(t1),
+        };
+        let whitespace_body_review = PrReview {
+            id: 202,
+            author: "agent-peer-2".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "  \n\t  ".to_string(),
+            submitted_at: Some(t1),
+        };
+        let body_only_human_review = PrReview {
+            id: 203,
+            author: "human-maintainer".to_string(),
+            author_association: AuthorAssociation::Owner,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Please update the migration docs.".to_string(),
+            submitted_at: Some(t2),
+        };
+
+        let multi = build_stage5a_feedback_entries(
+            &[inline_thread],
+            &[
+                &empty_body_review,
+                &whitespace_body_review,
+                &body_only_human_review,
+            ],
+        );
+        assert_eq!(
+            multi.expected_ids,
+            vec!["PRRT_1".to_string(), "review:203".to_string()]
+        );
+        assert_eq!(
+            multi.real_thread_ids,
+            BTreeSet::from(["PRRT_1".to_string()])
+        );
+        assert_eq!(multi.thread_entries.len(), 2);
+        assert!(
+            multi.thread_entries[1]
+                .body
+                .contains("Please update the migration docs.")
+        );
+
+        // Scenario 3: Empty/whitespace-only review without inline threads creates no spurious entries.
+        let empty_only =
+            build_stage5a_feedback_entries(&[], &[&empty_body_review, &whitespace_body_review]);
+        assert_eq!(empty_only.expected_ids, Vec::<String>::new());
+        assert_eq!(empty_only.thread_entries, Vec::<CommentEntry>::new());
+        assert_eq!(empty_only.real_thread_ids, BTreeSet::new());
     }
 
     #[test]
