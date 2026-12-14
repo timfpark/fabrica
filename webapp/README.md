@@ -42,18 +42,49 @@ FABRICA_TELEMETRY_PORT=8090 npm run dev
 
 ## Scripts
 
-| Command                | Purpose                                                                      |
-|------------------------|------------------------------------------------------------------------------|
-| `npm run dev`          | Start Vite dev server on `127.0.0.1:5180` with same-origin `/v1` proxy       |
-| `npm run build`        | Build production static bundle to `webapp/dist/`                             |
-| `npm run preview`      | Preview the built `webapp/dist/` bundle on `127.0.0.1:5180`                  |
-| `npm run api:generate` | Regenerate `src/api/generated/schema.d.ts` from `openapi.json`               |
-| `npm run api:check`    | Verify `src/api/generated/schema.d.ts` matches `openapi.json` without edits  |
-| `npm run format`       | Format source and config files with Prettier 3                               |
-| `npm run format:check` | Verify Prettier formatting without modifying files                           |
-| `npm run lint`         | Run Oxlint 1 + `oxlint-tsgolint` (`--type-aware --deny-warnings`)            |
-| `npm run typecheck`    | Run TypeScript 6.0 type checking (`tsc --noEmit`)                            |
-| `npm run test`         | Run Vitest 5 unit and component tests (`jsdom` + Testing Library)            |
+| Command                    | Purpose                                                                        |
+|----------------------------|--------------------------------------------------------------------------------|
+| `npm run dev`              | Start Vite dev server on `127.0.0.1:5180` with same-origin `/v1` proxy         |
+| `npm run build`            | Build production static bundle to `webapp/dist/`                               |
+| `npm run preview`          | Preview the built `webapp/dist/` bundle on `127.0.0.1:5180`                    |
+| `npm run api:generate`     | Regenerate `src/api/generated/schema.d.ts` from `openapi.json`                 |
+| `npm run api:check`        | Verify `src/api/generated/schema.d.ts` matches `openapi.json` without edits    |
+| `npm run format`           | Format source and config files with Prettier 3                                 |
+| `npm run format:check`     | Verify Prettier formatting without modifying files                             |
+| `npm run lint`             | Run Oxlint 1 + `oxlint-tsgolint` (`--type-aware --deny-warnings`)              |
+| `npm run typecheck`        | Run TypeScript 6.0 type checking (`tsc --noEmit`)                              |
+| `npm run test`             | Run Vitest 5 unit and component tests (`jsdom` + Testing Library)              |
+| `npm run test:e2e:install` | Install the pinned Playwright Chromium browser binary (`ignore-scripts=true`)  |
+| `npm run test:e2e`         | Run Playwright real-browser E2E tests against embedded `fabrica-telemetry-api` |
+
+## Browser E2E tests (Playwright)
+
+`webapp/playwright.config.ts` launches a local `fabrica-telemetry-api` instance serving the embedded `webapp/dist/` bundle on an ephemeral loopback port against a fresh, deterministically seeded multi-repo SQLite database (`webapp/e2e/seedFixture.ts`).
+
+Because `webapp/.npmrc` sets `ignore-scripts=true`, Playwright browser binaries are not downloaded automatically during `npm ci`. Install Chromium explicitly once per machine or container:
+
+```bash
+cd webapp
+npm ci
+npm run test:e2e:install
+```
+
+Before running the Playwright suite, build the production SPA bundle and compile `fabrica-telemetry-api` with the default `embed-ui` Cargo feature so the binary embeds the latest `webapp/dist/` assets:
+
+```bash
+# From the repository root
+(cd webapp && npm run build)
+cargo build -p fabrica-telemetry-api
+
+# Run the browser E2E suite
+cd webapp
+npm run test:e2e
+```
+
+* Set `FABRICA_TELEMETRY_API_BIN=/path/to/fabrica-telemetry-api` to test a specific prebuilt binary instead of auto-discovering `target/debug/` or `target/release/`.
+* Set `PLAYWRIGHT_BROWSERS_PATH` if you need to cache Chromium in a custom directory.
+* On failure, Playwright retains traces and screenshots under `webapp/test-results/` (inspect with `npx playwright show-trace <trace.zip>`).
+* `./tools/check` intentionally runs only fast Vitest unit/component tests (`npm run test`) and does not invoke browser E2E tests.
 
 ## Architecture and conventions
 

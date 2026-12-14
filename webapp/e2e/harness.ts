@@ -1,0 +1,132 @@
+import { expect } from "@playwright/test";
+import type { Page, Response } from "@playwright/test";
+
+export interface CspViolationRecord {
+  readonly violatedDirective: string;
+  readonly effectiveDirective: string;
+  readonly blockedURI: string;
+  readonly sourceFile: string;
+  readonly lineNumber: number;
+  readonly columnNumber: number;
+  readonly disposition: string;
+}
+
+declare global {
+  interface Window {
+    fabricaCspViolations?: Array<CspViolationRecord>;
+  }
+}
+
+export interface BrowserGuards {
+  readonly consoleErrors: Array<string>;
+  readonly pageErrors: Array<string>;
+  getCspViolations(): Promise<ReadonlyArray<CspViolationRecord>>;
+  assertClean(context?: string): Promise<void>;
+}
+
+/**
+ * Installs document-level `securitypolicyviolation`, console error, and uncaught
+ * page error listeners before any navigation occurs.
+ */
+export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
+  const consoleErrors: Array<string> = [];
+  const pageErrors: Array<string> = [];
+
+  await page.addInitScript(() => {
+    window.fabricaCspViolations = [];
+    document.addEventListener("securitypolicyviolation", (event) => {
+      window.fabricaCspViolations?.push({
+        violatedDirective: event.violatedDirective,
+        effectiveDirective: event.effectiveDirective,
+        blockedURI: event.blockedURI,
+        sourceFile: event.sourceFile,
+        lineNumber: event.lineNumber,
+        columnNumber: event.columnNumber,
+        disposition: event.disposition,
+      });
+    });
+  });
+
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      consoleErrors.push(msg.text());
+    }
+  });
+
+  page.on("pageerror", (err) => {
+    pageErrors.push(err.message);
+  });
+
+  async function getCspViolations(): Promise<
+    ReadonlyArray<CspViolationRecord>
+  > {
+    return page.evaluate(() => window.fabricaCspViolations ?? []);
+  }
+
+  async function assertClean(context = "page"): Promise<void> {
+    const violations = await getCspViolations();
+    expect(
+      violations,
+      `Expected zero CSP securitypolicyviolation events on ${context}`,
+    ).toEqual([]);
+    expect(
+      pageErrors,
+      `Expected zero uncaught page errors on ${context}`,
+    ).toEqual([]);
+    expect(
+      consoleErrors,
+      `Expected zero console error messages on ${context}`,
+    ).toEqual([]);
+  }
+
+  return {
+    consoleErrors,
+    pageErrors,
+    getCspViolations,
+    assertClean,
+  };
+}
+
+/**
+ * Asserts that an embedded UI document response carries ADR 0008's strict CSP
+ * (`default-src 'none'`, `script-src 'self'`, `style-src 'self'`).
+ */
+export function assertStrictUiCspHeader(
+  response: Response | null,
+  routeLabel: string,
+): void {
+  expect(
+    response,
+    `Expected HTTP response when loading ${routeLabel}`,
+  ).not.toBeNull();
+  expect(
+    response?.status(),
+    `Expected HTTP 200 on ${routeLabel} (verify fabrica-telemetry-api was built with default embed-ui feature)`,
+  ).toBe(200);
+
+  const csp = response?.headers()["content-security-policy"] ?? "";
+  expect(csp, `Expected strict CSP header on ${routeLabel}`).toContain(
+    "default-src 'none'",
+  );
+  expect(csp, `Expected script-src 'self' on ${routeLabel}`).toContain(
+    "script-src 'self'",
+  );
+  expect(csp, `Expected style-src 'self' on ${routeLabel}`).toContain(
+    "style-src 'self'",
+  );
+}
+
+/**
+ * Verifies zero inline `style` attributes appear anywhere in the rendered DOM,
+ * preserving ADR 0008's `style-src 'self'` invariant without `'unsafe-inline'`.
+ */
+export async function assertZeroInlineStyleAttributes(
+  page: Page,
+  context: string,
+): Promise<void> {
+  const inlineStyleCount = await page.locator("[style]").count();
+  expect(
+    inlineStyleCount,
+    `Expected zero inline style attributes on ${context}`,
+  ).toBe(0);
+}

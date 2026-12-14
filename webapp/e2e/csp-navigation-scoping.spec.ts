@@ -1,0 +1,392 @@
+import { expect, test } from "@playwright/test";
+import {
+  AGENT_ALEJANDRO,
+  AGENT_ALEJANDRO_ENCODED,
+  AGENT_BEATRIZ,
+  AGENT_BEATRIZ_ENCODED,
+  AGENT_CARLOS,
+  ALL_SEVEN_ROUTES,
+  CI_CHECK_NAME,
+  COMMAND_FINGERPRINT,
+  ISSUE_ALPHA_ACTIVE,
+  ISSUE_ALPHA_MERGED,
+  ISSUE_BETA_HANDOFF,
+  ISSUE_BETA_MERGED,
+  REPO_ALPHA,
+  REPO_BETA,
+} from "./fixtureData.ts";
+import {
+  assertStrictUiCspHeader,
+  assertZeroInlineStyleAttributes,
+  attachBrowserGuards,
+} from "./harness.ts";
+
+test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
+  test("renders all seven routes under strict CSP with zero violations or console errors", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    for (const route of ALL_SEVEN_ROUTES) {
+      const response = await page.goto(route.path, {
+        waitUntil: "domcontentloaded",
+      });
+      assertStrictUiCspHeader(response, `${route.name} (${route.path})`);
+
+      await expect(
+        page.getByRole("heading", { level: 1, name: route.expectedHeading }),
+      ).toBeVisible();
+
+      // Ensure async data fetch settles out of loading state.
+      await expect(page.getByText(/^Loading /)).toHaveCount(0);
+
+      await assertZeroInlineStyleAttributes(page, route.name);
+      await guards.assertClean(route.name);
+    }
+  });
+
+  test("renders and interactively inspects all three declarative SVG charts under style-src 'self'", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    // 1 & 2. /kpis: 7-bucket PhaseWaitStackedBar + Command/CI TrendSparkline charts
+    const kpisResponse = await page.goto("/kpis", {
+      waitUntil: "domcontentloaded",
+    });
+    assertStrictUiCspHeader(kpisResponse, "/kpis");
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: "Engineering KPIs & Baselines",
+      }),
+    ).toBeVisible();
+
+    // Chart 1: 7-bucket stacked phase-wait bar
+    const phaseWaitSvg = page.locator(
+      'svg[role="img"][aria-label*="7-bucket additive mean phase-wait breakdown"]',
+    );
+    await expect(phaseWaitSvg).toBeVisible();
+    expect(await phaseWaitSvg.locator("rect").count()).toBeGreaterThanOrEqual(
+      7,
+    );
+
+    const legendButtons = page.locator(
+      'ul[aria-label="Phase-wait legend"] button',
+    );
+    await expect(legendButtons).toHaveCount(7);
+    await legendButtons.first().click();
+    await expect(page.getByTestId("phase-wait-inspector")).toContainText(
+      "Mean",
+    );
+
+    // Chart 2: Rolling Command & CI baseline TrendSparkline charts (PR + main)
+    await expect(page.getByText(COMMAND_FINGERPRINT).first()).toBeVisible();
+    await expect(page.getByText(CI_CHECK_NAME).first()).toBeVisible();
+
+    const sparklineSvgs = page.locator(
+      'svg[role="img"][aria-label*="samples chronologically"]',
+    );
+    await expect(sparklineSvgs.first()).toBeVisible();
+    expect(await sparklineSvgs.count()).toBeGreaterThanOrEqual(4);
+    await expect(sparklineSvgs.first().locator("path")).toHaveCount(1);
+    expect(
+      await sparklineSvgs.first().locator("circle").count(),
+    ).toBeGreaterThanOrEqual(2);
+
+    const inspectSparklineBtn = page
+      .getByRole("button", { name: /^Inspect .* samples/ })
+      .first();
+    await inspectSparklineBtn.focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(inspectSparklineBtn).toContainText("/");
+
+    await assertZeroInlineStyleAttributes(page, "/kpis charts");
+    await guards.assertClean("/kpis charts");
+
+    // Chart 3: /issues/101?repo=octo%2Falpha: horizontal PhaseGanttTimeline
+    const issuePath = `/issues/${ISSUE_ALPHA_MERGED}?repo=${encodeURIComponent(REPO_ALPHA)}`;
+    const issueResponse = await page.goto(issuePath, {
+      waitUntil: "domcontentloaded",
+    });
+    assertStrictUiCspHeader(issueResponse, issuePath);
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name: `Issue #${ISSUE_ALPHA_MERGED}`,
+      }),
+    ).toBeVisible();
+
+    const ganttContainer = page.getByTestId("phase-gantt-timeline");
+    await expect(ganttContainer).toBeVisible();
+
+    const ganttSvg = ganttContainer.locator(
+      'svg[role="img"][aria-label*="Horizontal wall-clock phase-span timeline"]',
+    );
+    await expect(ganttSvg).toBeVisible();
+    expect(
+      await ganttSvg.locator('[data-testid^="gantt-bar-"]').count(),
+    ).toBeGreaterThanOrEqual(3);
+    expect(
+      await ganttSvg
+        .locator('[data-testid^="gantt-human-pause-band-"]')
+        .count(),
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      await ganttSvg.locator('[data-testid^="gantt-handoff-marker-"]').count(),
+    ).toBeGreaterThanOrEqual(1);
+
+    // Click a phase span bar and verify docked HTML inspector updates.
+    await ganttSvg.locator('[data-testid="gantt-bar-0"]').click();
+    await expect(page.getByTestId("phase-gantt-inspector")).toContainText(
+      "Span #1",
+    );
+
+    await assertZeroInlineStyleAttributes(page, "/issues/101 Gantt chart");
+    await guards.assertClean("/issues/101 Gantt chart");
+  });
+});
+
+test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
+  test("preserves %5Bbot%5D across client-side navigation from Fleet and Agents views", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    // Client-side navigation from Fleet card (/)
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const alejandroAlphaCard = page.getByRole("article", {
+      name: `${AGENT_ALEJANDRO} on ${REPO_ALPHA}`,
+    });
+    await expect(alejandroAlphaCard).toBeVisible();
+
+    await alejandroAlphaCard
+      .getByRole("link", { name: AGENT_ALEJANDRO })
+      .click();
+
+    await expect(page).toHaveURL(
+      new RegExp(`/agents/${AGENT_ALEJANDRO_ENCODED}(?:\\?.*)?$`),
+    );
+    await expect(
+      page.getByRole("heading", { level: 1, name: AGENT_ALEJANDRO }),
+    ).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByText(REPO_ALPHA).first()).toBeVisible();
+    await expect(main.getByText(REPO_BETA).first()).toBeVisible();
+
+    // Client-side navigation via Agents roster (/agents)
+    await page
+      .getByRole("navigation", { name: "Primary" })
+      .getByRole("link", { name: "Agents" })
+      .click();
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Agents" }),
+    ).toBeVisible();
+
+    await page.getByRole("link", { name: AGENT_BEATRIZ }).first().click();
+    await expect(page).toHaveURL(
+      new RegExp(`/agents/${AGENT_BEATRIZ_ENCODED}(?:\\?.*)?$`),
+    );
+    await expect(
+      page.getByRole("heading", { level: 1, name: AGENT_BEATRIZ }),
+    ).toBeVisible();
+
+    await guards.assertClean("client-side [bot] navigation");
+  });
+
+  test("serves SPA fallback cleanly on direct full-page load and reload of %5Bbot%5D URLs", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    const directPath = `/agents/${AGENT_ALEJANDRO_ENCODED}`;
+    const response = await page.goto(directPath, {
+      waitUntil: "domcontentloaded",
+    });
+    assertStrictUiCspHeader(response, directPath);
+    expect(page.url()).toContain(AGENT_ALEJANDRO_ENCODED);
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: AGENT_ALEJANDRO }),
+    ).toBeVisible();
+    await expect(page.getByTestId("agent-event-count")).toBeVisible();
+
+    // Reload preserves percent-encoded URL and renders activity without error.
+    const reloadResponse = await page.reload({ waitUntil: "domcontentloaded" });
+    assertStrictUiCspHeader(reloadResponse, `reload ${directPath}`);
+    expect(page.url()).toContain(AGENT_ALEJANDRO_ENCODED);
+    await expect(
+      page.getByRole("heading", { level: 1, name: AGENT_ALEJANDRO }),
+    ).toBeVisible();
+
+    // Direct load with both %5Bbot%5D and ?repo= query parameter.
+    const scopedBotPath = `/agents/${AGENT_BEATRIZ_ENCODED}?repo=${encodeURIComponent(REPO_BETA)}`;
+    const scopedResponse = await page.goto(scopedBotPath, {
+      waitUntil: "domcontentloaded",
+    });
+    assertStrictUiCspHeader(scopedResponse, scopedBotPath);
+    expect(page.url()).toContain(AGENT_BEATRIZ_ENCODED);
+    await expect(
+      page.getByRole("heading", { level: 1, name: AGENT_BEATRIZ }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Repository")).toHaveValue(REPO_BETA);
+
+    await guards.assertClean("direct [bot] deep-link load");
+  });
+});
+
+test.describe("All repositories vs. ?repo= scoping transitions", () => {
+  test("scopes Fleet, Issues, KPIs, Agents, and Backlog when switching repositories", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    // 1. Start in All repositories mode on /
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const repoSelect = page.getByLabel("Repository");
+    await expect(repoSelect).toHaveValue("");
+
+    await expect(
+      page.getByRole("article", {
+        name: `${AGENT_ALEJANDRO} on ${REPO_ALPHA}`,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("article", {
+        name: `${AGENT_BEATRIZ} on ${REPO_BETA}`,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("article", {
+        name: `${AGENT_CARLOS} on ${REPO_ALPHA}`,
+      }),
+    ).toBeVisible();
+
+    // 2. Scope to octo/alpha
+    await repoSelect.selectOption(REPO_ALPHA);
+    await expect(page).toHaveURL(/[?&]repo=octo(%2F|\/)alpha/);
+
+    await expect(
+      page.getByRole("article", {
+        name: `${AGENT_ALEJANDRO} on ${REPO_ALPHA}`,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("article", {
+        name: `${AGENT_BEATRIZ} on ${REPO_BETA}`,
+      }),
+    ).toHaveCount(0);
+
+    // 3. Navigate to /issues and verify ?repo=octo/alpha carries over & filters rows
+    const primaryNav = page.getByRole("navigation", { name: "Primary" });
+    await primaryNav.getByRole("link", { name: "Issues" }).click();
+    await expect(page).toHaveURL(/\/issues\?.*repo=octo(%2F|\/)alpha/);
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_ACTIVE}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_BETA_MERGED}` }),
+    ).toHaveCount(0);
+
+    // 4. Switch to octo/beta on /issues
+    await repoSelect.selectOption(REPO_BETA);
+    await expect(page).toHaveURL(/\/issues\?.*repo=octo(%2F|\/)beta/);
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_BETA_MERGED}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_BETA_HANDOFF}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
+    ).toHaveCount(0);
+
+    // 5. Carry ?repo=octo/beta to /kpis and /backlog
+    await primaryNav.getByRole("link", { name: "KPIs" }).click();
+    await expect(page).toHaveURL(/\/kpis\?.*repo=octo(%2F|\/)beta/);
+    await expect(page.getByTestId("kpi-merged-prs")).toContainText("1");
+
+    await primaryNav.getByRole("link", { name: "Backlog" }).click();
+    await expect(page).toHaveURL(/\/backlog\?.*repo=octo(%2F|\/)beta/);
+    await expect(page.getByTestId("backlog-active-conwip")).toContainText("1");
+
+    // 6. Reset to All repositories and confirm cross-repo aggregate returns
+    await repoSelect.selectOption("");
+    await expect(page).not.toHaveURL(/[?&]repo=/);
+    await expect(page.getByTestId("backlog-active-conwip")).toContainText("2");
+
+    await primaryNav.getByRole("link", { name: "KPIs" }).click();
+    await expect(page.getByTestId("kpi-merged-prs")).toContainText("2");
+
+    await guards.assertClean("repository scoping transitions");
+  });
+});
+
+test.describe("Light and dark prefers-color-scheme rendering", () => {
+  test("renders all routes and SVG charts cleanly across light and dark color schemes", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+    const backgroundByScheme: Record<"light" | "dark", string> = {
+      light: "",
+      dark: "",
+    };
+
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+
+      for (const route of ALL_SEVEN_ROUTES) {
+        const response = await page.goto(route.path, {
+          waitUntil: "domcontentloaded",
+        });
+        assertStrictUiCspHeader(response, `${colorScheme} ${route.name}`);
+        await expect(
+          page.getByRole("heading", { level: 1, name: route.expectedHeading }),
+        ).toBeVisible();
+        await expect(page.getByText(/^Loading /)).toHaveCount(0);
+
+        if (route.path === "/") {
+          const themeProbe = await page.evaluate(() => ({
+            prefersDark: window.matchMedia("(prefers-color-scheme: dark)")
+              .matches,
+            bg: window.getComputedStyle(document.body).backgroundColor,
+          }));
+          expect(themeProbe.prefersDark).toBe(colorScheme === "dark");
+          backgroundByScheme[colorScheme] = themeProbe.bg;
+        }
+
+        if (route.path === "/kpis") {
+          await expect(
+            page.locator(
+              'svg[role="img"][aria-label*="7-bucket additive mean phase-wait breakdown"]',
+            ),
+          ).toBeVisible();
+          const themeSparklines = page.locator(
+            'svg[role="img"][aria-label*="samples chronologically"]',
+          );
+          await expect(themeSparklines.first()).toBeVisible();
+          expect(await themeSparklines.count()).toBeGreaterThanOrEqual(4);
+        }
+
+        if (route.path.startsWith("/issues/")) {
+          await expect(page.getByTestId("phase-gantt-timeline")).toBeVisible();
+        }
+
+        await assertZeroInlineStyleAttributes(
+          page,
+          `${colorScheme} ${route.name}`,
+        );
+      }
+
+      await guards.assertClean(`${colorScheme} theme sweep`);
+    }
+
+    expect(
+      backgroundByScheme.light,
+      "Expected distinct computed light and dark background colors",
+    ).not.toBe(backgroundByScheme.dark);
+  });
+});

@@ -3,3 +3,5 @@
 .DS_Store
 webapp/dist/
 webapp/node_modules/
+webapp/playwright-report/
+webapp/test-results/

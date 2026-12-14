@@ -55,5 +55,11 @@
     "react/rules-of-hooks": "error",
     "react/exhaustive-deps": "error"
   },
-  "ignorePatterns": ["dist/**", "node_modules/**", "src/api/generated/**"]
+  "ignorePatterns": [
+    "dist/**",
+    "node_modules/**",
+    "playwright-report/**",
+    "test-results/**",
+    "src/api/generated/**"
+  ]
 }
