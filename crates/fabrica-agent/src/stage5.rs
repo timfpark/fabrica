@@ -1,5 +1,6 @@
 use crate::runner::{
-    AgentError, CycleOutcome, IssueAgentRunner, LocalGateOutcome, StageAttemptOutcome,
+    ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
+    LocalGateOutcome, StageAttemptOutcome,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, Utc};
@@ -561,7 +562,22 @@ impl IssueAgentRunner {
                     at: Some(now),
                     credits: (delta_credits > 0.0).then_some(delta_credits),
                 };
-                let marker_line = marker.format_comment_line().unwrap_or_default();
+                let marker_line = match self.format_attempt_marker_or_log(&marker, &fb_corr) {
+                    Ok(line) => line,
+                    Err(detail) => {
+                        let _ = worktree.cleanup();
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                pr_number,
+                                Stage::Feedback,
+                                ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                                &detail,
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                };
                 let summary_comment = self.redact(&format_feedback_summary_comment(
                     &fb_output,
                     review_rounds,
@@ -1051,7 +1067,24 @@ impl IssueAgentRunner {
                             at: Some(self.ports.runtime.now_utc()),
                             credits: (delta_credits > 0.0).then_some(delta_credits),
                         };
-                        let marker_line = marker.format_comment_line().unwrap_or_default();
+                        ci_corr.head_sha = Some(new_head_sha.clone());
+                        let marker_line = match self.format_attempt_marker_or_log(&marker, &ci_corr)
+                        {
+                            Ok(line) => line,
+                            Err(detail) => {
+                                let _ = worktree.cleanup();
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        pr_number,
+                                        Stage::CiFix,
+                                        ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                        };
                         let fix_comment =
                             self.redact(&format_ci_fix_comment(&ci_fix_out, &marker_line));
                         self.ports
@@ -1746,7 +1779,23 @@ impl IssueAgentRunner {
                 at: Some(self.ports.runtime.now_utc()),
                 credits: (delta_credits > 0.0).then_some(delta_credits),
             };
-            let marker_line = marker.format_comment_line().unwrap_or_default();
+            sync_corr.head_sha = Some(new_head_sha.clone());
+            let marker_line = match self.format_attempt_marker_or_log(&marker, &sync_corr) {
+                Ok(line) => line,
+                Err(detail) => {
+                    let _ = worktree.cleanup();
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            pr_number,
+                            Stage::ConflictResolution,
+                            ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                            &detail,
+                            &issue_budget,
+                        )
+                        .await;
+                }
+            };
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
