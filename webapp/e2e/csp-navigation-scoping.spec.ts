@@ -7,7 +7,6 @@ import {
   AGENT_CARLOS,
   ALL_SEVEN_ROUTES,
   CI_CHECK_NAME,
-  COMMAND_FINGERPRINT,
   ISSUE_ALPHA_ACTIVE,
   ISSUE_ALPHA_MERGED,
   ISSUE_BETA_HANDOFF,
@@ -80,15 +79,14 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       "Mean",
     );
 
-    // Chart 2: Rolling Command & CI baseline TrendSparkline charts (PR + main)
-    await expect(page.getByText(COMMAND_FINGERPRINT).first()).toBeVisible();
+    // Chart 2: Rolling CI baseline TrendSparkline charts (PR + main)
     await expect(page.getByText(CI_CHECK_NAME).first()).toBeVisible();
 
     const sparklineSvgs = page.locator(
       'svg[role="img"][aria-label*="samples chronologically"]',
     );
     await expect(sparklineSvgs.first()).toBeVisible();
-    expect(await sparklineSvgs.count()).toBeGreaterThanOrEqual(4);
+    expect(await sparklineSvgs.count()).toBeGreaterThanOrEqual(2);
     await expect(sparklineSvgs.first().locator("path")).toHaveCount(1);
     expect(
       await sparklineSvgs.first().locator("circle").count(),
@@ -414,7 +412,7 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
             'svg[role="img"][aria-label*="samples chronologically"]',
           );
           await expect(themeSparklines.first()).toBeVisible();
-          expect(await themeSparklines.count()).toBeGreaterThanOrEqual(4);
+          expect(await themeSparklines.count()).toBeGreaterThanOrEqual(2);
         }
 
         if (route.path.startsWith("/issues/")) {

@@ -31,11 +31,15 @@ import {
   DEFAULT_ISSUE_STATUS_FILTER,
   DEFAULT_ISSUES_LIMIT,
   formatIssueLifecycleStatus,
+  formatIssueStatusFilterLabel,
   getEffectiveIssueRecency,
+  IN_FLIGHT_ISSUE_STATUS_PARAM,
   isAgentRoleFilter,
-  isIssueLifecycleStatus,
+  isBuiltInIssueStatusFilter,
   ISSUE_STATUS_OPTIONS,
+  parseIssueStatusList,
   resolveIssueStatusFilter,
+  serializeIssueStatusList,
   updateVisibleIssueSummary,
 } from "./issueHelpers";
 import type {
@@ -78,7 +82,7 @@ const STATUS_BADGE_CLASSES: Readonly<
 
 async function fetchIssuesPage(params: {
   readonly repo: string | null;
-  readonly status: IssueLifecycleStatus | null;
+  readonly status: string | null;
   readonly agent: string | null;
   readonly role: AgentRoleFilter;
   readonly from: string;
@@ -87,7 +91,7 @@ async function fetchIssuesPage(params: {
 }): Promise<IssuesFetchResult> {
   const query: {
     repo?: string;
-    status?: IssueLifecycleStatus;
+    status?: string;
     agent?: string;
     role?: AgentRoleFilter;
     from?: string;
@@ -151,8 +155,7 @@ export function IssuesPage() {
   const roleSelectId = useId();
 
   const rawStatus = searchParams.get("status");
-  const statusFilter: IssueLifecycleStatus | null =
-    resolveIssueStatusFilter(rawStatus);
+  const statusFilter: string | null = resolveIssueStatusFilter(rawStatus);
 
   const rawRole = searchParams.get("role");
   const roleFilter: AgentRoleFilter = isAgentRoleFilter(rawRole)
@@ -325,12 +328,18 @@ export function IssuesPage() {
           const next = new URLSearchParams(prev);
           if (nextValue === ALL_ISSUE_STATUSES_PARAM || nextValue === "") {
             next.set("status", ALL_ISSUE_STATUSES_PARAM);
-          } else if (nextValue === DEFAULT_ISSUE_STATUS_FILTER) {
+            return next;
+          }
+          const parsed = parseIssueStatusList(nextValue);
+          if (parsed === null) {
             next.delete("status");
-          } else if (isIssueLifecycleStatus(nextValue)) {
-            next.set("status", nextValue);
+            return next;
+          }
+          const normalized = serializeIssueStatusList(parsed);
+          if (normalized === DEFAULT_ISSUE_STATUS_FILTER) {
+            next.delete("status");
           } else {
-            next.delete("status");
+            next.set("status", normalized);
           }
           return next;
         },
@@ -465,6 +474,8 @@ export function IssuesPage() {
   const showRepoColumn = filters.repo === null;
   const hasLocalFilters =
     statusFilter !== DEFAULT_ISSUE_STATUS_FILTER || roleFilter !== "any";
+  const isCustomMultiStatus =
+    statusFilter !== null && !isBuiltInIssueStatusFilter(statusFilter);
 
   return (
     <div className={styles["page"]}>
@@ -495,11 +506,17 @@ export function IssuesPage() {
             onChange={(event) => handleStatusChange(event.target.value)}
           >
             <option value={ALL_ISSUE_STATUSES_PARAM}>All statuses</option>
+            <option value={IN_FLIGHT_ISSUE_STATUS_PARAM}>In Flight</option>
             {ISSUE_STATUS_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
               </option>
             ))}
+            {isCustomMultiStatus ? (
+              <option value={statusFilter}>
+                {formatIssueStatusFilterLabel(statusFilter)}
+              </option>
+            ) : null}
           </select>
         </div>
 

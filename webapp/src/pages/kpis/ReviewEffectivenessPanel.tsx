@@ -9,6 +9,7 @@ import {
 import { formatDurationMs, formatPercent } from "../../lib/format";
 import { useShell } from "../../shell/ShellContext";
 import {
+  buildKpisScopeKey,
   computeReviewDispositions,
   formatInteger,
   formatReworkRounds,
@@ -16,6 +17,12 @@ import {
 } from "./kpiHelpers";
 import type { ReviewsEffectivenessResponse } from "./kpiHelpers";
 import styles from "./BaselinesPanels.module.css";
+
+interface ReviewEffectivenessState {
+  readonly key: string;
+  readonly response: ReviewsEffectivenessResponse | null;
+  readonly error: string | null;
+}
 
 async function fetchReviewsEffectiveness(
   repo: string | null,
@@ -78,11 +85,16 @@ function TwoLineCell({
 export function ReviewEffectivenessPanel() {
   const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
-  const [response, setResponse] = useState<ReviewsEffectivenessResponse | null>(
+  const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
+
+  const [panelState, setPanelState] = useState<ReviewEffectivenessState | null>(
     null,
   );
-  const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+
+  const isCurrentScope = panelState?.key === currentScopeKey;
+  const activeResponse = isCurrentScope ? panelState.response : null;
+  const activeError = isCurrentScope ? panelState.error : null;
+  const isLoading = !isCurrentScope;
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
@@ -90,6 +102,7 @@ export function ReviewEffectivenessPanel() {
   const loadData = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     const { from, to } = getTimeBounds();
 
     return fetchReviewsEffectiveness(
@@ -101,19 +114,30 @@ export function ReviewEffectivenessPanel() {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      if (result.data !== null) {
-        setResponse(result.data);
-      }
-      setError(result.error);
-      setIsLoading(false);
+      setPanelState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            response: result.data,
+            error: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          response: isSameKey ? prev.response : null,
+          error: result.error,
+        };
+      });
     });
-  }, [filters.repo, filters.agent, getTimeBounds]);
+  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
 
   useEffect(() => {
     activeRef.current = true;
     void loadData();
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, [loadData]);
 
@@ -127,14 +151,20 @@ export function ReviewEffectivenessPanel() {
   }, [subscribeToRefresh, loadData]);
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setPanelState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.response !== null
+        ? { ...prev, error: null }
+        : null,
+    );
     void loadData();
-  }, [loadData]);
+  }, [currentScopeKey, loadData]);
 
   const sortedGroups = useMemo(
     () =>
-      response !== null ? sortReviewEffectivenessGroups(response.groups) : [],
-    [response],
+      activeResponse !== null
+        ? sortReviewEffectivenessGroups(activeResponse.groups)
+        : [],
+    [activeResponse],
   );
 
   return (
@@ -143,7 +173,7 @@ export function ReviewEffectivenessPanel() {
       subtitle="Peer review outcomes grouped by (author_model, reviewer_model) across Stage 4/5 cycles"
       flush
     >
-      {isLoading && response === null ? (
+      {isLoading ? (
         <div className={styles["noticePad"]}>
           <StateNotice
             kind="loading"
@@ -151,23 +181,23 @@ export function ReviewEffectivenessPanel() {
             description="Fetching cross-model calibration metrics from /v1/reviews/effectiveness."
           />
         </div>
-      ) : error !== null && response === null ? (
+      ) : activeError !== null && activeResponse === null ? (
         <div className={styles["noticePad"]}>
           <StateNotice
             kind="error"
             title="Unable to load review effectiveness"
-            description={error}
+            description={activeError}
             onRetry={handleRetry}
           />
         </div>
       ) : (
         <>
-          {error !== null ? (
+          {activeError !== null ? (
             <div className={styles["noticePad"]}>
               <StateNotice
                 kind="error"
                 title="Review effectiveness refresh failed"
-                description={error}
+                description={activeError}
                 onRetry={handleRetry}
               />
             </div>

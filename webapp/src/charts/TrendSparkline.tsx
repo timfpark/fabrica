@@ -6,7 +6,7 @@ import { computeSparklineLayout } from "./sparklineGeometry";
 import type { SparklineInputSample } from "./sparklineGeometry";
 import styles from "./TrendSparkline.module.css";
 
-export type SparklineTone = "pr" | "main";
+export type SparklineTone = "pr" | "main" | "neutral";
 
 export interface TrendSparklineProps {
   readonly samples: ReadonlyArray<SparklineInputSample>;
@@ -69,19 +69,19 @@ export function TrendSparkline({
     return `${label}: ${layout.points.length} samples chronologically from ${formatDurationMs(layout.earliestMs)} to ${formatDurationMs(layout.latestMs)} (min ${formatDurationMs(layout.minMs)}, max ${formatDurationMs(layout.maxMs)})`;
   }, [label, layout]);
 
+  const seriesBadgeToneClass =
+    tone === "main"
+      ? styles["seriesBadgeMain"]
+      : tone === "neutral"
+        ? styles["seriesBadgeNeutral"]
+        : styles["seriesBadgePr"];
+
   if (layout.points.length === 0) {
     return (
       <div className={styles["container"]}>
         <div className={styles["row"]}>
           {seriesLabel !== undefined ? (
-            <span
-              className={cx(
-                styles["seriesBadge"],
-                tone === "main"
-                  ? styles["seriesBadgeMain"]
-                  : styles["seriesBadgePr"],
-              )}
-            >
+            <span className={cx(styles["seriesBadge"], seriesBadgeToneClass)}>
               {seriesLabel}
             </span>
           ) : null}
@@ -160,8 +160,18 @@ export function TrendSparkline({
     }
   }
 
+  const lineToneClass =
+    tone === "main"
+      ? styles["toneMain"]
+      : tone === "neutral"
+        ? styles["toneNeutral"]
+        : styles["tonePr"];
   const pointFillClass =
-    tone === "main" ? styles["pointMain"] : styles["pointPr"];
+    tone === "main"
+      ? styles["pointMain"]
+      : tone === "neutral"
+        ? styles["pointNeutral"]
+        : styles["pointPr"];
   const controlAriaLabel =
     layout.points.length > 1
       ? `Inspect ${label} samples (use Left and Right arrow keys)`
@@ -181,14 +191,7 @@ export function TrendSparkline({
     <div className={styles["container"]}>
       <div className={styles["row"]}>
         {seriesLabel !== undefined ? (
-          <span
-            className={cx(
-              styles["seriesBadge"],
-              tone === "main"
-                ? styles["seriesBadgeMain"]
-                : styles["seriesBadgePr"],
-            )}
-          >
+          <span className={cx(styles["seriesBadge"], seriesBadgeToneClass)}>
             {seriesLabel}
           </span>
         ) : null}
@@ -210,10 +213,7 @@ export function TrendSparkline({
           {layout.pathD.length > 0 ? (
             <path
               d={layout.pathD}
-              className={cx(
-                styles["line"],
-                tone === "main" ? styles["toneMain"] : styles["tonePr"],
-              )}
+              className={cx(styles["line"], lineToneClass)}
             />
           ) : null}
 
