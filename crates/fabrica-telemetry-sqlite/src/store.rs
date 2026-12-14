@@ -13,9 +13,10 @@ use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, derive_issue_participant,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    derive_issue_participant,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -39,6 +40,15 @@ const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_versi
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
     FROM agent_fleet_state";
+
+const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
+    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
+    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
+    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
+    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
+    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
+    total_input_tokens, total_output_tokens, updated_at \
+    FROM issue_lifecycles";
 
 /// Configuration for opening a [`SqliteTelemetryStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1960,26 +1970,12 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
             self.with_conn(move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT repo, issue_number, issue_trace_id, status, owner_agent,
-                                pr_number, issue_created_at, triage_completed_at,
-                                first_claimed_at, pr_opened_at, handoff_at, merged_at,
-                                closed_at, merged_by, lead_time_ms, cycle_time_ms,
-                                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
-                                active_agent_execution_ms, remote_ci_wait_ms,
-                                peer_review_queue_wait_ms, human_wait_ms,
-                                unattributed_gap_ms, rework_ms, rework_rounds,
-                                review_rounds, escalation_count, total_ai_credits,
-                                total_input_tokens, total_output_tokens, updated_at
-                         FROM issue_lifecycles
-                         WHERE repo = ?1 AND issue_number = ?2",
-                    )
-                    .map_err(|err| {
-                        TelemetryStoreError::Query(format!(
-                            "failed preparing get_issue_lifecycle: {err}"
-                        ))
-                    })?;
+                let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = ?1 AND issue_number = ?2");
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing get_issue_lifecycle: {err}"
+                    ))
+                })?;
 
                 let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -1996,6 +1992,80 @@ impl TelemetryStore for SqliteTelemetryStore {
                 } else {
                     Ok(None)
                 }
+            })
+            .await
+        })
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        let deduped_keys: Vec<(String, u64)> = keys
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Box::pin(async move {
+            if deduped_keys.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let validated_keys: Vec<(String, i64)> = deduped_keys
+                .into_iter()
+                .map(|(repo, issue_number)| Ok((repo, u64_to_i64(issue_number, "issue_number")?)))
+                .collect::<Result<_, TelemetryStoreError>>()?;
+
+            self.with_conn(move |conn| {
+                let mut out: BTreeMap<(String, u64), IssueLifecycleSummary> = BTreeMap::new();
+
+                for chunk in validated_keys.chunks(MAX_WORK_ITEMS_PER_BATCH) {
+                    let mut by_repo: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+                    for (repo, issue_i64) in chunk {
+                        by_repo.entry(repo.as_str()).or_default().push(*issue_i64);
+                    }
+
+                    let mut sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE ");
+                    let mut values: Vec<SqlValue> = Vec::with_capacity(chunk.len() + by_repo.len());
+
+                    for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
+                        if repo_idx > 0 {
+                            sql.push_str(" OR ");
+                        }
+                        values.push(SqlValue::Text(repo.to_owned()));
+                        let _ = write!(sql, "(repo = ?{} AND issue_number IN (", values.len());
+                        for (idx, issue_i64) in issue_numbers.into_iter().enumerate() {
+                            if idx > 0 {
+                                sql.push_str(", ");
+                            }
+                            values.push(SqlValue::Integer(issue_i64));
+                            let _ = write!(sql, "?{}", values.len());
+                        }
+                        sql.push_str("))");
+                    }
+
+                    let mut stmt = conn.prepare(&sql).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing get_issue_lifecycles_batch: {err}"
+                        ))
+                    })?;
+                    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying get_issue_lifecycles_batch: {err}"
+                        ))
+                    })?;
+
+                    while let Some(row) = rows.next().map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed iterating get_issue_lifecycles_batch: {err}"
+                        ))
+                    })? {
+                        let summary = decode_issue_lifecycle_row(row)?;
+                        out.insert((summary.repo.clone(), summary.issue_number), summary);
+                    }
+                }
+
+                Ok(out)
             })
             .await
         })

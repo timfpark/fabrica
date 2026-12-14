@@ -1318,3 +1318,79 @@ async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_ro
     let ids: Vec<&str> = rows.iter().map(|ev| ev.record.event_id.as_str()).collect();
     assert_eq!(ids, vec!["chunk-hit-1", "chunk-hit-2"]);
 }
+
+#[tokio::test]
+async fn get_issue_lifecycles_batch_chunks_large_key_sets_and_enforces_repo_isolation() {
+    let store = SqliteTelemetryStore::open_in_memory().expect("in-memory");
+    let t0 = dt("2026-12-11T19:00:00Z");
+
+    let make_lc =
+        |repo: &str, issue_number: u64, status: IssueLifecycleStatus| IssueLifecycleSummary {
+            repo: repo.to_string(),
+            issue_number,
+            issue_trace_id: compute_issue_trace_id(repo, issue_number),
+            status,
+            owner_agent: Some("agent-a[bot]".to_string()),
+            pr_number: Some(issue_number + 1000),
+            issue_created_at: None,
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: (status == IssueLifecycleStatus::Merged).then_some(t0),
+            closed_at: None,
+            merged_by: None,
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: t0,
+        };
+
+    let lc_alpha_1 = make_lc("octo/alpha", 1, IssueLifecycleStatus::Merged);
+    let lc_alpha_250 = make_lc("octo/alpha", 250, IssueLifecycleStatus::InProgress);
+    let lc_beta_1 = make_lc("octo/beta", 1, IssueLifecycleStatus::AwaitingReview);
+    let lc_beta_999 = make_lc("octo/beta", 999, IssueLifecycleStatus::Open);
+
+    for lc in [&lc_alpha_1, &lc_alpha_250, &lc_beta_1, &lc_beta_999] {
+        store.upsert_issue_lifecycle(lc).await.expect("upsert lc");
+    }
+
+    // Build > 200 unique keys across multiple chunks plus duplicates and wrong-repo keys.
+    let mut keys: Vec<(String, u64)> = (1u64..=250)
+        .map(|n| ("octo/alpha".to_string(), n))
+        .collect();
+    keys.push(("octo/alpha".to_string(), 1)); // duplicate
+    keys.push(("octo/beta".to_string(), 1)); // matching repo-b key
+    keys.push(("octo/alpha".to_string(), 999)); // wrong repo for beta's #999
+
+    let result = store
+        .get_issue_lifecycles_batch(&keys)
+        .await
+        .expect("batch lookup");
+
+    assert_eq!(result.len(), 3);
+    assert_eq!(
+        result.get(&("octo/alpha".to_string(), 1)),
+        Some(&lc_alpha_1)
+    );
+    assert_eq!(
+        result.get(&("octo/alpha".to_string(), 250)),
+        Some(&lc_alpha_250)
+    );
+    assert_eq!(result.get(&("octo/beta".to_string(), 1)), Some(&lc_beta_1));
+    assert!(!result.contains_key(&("octo/beta".to_string(), 999)));
+    assert!(!result.contains_key(&("octo/alpha".to_string(), 999)));
+}

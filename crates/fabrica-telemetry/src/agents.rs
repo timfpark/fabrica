@@ -3,8 +3,8 @@ use fabrica_core::telemetry::{event_fields, events};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
     AgentRepoActivitySummary, AgentRosterSummary, AgentsSummaryResponse, FleetAgentStatus,
-    FleetAgentView, IssueLifecycleStatus, IssueLifecycleSummary, PaginationQuery, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
+    FleetAgentView, IssueLifecycleStatus, PaginationQuery, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, aggregate_fleet_status, compute_fleet_liveness,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -188,29 +188,38 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
 
         // Reconciled human-merged PRs emit `pr.merged_reconciled` under the reconciler identity
         // rather than the author agent, so check `issue_lifecycles` for authored issues not
-        // already counted via a direct `pr.merged` event.
-        let mut lifecycle_cache: BTreeMap<(String, u64), Option<IssueLifecycleSummary>> =
-            BTreeMap::new();
-        for acc in agents.values_mut() {
-            let candidate_issues: Vec<(String, u64)> = acc
-                .authored_issues
-                .iter()
-                .filter(|(r, n)| !acc.merged_prs.contains(&MergedPrKey::Issue(r.clone(), *n)))
-                .cloned()
-                .collect();
-            for (issue_repo, issue_number) in candidate_issues {
-                let key = (issue_repo.clone(), issue_number);
-                if !lifecycle_cache.contains_key(&key) {
-                    let lc = self
-                        .store
-                        .get_issue_lifecycle(&issue_repo, issue_number)
-                        .await?;
-                    lifecycle_cache.insert(key.clone(), lc);
-                }
-                if let Some(Some(lc)) = lifecycle_cache.get(&key)
-                    && lc.status == IssueLifecycleStatus::Merged
-                    && timestamp_in_range(lc.merged_at, effective_query.from, effective_query.to)
-                {
+        // already counted via a direct `pr.merged` event in a single batched store query.
+        let candidate_keys: BTreeSet<(String, u64)> = agents
+            .values()
+            .flat_map(|acc| {
+                acc.authored_issues
+                    .iter()
+                    .filter(|(r, n)| !acc.merged_prs.contains(&MergedPrKey::Issue(r.clone(), *n)))
+                    .cloned()
+            })
+            .collect();
+
+        if !candidate_keys.is_empty() {
+            let keys: Vec<(String, u64)> = candidate_keys.into_iter().collect();
+            let lifecycles = self.store.get_issue_lifecycles_batch(&keys).await?;
+            for acc in agents.values_mut() {
+                let reconciled_merges: Vec<(String, u64)> = acc
+                    .authored_issues
+                    .iter()
+                    .filter(|(r, n)| !acc.merged_prs.contains(&MergedPrKey::Issue(r.clone(), *n)))
+                    .filter(|key| {
+                        lifecycles.get(*key).is_some_and(|lc| {
+                            lc.status == IssueLifecycleStatus::Merged
+                                && timestamp_in_range(
+                                    lc.merged_at,
+                                    effective_query.from,
+                                    effective_query.to,
+                                )
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for (issue_repo, issue_number) in reconciled_merges {
                     acc.merged_prs
                         .insert(MergedPrKey::Issue(issue_repo, issue_number));
                 }
@@ -402,12 +411,16 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             }
         }
 
+        let mut lifecycles = if participated_issues.is_empty() {
+            BTreeMap::new()
+        } else {
+            let keys: Vec<(String, u64)> = participated_issues.keys().cloned().collect();
+            self.store.get_issue_lifecycles_batch(&keys).await?
+        };
+
         let mut recent_issues = Vec::with_capacity(participated_issues.len());
         for ((issue_repo, issue_number), acc) in participated_issues {
-            let lifecycle = self
-                .store
-                .get_issue_lifecycle(&issue_repo, issue_number)
-                .await?;
+            let lifecycle = lifecycles.remove(&(issue_repo.clone(), issue_number));
             let is_author = acc.roles.contains(&AgentIssueRole::Author);
             if is_author
                 && let Some(lc) = lifecycle.as_ref()
@@ -572,10 +585,233 @@ mod tests {
     use fabrica_core::config::LogLevel;
     use fabrica_core::stage::{Stage, StageId};
     use fabrica_core::telemetry::{
-        CorrelationContext, LogRecord, RunnerState, compute_issue_trace_id,
+        CorrelationContext, LogRecord, MetricRecord, RunnerState, compute_issue_trace_id,
     };
-    use fabrica_core::telemetry_api::IngestEventsRequest;
+    use fabrica_core::telemetry_api::{
+        AgentFleetStateRecord, BoxFuture, EventWorkItemFilter, EventsPageResponse,
+        ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest, IngestResponse,
+        IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+        IssuesListResponse, IssuesQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    };
     use serde_json::{Map, json};
+    use std::sync::Mutex;
+
+    struct RecordingLifecycleStore {
+        inner: Arc<InMemoryTelemetryStore>,
+        single_lookups: Mutex<Vec<(String, u64)>>,
+        batch_lookups: Mutex<Vec<Vec<(String, u64)>>>,
+    }
+
+    impl RecordingLifecycleStore {
+        fn new(inner: Arc<InMemoryTelemetryStore>) -> Self {
+            Self {
+                inner,
+                single_lookups: Mutex::new(Vec::new()),
+                batch_lookups: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.single_lookups.lock().unwrap().clear();
+            self.batch_lookups.lock().unwrap().clear();
+        }
+
+        fn single_lookup_count(&self) -> usize {
+            self.single_lookups.lock().unwrap().len()
+        }
+
+        fn batch_lookups(&self) -> Vec<Vec<(String, u64)>> {
+            self.batch_lookups.lock().unwrap().clone()
+        }
+    }
+
+    impl TelemetryStore for RecordingLifecycleStore {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+            self.inner.schema_version()
+        }
+
+        fn ingest_events<'a>(
+            &'a self,
+            events: &'a [LogRecord],
+        ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+            self.inner.ingest_events(events)
+        }
+
+        fn ingest_metrics<'a>(
+            &'a self,
+            metrics: &'a [MetricRecord],
+        ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+            self.inner.ingest_metrics(metrics)
+        }
+
+        fn upsert_github_timeline_events<'a>(
+            &'a self,
+            events: &'a [StoredGitHubTimelineEvent],
+        ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+            self.inner.upsert_github_timeline_events(events)
+        }
+
+        fn get_fleet_state<'a>(
+            &'a self,
+            repo: &'a str,
+            agent: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+            self.inner.get_fleet_state(repo, agent)
+        }
+
+        fn upsert_fleet_state<'a>(
+            &'a self,
+            state: &'a AgentFleetStateRecord,
+        ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+            self.inner.upsert_fleet_state(state)
+        }
+
+        fn list_fleet_agents<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+            self.inner.list_fleet_agents(repo, agent)
+        }
+
+        fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+            self.inner.latest_event_seq()
+        }
+
+        fn list_events_after_seq<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+            after_seq: i64,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+            self.inner
+                .list_events_after_seq(repo, agent, after_seq, limit)
+        }
+
+        fn list_agent_events<'a>(
+            &'a self,
+            query: &'a TimeRangeQuery,
+            pagination: &'a PaginationQuery,
+        ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+            self.inner.list_agent_events(query, pagination)
+        }
+
+        fn list_events_by_names<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            query: &'a TimeRangeQuery,
+        ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+            self.inner.list_events_by_names(event_names, query)
+        }
+
+        fn list_events_for_work_items<'a>(
+            &'a self,
+            event_names: &'a [&'a str],
+            work_items: &'a [EventWorkItemFilter],
+            to: Option<DateTime<Utc>>,
+        ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+            self.inner
+                .list_events_for_work_items(event_names, work_items, to)
+        }
+
+        fn get_issue_events<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_trace_id: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+            self.inner.get_issue_events(repo, issue_trace_id)
+        }
+
+        fn get_issue_github_timeline<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+            self.inner.get_issue_github_timeline(repo, issue_number)
+        }
+
+        fn get_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+            self.single_lookups
+                .lock()
+                .unwrap()
+                .push((repo.to_string(), issue_number));
+            self.inner.get_issue_lifecycle(repo, issue_number)
+        }
+
+        fn get_issue_lifecycles_batch<'a>(
+            &'a self,
+            keys: &'a [IssueLifecycleKey],
+        ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+            self.batch_lookups.lock().unwrap().push(keys.to_vec());
+            self.inner.get_issue_lifecycles_batch(keys)
+        }
+
+        fn list_issue_lifecycles<'a>(
+            &'a self,
+            query: &'a IssuesQuery,
+            pagination: &'a PaginationQuery,
+        ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+            self.inner.list_issue_lifecycles(query, pagination)
+        }
+
+        fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+            self.inner.list_known_repos()
+        }
+
+        fn upsert_issue_lifecycle<'a>(
+            &'a self,
+            summary: &'a IssueLifecycleSummary,
+        ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+            self.inner.upsert_issue_lifecycle(summary)
+        }
+
+        fn delete_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+            self.inner.delete_issue_lifecycle(repo, issue_number)
+        }
+
+        fn upsert_issue_participants<'a>(
+            &'a self,
+            participants: &'a [IssueParticipantRecord],
+        ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+            self.inner.upsert_issue_participants(participants)
+        }
+
+        fn list_issue_participants<'a>(
+            &'a self,
+            query: &'a TimeRangeQuery,
+            role: Option<AgentIssueRole>,
+        ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+            self.inner.list_issue_participants(query, role)
+        }
+
+        fn insert_execution_baselines<'a>(
+            &'a self,
+            baselines: &'a [ExecutionBaselineRecord],
+        ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+            self.inner.insert_execution_baselines(baselines)
+        }
+
+        fn query_execution_baselines<'a>(
+            &'a self,
+            source: Option<&'a str>,
+            query: &'a TimeRangeQuery,
+        ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+            self.inner.query_execution_baselines(source, query)
+        }
+    }
 
     struct TestEvent<'a> {
         event_id: &'a str,
@@ -1069,5 +1305,299 @@ mod tests {
             .unwrap();
         assert_eq!(page2.recent_events.len(), 3);
         assert!(page2.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn list_agents_issues_at_most_one_batched_lifecycle_query() {
+        let inner = Arc::new(InMemoryTelemetryStore::new());
+        let recording = Arc::new(RecordingLifecycleStore::new(inner.clone()));
+        let ingestion = TelemetryIngestionService::new(inner.clone());
+        let service = AgentAnalyticsService::new(recording.clone());
+
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // Empty store -> zero lifecycle queries.
+        let empty = service
+            .list_agents(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(empty.agents.len(), 0);
+        assert_eq!(recording.single_lookup_count(), 0);
+        assert_eq!(recording.batch_lookups().len(), 0);
+
+        // Agent A authors #10 (direct pr.merged), #11 (human-merged via lifecycle), #12 (shared).
+        // Agent B authors #12 (shared with A) and #20 on repo-b (missing lifecycle).
+        let events_to_ingest = vec![
+            make_event(TestEvent {
+                event_id: "b-claim-10",
+                repo: "octo/repo-a",
+                agent: "agent-a[bot]",
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(10),
+                pr_number: None,
+                ts: now - ChronoDuration::minutes(30),
+                fields: Map::new(),
+            }),
+            make_event(TestEvent {
+                event_id: "b-merged-10",
+                repo: "octo/repo-a",
+                agent: "agent-a[bot]",
+                event: events::PR_MERGED,
+                stage: None,
+                issue_number: Some(10),
+                pr_number: Some(110),
+                ts: now - ChronoDuration::minutes(25),
+                fields: Map::new(),
+            }),
+            make_event(TestEvent {
+                event_id: "b-claim-11",
+                repo: "octo/repo-a",
+                agent: "agent-a[bot]",
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(11),
+                pr_number: None,
+                ts: now - ChronoDuration::minutes(20),
+                fields: Map::new(),
+            }),
+            make_event(TestEvent {
+                event_id: "b-claim-12-a",
+                repo: "octo/repo-a",
+                agent: "agent-a[bot]",
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(12),
+                pr_number: None,
+                ts: now - ChronoDuration::minutes(15),
+                fields: Map::new(),
+            }),
+            make_event(TestEvent {
+                event_id: "b-claim-12-b",
+                repo: "octo/repo-a",
+                agent: "agent-b[bot]",
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(12),
+                pr_number: None,
+                ts: now - ChronoDuration::minutes(14),
+                fields: Map::new(),
+            }),
+            make_event(TestEvent {
+                event_id: "b-claim-20-b",
+                repo: "octo/repo-b",
+                agent: "agent-b[bot]",
+                event: events::WORK_CLAIMED,
+                stage: Some(Stage::Implementation),
+                issue_number: Some(20),
+                pr_number: None,
+                ts: now - ChronoDuration::minutes(10),
+                fields: Map::new(),
+            }),
+        ];
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: events_to_ingest,
+            })
+            .await
+            .unwrap();
+
+        inner
+            .upsert_issue_lifecycle(&sample_lifecycle(
+                "octo/repo-a",
+                11,
+                IssueLifecycleStatus::Merged,
+                Some("agent-a[bot]"),
+                Some(111),
+                Some(now - ChronoDuration::minutes(5)),
+                now - ChronoDuration::minutes(5),
+            ))
+            .await
+            .unwrap();
+        inner
+            .upsert_issue_lifecycle(&sample_lifecycle(
+                "octo/repo-a",
+                12,
+                IssueLifecycleStatus::Merged,
+                Some("agent-b[bot]"),
+                Some(112),
+                Some(now - ChronoDuration::minutes(4)),
+                now - ChronoDuration::minutes(4),
+            ))
+            .await
+            .unwrap();
+
+        recording.reset_counts();
+        let roster = service
+            .list_agents(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        assert_eq!(recording.single_lookup_count(), 0);
+        let batches = recording.batch_lookups();
+        assert_eq!(batches.len(), 1);
+        // Issue #10 already has a direct pr.merged event so it is excluded; #12 is deduplicated.
+        assert_eq!(
+            batches[0],
+            vec![
+                ("octo/repo-a".to_string(), 11),
+                ("octo/repo-a".to_string(), 12),
+                ("octo/repo-b".to_string(), 20),
+            ]
+        );
+
+        let agent_a = roster
+            .agents
+            .iter()
+            .find(|a| a.agent == "agent-a[bot]")
+            .expect("agent-a present");
+        assert_eq!(agent_a.authored_issues, 3);
+        assert_eq!(agent_a.merged_prs, 3);
+
+        let agent_b = roster
+            .agents
+            .iter()
+            .find(|a| a.agent == "agent-b[bot]")
+            .expect("agent-b present");
+        assert_eq!(agent_b.authored_issues, 2);
+        assert_eq!(agent_b.merged_prs, 1);
+    }
+
+    #[tokio::test]
+    async fn get_agent_activity_issues_at_most_one_batched_lifecycle_query() {
+        let inner = Arc::new(InMemoryTelemetryStore::new());
+        let recording = Arc::new(RecordingLifecycleStore::new(inner.clone()));
+        let ingestion = TelemetryIngestionService::new(inner.clone());
+        let service = AgentAnalyticsService::new(recording.clone());
+
+        let now = dt("2026-12-12T12:00:00Z");
+        let agent = "agent-a[bot]";
+
+        // Agent with no participated issues -> zero lifecycle queries.
+        let empty = service
+            .get_agent_activity(
+                agent,
+                &TimeRangeQuery::default(),
+                &PaginationQuery::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.recent_issues.len(), 0);
+        assert_eq!(recording.single_lookup_count(), 0);
+        assert_eq!(recording.batch_lookups().len(), 0);
+
+        // Participate in 3 distinct issues across 2 repos (author on 2, reviewer on 1).
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![
+                    make_event(TestEvent {
+                        event_id: "act-1",
+                        repo: "octo/repo-a",
+                        agent,
+                        event: events::WORK_CLAIMED,
+                        stage: Some(Stage::Implementation),
+                        issue_number: Some(1),
+                        pr_number: None,
+                        ts: now - ChronoDuration::minutes(30),
+                        fields: Map::new(),
+                    }),
+                    make_event(TestEvent {
+                        event_id: "act-2",
+                        repo: "octo/repo-a",
+                        agent,
+                        event: events::WORK_CLAIMED,
+                        stage: Some(Stage::Implementation),
+                        issue_number: Some(2),
+                        pr_number: None,
+                        ts: now - ChronoDuration::minutes(20),
+                        fields: Map::new(),
+                    }),
+                    make_event(TestEvent {
+                        event_id: "act-2-copilot",
+                        repo: "octo/repo-a",
+                        agent,
+                        event: events::COPILOT_COMPLETED,
+                        stage: Some(Stage::Implementation),
+                        issue_number: Some(2),
+                        pr_number: Some(102),
+                        ts: now - ChronoDuration::minutes(19),
+                        fields: Map::new(),
+                    }),
+                    make_event(TestEvent {
+                        event_id: "act-3",
+                        repo: "octo/repo-b",
+                        agent,
+                        event: events::REVIEW_SUBMITTED,
+                        stage: Some(Stage::Review),
+                        issue_number: Some(3),
+                        pr_number: Some(203),
+                        ts: now - ChronoDuration::minutes(10),
+                        fields: Map::new(),
+                    }),
+                ],
+            })
+            .await
+            .unwrap();
+
+        inner
+            .upsert_issue_lifecycle(&sample_lifecycle(
+                "octo/repo-a",
+                1,
+                IssueLifecycleStatus::Merged,
+                Some(agent),
+                Some(101),
+                Some(now - ChronoDuration::minutes(5)),
+                now - ChronoDuration::minutes(5),
+            ))
+            .await
+            .unwrap();
+        inner
+            .upsert_issue_lifecycle(&sample_lifecycle(
+                "octo/repo-b",
+                3,
+                IssueLifecycleStatus::Merged,
+                Some("other[bot]"),
+                Some(203),
+                Some(now - ChronoDuration::minutes(2)),
+                now - ChronoDuration::minutes(2),
+            ))
+            .await
+            .unwrap();
+
+        recording.reset_counts();
+        let activity = service
+            .get_agent_activity(
+                agent,
+                &TimeRangeQuery::default(),
+                &PaginationQuery::default(),
+                now,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(recording.single_lookup_count(), 0);
+        let batches = recording.batch_lookups();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![
+                ("octo/repo-a".to_string(), 1),
+                ("octo/repo-a".to_string(), 2),
+                ("octo/repo-b".to_string(), 3),
+            ]
+        );
+
+        assert_eq!(activity.totals.authored_issues, 2);
+        assert_eq!(activity.totals.merged_prs, 1);
+        assert_eq!(activity.recent_issues.len(), 3);
+        // Issue #2 has no persisted lifecycle -> falls back to InProgress and event pr_number.
+        let issue_2 = activity
+            .recent_issues
+            .iter()
+            .find(|i| i.repo == "octo/repo-a" && i.issue_number == 2)
+            .expect("issue #2 present");
+        assert_eq!(issue_2.status, IssueLifecycleStatus::InProgress);
+        assert_eq!(issue_2.pr_number, Some(102));
     }
 }
