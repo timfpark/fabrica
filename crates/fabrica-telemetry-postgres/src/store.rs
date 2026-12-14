@@ -1138,17 +1138,45 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
         Box::pin(async move {
             let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
-            let result = sqlx_core::query::query(
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to begin delete_issue_lifecycle tx: {e}"
+                ))
+            })?;
+
+            let lifecycle_result = sqlx_core::query::query(
                 "DELETE FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2",
             )
             .bind(repo)
             .bind(issue_num_i64)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| {
-                TelemetryStoreError::Query(format!("failed to delete_issue_lifecycle: {e}"))
+                TelemetryStoreError::Query(format!(
+                    "failed to delete issue_lifecycles in delete_issue_lifecycle: {e}"
+                ))
             })?;
-            Ok(result.rows_affected() > 0)
+
+            let participant_result = sqlx_core::query::query(
+                "DELETE FROM issue_participants WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to delete issue_participants in delete_issue_lifecycle: {e}"
+                ))
+            })?;
+
+            tx.commit().await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to commit delete_issue_lifecycle tx: {e}"
+                ))
+            })?;
+
+            Ok(lifecycle_result.rows_affected() > 0 || participant_result.rows_affected() > 0)
         })
     }
 
