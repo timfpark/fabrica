@@ -18,11 +18,15 @@ declare global {
   }
 }
 
+export interface AssertCleanOptions {
+  readonly allowedConsoleErrors?: ReadonlyArray<RegExp>;
+}
+
 export interface BrowserGuards {
   readonly consoleErrors: Array<string>;
   readonly pageErrors: Array<string>;
   getCspViolations(): Promise<ReadonlyArray<CspViolationRecord>>;
-  assertClean(context?: string): Promise<void>;
+  assertClean(context?: string, options?: AssertCleanOptions): Promise<void>;
 }
 
 /**
@@ -87,7 +91,10 @@ export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
     return [...cspViolations];
   }
 
-  async function assertClean(context = "page"): Promise<void> {
+  async function assertClean(
+    context = "page",
+    options?: AssertCleanOptions,
+  ): Promise<void> {
     const violations = await getCspViolations();
     expect(
       violations,
@@ -97,9 +104,17 @@ export async function attachBrowserGuards(page: Page): Promise<BrowserGuards> {
       pageErrors,
       `Expected zero uncaught page errors on ${context}`,
     ).toEqual([]);
+    const allowedPatterns = options?.allowedConsoleErrors ?? [];
+    const unexpectedConsoleErrors =
+      allowedPatterns.length === 0
+        ? consoleErrors
+        : consoleErrors.filter(
+            (message) =>
+              !allowedPatterns.some((pattern) => pattern.test(message)),
+          );
     expect(
-      consoleErrors,
-      `Expected zero console error messages on ${context}`,
+      unexpectedConsoleErrors,
+      `Expected zero unexpected console error messages on ${context}`,
     ).toEqual([]);
   }
 
