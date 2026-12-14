@@ -27,10 +27,10 @@ use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, CiBaselinesResponse,
     CommandBaselinesResponse, FleetAgentsResponse, GitHubTimelineClient, HealthResponse,
-    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
-    IssueTimelineResponse, IssuesListResponse, IssuesQuery, KpisSummaryResponse,
-    LocksHealthResponse, PaginationQuery, RepoSyncStatus, ReviewsEffectivenessResponse,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueTimelineResponse,
+    IssuesListResponse, IssuesQuery, KpisSummaryResponse, LocksHealthResponse, PaginationQuery,
+    RepoSyncStatus, ReviewsEffectivenessResponse, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, parse_issue_lifecycle_statuses,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -342,9 +342,12 @@ pub struct ListIssuesQuery {
     /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
     #[param(example = "octo/demo", nullable = false)]
     pub repo: Option<String>,
-    /// Optional issue lifecycle status filter.
-    #[param(nullable = false)]
-    pub status: Option<IssueLifecycleStatus>,
+    /// Optional issue lifecycle status filter: a single `IssueLifecycleStatus` value (for example
+    /// `escalated`) or a comma-separated list of distinct statuses (`open`, `in_progress`,
+    /// `awaiting_review`, `awaiting_human_merge`, `merged`, `closed`, `escalated`; for example
+    /// `in_progress,awaiting_review`). Empty or unknown status tokens return `400 Bad Request`.
+    #[param(example = "in_progress,awaiting_review", nullable = false)]
+    pub status: Option<String>,
     /// Optional agent login filter (for example `octo-agent-alejandro[bot]`).
     #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
     pub agent: Option<String>,
@@ -1084,6 +1087,26 @@ pub(crate) async fn list_issues_handler(
     State(state): State<ApiState>,
     ApiQuery(query): ApiQuery<ListIssuesQuery>,
 ) -> Response {
+    let statuses = match query.status.as_deref() {
+        Some(raw) => match parse_issue_lifecycle_statuses(raw) {
+            Ok(statuses) => statuses,
+            Err(err) => {
+                let message = match err {
+                    TelemetryStoreError::Validation(msg) => msg,
+                    other => other.to_string(),
+                };
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorResponse::new(
+                        "invalid_query",
+                        state.redactor.redact(&message),
+                    )),
+                )
+                    .into_response();
+            }
+        },
+        None => Vec::new(),
+    };
     let issues_query = IssuesQuery {
         range: TimeRangeQuery {
             repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
@@ -1091,7 +1114,7 @@ pub(crate) async fn list_issues_handler(
             from: query.from,
             to: query.to,
         },
-        status: query.status,
+        statuses,
         role: query.role,
     };
     let pagination = PaginationQuery {
@@ -1725,44 +1748,61 @@ mod tests {
 
     #[tokio::test]
     async fn issues_and_timeline_routes_enforce_auth_validation_and_404() {
+        use fabrica_core::telemetry_api::{IssueLifecycleStatus, IssueLifecycleSummary};
+
         let store = Arc::new(InMemoryTelemetryStore::new());
         let now = Utc::now();
-        store
-            .upsert_issue_lifecycle(&fabrica_core::telemetry_api::IssueLifecycleSummary {
-                repo: "octo/demo".to_string(),
-                issue_number: 7,
-                issue_trace_id: "trace-demo-7".to_string(),
-                status: IssueLifecycleStatus::InProgress,
-                owner_agent: Some("agent-a[bot]".to_string()),
-                pr_number: Some(17),
-                issue_created_at: Some(now - ChronoDuration::minutes(30)),
-                triage_completed_at: None,
-                first_claimed_at: Some(now - ChronoDuration::minutes(20)),
-                pr_opened_at: None,
-                handoff_at: None,
-                merged_at: None,
-                closed_at: None,
-                merged_by: None,
-                lead_time_ms: None,
-                cycle_time_ms: None,
-                pre_claim_triage_wait_ms: 0,
-                pre_claim_backlog_wait_ms: 600_000,
-                active_agent_execution_ms: 0,
-                remote_ci_wait_ms: 0,
-                peer_review_queue_wait_ms: 0,
-                human_wait_ms: 0,
-                unattributed_gap_ms: 0,
-                rework_ms: 0,
-                rework_rounds: 0,
-                review_rounds: 0,
-                escalation_count: 0,
-                total_ai_credits: 0.0,
-                total_input_tokens: 0,
-                total_output_tokens: 0,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
+        let make_summary =
+            |issue_number: u64, status: IssueLifecycleStatus, updated_at: DateTime<Utc>| {
+                IssueLifecycleSummary {
+                    repo: "octo/demo".to_string(),
+                    issue_number,
+                    issue_trace_id: format!("trace-demo-{issue_number}"),
+                    status,
+                    owner_agent: Some("agent-a[bot]".to_string()),
+                    pr_number: Some(issue_number + 10),
+                    issue_created_at: Some(now - ChronoDuration::minutes(30)),
+                    triage_completed_at: None,
+                    first_claimed_at: Some(now - ChronoDuration::minutes(20)),
+                    pr_opened_at: None,
+                    handoff_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                    merged_by: None,
+                    lead_time_ms: None,
+                    cycle_time_ms: None,
+                    pre_claim_triage_wait_ms: 0,
+                    pre_claim_backlog_wait_ms: 600_000,
+                    active_agent_execution_ms: 0,
+                    remote_ci_wait_ms: 0,
+                    peer_review_queue_wait_ms: 0,
+                    human_wait_ms: 0,
+                    unattributed_gap_ms: 0,
+                    rework_ms: 0,
+                    rework_rounds: 0,
+                    review_rounds: 0,
+                    escalation_count: 0,
+                    total_ai_credits: 0.0,
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    updated_at,
+                }
+            };
+        for lc in [
+            make_summary(
+                7,
+                IssueLifecycleStatus::InProgress,
+                now - ChronoDuration::seconds(20),
+            ),
+            make_summary(
+                8,
+                IssueLifecycleStatus::AwaitingReview,
+                now - ChronoDuration::seconds(10),
+            ),
+            make_summary(9, IssueLifecycleStatus::Escalated, now),
+        ] {
+            store.upsert_issue_lifecycle(&lc).await.unwrap();
+        }
 
         let policy = TelemetryAuthConfig {
             ingest_token: Some(SecretString::new("ingest-tok")),
@@ -1795,7 +1835,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // Valid /v1/issues with read token
+        // Valid single-status /v1/issues with read token
         let resp = app
             .clone()
             .oneshot(
@@ -1813,22 +1853,66 @@ mod tests {
         assert_eq!(list.issues.len(), 1);
         assert_eq!(list.issues[0].issue_number, 7);
 
-        // Invalid status query returns structured 400 JSON
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/issues?status=not_a_status")
-                    .header("authorization", "Bearer read-tok")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(err.error, "invalid_query");
+        // Multi-status and duplicate-token /v1/issues queries
+        for uri in [
+            "/v1/issues?repo=octo/demo&status=in_progress,awaiting_review",
+            "/v1/issues?repo=octo/demo&status=in_progress,awaiting_review,in_progress",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let list: IssuesListResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                list.issues
+                    .iter()
+                    .map(|i| i.issue_number)
+                    .collect::<Vec<_>>(),
+                vec![8, 7],
+                "unexpected issues for {uri}"
+            );
+        }
+
+        // Invalid or empty status query tokens return structured 400 JSON
+        for uri in [
+            "/v1/issues?status=not_a_status",
+            "/v1/issues?status=",
+            "/v1/issues?status=%20%20",
+            "/v1/issues?status=in_progress,",
+            "/v1/issues?status=,escalated",
+            "/v1/issues?status=in_progress,,awaiting_review",
+            "/v1/issues?status=in_progress,not_a_status",
+            "/v1/issues?status=in_progress&status=escalated",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {uri}"
+            );
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.error, "invalid_query", "unexpected error for {uri}");
+        }
 
         // Timeline missing repo -> 400
         let resp = app

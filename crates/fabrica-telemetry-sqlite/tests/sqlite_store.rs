@@ -658,6 +658,81 @@ async fn issue_participants_and_lifecycle_queries_support_all_repo_and_role_filt
         .await
         .expect_err("invalid cursor should fail");
     assert!(matches!(err, TelemetryStoreError::Validation(_)));
+
+    // Add awaiting_review and escalated lifecycles to verify single/multi/duplicate status IN(...) filtering + pagination.
+    let l4 = make_lifecycle(
+        "octo/alpha",
+        3,
+        IssueLifecycleStatus::AwaitingReview,
+        Some("agent-a[bot]"),
+        Some(52),
+        t0 + Duration::minutes(25),
+    );
+    let l5 = make_lifecycle(
+        "octo/beta",
+        11,
+        IssueLifecycleStatus::Escalated,
+        Some("agent-b[bot]"),
+        None,
+        t0 + Duration::minutes(35),
+    );
+    store.upsert_issue_lifecycle(&l4).await.expect("upsert l4");
+    store.upsert_issue_lifecycle(&l5).await.expect("upsert l5");
+
+    // Single status
+    let escalated = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                statuses: vec![IssueLifecycleStatus::Escalated],
+                ..Default::default()
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .expect("single status");
+    assert_eq!(
+        escalated
+            .issues
+            .iter()
+            .map(|i| i.issue_number)
+            .collect::<Vec<_>>(),
+        vec![11]
+    );
+
+    // Multi-status + duplicate status tokens + cursor pagination (limit=1)
+    let in_flight_query = IssuesQuery {
+        statuses: vec![
+            IssueLifecycleStatus::InProgress,
+            IssueLifecycleStatus::AwaitingReview,
+            IssueLifecycleStatus::InProgress,
+        ],
+        ..Default::default()
+    };
+    let p1 = store
+        .list_issue_lifecycles(
+            &in_flight_query,
+            &PaginationQuery {
+                limit: Some(1),
+                cursor: None,
+            },
+        )
+        .await
+        .expect("in-flight page 1");
+    assert_eq!(p1.issues.len(), 1);
+    assert_eq!(p1.issues[0].issue_number, 3);
+    let p2 = store
+        .list_issue_lifecycles(
+            &in_flight_query,
+            &PaginationQuery {
+                limit: Some(1),
+                cursor: p1.next_cursor,
+            },
+        )
+        .await
+        .expect("in-flight page 2");
+    assert_eq!(p2.issues.len(), 1);
+    assert_eq!(p2.issues[0].issue_number, 2);
+    assert!(p2.next_cursor.is_none());
 }
 
 #[tokio::test]

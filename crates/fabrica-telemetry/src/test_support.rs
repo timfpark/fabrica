@@ -13,6 +13,7 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
     IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -382,11 +383,12 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let state = self.inner.lock().unwrap();
             let limit = pagination.limit.unwrap_or(50);
             let role_filter = query.role.unwrap_or_default();
+            let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
             let mut matched: Vec<IssueLifecycleSummary> = state
                 .lifecycles
                 .values()
                 .filter(|item| query.range.repo.as_deref().is_none_or(|r| item.repo == r))
-                .filter(|item| query.status.is_none_or(|s| item.status == s))
+                .filter(|item| statuses.is_empty() || statuses.contains(&item.status))
                 .filter(|item| {
                     let recency = item.effective_recency_at();
                     query.range.from.is_none_or(|from| recency >= from)

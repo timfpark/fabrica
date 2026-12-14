@@ -405,7 +405,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     agent: Some("octo-agent-beatriz[bot]".to_string()),
                     ..Default::default()
                 },
-                status: None,
+                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
             },
             &PaginationQuery {
@@ -425,7 +425,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     agent: Some("octo-agent-beatriz[bot]".to_string()),
                     ..Default::default()
                 },
-                status: None,
+                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
             },
             &PaginationQuery {
@@ -445,7 +445,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
                     agent: Some("octo-agent-beatriz[bot]".to_string()),
                     ..Default::default()
                 },
-                status: Some(IssueLifecycleStatus::Merged),
+                statuses: vec![IssueLifecycleStatus::Merged],
                 role: Some(AgentRoleFilter::Reviewer),
             },
             &PaginationQuery::default(),
@@ -454,6 +454,26 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .unwrap();
     assert_eq!(beatriz_reviewer.issues.len(), 1);
     assert_eq!(beatriz_reviewer.issues[0].repo, "octo/repo-a");
+
+    let multi_status = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    agent: Some("octo-agent-beatriz[bot]".to_string()),
+                    ..Default::default()
+                },
+                statuses: vec![
+                    IssueLifecycleStatus::Merged,
+                    IssueLifecycleStatus::InProgress,
+                    IssueLifecycleStatus::Merged,
+                ],
+                role: Some(AgentRoleFilter::Any),
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi_status.issues.len(), 2);
 
     // 6. GitHub timeline events, issue events, agent events pagination, baselines
     let gh_ev = StoredGitHubTimelineEvent {

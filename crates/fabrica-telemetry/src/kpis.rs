@@ -78,7 +78,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 from: None,
                 to: None,
             },
-            status: None,
+            statuses: Vec::new(),
             role: agent.map(|_| AgentRoleFilter::Author),
         };
         let lifecycles = collect_all_issue_lifecycles(&*self.store, &lifecycle_query).await?;

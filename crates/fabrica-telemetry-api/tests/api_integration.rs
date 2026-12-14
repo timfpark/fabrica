@@ -2241,7 +2241,7 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         reqwest::StatusCode::BAD_REQUEST
     );
 
-    // 3. Single-repo + status filter
+    // 3. Single-repo + single-status filter
     let single_repo: IssuesListResponse = client
         .get(format!(
             "{base_url}/v1/issues?repo=octo/alpha&status=merged"
@@ -2257,6 +2257,114 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         .unwrap();
     assert_eq!(single_repo.issues.len(), 1);
     assert_eq!(single_repo.issues[0].issue_number, 10);
+
+    // 3b. Comma-separated multi-status filtering + cursor pagination + duplicate tokens + combined filters
+    let in_flight_p1: IssuesListResponse = client
+        .get(format!(
+            "{base_url}/v1/issues?status=in_progress,awaiting_review&limit=1"
+        ))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(in_flight_p1.issues.len(), 1);
+    assert_eq!(in_flight_p1.issues[0].issue_number, 30);
+    let in_flight_cursor = in_flight_p1
+        .next_cursor
+        .expect("in-flight page1 should have next_cursor");
+
+    let in_flight_p2: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[
+            ("status", "in_progress,awaiting_review"),
+            ("limit", "1"),
+            ("cursor", in_flight_cursor.as_str()),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(in_flight_p2.issues.len(), 1);
+    assert_eq!(in_flight_p2.issues[0].issue_number, 20);
+    assert!(in_flight_p2.next_cursor.is_none());
+
+    // Duplicate tokens produce the same deduplicated result set
+    let dup_tokens: IssuesListResponse = client
+        .get(format!(
+            "{base_url}/v1/issues?status=in_progress,awaiting_review,in_progress"
+        ))
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_tokens
+            .issues
+            .iter()
+            .map(|i| i.issue_number)
+            .collect::<Vec<_>>(),
+        vec![30, 20]
+    );
+
+    // Multi-status combined with repo, agent, role, and time window
+    let combined_multi: IssuesListResponse = client
+        .get(format!("{base_url}/v1/issues"))
+        .query(&[
+            ("status", "merged,in_progress"),
+            ("agent", "agent-b[bot]"),
+            ("role", "reviewer"),
+            ("repo", "octo/alpha"),
+            ("from", "2026-12-12T08:00:00Z"),
+            ("to", "2026-12-12T12:00:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(combined_multi.issues.len(), 1);
+    assert_eq!(combined_multi.issues[0].issue_number, 10);
+
+    // Empty or unknown status tokens return 400 Bad Request
+    for bad_query in [
+        "status=",
+        "status=in_progress,",
+        "status=,escalated",
+        "status=in_progress,,awaiting_review",
+        "status=not_a_status",
+        "status=in_progress,not_a_status",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base_url}/v1/issues?{bad_query}"))
+                .bearer_auth("read-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for ?{bad_query}"
+        );
+    }
 
     // 4. Per-agent & role slicing across repos (agent-b[bot]: reviewer on alpha#10, author on beta#20)
     let any_role: IssuesListResponse = client

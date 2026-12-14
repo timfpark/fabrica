@@ -8,8 +8,10 @@ use crate::telemetry::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::str::FromStr;
 
 /// Type alias for boxed async port futures in `fabrica-core` (keeps the contract crate
 /// free of Tokio runtime dependencies).
@@ -520,8 +522,8 @@ pub enum AgentRoleFilter {
 pub struct IssuesQuery {
     #[serde(flatten)]
     pub range: TimeRangeQuery,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<IssueLifecycleStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<IssueLifecycleStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRoleFilter>,
 }
@@ -877,6 +879,86 @@ pub enum IssueLifecycleStatus {
     Merged,
     Closed,
     Escalated,
+}
+
+impl IssueLifecycleStatus {
+    /// Returns the canonical `snake_case` string representation of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InProgress => "in_progress",
+            Self::AwaitingReview => "awaiting_review",
+            Self::AwaitingHumanMerge => "awaiting_human_merge",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+            Self::Escalated => "escalated",
+        }
+    }
+}
+
+impl fmt::Display for IssueLifecycleStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for IssueLifecycleStatus {
+    type Err = TelemetryStoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "open" => Ok(Self::Open),
+            "in_progress" => Ok(Self::InProgress),
+            "awaiting_review" => Ok(Self::AwaitingReview),
+            "awaiting_human_merge" => Ok(Self::AwaitingHumanMerge),
+            "merged" => Ok(Self::Merged),
+            "closed" => Ok(Self::Closed),
+            "escalated" => Ok(Self::Escalated),
+            other => Err(TelemetryStoreError::Validation(format!(
+                "unknown issue lifecycle status '{other}'; expected one of: \
+                 open, in_progress, awaiting_review, awaiting_human_merge, merged, closed, escalated"
+            ))),
+        }
+    }
+}
+
+/// Deduplicates [`IssueLifecycleStatus`] values while preserving first-seen order.
+#[must_use]
+pub fn normalize_issue_lifecycle_statuses(
+    statuses: &[IssueLifecycleStatus],
+) -> Vec<IssueLifecycleStatus> {
+    let mut normalized = Vec::with_capacity(statuses.len());
+    for &status in statuses {
+        if !normalized.contains(&status) {
+            normalized.push(status);
+        }
+    }
+    normalized
+}
+
+/// Parses a single or comma-separated `status` query parameter into deduplicated
+/// [`IssueLifecycleStatus`] values preserving first-seen order.
+///
+/// Rejects empty tokens (for example `""`, `"in_progress,"`, `",escalated"`, or
+/// `"in_progress,,escalated"`) and unknown status names with [`TelemetryStoreError::Validation`].
+pub fn parse_issue_lifecycle_statuses(
+    raw: &str,
+) -> Result<Vec<IssueLifecycleStatus>, TelemetryStoreError> {
+    let mut statuses = Vec::new();
+    for segment in raw.split(',') {
+        let token = segment.trim();
+        if token.is_empty() {
+            return Err(TelemetryStoreError::Validation(
+                "status query parameter must not contain empty tokens".to_string(),
+            ));
+        }
+        let parsed = IssueLifecycleStatus::from_str(token)?;
+        if !statuses.contains(&parsed) {
+            statuses.push(parsed);
+        }
+    }
+    Ok(statuses)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3911,5 +3993,78 @@ mod tests {
                 .run_id,
             "run-2"
         );
+    }
+
+    #[test]
+    fn parse_and_normalize_issue_lifecycle_statuses_handles_single_multi_duplicates_and_invalid() {
+        assert_eq!(
+            parse_issue_lifecycle_statuses("escalated").unwrap(),
+            vec![IssueLifecycleStatus::Escalated]
+        );
+        assert_eq!(
+            parse_issue_lifecycle_statuses("in_progress,awaiting_review").unwrap(),
+            vec![
+                IssueLifecycleStatus::InProgress,
+                IssueLifecycleStatus::AwaitingReview,
+            ]
+        );
+        assert_eq!(
+            parse_issue_lifecycle_statuses(" awaiting_review , in_progress , awaiting_review ")
+                .unwrap(),
+            vec![
+                IssueLifecycleStatus::AwaitingReview,
+                IssueLifecycleStatus::InProgress,
+            ]
+        );
+        assert_eq!(
+            normalize_issue_lifecycle_statuses(&[
+                IssueLifecycleStatus::Escalated,
+                IssueLifecycleStatus::Open,
+                IssueLifecycleStatus::Escalated,
+                IssueLifecycleStatus::Merged,
+                IssueLifecycleStatus::Open,
+            ]),
+            vec![
+                IssueLifecycleStatus::Escalated,
+                IssueLifecycleStatus::Open,
+                IssueLifecycleStatus::Merged,
+            ]
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            ",",
+            "in_progress,",
+            ",escalated",
+            "in_progress,,awaiting_review",
+            "in_progress, ,awaiting_review",
+            "not_a_status",
+            "in_progress,not_a_status",
+            "IN_PROGRESS",
+        ] {
+            let err = parse_issue_lifecycle_statuses(invalid)
+                .expect_err(&format!("expected '{invalid}' to be rejected"));
+            assert!(
+                matches!(err, TelemetryStoreError::Validation(_)),
+                "expected Validation error for '{invalid}', got {err:?}"
+            );
+        }
+
+        // Round-trip all variants through Display / FromStr.
+        for status in [
+            IssueLifecycleStatus::Open,
+            IssueLifecycleStatus::InProgress,
+            IssueLifecycleStatus::AwaitingReview,
+            IssueLifecycleStatus::AwaitingHumanMerge,
+            IssueLifecycleStatus::Merged,
+            IssueLifecycleStatus::Closed,
+            IssueLifecycleStatus::Escalated,
+        ] {
+            assert_eq!(
+                IssueLifecycleStatus::from_str(&status.to_string()).unwrap(),
+                status
+            );
+        }
     }
 }
