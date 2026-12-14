@@ -3,7 +3,8 @@ use crate::agent::{
     LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
-    AuthorAssociation, PrConversationComment, is_valid_sha40, strip_fenced_code_blocks,
+    AuthorAssociation, PrConversationComment, is_valid_sha40, latest_author_feedback_marker_at,
+    strip_fenced_code_blocks,
 };
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
@@ -550,6 +551,36 @@ pub fn active_changes_requested_reviews<'a>(
 /// Returns `true` if any non-author reviewer's latest decisive review is `CHANGES_REQUESTED`.
 pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bool {
     !active_changes_requested_reviews(pr_author, reviews).is_empty()
+}
+
+/// Returns `true` when `active_changes_requested` is non-empty and every active
+/// `CHANGES_REQUESTED` review has a `submitted_at` timestamp strictly earlier than an
+/// authorized PR-author `type=feedback` `AttemptMarker` comment (`comment.created_at >
+/// review.submitted_at`) within the active `needs-human` reset window.
+///
+/// Uses GitHub's server-authored comment `created_at` timestamp and does not restrict to
+/// `marker.head == current_head_sha`, so subsequent Stage 5b `ci_fix` or Stage 5c `sync`
+/// commits after addressing a review still classify that review as already addressed.
+/// Returns `false` when `active_changes_requested` is empty or any active review lacks
+/// `submitted_at`.
+pub fn are_changes_requested_already_addressed(
+    pr_author: &str,
+    active_changes_requested: &[&PrReview],
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+) -> bool {
+    if active_changes_requested.is_empty() {
+        return false;
+    }
+    let Some(latest_feedback_at) = latest_author_feedback_marker_at(pr_author, comments, reset_at)
+    else {
+        return false;
+    };
+    active_changes_requested.iter().all(|review| {
+        review
+            .submitted_at
+            .is_some_and(|submitted_at| latest_feedback_at > submitted_at)
+    })
 }
 
 /// Counts `CHANGES_REQUESTED` reviews submitted by non-author reviewers after `reset_at`.
@@ -2346,5 +2377,145 @@ index 1111111..2222222 100644
         let comment = format_feedback_summary_comment(&fb, 2, &[], "<!-- fabrica:attempt -->");
         assert!(comment.contains("- **PR metadata updated:** title, summary"));
         assert!(comment.contains("<!-- fabrica:attempt -->"));
+    }
+
+    #[test]
+    fn are_changes_requested_already_addressed_evaluates_feedback_markers_and_edge_cases() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let sha_3 = "3".repeat(40);
+        let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+
+        let rev_a = PrReview {
+            id: 101,
+            author: "human-alice".to_string(),
+            author_association: AuthorAssociation::Owner,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(sha_1.clone()),
+            body: "Fix edge case".to_string(),
+            submitted_at: Some(ts("2026-12-10T11:00:00Z")),
+        };
+        let rev_b_after = PrReview {
+            id: 102,
+            author: "human-bob".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(sha_2.clone()),
+            body: "One more thing".to_string(),
+            submitted_at: Some(ts("2026-12-10T11:10:00Z")),
+        };
+        let rev_exact = PrReview {
+            id: 103,
+            author: "human-carol".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(sha_1.clone()),
+            body: "Exact timestamp race".to_string(),
+            submitted_at: Some(ts("2026-12-10T11:05:00Z")),
+        };
+        let rev_no_ts = PrReview {
+            id: 104,
+            author: "human-dan".to_string(),
+            author_association: AuthorAssociation::Member,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(sha_1.clone()),
+            body: "Missing timestamp".to_string(),
+            submitted_at: None,
+        };
+
+        let comments_with_feedback_and_ci_fix = vec![
+            // Feedback marker on sha_2 after rev_a (even though current head later moved to sha_3)
+            PrConversationComment {
+                id: "c1".to_string(),
+                author_login: "agent-alpha[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T11:05:00Z"),
+                body: format!(
+                    "Addressed.\n<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_2} from={sha_1} agent=agent-alpha[bot] -->"
+                ),
+            },
+            // Subsequent Stage 5b ci_fix marker on sha_3
+            PrConversationComment {
+                id: "c2".to_string(),
+                author_login: "agent-alpha[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T11:12:00Z"),
+                body: format!(
+                    "Fixed CI.\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={sha_3} from={sha_2} agent=agent-alpha[bot] -->"
+                ),
+            },
+            // Spoofed feedback marker by non-author after rev_b_after -> ignored
+            PrConversationComment {
+                id: "c3".to_string(),
+                author_login: "human-bob".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: ts("2026-12-10T11:15:00Z"),
+                body: format!("<!-- fabrica:attempt v=1 type=feedback count=2 head={sha_3} -->"),
+            },
+        ];
+
+        // Empty active_changes_requested fails closed (false).
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[],
+            &comments_with_feedback_and_ci_fix,
+            None,
+        ));
+
+        // rev_a (11:00) < feedback comment (11:05) -> true (even with later ci_fix on sha_3).
+        assert!(are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_a],
+            &comments_with_feedback_and_ci_fix,
+            None,
+        ));
+
+        // rev_b_after (11:10) arrived AFTER feedback (11:05); only ci_fix (11:12) and spoofed c3 follow -> false.
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_a, &rev_b_after],
+            &comments_with_feedback_and_ci_fix,
+            None,
+        ));
+
+        // Strict `>`: equal timestamp (11:05 == 11:05) -> false.
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_exact],
+            &comments_with_feedback_and_ci_fix,
+            None,
+        ));
+
+        // Missing submitted_at fails closed -> false.
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_no_ts],
+            &comments_with_feedback_and_ci_fix,
+            None,
+        ));
+
+        // Reset window at 11:06 excludes feedback comment at 11:05 -> false.
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_a],
+            &comments_with_feedback_and_ci_fix,
+            Some(ts("2026-12-10T11:06:00Z")),
+        ));
+
+        // Reset window at 11:04 keeps feedback comment at 11:05 -> true.
+        assert!(are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_a],
+            &comments_with_feedback_and_ci_fix,
+            Some(ts("2026-12-10T11:04:00Z")),
+        ));
+
+        // Only ci_fix/sync comments with no feedback marker -> false.
+        assert!(!are_changes_requested_already_addressed(
+            "agent-alpha[bot]",
+            &[&rev_a],
+            &comments_with_feedback_and_ci_fix[1..2],
+            None,
+        ));
     }
 }
