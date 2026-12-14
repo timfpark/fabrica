@@ -16,7 +16,7 @@ models:
   default: gemini-4-neon
   readiness: null         # Inherits default when null
   implementation: null
-  review: claude-opus-5.5 # Cross-model family default for independent peer code review
+  review: gpt-6.3-astra   # Cross-model family default for independent peer code review
   feedback: null
   ci_fix: null
   conflict_resolution: null

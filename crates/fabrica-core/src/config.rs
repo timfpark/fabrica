@@ -238,7 +238,7 @@ impl Default for ModelsConfig {
             default: "gemini-4-neon".to_string(),
             readiness: None,
             implementation: None,
-            review: Some("claude-opus-5.5".to_string()),
+            review: Some("gpt-6.3-astra".to_string()),
             feedback: None,
             ci_fix: None,
             conflict_resolution: None,
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(cfg.backlog.label, "fabrica:backlog");
         assert_eq!(cfg.backlog.issue, None);
         assert_eq!(cfg.resolved_model(Stage::Implementation), "gemini-4-neon");
-        assert_eq!(cfg.resolved_model(Stage::Review), "claude-opus-5.5");
+        assert_eq!(cfg.resolved_model(Stage::Review), "gpt-6.3-astra");
         assert!(cfg.check_model_diversity().is_none());
         assert_eq!(cfg.checks.local_command.as_deref(), Some("./tools/check"));
         assert_eq!(cfg.checks.local_timeout_seconds, 600);
@@ -2203,6 +2203,15 @@ models:
 
         let warn = cfg.check_model_diversity().expect("same claude family");
         assert_eq!(warn.family, "claude");
+    }
+
+    #[test]
+    fn default_config_uses_diverse_review_model() {
+        let cfg = FabricaConfig::default();
+        assert_eq!(cfg.resolved_model(Stage::Implementation), "gemini-4-neon");
+        assert_eq!(cfg.resolved_model(Stage::Review), "gpt-6.3-astra");
+        assert_eq!(model_family(cfg.resolved_model(Stage::Review)), "openai");
+        assert!(cfg.check_model_diversity().is_none());
     }
 
     #[test]
