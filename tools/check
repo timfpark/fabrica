@@ -27,8 +27,10 @@ Checks:
   2. Conventional Commits format for commits ahead of the base branch
   3. Markdown YAML frontmatter structure and required fields
   4. Markdown formatting and style (markdownlint-cli2 with .markdownlint.json)
-  5. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
-  6. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
+  5. ADR integrity (unique NNNN prefixes, frontmatter title parity, README Records index parity, relative ./NNNN-*.md links)
+  6. Tool script self-tests (tools/tests/*.sh)
+  7. Webapp checks (npm ci, api:check, format:check, lint, typecheck, test, build)
+  8. Rust Cargo workspace checks (cargo fmt --check, cargo build --locked, clippy --locked -D warnings, cargo test --locked)
 
 Options:
   --allow-default-branch  Allow running on the default branch or detached HEAD
@@ -470,6 +472,577 @@ check_markdown() {
   return "$status"
 }
 
+should_check_adr_integrity() {
+  if [[ ${#TARGET_PATHS[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  local adr_dir="${REPO_ROOT}/docs/adrs"
+  if [[ -d "$adr_dir" ]]; then
+    adr_dir="$(cd "$adr_dir" && pwd -P)"
+  fi
+
+  local target abs_path
+  for target in "${TARGET_PATHS[@]}"; do
+    if [[ -d "$target" ]]; then
+      abs_path="$(cd "$target" && pwd -P)"
+    elif [[ -f "$target" ]]; then
+      abs_path="$(cd "$(dirname "$target")" && pwd -P)/$(basename "$target")"
+    else
+      continue
+    fi
+
+    if [[ "$abs_path" == "$adr_dir" || "$abs_path" == "${adr_dir}/"* || "$adr_dir" == "${abs_path}/"* ]]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+validate_adr_frontmatter_title() {
+  local full_path="$1"
+  local display_path="$2"
+  local expected_num="$3"
+
+  awk -v filepath="$display_path" -v expected_num="$expected_num" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function unquote(s) {
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+          (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    BEGIN {
+      in_fm = 0
+      closed = 0
+      has_title = 0
+      title_val = ""
+      title_line = 1
+      errored = 0
+      expected_prefix = "ADR " expected_num ":"
+    }
+    {
+      sub(/\r$/, "", $0)
+    }
+    NR == 1 {
+      if ($0 != "---") {
+        printf "error: %s:1: missing YAML frontmatter opening delimiter (expected title starting with \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        errored = 1
+        exit 1
+      }
+      in_fm = 1
+      next
+    }
+    in_fm {
+      if ($0 == "---") {
+        closed = 1
+        in_fm = 0
+        exit 0
+      }
+      if ($0 ~ /^title:/) {
+        colon = index($0, ":")
+        val = trim(substr($0, colon + 1))
+        val = unquote(val)
+        has_title = 1
+        title_val = val
+        title_line = NR
+      }
+    }
+    END {
+      if (errored) {
+        exit 1
+      }
+      if (NR == 0) {
+        printf "error: %s:1: file is empty; missing YAML frontmatter title (expected prefix \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+      if (!closed) {
+        printf "error: %s:1: missing YAML frontmatter closing delimiter (---)\n", filepath > "/dev/stderr"
+        exit 1
+      }
+      if (!has_title || title_val == "") {
+        printf "error: %s:1: missing or empty YAML frontmatter \047title\047 (expected prefix \047%s\047)\n", filepath, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+      prefix_len = length(expected_prefix)
+      if (substr(title_val, 1, prefix_len) != expected_prefix || trim(substr(title_val, prefix_len + 1)) == "") {
+        printf "error: %s:%d: frontmatter title \047%s\047 must start with \047%s\047 followed by a title\n", filepath, title_line, title_val, expected_prefix > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$full_path"
+}
+
+validate_adr_readme_index() {
+  local readme_path="$1"
+  local display_dir="$2"
+  shift 2
+
+  local readme_display="${display_dir}/README.md"
+  if [[ ! -f "$readme_path" ]]; then
+    err "${readme_display}: missing ADR index file"
+    return 1
+  fi
+
+  {
+    if [[ $# -gt 0 ]]; then
+      local f
+      for f in "$@"; do
+        printf '%s\n' "$f"
+      done
+    fi
+  } | awk -v readme_display="$readme_display" -v display_dir="$display_dir" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function update_fence(line,    s, ch, n) {
+      s = line
+      sub(/^[[:space:]]+/, "", s)
+      if (!in_fence) {
+        if (s ~ /^```+/ || s ~ /^~~~+/) {
+          ch = substr(s, 1, 1)
+          n = 0
+          while (substr(s, n + 1, 1) == ch) {
+            n++
+          }
+          in_fence = 1
+          fence_char = ch
+          fence_len = n
+          return 1
+        }
+        return 0
+      } else {
+        if (substr(s, 1, 1) == fence_char) {
+          n = 0
+          while (substr(s, n + 1, 1) == fence_char) {
+            n++
+          }
+          if (n >= fence_len && substr(s, n + 1) ~ /^[[:space:]]*$/) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        return 1
+      }
+    }
+    BEGIN {
+      disk_count = 0
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+      in_records = 0
+      found_records = 0
+      found_table = 0
+      table_state = 0
+      errors = 0
+    }
+    FILENAME == "-" {
+      sub(/\r$/, "", $0)
+      if ($0 != "") {
+        disk_adrs[$0] = 1
+        disk_adr_order[++disk_count] = $0
+      }
+      next
+    }
+    {
+      sub(/\r$/, "", $0)
+      if (update_fence($0)) {
+        next
+      }
+      if ($0 ~ /^##[[:space:]]+Records[[:space:]]*$/) {
+        in_records = 1
+        found_records = 1
+        table_state = 0
+        next
+      }
+      if (in_records && $0 ~ /^##?[[:space:]]+/) {
+        in_records = 0
+        next
+      }
+      if (!in_records) {
+        next
+      }
+      if ($0 !~ /^\|/) {
+        next
+      }
+      if (table_state == 0) {
+        table_state = 1
+        next
+      }
+      if (table_state == 1) {
+        if ($0 ~ /^\|[[:space:]:|-]+\|$/) {
+          table_state = 2
+          found_table = 1
+          next
+        }
+        printf "error: %s:%d: expected Markdown table separator row under \047## Records\047\n", readme_display, FNR > "/dev/stderr"
+        errors++
+        table_state = 2
+        found_table = 1
+      }
+      rest = substr($0, 2)
+      sep = index(rest, "|")
+      if (sep == 0) {
+        printf "error: %s:%d: malformed Records table row\n", readme_display, FNR > "/dev/stderr"
+        errors++
+        next
+      }
+      cell = trim(substr(rest, 1, sep - 1))
+      if (cell !~ /^\[[0-9][0-9][0-9][0-9]\]\(\.\/[0-9][0-9][0-9][0-9]-[^\/)[:space:]<>#"\047`]+\.md\)$/) {
+        printf "error: %s:%d: invalid ADR Records entry \047%s\047 (expected \047[NNNN](./NNNN-slug.md)\047)\n", readme_display, FNR, cell > "/dev/stderr"
+        errors++
+        next
+      }
+      label_num = substr(cell, 2, 4)
+      target_file = substr(cell, 10, length(cell) - 10)
+      target_num = substr(target_file, 1, 4)
+      if (label_num != target_num) {
+        printf "error: %s:%d: ADR Records label \047%s\047 does not match target filename \047./%s\047\n", readme_display, FNR, label_num, target_file > "/dev/stderr"
+        errors++
+      }
+      if (target_file in seen_target) {
+        printf "error: %s:%d: duplicate ADR Records entry for \047./%s\047 (first seen at line %d)\n", readme_display, FNR, target_file, seen_target[target_file] > "/dev/stderr"
+        errors++
+      } else {
+        seen_target[target_file] = FNR
+      }
+      if (label_num in seen_num && seen_num_target[label_num] != target_file) {
+        printf "error: %s:%d: duplicate ADR number %s in Records table (conflicts with \047./%s\047 at line %d)\n", readme_display, FNR, label_num, seen_num_target[label_num], seen_num[label_num] > "/dev/stderr"
+        errors++
+      } else if (!(label_num in seen_num)) {
+        seen_num[label_num] = FNR
+        seen_num_target[label_num] = target_file
+      }
+      if (!(target_file in disk_adrs)) {
+        printf "error: %s:%d: ADR Records link \047./%s\047 points to missing file \047%s/%s\047\n", readme_display, FNR, target_file, display_dir, target_file > "/dev/stderr"
+        errors++
+      }
+    }
+    END {
+      if (!found_records) {
+        printf "error: %s: missing \047## Records\047 section\n", readme_display > "/dev/stderr"
+        errors++
+      } else if (!found_table) {
+        printf "error: %s: missing Markdown table under \047## Records\047\n", readme_display > "/dev/stderr"
+        errors++
+      }
+      for (i = 1; i <= disk_count; i++) {
+        f = disk_adr_order[i]
+        if (!(f in seen_target)) {
+          n = substr(f, 1, 4)
+          printf "error: %s: missing Records table entry for \047%s/%s\047 (expected \047[%s](./%s)\047)\n", readme_display, display_dir, f, n, f > "/dev/stderr"
+          errors++
+        }
+      }
+      if (errors > 0) {
+        exit 1
+      }
+    }
+  ' - "$readme_path"
+}
+
+validate_adr_relative_links() {
+  local adr_dir="$1"
+  local display_dir="$2"
+  shift 2
+
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+
+  local full_paths=()
+  local base
+  for base in "$@"; do
+    full_paths+=("${adr_dir}/${base}")
+  done
+
+  {
+    for base in "$@"; do
+      printf '%s\n' "$base"
+    done
+  } | awk -v display_dir="$display_dir" '
+    function update_fence(line,    s, ch, n) {
+      s = line
+      sub(/^[[:space:]]+/, "", s)
+      if (!in_fence) {
+        if (s ~ /^```+/ || s ~ /^~~~+/) {
+          ch = substr(s, 1, 1)
+          n = 0
+          while (substr(s, n + 1, 1) == ch) {
+            n++
+          }
+          in_fence = 1
+          fence_char = ch
+          fence_len = n
+          return 1
+        }
+        return 0
+      } else {
+        if (substr(s, 1, 1) == fence_char) {
+          n = 0
+          while (substr(s, n + 1, 1) == fence_char) {
+            n++
+          }
+          if (n >= fence_len && substr(s, n + 1) ~ /^[[:space:]]*$/) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        return 1
+      }
+    }
+    function strip_inline_code(line,    out, pos, len, c, ticks, close_pos, j, run) {
+      out = ""
+      pos = 1
+      len = length(line)
+      while (pos <= len) {
+        c = substr(line, pos, 1)
+        if (c == "`") {
+          ticks = 0
+          while (pos + ticks <= len && substr(line, pos + ticks, 1) == "`") {
+            ticks++
+          }
+          close_pos = 0
+          j = pos + ticks
+          while (j <= len) {
+            if (substr(line, j, 1) == "`") {
+              run = 0
+              while (j + run <= len && substr(line, j + run, 1) == "`") {
+                run++
+              }
+              if (run == ticks) {
+                close_pos = j
+                break
+              }
+              j += run
+            } else {
+              j++
+            }
+          }
+          if (close_pos > 0) {
+            out = out " "
+            pos = close_pos + ticks
+          } else {
+            out = out substr(line, pos, ticks)
+            pos += ticks
+          }
+        } else {
+          out = out c
+          pos++
+        }
+      }
+      return out
+    }
+    BEGIN {
+      errors = 0
+    }
+    FILENAME == "-" {
+      sub(/\r$/, "", $0)
+      if ($0 != "") {
+        existing_files[$0] = 1
+      }
+      next
+    }
+    FNR == 1 {
+      nparts = split(FILENAME, parts, "/")
+      cur_base = parts[nparts]
+      cur_display = display_dir "/" cur_base
+      in_fm = 0
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+      in_records = 0
+      table_state = 0
+    }
+    {
+      sub(/\r$/, "", $0)
+      if (FNR == 1 && $0 == "---") {
+        in_fm = 1
+        next
+      }
+      if (in_fm) {
+        if ($0 == "---") {
+          in_fm = 0
+        }
+        next
+      }
+      if (update_fence($0)) {
+        next
+      }
+      line_to_scan = $0
+      if (cur_base == "README.md") {
+        if ($0 ~ /^##[[:space:]]+Records[[:space:]]*$/) {
+          in_records = 1
+          table_state = 0
+          next
+        }
+        if (in_records && $0 ~ /^##?[[:space:]]+/) {
+          in_records = 0
+        }
+        if (in_records && $0 ~ /^\|/) {
+          if (table_state == 0) {
+            table_state = 1
+          } else if (table_state == 1) {
+            table_state = 2
+          } else {
+            # Column 1 of Records is already validated by validate_adr_readme_index;
+            # scan remaining columns so broken links in Title/Summary are still caught.
+            after_first = substr($0, 2)
+            sep = index(after_first, "|")
+            if (sep > 0) {
+              line_to_scan = substr(after_first, sep)
+            } else {
+              line_to_scan = ""
+            }
+          }
+        }
+      }
+      cleaned = strip_inline_code(line_to_scan)
+      rest = cleaned
+      while (match(rest, /\.\/[0-9][0-9][0-9][0-9]-[^)[:space:]<>#"\047`]+\.md/)) {
+        prev = (RSTART > 1) ? substr(rest, RSTART - 1, 1) : ""
+        next_ch = substr(rest, RSTART + RLENGTH, 1)
+        link = substr(rest, RSTART, RLENGTH)
+        if ((prev == "" || prev == "(" || prev == "<" || prev == " " || prev == "\t") &&
+            (next_ch == "" || next_ch == ")" || next_ch == ">" || next_ch == "#" || next_ch == "?" || next_ch == " " || next_ch == "\t")) {
+          target = substr(link, 3)
+          if (!(target in existing_files)) {
+            printf "error: %s:%d: broken relative ADR link \047%s\047 (target \047%s/%s\047 does not exist)\n", cur_display, FNR, link, display_dir, target > "/dev/stderr"
+            errors++
+          }
+        }
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+    }
+    END {
+      if (errors > 0) {
+        exit 1
+      }
+    }
+  ' - "${full_paths[@]}"
+}
+
+check_adr_integrity() {
+  local adr_dir="${1:-${REPO_ROOT}/docs/adrs}"
+  local display_dir="docs/adrs"
+
+  if [[ ! -d "$adr_dir" ]]; then
+    return 0
+  fi
+
+  local all_md_files=()
+  local adr_files=()
+  local entry base
+
+  while IFS= read -r entry; do
+    if [[ -n "$entry" ]]; then
+      base="$(basename "$entry")"
+      all_md_files+=("$base")
+      case "$base" in
+        [0-9][0-9][0-9][0-9]-*.md)
+          adr_files+=("$base")
+          ;;
+      esac
+    fi
+  done < <(find "$adr_dir" -maxdepth 1 -type f -name '*.md' | LC_ALL=C sort)
+
+  log "Checking ADR integrity (${#adr_files[@]} ADRs in ${display_dir})..."
+
+  local status=0
+
+  # 1. Unique 4-digit ADR numeric prefixes
+  if [[ ${#adr_files[@]} -gt 0 ]]; then
+    local prev_num=""
+    local first_file_for_num=""
+    local num
+    for base in "${adr_files[@]}"; do
+      num="${base%%-*}"
+      if [[ "$num" == "$prev_num" ]]; then
+        err "${display_dir}/${base}: duplicate ADR number ${num} (conflicts with ${display_dir}/${first_file_for_num})"
+        status=1
+      else
+        prev_num="$num"
+        first_file_for_num="$base"
+      fi
+    done
+
+    # 2. Filename-to-frontmatter title parity
+    for base in "${adr_files[@]}"; do
+      num="${base%%-*}"
+      if ! validate_adr_frontmatter_title "${adr_dir}/${base}" "${display_dir}/${base}" "$num"; then
+        status=1
+      fi
+    done
+  fi
+
+  # 3. 1:1 docs/adrs/README.md Records table index parity
+  if [[ ${#adr_files[@]} -gt 0 ]]; then
+    if ! validate_adr_readme_index "${adr_dir}/README.md" "$display_dir" "${adr_files[@]}"; then
+      status=1
+    fi
+  elif [[ -f "${adr_dir}/README.md" ]]; then
+    if ! validate_adr_readme_index "${adr_dir}/README.md" "$display_dir"; then
+      status=1
+    fi
+  fi
+
+  # 4. Valid relative ./NNNN-*.md links across docs/adrs/*.md
+  if [[ ${#all_md_files[@]} -gt 0 ]]; then
+    if ! validate_adr_relative_links "$adr_dir" "$display_dir" "${all_md_files[@]}"; then
+      status=1
+    fi
+  fi
+
+  return "$status"
+}
+
+check_tool_tests() {
+  if [[ "${FABRICA_SKIP_TOOL_TESTS:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  if [[ ${#TARGET_PATHS[@]} -gt 0 ]]; then
+    return 0
+  fi
+
+  local tests_dir="${REPO_ROOT}/tools/tests"
+  if [[ ! -d "$tests_dir" ]]; then
+    return 0
+  fi
+
+  local test_scripts=()
+  local script
+  while IFS= read -r script; do
+    if [[ -n "$script" && -x "$script" ]]; then
+      test_scripts+=("$script")
+    fi
+  done < <(find "$tests_dir" -maxdepth 1 -type f -name '*.sh' | LC_ALL=C sort)
+
+  if [[ ${#test_scripts[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  log "Running tool self-tests (${#test_scripts[@]} script(s))..."
+  local status=0
+  for script in "${test_scripts[@]}"; do
+    if ! FABRICA_SKIP_TOOL_TESTS=1 "$script"; then
+      status=1
+    fi
+  done
+
+  return "$status"
+}
+
 ensure_cargo_in_path() {
   if command -v cargo >/dev/null 2>&1; then
     return 0
@@ -673,6 +1246,16 @@ main() {
     status=1
   fi
 
+  if should_check_adr_integrity; then
+    if ! check_adr_integrity; then
+      status=1
+    fi
+  fi
+
+  if ! check_tool_tests; then
+    status=1
+  fi
+
   if ! check_webapp; then
     status=1
   fi
@@ -689,4 +1272,6 @@ main() {
   log "All checks passed."
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
