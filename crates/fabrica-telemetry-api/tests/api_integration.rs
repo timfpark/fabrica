@@ -3620,6 +3620,37 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
     assert_eq!(agent_b_reviews.groups.len(), 1);
     assert_eq!(agent_b_reviews.groups[0].reviewer_model, "gpt-5-codex");
 
+    // Windowed cross-boundary slice starting after PR 100 round 1 & feedback (`ts(9, 25)`),
+    // before PR 100 round 2 (`ts(9, 35)`): resolves pre-window author model (`claude-sonnet-4`),
+    // pairs pre-window review claim (`ts(9, 30)` -> 6_000ms), preserves `first_pass_approval_rate == 0.0`,
+    // and excludes pre-window feedback dispositions.
+    let windowed_reviews: ReviewsEffectivenessResponse = client
+        .get(format!("{base_url}/v1/reviews/effectiveness"))
+        .query(&[
+            ("repo", "octo/alpha"),
+            ("from", "2026-12-12T09:32:00Z"),
+            ("to", "2026-12-12T09:40:00Z"),
+        ])
+        .bearer_auth("read-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(windowed_reviews.groups.len(), 1);
+    let wg = &windowed_reviews.groups[0];
+    assert_eq!(wg.author_model, "claude-sonnet-4");
+    assert_eq!(wg.reviewer_model, "gpt-5-codex");
+    assert_eq!(wg.review_count, 1);
+    assert_eq!(wg.fixed_count, 0);
+    assert_eq!(wg.deferred_count, 0);
+    assert!((wg.first_pass_approval_rate - 0.0).abs() < 1e-9);
+    assert_eq!(wg.review_queue_wait_ms.count, 1);
+    assert_eq!(wg.review_queue_wait_ms.p50_ms, Some(6_000.0));
+
     // 3. GET /v1/baselines/commands: all-repo, filter params, per-agent, max_recent_samples
     let all_cmds: CommandBaselinesResponse = client
         .get(format!("{base_url}/v1/baselines/commands"))

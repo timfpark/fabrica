@@ -4,33 +4,38 @@ use crate::projection::{
     runner_state_as_str,
 };
 use crate::query::{
-    EventsCursor, IssuesCursor, build_list_agent_events_query, build_list_events_after_seq_query,
-    build_list_events_by_names_query, build_list_fleet_agents_query,
-    build_list_issue_lifecycles_query, build_list_issue_participants_query,
-    build_query_execution_baselines_query, decode_events_cursor, decode_issues_cursor,
-    issue_role_as_str, issue_status_as_str, log_level_as_str, metric_kind_as_str,
-    normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
-    row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
-    row_to_stored_event, u32_to_i32, u64_to_i64,
+    EventsCursor, ISSUE_LIFECYCLE_SELECT, IssuesCursor, build_get_issue_lifecycles_batch_query,
+    build_list_agent_events_query, build_list_events_after_seq_query,
+    build_list_events_by_names_query, build_list_events_for_work_items_query,
+    build_list_fleet_agents_query, build_list_issue_lifecycles_query,
+    build_list_issue_participants_query, build_query_execution_baselines_query,
+    decode_events_cursor, decode_issues_cursor, issue_role_as_str, issue_status_as_str,
+    log_level_as_str, metric_kind_as_str, normalize_page_limit, row_to_execution_baseline,
+    row_to_fleet_state, row_to_github_timeline_event, row_to_issue_lifecycle,
+    row_to_issue_participant, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
 use crate::watermark::acquire_ingest_seq_lock;
+use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventsPageResponse, ExecutionBaselineRecord,
-    IngestEventsOutcome, IngestResponse, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventWorkItemFilter, EventsPageResponse,
+    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
+    IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::Value;
 use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, Postgres};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
+
+const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
 
 const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_version, \
     host_profile_json, reported_state, workflow, stage, stage_started_at, issue_number, \
@@ -1098,6 +1103,48 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        work_items: &'a [EventWorkItemFilter],
+        to: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if event_names.is_empty() || work_items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let deduped: Vec<EventWorkItemFilter> = work_items
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let chunks: Vec<&[EventWorkItemFilter]> =
+                deduped.chunks(MAX_WORK_ITEMS_PER_BATCH).collect();
+            let multi_chunk = chunks.len() > 1;
+            let mut seen_seqs: HashSet<i64> = HashSet::new();
+            let mut out = Vec::new();
+
+            for chunk in chunks {
+                let mut qb = build_list_events_for_work_items_query(event_names, chunk, to)?;
+                let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed to list_events_for_work_items: {e}"))
+                })?;
+                for row in &rows {
+                    let ev = row_to_stored_event(row)?;
+                    if !multi_chunk || seen_seqs.insert(ev.seq) {
+                        out.push(ev);
+                    }
+                }
+            }
+
+            if multi_chunk {
+                out.sort_by_key(|ev| (ev.record.ts, ev.seq));
+            }
+            Ok(out)
+        })
+    }
+
     fn get_issue_lifecycle<'a>(
         &'a self,
         repo: &'a str,
@@ -1105,27 +1152,51 @@ impl TelemetryStore for PostgresTelemetryStore {
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         Box::pin(async move {
             let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
-            let row = sqlx_core::query::query(
-                "SELECT repo, issue_number, issue_trace_id, status, owner_agent, pr_number, \
-                 issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at, \
-                 handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
-                 pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
-                 remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, \
-                 unattributed_gap_ms, rework_ms, rework_rounds, review_rounds, \
-                 escalation_count, total_ai_credits, total_input_tokens, total_output_tokens, \
-                 updated_at \
-                 FROM issue_lifecycles \
-                 WHERE repo = $1 AND issue_number = $2",
-            )
-            .bind(repo)
-            .bind(issue_num_i64)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| {
-                TelemetryStoreError::Query(format!("failed to get_issue_lifecycle: {e}"))
-            })?;
+            let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = $1 AND issue_number = $2");
+            let row = sqlx_core::query::query(&sql)
+                .bind(repo)
+                .bind(issue_num_i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed to get_issue_lifecycle: {e}"))
+                })?;
 
             row.as_ref().map(row_to_issue_lifecycle).transpose()
+        })
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let deduped: Vec<(String, u64)> = keys
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for (_, issue_number) in &deduped {
+                let _ = u64_to_i64(*issue_number, "issue_number")?;
+            }
+            let mut out: BTreeMap<(String, u64), IssueLifecycleSummary> = BTreeMap::new();
+
+            for chunk in deduped.chunks(MAX_WORK_ITEMS_PER_BATCH) {
+                let mut qb = build_get_issue_lifecycles_batch_query(chunk)?;
+                let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                    TelemetryStoreError::Query(format!("failed to get_issue_lifecycles_batch: {e}"))
+                })?;
+                for row in &rows {
+                    let summary = row_to_issue_lifecycle(row)?;
+                    out.insert((summary.repo.clone(), summary.issue_number), summary);
+                }
+            }
+
+            Ok(out)
         })
     }
 

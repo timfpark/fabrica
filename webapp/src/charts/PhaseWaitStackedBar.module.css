@@ -22,6 +22,7 @@
 }
 
 .segment {
+  cursor: pointer;
   transition: opacity 120ms ease;
 }
 

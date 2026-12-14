@@ -8,23 +8,27 @@ use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
     insert_baseline_tx, project_execution_baseline, project_fleet_batch, upsert_participant_tx,
 };
+use chrono::{DateTime, Utc};
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
-    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, derive_issue_participant,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
+    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    derive_issue_participant,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
 use serde_json::{Map, Value as JsonValue};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 500;
+const MAX_WORK_ITEMS_PER_BATCH: usize = 200;
 
 const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_version, ts, level, \
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, \
@@ -36,6 +40,15 @@ const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_versi
     issue_trace_id, pr_number, model, active_issue_count, polling_interval_seconds, \
     heartbeat_interval_seconds, last_error, last_seen_at, stopped_at \
     FROM agent_fleet_state";
+
+const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
+    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
+    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
+    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
+    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
+    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
+    total_input_tokens, total_output_tokens, updated_at \
+    FROM issue_lifecycles";
 
 /// Configuration for opening a [`SqliteTelemetryStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1774,6 +1787,180 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        work_items: &'a [EventWorkItemFilter],
+        to: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        let names: Vec<String> = event_names
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let deduped_items: Vec<EventWorkItemFilter> = work_items
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Box::pin(async move {
+            if names.is_empty() || deduped_items.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.with_conn(move |conn| {
+                #[derive(Default)]
+                struct RepoKeys<'k> {
+                    pr_numbers: Vec<i64>,
+                    issue_trace_ids: Vec<&'k str>,
+                    issue_numbers: Vec<i64>,
+                }
+
+                let chunks: Vec<&[EventWorkItemFilter]> =
+                    deduped_items.chunks(MAX_WORK_ITEMS_PER_BATCH).collect();
+                let multi_chunk = chunks.len() > 1;
+                let mut seen_seqs: HashSet<i64> = HashSet::new();
+                let mut out = Vec::new();
+                let to_str = to.map(format_ts);
+
+                for chunk in chunks {
+                    let mut by_repo: BTreeMap<&str, RepoKeys<'_>> = BTreeMap::new();
+                    for item in chunk {
+                        match item {
+                            EventWorkItemFilter::Pr { repo, pr_number } => {
+                                let pr_i64 = u64_to_i64(*pr_number, "pr_number")?;
+                                by_repo
+                                    .entry(repo.as_str())
+                                    .or_default()
+                                    .pr_numbers
+                                    .push(pr_i64);
+                            }
+                            EventWorkItemFilter::IssueTrace {
+                                repo,
+                                issue_trace_id,
+                            } => {
+                                by_repo
+                                    .entry(repo.as_str())
+                                    .or_default()
+                                    .issue_trace_ids
+                                    .push(issue_trace_id.as_str());
+                            }
+                            EventWorkItemFilter::Issue { repo, issue_number } => {
+                                let issue_i64 = u64_to_i64(*issue_number, "issue_number")?;
+                                by_repo
+                                    .entry(repo.as_str())
+                                    .or_default()
+                                    .issue_numbers
+                                    .push(issue_i64);
+                            }
+                        }
+                    }
+
+                    let mut sql = format!("{TELEMETRY_EVENT_SELECT} WHERE event IN (");
+                    let mut values: Vec<SqlValue> =
+                        Vec::with_capacity(names.len() + chunk.len() + by_repo.len() + 1);
+                    for (idx, name) in names.iter().enumerate() {
+                        if idx > 0 {
+                            sql.push_str(", ");
+                        }
+                        values.push(SqlValue::Text(name.clone()));
+                        let _ = write!(sql, "?{}", values.len());
+                    }
+                    sql.push_str(") AND (");
+
+                    for (repo_idx, (repo, keys)) in by_repo.into_iter().enumerate() {
+                        if repo_idx > 0 {
+                            sql.push_str(" OR ");
+                        }
+                        values.push(SqlValue::Text(repo.to_owned()));
+                        let _ = write!(sql, "(repo = ?{} AND (", values.len());
+
+                        let mut has_clause = false;
+                        if !keys.pr_numbers.is_empty() {
+                            sql.push_str("pr_number IN (");
+                            for (idx, pr) in keys.pr_numbers.into_iter().enumerate() {
+                                if idx > 0 {
+                                    sql.push_str(", ");
+                                }
+                                values.push(SqlValue::Integer(pr));
+                                let _ = write!(sql, "?{}", values.len());
+                            }
+                            sql.push(')');
+                            has_clause = true;
+                        }
+                        if !keys.issue_trace_ids.is_empty() {
+                            if has_clause {
+                                sql.push_str(" OR ");
+                            }
+                            sql.push_str("issue_trace_id IN (");
+                            for (idx, trace) in keys.issue_trace_ids.into_iter().enumerate() {
+                                if idx > 0 {
+                                    sql.push_str(", ");
+                                }
+                                values.push(SqlValue::Text(trace.to_owned()));
+                                let _ = write!(sql, "?{}", values.len());
+                            }
+                            sql.push(')');
+                            has_clause = true;
+                        }
+                        if !keys.issue_numbers.is_empty() {
+                            if has_clause {
+                                sql.push_str(" OR ");
+                            }
+                            sql.push_str("issue_number IN (");
+                            for (idx, issue) in keys.issue_numbers.into_iter().enumerate() {
+                                if idx > 0 {
+                                    sql.push_str(", ");
+                                }
+                                values.push(SqlValue::Integer(issue));
+                                let _ = write!(sql, "?{}", values.len());
+                            }
+                            sql.push(')');
+                        }
+                        sql.push_str("))");
+                    }
+                    sql.push(')');
+
+                    if let Some(ref ts_str) = to_str {
+                        values.push(SqlValue::Text(ts_str.clone()));
+                        let _ = write!(sql, " AND ts <= ?{}", values.len());
+                    }
+                    sql.push_str(" ORDER BY ts ASC, seq ASC");
+
+                    let mut stmt = conn.prepare(&sql).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing list_events_for_work_items: {err}"
+                        ))
+                    })?;
+                    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying list_events_for_work_items: {err}"
+                        ))
+                    })?;
+
+                    while let Some(row) = rows.next().map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed iterating list_events_for_work_items: {err}"
+                        ))
+                    })? {
+                        let ev = decode_stored_event(row)?;
+                        if !multi_chunk || seen_seqs.insert(ev.seq) {
+                            out.push(ev);
+                        }
+                    }
+                }
+
+                if multi_chunk {
+                    out.sort_by_key(|ev| (ev.record.ts, ev.seq));
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
     fn get_issue_lifecycle<'a>(
         &'a self,
         repo: &'a str,
@@ -1783,26 +1970,12 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
             self.with_conn(move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT repo, issue_number, issue_trace_id, status, owner_agent,
-                                pr_number, issue_created_at, triage_completed_at,
-                                first_claimed_at, pr_opened_at, handoff_at, merged_at,
-                                closed_at, merged_by, lead_time_ms, cycle_time_ms,
-                                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
-                                active_agent_execution_ms, remote_ci_wait_ms,
-                                peer_review_queue_wait_ms, human_wait_ms,
-                                unattributed_gap_ms, rework_ms, rework_rounds,
-                                review_rounds, escalation_count, total_ai_credits,
-                                total_input_tokens, total_output_tokens, updated_at
-                         FROM issue_lifecycles
-                         WHERE repo = ?1 AND issue_number = ?2",
-                    )
-                    .map_err(|err| {
-                        TelemetryStoreError::Query(format!(
-                            "failed preparing get_issue_lifecycle: {err}"
-                        ))
-                    })?;
+                let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = ?1 AND issue_number = ?2");
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing get_issue_lifecycle: {err}"
+                    ))
+                })?;
 
                 let mut rows = stmt.query(params![repo, issue_i64]).map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -1819,6 +1992,80 @@ impl TelemetryStore for SqliteTelemetryStore {
                 } else {
                     Ok(None)
                 }
+            })
+            .await
+        })
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        let deduped_keys: Vec<(String, u64)> = keys
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Box::pin(async move {
+            if deduped_keys.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let validated_keys: Vec<(String, i64)> = deduped_keys
+                .into_iter()
+                .map(|(repo, issue_number)| Ok((repo, u64_to_i64(issue_number, "issue_number")?)))
+                .collect::<Result<_, TelemetryStoreError>>()?;
+
+            self.with_conn(move |conn| {
+                let mut out: BTreeMap<(String, u64), IssueLifecycleSummary> = BTreeMap::new();
+
+                for chunk in validated_keys.chunks(MAX_WORK_ITEMS_PER_BATCH) {
+                    let mut by_repo: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+                    for (repo, issue_i64) in chunk {
+                        by_repo.entry(repo.as_str()).or_default().push(*issue_i64);
+                    }
+
+                    let mut sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE ");
+                    let mut values: Vec<SqlValue> = Vec::with_capacity(chunk.len() + by_repo.len());
+
+                    for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
+                        if repo_idx > 0 {
+                            sql.push_str(" OR ");
+                        }
+                        values.push(SqlValue::Text(repo.to_owned()));
+                        let _ = write!(sql, "(repo = ?{} AND issue_number IN (", values.len());
+                        for (idx, issue_i64) in issue_numbers.into_iter().enumerate() {
+                            if idx > 0 {
+                                sql.push_str(", ");
+                            }
+                            values.push(SqlValue::Integer(issue_i64));
+                            let _ = write!(sql, "?{}", values.len());
+                        }
+                        sql.push_str("))");
+                    }
+
+                    let mut stmt = conn.prepare(&sql).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed preparing get_issue_lifecycles_batch: {err}"
+                        ))
+                    })?;
+                    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed querying get_issue_lifecycles_batch: {err}"
+                        ))
+                    })?;
+
+                    while let Some(row) = rows.next().map_err(|err| {
+                        TelemetryStoreError::Query(format!(
+                            "failed iterating get_issue_lifecycles_batch: {err}"
+                        ))
+                    })? {
+                        let summary = decode_issue_lifecycle_row(row)?;
+                        out.insert((summary.repo.clone(), summary.issue_number), summary);
+                    }
+                }
+
+                Ok(out)
             })
             .await
         })

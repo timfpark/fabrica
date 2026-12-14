@@ -478,6 +478,23 @@ pub struct TimeRangeQuery {
     pub to: Option<DateTime<Utc>>,
 }
 
+/// Correlation key selecting telemetry events belonging to a specific repository work item.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EventWorkItemFilter {
+    Pr {
+        repo: String,
+        pr_number: u64,
+    },
+    IssueTrace {
+        repo: String,
+        issue_trace_id: String,
+    },
+    Issue {
+        repo: String,
+        issue_number: u64,
+    },
+}
+
 /// Role an agent played on a tracked issue/PR (`issue_participants` table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -2056,6 +2073,12 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
+/// Primary-key `(repo, issue_number)` tuple for `issue_lifecycles` lookups.
+pub type IssueLifecycleKey = (String, u64);
+
+/// Batch lookup result mapping `(repo, issue_number)` keys to [`IssueLifecycleSummary`].
+pub type IssueLifecycleMap = BTreeMap<IssueLifecycleKey, IssueLifecycleSummary>;
+
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 pub trait TelemetryStore: Send + Sync {
@@ -2137,6 +2160,20 @@ pub trait TelemetryStore: Send + Sync {
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
 
+    /// Returns chronologically ordered `(ts, seq)` events whose canonical `event`
+    /// matches any entry in `event_names`, whose correlation columns match at least
+    /// one [`EventWorkItemFilter`] in `work_items`, and whose timestamp satisfies
+    /// optional `to` (inclusive).
+    ///
+    /// Results are deduplicated by `seq`. An empty `event_names` or `work_items`
+    /// slice returns an empty `Vec` without scanning.
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        work_items: &'a [EventWorkItemFilter],
+        to: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
     fn get_issue_events<'a>(
         &'a self,
         repo: &'a str,
@@ -2155,6 +2192,16 @@ pub trait TelemetryStore: Send + Sync {
         repo: &'a str,
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>>;
+
+    /// Batch primary-key lookup on `(repo, issue_number)` pairs in `issue_lifecycles`.
+    ///
+    /// Returns a map containing an entry for each matched key; missing keys are omitted.
+    /// Duplicate keys are deduplicated, and an empty `keys` slice returns an empty map
+    /// without querying storage.
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>>;
 
     fn list_issue_lifecycles<'a>(
         &'a self,

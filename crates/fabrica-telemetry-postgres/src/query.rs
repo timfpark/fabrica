@@ -4,15 +4,16 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStoreError,
-    TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, EventWorkItemFilter,
+    ExecutionBaselineRecord, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStoreError, TimeRangeQuery,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx_core::{query_builder::QueryBuilder, row::Row};
 use sqlx_postgres::{PgRow, Postgres};
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 pub const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -173,6 +174,14 @@ const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_ver
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, \
     head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
 
+pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
+    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
+    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
+    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
+    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
+    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
+    total_input_tokens, total_output_tokens, updated_at FROM issue_lifecycles";
+
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
     repo: Option<&'a str>,
@@ -274,6 +283,151 @@ pub fn build_list_events_by_names_query<'a>(
     }
     qb.push(" ORDER BY ts ASC, seq ASC");
     qb
+}
+
+/// Builds the `list_events_for_work_items` query (`ts ASC, seq ASC`) for non-empty
+/// `event_names` and `work_items`.
+pub fn build_list_events_for_work_items_query<'a>(
+    event_names: &'a [&'a str],
+    work_items: &'a [EventWorkItemFilter],
+    to: Option<DateTime<Utc>>,
+) -> Result<QueryBuilder<'a, Postgres>, TelemetryStoreError> {
+    #[derive(Default)]
+    struct RepoKeys<'k> {
+        pr_numbers: BTreeSet<i64>,
+        issue_trace_ids: BTreeSet<&'k str>,
+        issue_numbers: BTreeSet<i64>,
+    }
+
+    if event_names.is_empty() || work_items.is_empty() {
+        return Err(TelemetryStoreError::Validation(
+            "event_names and work_items must be non-empty".to_string(),
+        ));
+    }
+
+    let mut by_repo: BTreeMap<&'a str, RepoKeys<'a>> = BTreeMap::new();
+    for item in work_items {
+        match item {
+            EventWorkItemFilter::Pr { repo, pr_number } => {
+                let pr_i64 = u64_to_i64(*pr_number, "pr_number")?;
+                by_repo
+                    .entry(repo.as_str())
+                    .or_default()
+                    .pr_numbers
+                    .insert(pr_i64);
+            }
+            EventWorkItemFilter::IssueTrace {
+                repo,
+                issue_trace_id,
+            } => {
+                by_repo
+                    .entry(repo.as_str())
+                    .or_default()
+                    .issue_trace_ids
+                    .insert(issue_trace_id.as_str());
+            }
+            EventWorkItemFilter::Issue { repo, issue_number } => {
+                let issue_i64 = u64_to_i64(*issue_number, "issue_number")?;
+                by_repo
+                    .entry(repo.as_str())
+                    .or_default()
+                    .issue_numbers
+                    .insert(issue_i64);
+            }
+        }
+    }
+
+    let mut qb = QueryBuilder::<Postgres>::new(TELEMETRY_EVENT_SELECT);
+    qb.push(" WHERE event IN (");
+    let mut names_sep = qb.separated(", ");
+    for name in event_names.iter().copied().collect::<BTreeSet<_>>() {
+        names_sep.push_bind(name);
+    }
+    names_sep.push_unseparated(") AND (");
+
+    for (repo_idx, (repo, keys)) in by_repo.into_iter().enumerate() {
+        if repo_idx > 0 {
+            qb.push(" OR ");
+        }
+        qb.push("(repo = ").push_bind(repo).push(" AND (");
+
+        let mut has_clause = false;
+        if !keys.pr_numbers.is_empty() {
+            qb.push("pr_number IN (");
+            let mut sep = qb.separated(", ");
+            for pr in keys.pr_numbers {
+                sep.push_bind(pr);
+            }
+            sep.push_unseparated(")");
+            has_clause = true;
+        }
+        if !keys.issue_trace_ids.is_empty() {
+            if has_clause {
+                qb.push(" OR ");
+            }
+            qb.push("issue_trace_id IN (");
+            let mut sep = qb.separated(", ");
+            for trace in keys.issue_trace_ids {
+                sep.push_bind(trace);
+            }
+            sep.push_unseparated(")");
+            has_clause = true;
+        }
+        if !keys.issue_numbers.is_empty() {
+            if has_clause {
+                qb.push(" OR ");
+            }
+            qb.push("issue_number IN (");
+            let mut sep = qb.separated(", ");
+            for issue in keys.issue_numbers {
+                sep.push_bind(issue);
+            }
+            sep.push_unseparated(")");
+        }
+        qb.push("))");
+    }
+    qb.push(")");
+
+    if let Some(end) = to {
+        qb.push(" AND ts <= ").push_bind(end);
+    }
+    qb.push(" ORDER BY ts ASC, seq ASC");
+    Ok(qb)
+}
+
+/// Builds the `get_issue_lifecycles_batch` query for non-empty `(repo, issue_number)` keys,
+/// grouped by `repo` to preserve primary-key index seeks and deduplicated within each repo.
+pub fn build_get_issue_lifecycles_batch_query<'a>(
+    keys: &'a [(String, u64)],
+) -> Result<QueryBuilder<'a, Postgres>, TelemetryStoreError> {
+    if keys.is_empty() {
+        return Err(TelemetryStoreError::Validation(
+            "keys must be non-empty".to_string(),
+        ));
+    }
+
+    let mut by_repo: BTreeMap<&'a str, BTreeSet<i64>> = BTreeMap::new();
+    for (repo, issue_number) in keys {
+        let issue_i64 = u64_to_i64(*issue_number, "issue_number")?;
+        by_repo.entry(repo.as_str()).or_default().insert(issue_i64);
+    }
+
+    let mut qb = QueryBuilder::<Postgres>::new(ISSUE_LIFECYCLE_SELECT);
+    qb.push(" WHERE ");
+    for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
+        if repo_idx > 0 {
+            qb.push(" OR ");
+        }
+        qb.push("(repo = ")
+            .push_bind(repo)
+            .push(" AND issue_number IN (");
+        let mut sep = qb.separated(", ");
+        for issue_i64 in issue_numbers {
+            sep.push_bind(issue_i64);
+        }
+        sep.push_unseparated("))");
+    }
+    Ok(qb)
 }
 
 /// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
@@ -943,5 +1097,72 @@ mod tests {
         assert!(base_qb.sql().contains("AND source = $1"));
         assert!(base_qb.sql().contains("AND repo = $2"));
         assert!(base_qb.sql().contains("AND agent = $3"));
+    }
+
+    #[test]
+    fn list_events_for_work_items_query_groups_by_repo_and_deduplicates_filters() {
+        let names = ["pr.opened", "copilot.completed", "pr.opened"];
+        let work_items = vec![
+            EventWorkItemFilter::Pr {
+                repo: "octo/alpha".to_string(),
+                pr_number: 100,
+            },
+            EventWorkItemFilter::Pr {
+                repo: "octo/alpha".to_string(),
+                pr_number: 100,
+            },
+            EventWorkItemFilter::IssueTrace {
+                repo: "octo/alpha".to_string(),
+                issue_trace_id: "trace-10".to_string(),
+            },
+            EventWorkItemFilter::Issue {
+                repo: "octo/alpha".to_string(),
+                issue_number: 10,
+            },
+            EventWorkItemFilter::IssueTrace {
+                repo: "octo/beta".to_string(),
+                issue_trace_id: "trace-20".to_string(),
+            },
+        ];
+        let qb = build_list_events_for_work_items_query(
+            &names,
+            &work_items,
+            Some(dt("2026-12-12T00:00:00Z")),
+        )
+        .expect("query builds");
+        let sql = qb.sql();
+
+        assert!(sql.contains("WHERE event IN ($1, $2)"));
+        assert!(sql.contains(
+            "AND ((repo = $3 AND (pr_number IN ($4) OR issue_trace_id IN ($5) OR issue_number IN ($6))) OR (repo = $7 AND (issue_trace_id IN ($8))))"
+        ));
+        assert!(sql.contains("AND ts <= $9"));
+        assert!(sql.contains("ORDER BY ts ASC, seq ASC"));
+    }
+
+    #[test]
+    fn get_issue_lifecycles_batch_query_groups_by_repo_and_deduplicates_keys() {
+        let keys = vec![
+            ("octo/beta".to_string(), 20),
+            ("octo/alpha".to_string(), 10),
+            ("octo/alpha".to_string(), 10),
+            ("octo/alpha".to_string(), 12),
+        ];
+        let qb = build_get_issue_lifecycles_batch_query(&keys).expect("query builds");
+        let sql = qb.sql();
+
+        assert!(sql.contains("FROM issue_lifecycles WHERE "));
+        assert!(sql.contains(
+            "WHERE (repo = $1 AND issue_number IN ($2, $3)) OR (repo = $4 AND issue_number IN ($5))"
+        ));
+
+        assert!(matches!(
+            build_get_issue_lifecycles_batch_query(&[]),
+            Err(TelemetryStoreError::Validation(_))
+        ));
+        assert!(matches!(
+            build_get_issue_lifecycles_batch_query(&[("octo/alpha".to_string(), u64::MAX)]),
+            Err(TelemetryStoreError::Validation(_))
+        ));
     }
 }
