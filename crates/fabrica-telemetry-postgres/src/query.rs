@@ -433,14 +433,15 @@ pub fn build_get_issue_lifecycles_batch_query<'a>(
     Ok(qb)
 }
 
-/// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
-/// `statuses` (`IN (...)`), `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
-pub fn build_list_issue_lifecycles_query<'a>(
+/// Appends the cursor-paginated `list_issue_lifecycles` SQL query and bound parameters
+/// onto `qb`. Used by [`build_list_issue_lifecycles_query`] and `EXPLAIN` query-plan tests.
+pub fn push_list_issue_lifecycles_query<'a>(
+    qb: &mut QueryBuilder<'a, Postgres>,
     query: &'a IssuesQuery,
     cursor: Option<&'a IssuesCursor>,
     fetch_limit: i64,
-) -> QueryBuilder<'a, Postgres> {
-    let mut qb = QueryBuilder::<Postgres>::new(
+) {
+    qb.push(
         "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent, l.pr_number, \
          l.issue_created_at, l.triage_completed_at, l.first_claimed_at, l.pr_opened_at, \
          l.handoff_at, l.merged_at, l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms, \
@@ -489,7 +490,9 @@ pub fn build_list_issue_lifecycles_query<'a>(
         qb.push(")");
     }
     if let Some(cur) = cursor {
-        qb.push(" AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < ")
+        qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ")
+            .push_bind(cur.updated_at)
+            .push(" AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < ")
             .push_bind(cur.updated_at)
             .push(" OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ")
             .push_bind(cur.updated_at)
@@ -505,6 +508,17 @@ pub fn build_list_issue_lifecycles_query<'a>(
         " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT ",
     )
     .push_bind(fetch_limit);
+}
+
+/// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
+/// `statuses` (`IN (...)`), `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
+pub fn build_list_issue_lifecycles_query<'a>(
+    query: &'a IssuesQuery,
+    cursor: Option<&'a IssuesCursor>,
+    fetch_limit: i64,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    push_list_issue_lifecycles_query(&mut qb, query, cursor, fetch_limit);
     qb
 }
 
@@ -1083,7 +1097,8 @@ mod tests {
         assert!(sql.contains("EXISTS (SELECT 1 FROM issue_participants p"));
         assert!(sql.contains("AND p.agent = $4"));
         assert!(sql.contains("AND p.role = 'reviewer'"));
-        assert!(sql.contains("AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < $5"));
+        assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= $5"));
+        assert!(sql.contains("AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < $6"));
         assert!(sql.contains(
             "ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT"
         ));
