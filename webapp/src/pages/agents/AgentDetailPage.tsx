@@ -60,6 +60,26 @@ interface AgentActivityFetchResult {
   readonly errorMessage: string | null;
 }
 
+interface AgentDetailState {
+  readonly key: string;
+  readonly snapshotOverallStatus: FleetAgentStatus;
+  readonly fleetStates: ReadonlyArray<FleetAgentView>;
+  readonly totals: AgentActivityTotals | null;
+  readonly repos: ReadonlyArray<AgentRepoActivitySummary>;
+  readonly recentIssues: ReadonlyArray<AgentIssueWorkItem>;
+  readonly events: ReadonlyArray<StoredTelemetryEvent>;
+  readonly nextCursor: string | null;
+  readonly snapshotBounds: TimeBounds | null;
+  readonly isLoadingMore: boolean;
+  readonly errorMessage: string | null;
+  readonly loadMoreError: string | null;
+}
+
+const EMPTY_FLEET_STATES: ReadonlyArray<FleetAgentView> = [];
+const EMPTY_REPOS: ReadonlyArray<AgentRepoActivitySummary> = [];
+const EMPTY_RECENT_ISSUES: ReadonlyArray<AgentIssueWorkItem> = [];
+const EMPTY_EVENTS: ReadonlyArray<StoredTelemetryEvent> = [];
+
 const LEVEL_CLASS_NAMES: Readonly<Record<LogLevel, string | undefined>> = {
   debug: styles["levelDebug"],
   info: styles["levelInfo"],
@@ -136,102 +156,171 @@ export function AgentDetailPage() {
     subscribeToRefresh,
   } = useShell();
 
-  const [overallStatus, setOverallStatus] =
-    useState<FleetAgentStatus>("offline");
-  const [fleetStates, setFleetStates] = useState<ReadonlyArray<FleetAgentView>>(
-    [],
+  const currentScopeKey = useMemo(
+    () =>
+      agent.length > 0
+        ? JSON.stringify([
+            agent,
+            filters.repo,
+            filters.window,
+            filters.from,
+            filters.to,
+          ])
+        : null,
+    [agent, filters.repo, filters.window, filters.from, filters.to],
   );
-  const [totals, setTotals] = useState<AgentActivityTotals | null>(null);
-  const [repos, setRepos] = useState<ReadonlyArray<AgentRepoActivitySummary>>(
-    [],
-  );
-  const [recentIssues, setRecentIssues] = useState<
-    ReadonlyArray<AgentIssueWorkItem>
-  >([]);
-  const [events, setEvents] = useState<ReadonlyArray<StoredTelemetryEvent>>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
 
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [detailState, setDetailState] = useState<AgentDetailState | null>(null);
+
+  const isCurrentLoaded =
+    currentScopeKey !== null && detailState?.key === currentScopeKey;
+  const activeSnapshotOverallStatus: FleetAgentStatus = isCurrentLoaded
+    ? detailState.snapshotOverallStatus
+    : "offline";
+  const activeFleetStates = isCurrentLoaded
+    ? detailState.fleetStates
+    : EMPTY_FLEET_STATES;
+  const activeTotals = isCurrentLoaded ? detailState.totals : null;
+  const activeRepos = isCurrentLoaded ? detailState.repos : EMPTY_REPOS;
+  const activeRecentIssues = isCurrentLoaded
+    ? detailState.recentIssues
+    : EMPTY_RECENT_ISSUES;
+  const activeEvents = isCurrentLoaded ? detailState.events : EMPTY_EVENTS;
+  const activeNextCursor = isCurrentLoaded ? detailState.nextCursor : null;
+  const activeSnapshotBounds = isCurrentLoaded
+    ? detailState.snapshotBounds
+    : null;
+  const activeIsLoadingMore = isCurrentLoaded
+    ? detailState.isLoadingMore
+    : false;
+  const activeErrorMessage = isCurrentLoaded ? detailState.errorMessage : null;
+  const activeLoadMoreError = isCurrentLoaded
+    ? detailState.loadMoreError
+    : null;
+  const isLoading = currentScopeKey !== null && !isCurrentLoaded;
+
+  const overallStatus = useMemo(
+    () => rollupFleetStatus(activeFleetStates, activeSnapshotOverallStatus),
+    [activeFleetStates, activeSnapshotOverallStatus],
+  );
 
   const activeRef = useRef<boolean>(true);
+  const currentScopeKeyRef = useRef<string | null>(currentScopeKey);
   const requestSeqRef = useRef<number>(0);
+  const snapshotSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
-  const snapshotBoundsRef = useRef<TimeBounds | null>(null);
 
   const applySnapshot = useCallback(
     (
       requestSeq: number,
+      targetKey: string,
       bounds: TimeBounds,
       result: AgentActivityFetchResult,
     ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      if (result.data !== null) {
-        setOverallStatus(result.data.overall_status);
-        setFleetStates(result.data.fleet_states);
-        setTotals(result.data.totals);
-        setRepos(result.data.repos);
-        setRecentIssues(result.data.recent_issues);
-        setEvents(result.data.recent_events);
-        setNextCursor(result.data.next_cursor ?? null);
-        snapshotBoundsRef.current = bounds;
-        setIsLoadingMore(false);
-        setLoadMoreError(null);
+      const { data, errorMessage } = result;
+      if (data !== null) {
+        snapshotSeqRef.current += 1;
       }
-      setErrorMessage(result.errorMessage);
-      setIsLoading(false);
+      setDetailState((prev) => {
+        if (data !== null) {
+          return {
+            key: targetKey,
+            snapshotOverallStatus: data.overall_status,
+            fleetStates: data.fleet_states,
+            totals: data.totals,
+            repos: data.repos,
+            recentIssues: data.recent_issues,
+            events: data.recent_events,
+            nextCursor: data.next_cursor ?? null,
+            snapshotBounds: bounds,
+            isLoadingMore: false,
+            errorMessage: null,
+            loadMoreError: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          snapshotOverallStatus: isSameKey
+            ? prev.snapshotOverallStatus
+            : "offline",
+          fleetStates: isSameKey ? prev.fleetStates : EMPTY_FLEET_STATES,
+          totals: isSameKey ? prev.totals : null,
+          repos: isSameKey ? prev.repos : EMPTY_REPOS,
+          recentIssues: isSameKey ? prev.recentIssues : EMPTY_RECENT_ISSUES,
+          events: isSameKey ? prev.events : EMPTY_EVENTS,
+          nextCursor: isSameKey ? prev.nextCursor : null,
+          snapshotBounds: isSameKey ? prev.snapshotBounds : null,
+          isLoadingMore: isSameKey ? prev.isLoadingMore : false,
+          errorMessage,
+          loadMoreError: isSameKey ? prev.loadMoreError : null,
+        };
+      });
     },
     [],
   );
 
   const loadActivity = useCallback((): Promise<void> => {
-    if (agent.length === 0) {
+    if (agent.length === 0 || currentScopeKey === null) {
       return Promise.resolve();
     }
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     const bounds = getTimeBounds();
     return fetchAgentActivity(agent, filters.repo, bounds.from, bounds.to).then(
       (result) => {
-        applySnapshot(requestSeq, bounds, result);
+        applySnapshot(requestSeq, targetKey, bounds, result);
       },
     );
-  }, [agent, filters.repo, getTimeBounds, applySnapshot]);
+  }, [agent, currentScopeKey, filters.repo, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;
-    void loadActivity();
+    currentScopeKeyRef.current = currentScopeKey;
+    if (currentScopeKey !== null) {
+      void loadActivity();
+    }
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
+      snapshotSeqRef.current += 1;
     };
-  }, [loadActivity]);
+  }, [currentScopeKey, loadActivity]);
 
   useEffect(() => {
+    if (currentScopeKey === null) {
+      return undefined;
+    }
     return subscribeToRefresh((reason) => {
       if (reason === "initial" || reason === "scope_change") {
         return;
       }
       void loadActivity();
     });
-  }, [subscribeToRefresh, loadActivity]);
+  }, [currentScopeKey, subscribeToRefresh, loadActivity]);
 
   useEffect(() => {
-    if (agent.length === 0) {
+    if (agent.length === 0 || currentScopeKey === null) {
       return undefined;
     }
     const scope = { repo: filters.repo, agent };
+    const targetKey = currentScopeKey;
     return subscribeToStream((frame) => {
       if (frame.type === SSE_EVENT_FLEET_UPDATED) {
         const updated = frame.data.agent;
         if (matchesFleetScope(updated, scope)) {
-          setFleetStates((previous) => {
-            const next = upsertFleetAgent(previous, updated, scope);
-            setOverallStatus(rollupFleetStatus(next, updated.status));
-            return next;
+          setDetailState((prev) => {
+            if (prev === null || prev.key !== targetKey) {
+              return prev;
+            }
+            return {
+              ...prev,
+              fleetStates: upsertFleetAgent(prev.fleetStates, updated, scope),
+            };
           });
         }
         return;
@@ -242,70 +331,110 @@ export function AgentDetailPage() {
         if (
           matchesFleetScope({ repo: record.repo, agent: record.agent }, scope)
         ) {
-          setEvents((previous) => prependLiveAgentEvent(previous, frame.data));
+          setDetailState((prev) => {
+            if (prev === null || prev.key !== targetKey) {
+              return prev;
+            }
+            return {
+              ...prev,
+              events: prependLiveAgentEvent(prev.events, frame.data),
+            };
+          });
         }
       }
     });
-  }, [subscribeToStream, filters.repo, agent]);
+  }, [subscribeToStream, filters.repo, agent, currentScopeKey]);
 
   const handleLoadMore = useCallback(() => {
     if (
       agent.length === 0 ||
-      nextCursor === null ||
-      nextCursor.length === 0 ||
-      isLoadingMore
+      currentScopeKey === null ||
+      !isCurrentLoaded ||
+      activeNextCursor === null ||
+      activeNextCursor.length === 0 ||
+      activeIsLoadingMore
     ) {
       return;
     }
-    const requestSeq = requestSeqRef.current;
+    const targetKey = currentScopeKey;
+    const snapshotSeq = snapshotSeqRef.current;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
-    const bounds = snapshotBoundsRef.current ?? getTimeBounds();
-    setIsLoadingMore(true);
-    setLoadMoreError(null);
+    const bounds = activeSnapshotBounds ?? getTimeBounds();
+    const cursor = activeNextCursor;
+
+    setDetailState((prev) =>
+      prev !== null && prev.key === targetKey
+        ? { ...prev, isLoadingMore: true, loadMoreError: null }
+        : prev,
+    );
 
     void fetchAgentActivity(
       agent,
       filters.repo,
       bounds.from,
       bounds.to,
-      nextCursor,
+      cursor,
     ).then((result) => {
-      if (!activeRef.current) {
+      if (!activeRef.current || currentScopeKeyRef.current !== targetKey) {
         return;
       }
-      if (requestSeqRef.current !== requestSeq) {
-        if (loadMoreSeqRef.current === loadMoreSeq) {
-          setIsLoadingMore(false);
+      const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
+      if (snapshotSeqRef.current !== snapshotSeq) {
+        if (isLatestLoadMore) {
+          setDetailState((prev) =>
+            prev !== null && prev.key === targetKey
+              ? { ...prev, isLoadingMore: false }
+              : prev,
+          );
         }
         return;
       }
-      if (result.data !== null) {
-        setEvents((previous) =>
-          appendPaginatedAgentEvents(previous, result.data!.recent_events),
-        );
-        setNextCursor(result.data.next_cursor ?? null);
-        setLoadMoreError(null);
-      } else {
-        setLoadMoreError(
-          result.errorMessage ?? "Unable to load older agent events",
-        );
-      }
-      if (loadMoreSeqRef.current === loadMoreSeq) {
-        setIsLoadingMore(false);
-      }
+      const { data, errorMessage } = result;
+      setDetailState((prev) => {
+        if (prev === null || prev.key !== targetKey) {
+          return prev;
+        }
+        if (data !== null) {
+          return {
+            ...prev,
+            events: appendPaginatedAgentEvents(prev.events, data.recent_events),
+            nextCursor: data.next_cursor ?? null,
+            loadMoreError: null,
+            isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
+          };
+        }
+        return {
+          ...prev,
+          loadMoreError: errorMessage ?? "Unable to load older agent events",
+          isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
+        };
+      });
     });
-  }, [agent, nextCursor, isLoadingMore, filters.repo, getTimeBounds]);
+  }, [
+    agent,
+    currentScopeKey,
+    isCurrentLoaded,
+    activeNextCursor,
+    activeIsLoadingMore,
+    activeSnapshotBounds,
+    filters.repo,
+    getTimeBounds,
+  ]);
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setDetailState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.totals !== null
+        ? { ...prev, errorMessage: null }
+        : null,
+    );
     void loadActivity();
     void telemetry.refresh();
-  }, [loadActivity, telemetry]);
+  }, [currentScopeKey, loadActivity, telemetry]);
 
   const sortedFleetStates = useMemo(
-    () => sortFleetAgents(fleetStates),
-    [fleetStates],
+    () => sortFleetAgents(activeFleetStates),
+    [activeFleetStates],
   );
   const showRepoBadge = filters.repo === null;
 
@@ -325,7 +454,7 @@ export function AgentDetailPage() {
         <div>
           <div className={styles["titleRow"]}>
             <h1 className={styles["title"]}>{agent}</h1>
-            {totals !== null || fleetStates.length > 0 ? (
+            {activeTotals !== null || activeFleetStates.length > 0 ? (
               <StatusPill status={overallStatus} />
             ) : null}
           </div>
@@ -347,26 +476,26 @@ export function AgentDetailPage() {
         </Link>
       </header>
 
-      {isLoading && totals === null ? (
+      {isLoading && activeTotals === null ? (
         <StateNotice
           kind="loading"
           title="Loading agent activity"
           description={`Fetching cross-repository activity for ${agent}.`}
         />
-      ) : errorMessage !== null && totals === null ? (
+      ) : activeErrorMessage !== null && activeTotals === null ? (
         <StateNotice
           kind="error"
           title="Unable to load agent activity"
-          description={errorMessage}
+          description={activeErrorMessage}
           onRetry={handleRetry}
         />
       ) : (
         <>
-          {errorMessage !== null ? (
+          {activeErrorMessage !== null ? (
             <StateNotice
               kind="error"
               title="Activity refresh failed"
-              description={errorMessage}
+              description={activeErrorMessage}
               onRetry={handleRetry}
             />
           ) : null}
@@ -403,7 +532,7 @@ export function AgentDetailPage() {
             )}
           </Panel>
 
-          {totals !== null ? (
+          {activeTotals !== null ? (
             <section
               className={styles["metricsGrid"]}
               aria-label="Aggregate agent metrics"
@@ -411,43 +540,43 @@ export function AgentDetailPage() {
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>Authored issues</span>
                 <span className={styles["metricValue"]}>
-                  {formatCount(totals.authored_issues)}
+                  {formatCount(activeTotals.authored_issues)}
                 </span>
               </div>
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>Merged PRs</span>
                 <span className={styles["metricValue"]}>
-                  {formatCount(totals.merged_prs)}
+                  {formatCount(activeTotals.merged_prs)}
                 </span>
               </div>
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>Stage 4 reviews</span>
                 <span className={styles["metricValue"]}>
-                  {formatCount(totals.reviews_submitted)}
+                  {formatCount(activeTotals.reviews_submitted)}
                 </span>
               </div>
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>Escalations</span>
                 <span className={styles["metricValue"]}>
-                  {formatCount(totals.escalations)}
+                  {formatCount(activeTotals.escalations)}
                 </span>
               </div>
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>Active execution</span>
                 <span className={styles["metricValue"]}>
-                  {formatElapsedDuration(totals.active_execution_ms)}
+                  {formatElapsedDuration(activeTotals.active_execution_ms)}
                 </span>
               </div>
               <div className={styles["metricCard"]}>
                 <span className={styles["metricLabel"]}>AI credits</span>
                 <span className={styles["metricValue"]}>
-                  {formatAiCredits(totals.total_ai_credits)}
+                  {formatAiCredits(activeTotals.total_ai_credits)}
                 </span>
                 <span
                   className={styles["metricSubtext"]}
-                  title={`${formatCount(totals.total_input_tokens)} input / ${formatCount(totals.total_output_tokens)} output tokens`}
+                  title={`${formatCount(activeTotals.total_input_tokens)} input / ${formatCount(activeTotals.total_output_tokens)} output tokens`}
                 >
-                  {`${formatCompactTokens(totals.total_input_tokens)} in / ${formatCompactTokens(totals.total_output_tokens)} out`}
+                  {`${formatCompactTokens(activeTotals.total_input_tokens)} in / ${formatCompactTokens(activeTotals.total_output_tokens)} out`}
                 </span>
               </div>
             </section>
@@ -458,12 +587,12 @@ export function AgentDetailPage() {
             subtitle="Throughput, reviews, escalations, active time, and AI usage per repository"
             actions={
               <span className={styles["countBadge"]}>
-                {`${repos.length} ${repos.length === 1 ? "repo" : "repos"}`}
+                {`${activeRepos.length} ${activeRepos.length === 1 ? "repo" : "repos"}`}
               </span>
             }
             flush
           >
-            {repos.length === 0 ? (
+            {activeRepos.length === 0 ? (
               <div className={styles["emptyWrap"]}>
                 <StateNotice
                   kind="empty"
@@ -501,7 +630,7 @@ export function AgentDetailPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {repos.map((row) => (
+                  {activeRepos.map((row) => (
                     <tr key={row.repo}>
                       <td>
                         <RepoBadge repo={row.repo} onSelect={setRepo} />
@@ -555,12 +684,12 @@ export function AgentDetailPage() {
             subtitle="Participated issues and pull requests across repositories"
             actions={
               <span className={styles["countBadge"]}>
-                {`${recentIssues.length} ${recentIssues.length === 1 ? "item" : "items"}`}
+                {`${activeRecentIssues.length} ${activeRecentIssues.length === 1 ? "item" : "items"}`}
               </span>
             }
             flush
           >
-            {recentIssues.length === 0 ? (
+            {activeRecentIssues.length === 0 ? (
               <div className={styles["emptyWrap"]}>
                 <StateNotice
                   kind="empty"
@@ -581,7 +710,7 @@ export function AgentDetailPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {recentIssues.map((item) => {
+                  {activeRecentIssues.map((item) => {
                     const role = resolveParticipationRole(item.roles);
                     const prNumber =
                       item.pr_number !== undefined &&
@@ -669,12 +798,12 @@ export function AgentDetailPage() {
                 className={styles["countBadge"]}
                 data-testid="agent-event-count"
               >
-                {`${events.length} ${events.length === 1 ? "event" : "events"}`}
+                {`${activeEvents.length} ${activeEvents.length === 1 ? "event" : "events"}`}
               </span>
             }
             flush
           >
-            {events.length === 0 ? (
+            {activeEvents.length === 0 ? (
               <div className={styles["emptyWrap"]}>
                 <StateNotice
                   kind="empty"
@@ -688,7 +817,7 @@ export function AgentDetailPage() {
                   className={styles["eventList"]}
                   aria-label="Chronological agent events"
                 >
-                  {events.map((entry) => {
+                  {activeEvents.map((entry) => {
                     const { record } = entry;
                     const issueNumber =
                       record.issue_number !== undefined &&
@@ -762,25 +891,25 @@ export function AgentDetailPage() {
                   })}
                 </ol>
 
-                {nextCursor !== null || loadMoreError !== null ? (
+                {activeNextCursor !== null || activeLoadMoreError !== null ? (
                   <div className={styles["paginationFooter"]}>
-                    {loadMoreError !== null ? (
+                    {activeLoadMoreError !== null ? (
                       <p className={styles["loadMoreError"]} role="alert">
-                        {loadMoreError}
+                        {activeLoadMoreError}
                       </p>
                     ) : (
                       <span className={styles["muted"]}>
                         More historical events are available.
                       </span>
                     )}
-                    {nextCursor !== null ? (
+                    {activeNextCursor !== null ? (
                       <button
                         type="button"
                         className={styles["loadMoreButton"]}
-                        disabled={isLoadingMore}
+                        disabled={activeIsLoadingMore}
                         onClick={handleLoadMore}
                       >
-                        {isLoadingMore
+                        {activeIsLoadingMore
                           ? "Loading older events…"
                           : "Load older events"}
                       </button>
