@@ -1193,11 +1193,13 @@ EOF
 EOF
   fi
 elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
+  grep -q 'review:1' "$PROMPT_FILE"
+  grep -q 'src/outside.rs:99' "$PROMPT_FILE"
   printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
   git -C "$WORKDIR" add src/lib.rs
   git -C "$WORKDIR" commit -q -m "fix: return 42 per peer review"
   cat <<'EOF'
-{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated return value to 42\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated feature() to return 42.\",\"commit_sha\":\"fixed\"}],\"commits_created\":true,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated return value to 42\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated feature() to return 42.\",\"commit_sha\":\"fixed\"},{\"thread_id\":\"review:1\",\"action\":\"deferred\",\"rationale\":\"Out-of-diff note deferred for Stage 7 follow-up.\",\"commit_sha\":null}],\"commits_created\":true,\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
   cat <<'EOF'
@@ -2408,7 +2410,7 @@ EOF
 elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
   # Metadata-only Stage 5a update: zero new Git commits.
   cat <<'EOF'
-{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated PR title to ADR 0014 and refreshed summary bullets.\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated PR title and summary via outer runner.\",\"commit_sha\":null}],\"commits_created\":false,\"pr_title\":\"feat(adr): add ADR 0014 visual review\",\"pr_summary_bullets\":[\"Add ADR 0014 read-only visual review spec\",\"Defer checks.gates[] to a follow-up ADR\"],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated PR title to ADR 0014 and refreshed summary bullets.\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated PR title and summary via outer runner.\",\"commit_sha\":null},{\"thread_id\":\"review:1\",\"action\":\"implemented\",\"rationale\":\"Updated PR title and summary per review body.\",\"commit_sha\":null}],\"commits_created\":false,\"pr_title\":\"feat(adr): add ADR 0014 visual review\",\"pr_summary_bullets\":[\"Add ADR 0014 read-only visual review spec\",\"Defer checks.gates[] to a follow-up ADR\"],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
 EOF
 elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
   cat <<'EOF'
