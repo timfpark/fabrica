@@ -835,8 +835,18 @@ fn validate_time_range(
 )]
 pub(crate) async fn list_agents_handler(
     State(state): State<ApiState>,
-    Query(query): Query<AgentsQuery>,
+    query: Result<Query<AgentsQuery>, QueryRejection>,
 ) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -872,9 +882,29 @@ pub(crate) async fn list_agents_handler(
 )]
 pub(crate) async fn get_agent_activity_handler(
     State(state): State<ApiState>,
-    Path(agent): Path<String>,
-    Query(query): Query<AgentActivityQuery>,
+    agent: Result<Path<String>, PathRejection>,
+    query: Result<Query<AgentActivityQuery>, QueryRejection>,
 ) -> Response {
+    let Path(agent) = match agent {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_path", err.body_text())),
+            )
+                .into_response();
+        }
+    };
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response();
+        }
+    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -1349,7 +1379,7 @@ mod tests {
     use super::*;
     use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
     use axum::body::{Body, to_bytes};
-    use axum::http::Method;
+    use axum::http::{Method, header};
     use chrono::Duration as ChronoDuration;
     use fabrica_core::stage::Stage;
     use fabrica_core::telemetry::RunnerState;
@@ -1622,6 +1652,83 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let err_json: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err_json.error, "invalid_query");
+    }
+
+    #[tokio::test]
+    async fn agents_routes_return_json_error_on_malformed_query_and_path_params() {
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        let cases = [
+            ("/v1/agents?from=not-a-timestamp", "invalid_query"),
+            ("/v1/agents?to=not-a-timestamp", "invalid_query"),
+            ("/v1/agents/agent-a/activity?limit=abc", "invalid_query"),
+            (
+                "/v1/agents/agent-a/activity?from=not-a-timestamp",
+                "invalid_query",
+            ),
+            (
+                "/v1/agents/agent-a/activity?to=not-a-timestamp",
+                "invalid_query",
+            ),
+            ("/v1/agents/%FF/activity", "invalid_path"),
+            ("/v1/agents/%FF/activity?limit=abc", "invalid_path"),
+        ];
+
+        for (uri, expected_error) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for {uri}"
+            );
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                content_type.starts_with("application/json"),
+                "expected application/json Content-Type for {uri}, got {content_type:?}"
+            );
+
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap_or_else(|parse_err| {
+                panic!("expected JSON ApiErrorResponse for {uri}: {parse_err}")
+            });
+            assert_eq!(err.error, expected_error, "unexpected error code for {uri}");
+            assert!(
+                !err.message.trim().is_empty(),
+                "expected non-empty error message for {uri}"
+            );
+        }
     }
 
     #[tokio::test]

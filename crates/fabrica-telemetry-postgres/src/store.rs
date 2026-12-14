@@ -1112,6 +1112,27 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(async move {
+            let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
+            let result = sqlx_core::query::query(
+                "DELETE FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to delete_issue_lifecycle: {e}"))
+            })?;
+            Ok(result.rows_affected() > 0)
+        })
+    }
+
     fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
         Box::pin(async move {
             let rows = sqlx_core::query::query(

@@ -346,6 +346,14 @@ impl TelemetryStore for InMemoryBaselineStore {
         Box::pin(async { Ok(()) })
     }
 
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn upsert_issue_participants<'a>(
         &'a self,
         _participants: &'a [IssueParticipantRecord],
@@ -1394,6 +1402,56 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
             .as_deref(),
         Some("failure")
     );
+
+    // -------------------------------------------------------------------------
+    // 9. delete_issue_lifecycle scoping and idempotency
+    // -------------------------------------------------------------------------
+    assert!(!store.delete_issue_lifecycle(repo_a, 9999).await.unwrap());
+
+    let purge_a = make_lifecycle(repo_a, 99, IssueLifecycleStatus::Merged, None, t4);
+    let keep_b = make_lifecycle(repo_b, 99, IssueLifecycleStatus::Open, None, t4);
+    store.upsert_issue_lifecycle(&purge_a).await.unwrap();
+    store.upsert_issue_lifecycle(&keep_b).await.unwrap();
+
+    assert!(store.delete_issue_lifecycle(repo_a, 99).await.unwrap());
+    assert!(
+        store
+            .get_issue_lifecycle(repo_a, 99)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Deleting the same row again returns false (idempotent).
+    assert!(!store.delete_issue_lifecycle(repo_a, 99).await.unwrap());
+    // Same issue_number in another repo and other issues in repo_a remain untouched.
+    assert!(
+        store
+            .get_issue_lifecycle(repo_b, 99)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_issue_lifecycle(repo_a, 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let remaining_repo_a = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some(repo_a.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert!(remaining_repo_a.issues.iter().all(|i| i.issue_number != 99));
 }
 
 #[tokio::test]

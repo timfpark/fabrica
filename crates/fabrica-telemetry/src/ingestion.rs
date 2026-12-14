@@ -1025,6 +1025,14 @@ mod tests {
             self.inner.upsert_issue_lifecycle(summary)
         }
 
+        fn delete_issue_lifecycle<'a>(
+            &'a self,
+            repo: &'a str,
+            issue_number: u64,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+            self.inner.delete_issue_lifecycle(repo, issue_number)
+        }
+
         fn upsert_issue_participants<'a>(
             &'a self,
             participants: &'a [IssueParticipantRecord],
