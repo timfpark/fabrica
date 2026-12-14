@@ -1161,6 +1161,9 @@ pub(crate) fn materialize_issue_lifecycle(
         human_wait_ms: breakdown.human_wait_ms,
         unattributed_gap_ms: breakdown.unattributed_gap_ms,
         rework_ms: breakdown.rework_ms,
+        rework_active_agent_execution_ms: breakdown.rework_active_agent_execution_ms,
+        rework_remote_ci_wait_ms: breakdown.rework_remote_ci_wait_ms,
+        rework_peer_review_queue_wait_ms: breakdown.rework_peer_review_queue_wait_ms,
         rework_rounds: breakdown.rework_rounds,
         review_rounds,
         escalation_count,
@@ -2020,6 +2023,9 @@ mod tests {
         assert_eq!(lc.human_wait_ms, 600_000);
         assert_eq!(lc.rework_rounds, 1);
         assert_eq!(lc.rework_ms, 300_000);
+        assert_eq!(lc.rework_active_agent_execution_ms, 300_000);
+        assert_eq!(lc.rework_remote_ci_wait_ms, 0);
+        assert_eq!(lc.rework_peer_review_queue_wait_ms, 0);
         assert_eq!(lc.review_rounds, 1);
         assert_eq!(lc.active_agent_execution_ms, 600_000);
         // No handoff happened, so no synthetic reconciled events should be emitted
@@ -2878,6 +2884,9 @@ mod tests {
                 human_wait_ms: 0,
                 unattributed_gap_ms: 0,
                 rework_ms: 0,
+                rework_active_agent_execution_ms: 0,
+                rework_remote_ci_wait_ms: 0,
+                rework_peer_review_queue_wait_ms: 0,
                 rework_rounds: 0,
                 review_rounds: 0,
                 escalation_count: 0,
@@ -3031,6 +3040,9 @@ mod tests {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,

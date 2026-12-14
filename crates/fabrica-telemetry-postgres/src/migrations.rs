@@ -31,10 +31,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0003_conwip_cap",
         sql: include_str!("../migrations/0003_conwip_cap.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_phase_rework_subtotals",
+        sql: include_str!("../migrations/0004_phase_rework_subtotals.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -273,5 +278,26 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         assert_eq!(stmts[0], "CREATE TABLE foo (a TEXT DEFAULT 'a;b''c')");
         assert_eq!(stmts[1], "CREATE INDEX idx_foo ON foo (a)");
+    }
+
+    #[test]
+    fn migration_0004_defines_option_a_phase_rework_subtotal_columns() {
+        let m4 = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 4)
+            .expect("migration v4 present");
+        assert_eq!(m4.name, "0004_phase_rework_subtotals");
+        let stmts = split_sql_statements(m4.sql);
+        assert_eq!(stmts.len(), 3);
+        for col in [
+            "rework_active_agent_execution_ms BIGINT NOT NULL DEFAULT 0",
+            "rework_remote_ci_wait_ms BIGINT NOT NULL DEFAULT 0",
+            "rework_peer_review_queue_wait_ms BIGINT NOT NULL DEFAULT 0",
+        ] {
+            assert!(
+                m4.sql.contains(col),
+                "0004_phase_rework_subtotals.sql missing column DDL: {col}"
+            );
+        }
     }
 }

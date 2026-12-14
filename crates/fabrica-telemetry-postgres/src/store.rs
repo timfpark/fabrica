@@ -890,8 +890,10 @@ impl TelemetryStore for PostgresTelemetryStore {
                     pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
                     active_agent_execution_ms, remote_ci_wait_ms,
                     peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-                    rework_ms, rework_rounds, review_rounds, escalation_count,
-                    total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+                    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+                    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+                    escalation_count, total_ai_credits, total_input_tokens,
+                    total_output_tokens, updated_at
                  ) VALUES (
                     $1, $2, $3, $4, $5, $6,
                     $7, $8, $9, $10,
@@ -901,7 +903,8 @@ impl TelemetryStore for PostgresTelemetryStore {
                     $19, $20,
                     $21, $22, $23,
                     $24, $25, $26, $27,
-                    $28, $29, $30, $31
+                    $28, $29, $30,
+                    $31, $32, $33, $34
                  )
                  ON CONFLICT (repo, issue_number) DO UPDATE SET
                     issue_trace_id = EXCLUDED.issue_trace_id,
@@ -926,6 +929,9 @@ impl TelemetryStore for PostgresTelemetryStore {
                     human_wait_ms = EXCLUDED.human_wait_ms,
                     unattributed_gap_ms = EXCLUDED.unattributed_gap_ms,
                     rework_ms = EXCLUDED.rework_ms,
+                    rework_active_agent_execution_ms = EXCLUDED.rework_active_agent_execution_ms,
+                    rework_remote_ci_wait_ms = EXCLUDED.rework_remote_ci_wait_ms,
+                    rework_peer_review_queue_wait_ms = EXCLUDED.rework_peer_review_queue_wait_ms,
                     rework_rounds = EXCLUDED.rework_rounds,
                     review_rounds = EXCLUDED.review_rounds,
                     escalation_count = EXCLUDED.escalation_count,
@@ -973,6 +979,18 @@ impl TelemetryStore for PostgresTelemetryStore {
                 "unattributed_gap_ms",
             )?)
             .bind(u64_to_i64(summary.rework_ms, "rework_ms")?)
+            .bind(u64_to_i64(
+                summary.rework_active_agent_execution_ms,
+                "rework_active_agent_execution_ms",
+            )?)
+            .bind(u64_to_i64(
+                summary.rework_remote_ci_wait_ms,
+                "rework_remote_ci_wait_ms",
+            )?)
+            .bind(u64_to_i64(
+                summary.rework_peer_review_queue_wait_ms,
+                "rework_peer_review_queue_wait_ms",
+            )?)
             .bind(u32_to_i32(summary.rework_rounds, "rework_rounds")?)
             .bind(u32_to_i32(summary.review_rounds, "review_rounds")?)
             .bind(u32_to_i32(summary.escalation_count, "escalation_count")?)

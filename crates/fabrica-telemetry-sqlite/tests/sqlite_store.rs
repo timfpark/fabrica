@@ -137,6 +137,9 @@ fn make_lifecycle(
         human_wait_ms: 0,
         unattributed_gap_ms: 600_000,
         rework_ms: 0,
+        rework_active_agent_execution_ms: 0,
+        rework_remote_ci_wait_ms: 0,
+        rework_peer_review_queue_wait_ms: 0,
         rework_rounds: 0,
         review_rounds: 1,
         escalation_count: 0,
@@ -161,8 +164,11 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
     assert_eq!(store.schema_version().await.expect("version 0"), 0);
 
     let applied_first = store.run_migrations().expect("run migrations");
-    assert_eq!(applied_first, 3);
-    assert_eq!(store.schema_version().await.expect("version 3"), 3);
+    assert_eq!(applied_first, fabrica_telemetry_sqlite::MIGRATIONS.len());
+    assert_eq!(
+        store.schema_version().await.expect("latest version"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
 
     // Re-running migrations on the same handle is a no-op.
     let applied_second = store.run_migrations().expect("idempotent rerun");
@@ -179,7 +185,10 @@ async fn startup_migrations_are_idempotent_and_enforce_wal_pragmas() {
 
     // Reopening existing DB with auto_migrate=true stays idempotent and keeps WAL.
     let reopened = SqliteTelemetryStore::open(&db_path).expect("reopen existing db");
-    assert_eq!(reopened.schema_version().await.expect("version 3"), 3);
+    assert_eq!(
+        reopened.schema_version().await.expect("latest version"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
     let reopened_pragmas = reopened.pragma_state().expect("reopened pragmas");
     assert_eq!(reopened_pragmas.journal_mode, "wal");
     assert!(reopened_pragmas.foreign_keys);
@@ -1240,9 +1249,12 @@ async fn migration_0002_workflow_backfills_legacy_rows_to_feature_delivery() {
         .expect("insert legacy fleet row");
     }
 
-    // Reopen through SqliteTelemetryStore to auto-apply 0002_workflow.sql and 0003_conwip_cap.sql.
+    // Reopen through SqliteTelemetryStore to auto-apply remaining forward-only migrations.
     let store = SqliteTelemetryStore::open(&db_path).expect("upgrade legacy db");
-    assert_eq!(store.schema_version().await.expect("version 3"), 3);
+    assert_eq!(
+        store.schema_version().await.expect("latest version"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
 
     let events = store
         .list_events_after_seq(Some("octo/alpha"), Some("agent-legacy[bot]"), 0, 10)
@@ -1345,6 +1357,120 @@ async fn migration_0003_conwip_cap_upgrades_v2_fleet_rows_and_preserves_cap_on_s
 }
 
 #[tokio::test]
+async fn migration_0004_phase_rework_subtotals_upgrades_v3_lifecycle_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v3.db");
+
+    // Seed a database at schema version 3 (0001_init + 0002_workflow + 0003_conwip_cap)
+    // containing a pre-migration issue_lifecycles row with rework_ms > 0.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .expect("create schema_migrations");
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .expect("apply 0001_init");
+        conn.execute_batch(include_str!("../migrations/0002_workflow.sql"))
+            .expect("apply 0002_workflow");
+        conn.execute_batch(include_str!("../migrations/0003_conwip_cap.sql"))
+            .expect("apply 0003_conwip_cap");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-12-13T00:00:00.000000000Z')",
+            [],
+        )
+        .expect("record v3");
+        conn.execute(
+            "INSERT INTO issue_lifecycles (
+                repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+                handoff_at, merged_at, closed_at, merged_by,
+                lead_time_ms, cycle_time_ms,
+                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                active_agent_execution_ms, remote_ci_wait_ms,
+                peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                rework_ms, rework_rounds, review_rounds, escalation_count,
+                total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+            ) VALUES (
+                'octo/alpha', 77, 'trace-77', 'merged', 'agent-v3[bot]', 177,
+                '2026-12-13T10:00:00.000000000Z', NULL, '2026-12-13T10:10:00.000000000Z', NULL,
+                NULL, '2026-12-13T11:00:00.000000000Z', '2026-12-13T11:00:00.000000000Z', 'agent-v3[bot]',
+                3600000, 3000000,
+                0, 600000, 1500000, 600000, 300000, 0, 600000,
+                450000, 1, 2, 0,
+                3.5, 9000, 1500, '2026-12-13T11:00:00.000000000Z'
+            )",
+            [],
+        )
+        .expect("insert v3 lifecycle row");
+    }
+
+    let store = SqliteTelemetryStore::open(&db_path).expect("upgrade v3 db");
+    assert_eq!(
+        store.schema_version().await.expect("version 4"),
+        fabrica_telemetry_sqlite::LATEST_SCHEMA_VERSION
+    );
+
+    let pre = store
+        .get_issue_lifecycle("octo/alpha", 77)
+        .await
+        .expect("read v3 row")
+        .expect("v3 row present");
+    assert_eq!(pre.rework_ms, 450_000);
+    assert_eq!(pre.rework_active_agent_execution_ms, 0);
+    assert_eq!(pre.rework_remote_ci_wait_ms, 0);
+    assert_eq!(pre.rework_peer_review_queue_wait_ms, 0);
+
+    let mut updated = pre;
+    updated.rework_active_agent_execution_ms = 240_000;
+    updated.rework_remote_ci_wait_ms = 120_000;
+    updated.rework_peer_review_queue_wait_ms = 90_000;
+    store
+        .upsert_issue_lifecycle(&updated)
+        .await
+        .expect("upsert v4 rework subtotals");
+
+    let fetched = store
+        .get_issue_lifecycle("octo/alpha", 77)
+        .await
+        .expect("get_issue_lifecycle")
+        .expect("present");
+    assert_eq!(fetched.rework_active_agent_execution_ms, 240_000);
+    assert_eq!(fetched.rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(fetched.rework_peer_review_queue_wait_ms, 90_000);
+
+    let batch = store
+        .get_issue_lifecycles_batch(&[("octo/alpha".to_string(), 77)])
+        .await
+        .expect("get_issue_lifecycles_batch");
+    let batch_entry = batch
+        .get(&("octo/alpha".to_string(), 77))
+        .expect("batch lifecycle present");
+    assert_eq!(batch_entry.rework_active_agent_execution_ms, 240_000);
+    assert_eq!(batch_entry.rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(batch_entry.rework_peer_review_queue_wait_ms, 90_000);
+
+    let listed = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    ..Default::default()
+                },
+                status: None,
+                role: None,
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .expect("list_issue_lifecycles");
+    assert_eq!(listed.issues.len(), 1);
+    assert_eq!(listed.issues[0].rework_active_agent_execution_ms, 240_000);
+    assert_eq!(listed.issues[0].rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(listed.issues[0].rework_peer_review_queue_wait_ms, 90_000);
+}
+
+#[tokio::test]
 async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows() {
     use fabrica_core::telemetry_api::EventWorkItemFilter;
 
@@ -1436,6 +1562,9 @@ async fn get_issue_lifecycles_batch_chunks_large_key_sets_and_enforces_repo_isol
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,

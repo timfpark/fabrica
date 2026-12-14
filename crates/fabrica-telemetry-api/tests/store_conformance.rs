@@ -170,6 +170,9 @@ fn make_lifecycle(
         human_wait_ms: 0,
         unattributed_gap_ms: 200_000,
         rework_ms: 0,
+        rework_active_agent_execution_ms: 0,
+        rework_remote_ci_wait_ms: 0,
+        rework_peer_review_queue_wait_ms: 0,
         rework_rounds: 0,
         review_rounds: 1,
         escalation_count: 0,
@@ -2778,6 +2781,283 @@ async fn run_conwip_capacity_conformance_suite<S: TelemetryStore + 'static>(stor
     assert!(alpha_agent_b.conwip_capacity.over_capacity);
 }
 
+/// Multi-backend conformance suite for ADR 0018 §3.3 Option A additive Rework phase-wait
+/// sub-totals: verifies SQLite and PostgreSQL persistence (`upsert`, `get`, `batch`, `list`)
+/// and `KpisQueryService` aggregation across both persisted rows and pre-migration fallback rows.
+async fn run_option_a_phase_rework_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
+    let now = dt("2026-12-14T12:00:00Z");
+
+    // 1. Persisted post-migration merged lifecycle with rework split across all 3 buckets.
+    // lead = 1_800_000 (triage 120k, backlog 180k, active 720k [rework 240k],
+    // ci 360k [rework 120k], review 240k [rework 60k], human 60k, unattributed 120k; rework = 420k).
+    let mut lc_persisted = make_lifecycle(
+        "octo/alpha",
+        371,
+        IssueLifecycleStatus::Merged,
+        Some("agent-a[bot]"),
+        dt("2026-12-14T10:30:00Z"),
+    );
+    lc_persisted.issue_created_at = Some(dt("2026-12-14T10:00:00Z"));
+    lc_persisted.first_claimed_at = Some(dt("2026-12-14T10:05:00Z"));
+    lc_persisted.merged_at = Some(dt("2026-12-14T10:30:00Z"));
+    lc_persisted.closed_at = Some(dt("2026-12-14T10:30:00Z"));
+    lc_persisted.lead_time_ms = Some(1_800_000);
+    lc_persisted.cycle_time_ms = Some(1_500_000);
+    lc_persisted.pre_claim_triage_wait_ms = 120_000;
+    lc_persisted.pre_claim_backlog_wait_ms = 180_000;
+    lc_persisted.active_agent_execution_ms = 720_000;
+    lc_persisted.remote_ci_wait_ms = 360_000;
+    lc_persisted.peer_review_queue_wait_ms = 240_000;
+    lc_persisted.human_wait_ms = 60_000;
+    lc_persisted.unattributed_gap_ms = 120_000;
+    lc_persisted.rework_ms = 420_000;
+    lc_persisted.rework_active_agent_execution_ms = 100_000;
+    lc_persisted.rework_remote_ci_wait_ms = 50_000;
+    lc_persisted.rework_peer_review_queue_wait_ms = 25_000;
+    lc_persisted.rework_rounds = 1;
+    store.upsert_issue_lifecycle(&lc_persisted).await.unwrap();
+
+    // Verify ON CONFLICT DO UPDATE updates all three rework_*_ms columns cleanly.
+    lc_persisted.rework_active_agent_execution_ms = 240_000;
+    lc_persisted.rework_remote_ci_wait_ms = 120_000;
+    lc_persisted.rework_peer_review_queue_wait_ms = 60_000;
+    store.upsert_issue_lifecycle(&lc_persisted).await.unwrap();
+
+    let fetched = store
+        .get_issue_lifecycle("octo/alpha", 371)
+        .await
+        .unwrap()
+        .expect("persisted lifecycle present");
+    assert_eq!(fetched.rework_active_agent_execution_ms, 240_000);
+    assert_eq!(fetched.rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(fetched.rework_peer_review_queue_wait_ms, 60_000);
+
+    let batch = store
+        .get_issue_lifecycles_batch(&[("octo/alpha".to_string(), 371)])
+        .await
+        .unwrap();
+    let batch_entry = batch
+        .get(&("octo/alpha".to_string(), 371))
+        .expect("batch lifecycle present");
+    assert_eq!(batch_entry.rework_active_agent_execution_ms, 240_000);
+    assert_eq!(batch_entry.rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(batch_entry.rework_peer_review_queue_wait_ms, 60_000);
+
+    let listed = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    ..Default::default()
+                },
+                status: Some(IssueLifecycleStatus::Merged),
+                role: None,
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.issues.len(), 1);
+    assert_eq!(listed.issues[0].rework_active_agent_execution_ms, 240_000);
+    assert_eq!(listed.issues[0].rework_remote_ci_wait_ms, 120_000);
+    assert_eq!(listed.issues[0].rework_peer_review_queue_wait_ms, 60_000);
+
+    // 2. Pre-migration merged lifecycle (`rework_ms > 0`, all three `rework_*_ms == 0`) with
+    // underlying runner events so `KpisQueryService` falls back to `resolve_lifecycle_phases`.
+    // Timeline: created 11:00, claimed 11:05 (backlog 300k), merged 11:30 (lead 1_800_000, cycle 1_500_000).
+    // First-pass: impl 11:05..11:10 (300k), ci 11:10..11:13 (180k), review_q 11:13..11:15 (120k).
+    // Backward loop at 11:16 (request_changes): feedback 11:17..11:20 (180k), ci 11:20..11:22 (120k),
+    // review_q 11:22..11:23 (60k). Remaining post-claim = unattributed 540k.
+    // Raw totals: active=480k, ci=300k, review=180k, human=0, unattributed=540k, rework=360k.
+    let mut lc_premigration = make_lifecycle(
+        "octo/alpha",
+        372,
+        IssueLifecycleStatus::Merged,
+        Some("agent-a[bot]"),
+        dt("2026-12-14T11:30:00Z"),
+    );
+    lc_premigration.issue_created_at = Some(dt("2026-12-14T11:00:00Z"));
+    lc_premigration.triage_completed_at = None;
+    lc_premigration.first_claimed_at = Some(dt("2026-12-14T11:05:00Z"));
+    lc_premigration.merged_at = Some(dt("2026-12-14T11:30:00Z"));
+    lc_premigration.closed_at = Some(dt("2026-12-14T11:30:00Z"));
+    lc_premigration.lead_time_ms = Some(1_800_000);
+    lc_premigration.cycle_time_ms = Some(1_500_000);
+    lc_premigration.pre_claim_triage_wait_ms = 0;
+    lc_premigration.pre_claim_backlog_wait_ms = 300_000;
+    lc_premigration.active_agent_execution_ms = 480_000;
+    lc_premigration.remote_ci_wait_ms = 300_000;
+    lc_premigration.peer_review_queue_wait_ms = 180_000;
+    lc_premigration.human_wait_ms = 0;
+    lc_premigration.unattributed_gap_ms = 540_000;
+    lc_premigration.rework_ms = 360_000;
+    lc_premigration.rework_active_agent_execution_ms = 0;
+    lc_premigration.rework_remote_ci_wait_ms = 0;
+    lc_premigration.rework_peer_review_queue_wait_ms = 0;
+    lc_premigration.rework_rounds = 1;
+    store
+        .upsert_issue_lifecycle(&lc_premigration)
+        .await
+        .unwrap();
+
+    let mut ev_claim = make_event(
+        "opt-a-372-claim",
+        events::WORK_CLAIMED,
+        "octo/alpha",
+        "agent-a[bot]",
+        dt("2026-12-14T11:05:00Z"),
+        Some(372),
+        Some(Stage::Implementation),
+    );
+    ev_claim.pr_number = Some(472);
+
+    let mut ev_impl = make_event(
+        "opt-a-372-impl",
+        events::COPILOT_COMPLETED,
+        "octo/alpha",
+        "agent-a[bot]",
+        dt("2026-12-14T11:10:00Z"),
+        Some(372),
+        Some(Stage::Implementation),
+    );
+    ev_impl
+        .fields
+        .insert("duration_ms".to_string(), json!(300_000u64));
+
+    let mut ev_ci1 = make_event(
+        "opt-a-372-ci1",
+        events::CI_RUN_COMPLETED,
+        "octo/alpha",
+        "agent-a[bot]",
+        dt("2026-12-14T11:13:00Z"),
+        Some(372),
+        Some(Stage::Implementation),
+    );
+    ev_ci1
+        .fields
+        .insert("wait_ms".to_string(), json!(180_000u64));
+
+    let mut ev_rq1 = make_event(
+        "opt-a-372-rq1",
+        events::WORK_CLAIMED,
+        "octo/alpha",
+        "agent-b[bot]",
+        dt("2026-12-14T11:15:00Z"),
+        Some(372),
+        Some(Stage::Review),
+    );
+    ev_rq1.fields.insert("tier".to_string(), json!(2));
+    ev_rq1.fields.insert("target_type".to_string(), json!("pr"));
+    ev_rq1
+        .fields
+        .insert("queue_wait_ms".to_string(), json!(120_000u64));
+
+    let mut ev_rev = make_event(
+        "opt-a-372-rev",
+        events::REVIEW_SUBMITTED,
+        "octo/alpha",
+        "agent-b[bot]",
+        dt("2026-12-14T11:16:00Z"),
+        Some(372),
+        Some(Stage::Review),
+    );
+    ev_rev
+        .fields
+        .insert("verdict".to_string(), json!("request_changes"));
+
+    let mut ev_fb = make_event(
+        "opt-a-372-fb",
+        events::COPILOT_COMPLETED,
+        "octo/alpha",
+        "agent-a[bot]",
+        dt("2026-12-14T11:20:00Z"),
+        Some(372),
+        Some(Stage::Feedback),
+    );
+    ev_fb
+        .fields
+        .insert("duration_ms".to_string(), json!(180_000u64));
+
+    let mut ev_ci2 = make_event(
+        "opt-a-372-ci2",
+        events::CI_RUN_COMPLETED,
+        "octo/alpha",
+        "agent-a[bot]",
+        dt("2026-12-14T11:22:00Z"),
+        Some(372),
+        Some(Stage::Feedback),
+    );
+    ev_ci2
+        .fields
+        .insert("wait_ms".to_string(), json!(120_000u64));
+
+    let mut ev_rq2 = make_event(
+        "opt-a-372-rq2",
+        events::WORK_CLAIMED,
+        "octo/alpha",
+        "agent-b[bot]",
+        dt("2026-12-14T11:23:00Z"),
+        Some(372),
+        Some(Stage::Review),
+    );
+    ev_rq2.fields.insert("tier".to_string(), json!(2));
+    ev_rq2.fields.insert("target_type".to_string(), json!("pr"));
+    ev_rq2
+        .fields
+        .insert("queue_wait_ms".to_string(), json!(60_000u64));
+
+    store
+        .ingest_events(&[
+            ev_claim, ev_impl, ev_ci1, ev_rq1, ev_rev, ev_fb, ev_ci2, ev_rq2,
+        ])
+        .await
+        .unwrap();
+
+    let kpis = KpisQueryService::new(store);
+    let summary = kpis
+        .get_kpis_summary(&TimeRangeQuery::default(), now)
+        .await
+        .unwrap();
+    let pb = &summary.phase_breakdown;
+
+    // Raw 8 fields remain completely unchanged across the 2-issue cohort:
+    // active=[720k, 480k]->600k, ci=[360k, 300k]->330k, review=[240k, 180k]->210k, rework=[420k, 360k]->390k
+    assert_eq!(pb.active_agent_execution_ms.count, 2);
+    assert!((pb.active_agent_execution_ms.mean_ms.unwrap() - 600_000.0).abs() < 1e-6);
+    assert!((pb.remote_ci_wait_ms.mean_ms.unwrap() - 330_000.0).abs() < 1e-6);
+    assert!((pb.peer_review_queue_wait_ms.mean_ms.unwrap() - 210_000.0).abs() < 1e-6);
+    assert!((pb.rework_ms.mean_ms.unwrap() - 390_000.0).abs() < 1e-6);
+
+    // Additive Option A sub-totals:
+    // rework_active=[240k, 180k]->210k, rework_ci=[120k, 120k]->120k, rework_review=[60k, 60k]->60k
+    assert_eq!(pb.rework_active_agent_execution_ms.count, 2);
+    assert!((pb.rework_active_agent_execution_ms.mean_ms.unwrap() - 210_000.0).abs() < 1e-6);
+    assert!((pb.rework_remote_ci_wait_ms.mean_ms.unwrap() - 120_000.0).abs() < 1e-6);
+    assert!((pb.rework_peer_review_queue_wait_ms.mean_ms.unwrap() - 60_000.0).abs() < 1e-6);
+
+    // first_pass_active=[480k, 300k]->390k, first_pass_ci=[240k, 180k]->210k, first_pass_review=[180k, 120k]->150k
+    assert_eq!(pb.first_pass_active_agent_execution_ms.count, 2);
+    assert!((pb.first_pass_active_agent_execution_ms.mean_ms.unwrap() - 390_000.0).abs() < 1e-6);
+    assert!((pb.first_pass_remote_ci_wait_ms.mean_ms.unwrap() - 210_000.0).abs() < 1e-6);
+    assert!((pb.first_pass_peer_review_queue_wait_ms.mean_ms.unwrap() - 150_000.0).abs() < 1e-6);
+
+    // Exact Option A identities:
+    let rework_sub_sum = pb.rework_active_agent_execution_ms.mean_ms.unwrap()
+        + pb.rework_remote_ci_wait_ms.mean_ms.unwrap()
+        + pb.rework_peer_review_queue_wait_ms.mean_ms.unwrap();
+    assert!((rework_sub_sum - pb.rework_ms.mean_ms.unwrap()).abs() < 1e-6);
+
+    let eight_bucket_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
+        + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
+        + pb.first_pass_active_agent_execution_ms.mean_ms.unwrap()
+        + pb.first_pass_remote_ci_wait_ms.mean_ms.unwrap()
+        + pb.first_pass_peer_review_queue_wait_ms.mean_ms.unwrap()
+        + pb.rework_ms.mean_ms.unwrap()
+        + pb.human_wait_ms.mean_ms.unwrap()
+        + pb.unattributed_gap_ms.mean_ms.unwrap();
+    assert!((eight_bucket_mean_sum - summary.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
+}
+
 #[tokio::test]
 async fn sqlite_store_conformance() {
     let store =
@@ -2788,6 +3068,11 @@ async fn sqlite_store_conformance() {
         SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for conwip suite"),
     );
     run_conwip_capacity_conformance_suite(conwip_store).await;
+
+    let option_a_store = Arc::new(
+        SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for option A suite"),
+    );
+    run_option_a_phase_rework_conformance_suite(option_a_store).await;
 }
 
 struct IsolatedPostgresSchema {
@@ -2868,6 +3153,11 @@ async fn postgres_store_conformance() {
     if let Some(conwip_env) = IsolatedPostgresSchema::setup().await {
         run_conwip_capacity_conformance_suite(Arc::new(conwip_env.store.clone())).await;
         conwip_env.teardown().await;
+    }
+
+    if let Some(option_a_env) = IsolatedPostgresSchema::setup().await {
+        run_option_a_phase_rework_conformance_suite(Arc::new(option_a_env.store.clone())).await;
+        option_a_env.teardown().await;
     }
 
     // PostgreSQL-specific commit-safe seq watermark visibility check:

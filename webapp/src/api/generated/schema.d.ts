@@ -587,7 +587,13 @@ export interface components {
             /** Format: int32 */
             review_rounds: number;
             /** Format: int64 */
+            rework_active_agent_execution_ms?: number;
+            /** Format: int64 */
             rework_ms: number;
+            /** Format: int64 */
+            rework_peer_review_queue_wait_ms?: number;
+            /** Format: int64 */
+            rework_remote_ci_wait_ms?: number;
             /** Format: int32 */
             rework_rounds: number;
             status: components["schemas"]["IssueLifecycleStatus"];
@@ -709,12 +715,24 @@ export interface components {
         };
         PhaseBreakdownSummary: {
             active_agent_execution_ms: components["schemas"]["DurationDistribution"];
+            /** @description Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3). */
+            first_pass_active_agent_execution_ms?: components["schemas"]["DurationDistribution"];
+            /** @description Additive Option A first-pass peer review queue wait (`peer_review_queue_wait_ms - rework_peer_review_queue_wait_ms`, ADR 0018 §3.3). */
+            first_pass_peer_review_queue_wait_ms?: components["schemas"]["DurationDistribution"];
+            /** @description Additive Option A first-pass remote CI wait (`remote_ci_wait_ms - rework_remote_ci_wait_ms`, ADR 0018 §3.3). */
+            first_pass_remote_ci_wait_ms?: components["schemas"]["DurationDistribution"];
             human_wait_ms: components["schemas"]["DurationDistribution"];
             peer_review_queue_wait_ms: components["schemas"]["DurationDistribution"];
             pre_claim_backlog_wait_ms: components["schemas"]["DurationDistribution"];
             pre_claim_triage_wait_ms: components["schemas"]["DurationDistribution"];
             remote_ci_wait_ms: components["schemas"]["DurationDistribution"];
+            /** @description Disjoint backward-loop rework share of `active_agent_execution_ms` (ADR 0018 §3.3). */
+            rework_active_agent_execution_ms?: components["schemas"]["DurationDistribution"];
             rework_ms: components["schemas"]["DurationDistribution"];
+            /** @description Disjoint backward-loop rework share of `peer_review_queue_wait_ms` (ADR 0018 §3.3). */
+            rework_peer_review_queue_wait_ms?: components["schemas"]["DurationDistribution"];
+            /** @description Disjoint backward-loop rework share of `remote_ci_wait_ms` (ADR 0018 §3.3). */
+            rework_remote_ci_wait_ms?: components["schemas"]["DurationDistribution"];
             unattributed_gap_ms: components["schemas"]["DurationDistribution"];
         };
         /** @enum {string} */

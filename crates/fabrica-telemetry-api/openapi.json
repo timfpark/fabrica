@@ -2577,7 +2577,22 @@
             "format": "int32",
             "minimum": 0
           },
+          "rework_active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "rework_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_peer_review_queue_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rework_remote_ci_wait_ms": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -3004,6 +3019,18 @@
           "active_agent_execution_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
           },
+          "first_pass_active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3)."
+          },
+          "first_pass_peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass peer review queue wait (`peer_review_queue_wait_ms - rework_peer_review_queue_wait_ms`, ADR 0018 §3.3)."
+          },
+          "first_pass_remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Additive Option A first-pass remote CI wait (`remote_ci_wait_ms - rework_remote_ci_wait_ms`, ADR 0018 §3.3)."
+          },
           "human_wait_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
           },
@@ -3019,8 +3046,20 @@
           "remote_ci_wait_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
           },
+          "rework_active_agent_execution_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `active_agent_execution_ms` (ADR 0018 §3.3)."
+          },
           "rework_ms": {
             "$ref": "#/components/schemas/DurationDistribution"
+          },
+          "rework_peer_review_queue_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `peer_review_queue_wait_ms` (ADR 0018 §3.3)."
+          },
+          "rework_remote_ci_wait_ms": {
+            "$ref": "#/components/schemas/DurationDistribution",
+            "description": "Disjoint backward-loop rework share of `remote_ci_wait_ms` (ADR 0018 §3.3)."
           },
           "unattributed_gap_ms": {
             "$ref": "#/components/schemas/DurationDistribution"

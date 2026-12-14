@@ -47,8 +47,9 @@ const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id,
     pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
     pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
     remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
-    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
-    total_input_tokens, total_output_tokens, updated_at \
+    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms, \
+    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
+    total_ai_credits, total_input_tokens, total_output_tokens, updated_at \
     FROM issue_lifecycles";
 
 /// Configuration for opening a [`SqliteTelemetryStore`].
@@ -506,7 +507,7 @@ fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, Te
     };
 
     let status_raw = get_str(3, "status")?;
-    let total_ai_credits: f64 = row.get(27).map_err(|err| {
+    let total_ai_credits: f64 = row.get(30).map_err(|err| {
         TelemetryStoreError::Query(format!("failed reading total_ai_credits: {err}"))
     })?;
 
@@ -553,16 +554,28 @@ fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, Te
             "unattributed_gap_ms",
         )?,
         rework_ms: i64_to_u64(get_i64(23, "rework_ms")?, "rework_ms")?,
-        rework_rounds: i64_to_u32(get_i64(24, "rework_rounds")?, "rework_rounds")?,
-        review_rounds: i64_to_u32(get_i64(25, "review_rounds")?, "review_rounds")?,
-        escalation_count: i64_to_u32(get_i64(26, "escalation_count")?, "escalation_count")?,
+        rework_active_agent_execution_ms: i64_to_u64(
+            get_i64(24, "rework_active_agent_execution_ms")?,
+            "rework_active_agent_execution_ms",
+        )?,
+        rework_remote_ci_wait_ms: i64_to_u64(
+            get_i64(25, "rework_remote_ci_wait_ms")?,
+            "rework_remote_ci_wait_ms",
+        )?,
+        rework_peer_review_queue_wait_ms: i64_to_u64(
+            get_i64(26, "rework_peer_review_queue_wait_ms")?,
+            "rework_peer_review_queue_wait_ms",
+        )?,
+        rework_rounds: i64_to_u32(get_i64(27, "rework_rounds")?, "rework_rounds")?,
+        review_rounds: i64_to_u32(get_i64(28, "review_rounds")?, "review_rounds")?,
+        escalation_count: i64_to_u32(get_i64(29, "escalation_count")?, "escalation_count")?,
         total_ai_credits,
-        total_input_tokens: i64_to_u64(get_i64(28, "total_input_tokens")?, "total_input_tokens")?,
+        total_input_tokens: i64_to_u64(get_i64(31, "total_input_tokens")?, "total_input_tokens")?,
         total_output_tokens: i64_to_u64(
-            get_i64(29, "total_output_tokens")?,
+            get_i64(32, "total_output_tokens")?,
             "total_output_tokens",
         )?,
-        updated_at: parse_ts(&get_str(30, "updated_at")?, "updated_at")?,
+        updated_at: parse_ts(&get_str(33, "updated_at")?, "updated_at")?,
     })
 }
 
@@ -1265,7 +1278,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                             l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms,
                             l.active_agent_execution_ms, l.remote_ci_wait_ms,
                             l.peer_review_queue_wait_ms, l.human_wait_ms,
-                            l.unattributed_gap_ms, l.rework_ms, l.rework_rounds,
+                            l.unattributed_gap_ms, l.rework_ms,
+                            l.rework_active_agent_execution_ms, l.rework_remote_ci_wait_ms,
+                            l.rework_peer_review_queue_wait_ms, l.rework_rounds,
                             l.review_rounds, l.escalation_count, l.total_ai_credits,
                             l.total_input_tokens, l.total_output_tokens, l.updated_at
                      FROM issue_lifecycles l
@@ -1438,8 +1453,10 @@ impl TelemetryStore for SqliteTelemetryStore {
                         pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
                         active_agent_execution_ms, remote_ci_wait_ms,
                         peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-                        rework_ms, rework_rounds, review_rounds, escalation_count,
-                        total_ai_credits, total_input_tokens, total_output_tokens, updated_at
+                        rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+                        rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+                        escalation_count, total_ai_credits, total_input_tokens,
+                        total_output_tokens, updated_at
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10,
@@ -1449,7 +1466,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                         ?19, ?20,
                         ?21, ?22, ?23,
                         ?24, ?25, ?26, ?27,
-                        ?28, ?29, ?30, ?31
+                        ?28, ?29, ?30,
+                        ?31, ?32, ?33, ?34
                     )
                     ON CONFLICT(repo, issue_number) DO UPDATE SET
                         issue_trace_id = excluded.issue_trace_id,
@@ -1474,6 +1492,9 @@ impl TelemetryStore for SqliteTelemetryStore {
                         human_wait_ms = excluded.human_wait_ms,
                         unattributed_gap_ms = excluded.unattributed_gap_ms,
                         rework_ms = excluded.rework_ms,
+                        rework_active_agent_execution_ms = excluded.rework_active_agent_execution_ms,
+                        rework_remote_ci_wait_ms = excluded.rework_remote_ci_wait_ms,
+                        rework_peer_review_queue_wait_ms = excluded.rework_peer_review_queue_wait_ms,
                         rework_rounds = excluded.rework_rounds,
                         review_rounds = excluded.review_rounds,
                         escalation_count = excluded.escalation_count,
@@ -1506,6 +1527,15 @@ impl TelemetryStore for SqliteTelemetryStore {
                         u64_to_i64(s.human_wait_ms, "human_wait_ms")?,
                         u64_to_i64(s.unattributed_gap_ms, "unattributed_gap_ms")?,
                         u64_to_i64(s.rework_ms, "rework_ms")?,
+                        u64_to_i64(
+                            s.rework_active_agent_execution_ms,
+                            "rework_active_agent_execution_ms"
+                        )?,
+                        u64_to_i64(s.rework_remote_ci_wait_ms, "rework_remote_ci_wait_ms")?,
+                        u64_to_i64(
+                            s.rework_peer_review_queue_wait_ms,
+                            "rework_peer_review_queue_wait_ms"
+                        )?,
                         i64::from(s.rework_rounds),
                         i64::from(s.review_rounds),
                         i64::from(s.escalation_count),
