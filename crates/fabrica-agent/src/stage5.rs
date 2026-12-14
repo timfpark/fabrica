@@ -11,12 +11,12 @@ use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
-    actionable_unresolved_review_threads, are_required_approvals_met, check_run_duration_ms,
-    classify_ci_failure, effective_feedback_review_round, format_ci_fix_comment,
+    actionable_unresolved_review_threads, active_changes_requested_reviews,
+    are_required_approvals_met, check_run_duration_ms, classify_ci_failure,
+    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
-    format_feedback_thread_reply, format_sync_comment, has_active_changes_requested,
-    is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
-    summarize_check_runs,
+    format_feedback_thread_reply, format_sync_comment, is_check_completed,
+    is_pr_behind_or_conflicted, select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -192,7 +192,8 @@ impl IssueAgentRunner {
 
             let has_needs_review = has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW]);
             let unresolved_threads = actionable_unresolved_review_threads(&pr_author, &threads);
-            let changes_requested = has_active_changes_requested(&pr_author, &reviews);
+            let active_changes_requested = active_changes_requested_reviews(&pr_author, &reviews);
+            let changes_requested = !active_changes_requested.is_empty();
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
@@ -254,12 +255,10 @@ impl IssueAgentRunner {
                 }
 
                 // If `CHANGES_REQUESTED` was posted without inline threads (e.g. folded into body),
-                // synthesize review-level entries so Stage 5a still addresses all feedback.
+                // synthesize review-level entries only for each reviewer's active latest
+                // `CHANGES_REQUESTED` review (never superseded historical reviews).
                 if thread_entries.is_empty() && changes_requested {
-                    for rev in reviews.iter().filter(|r| {
-                        !r.author.eq_ignore_ascii_case(&pr_author)
-                            && r.state.eq_ignore_ascii_case("CHANGES_REQUESTED")
-                    }) {
+                    for rev in &active_changes_requested {
                         let syn_id = format!("review:{}", rev.id);
                         expected_ids.push(syn_id.clone());
                         thread_entries.push(CommentEntry {
@@ -576,6 +575,36 @@ impl IssueAgentRunner {
                             now,
                         ));
                     }
+                }
+
+                // Guard against Stage 4 <-> Stage 5a ping-pong: when Stage 5a made no new commits
+                // on a head SHA that already satisfies required peer approvals yet an active
+                // `CHANGES_REQUESTED` review remains (e.g., from a human reviewer), do not re-apply
+                // `needs-review` for another redundant peer review; escalate cleanly instead.
+                let peer_approvals_on_head =
+                    count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
+                let peer_approvals_on_head_met =
+                    peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
+                if !actual_commits_created && changes_requested && peer_approvals_on_head_met {
+                    let reviewers = active_changes_requested
+                        .iter()
+                        .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = worktree.cleanup();
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            pr_number,
+                            Stage::Feedback,
+                            "changes_requested_awaiting_reviewer",
+                            &format!(
+                                "Stage 5a made no new commits on `{new_head_sha}` while required peer approvals ({peer_approvals_on_head}/{}) are already satisfied, but active CHANGES_REQUESTED review(s) remain from {reviewers}. The active CHANGES_REQUESTED reviewer(s) must re-review, approve, or dismiss their review before the PR can proceed.",
+                                self.config.review.required_approvals
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
                 }
 
                 // Re-apply `needs-review` and return to Stage 1 whenever re-approval is needed.
