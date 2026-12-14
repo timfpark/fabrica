@@ -7,6 +7,12 @@ import { routeSupportsAgentFilter } from "../lib/routes";
 import { useShell } from "./ShellContext";
 import styles from "./FilterToolbar.module.css";
 
+interface CustomEditorDraft {
+  readonly from: string;
+  readonly to: string;
+  readonly error: string | null;
+}
+
 export function FilterToolbar() {
   const { pathname } = useLocation();
   const {
@@ -24,31 +30,42 @@ export function FilterToolbar() {
   const fromInputId = useId();
   const toInputId = useId();
 
-  const [customOpen, setCustomOpen] = useState<boolean>(
-    filters.window === "custom",
+  const windowScopeKey = JSON.stringify([
+    filters.window,
+    filters.from,
+    filters.to,
+  ]);
+  const [prevWindowScopeKey, setPrevWindowScopeKey] =
+    useState<string>(windowScopeKey);
+  const [editorDraft, setEditorDraft] = useState<CustomEditorDraft | null>(
+    null,
   );
-  const [fromDraft, setFromDraft] = useState<string>(
-    () => filters.from ?? getTimeBounds().from,
-  );
-  const [toDraft, setToDraft] = useState<string>(
-    () => filters.to ?? getTimeBounds().to,
-  );
-  const [customError, setCustomError] = useState<string | null>(null);
+
+  if (prevWindowScopeKey !== windowScopeKey) {
+    setPrevWindowScopeKey(windowScopeKey);
+    if (editorDraft !== null) {
+      setEditorDraft(null);
+    }
+  }
 
   const showAgentFilter = routeSupportsAgentFilter(pathname);
-  const isCustomEditorVisible = customOpen || filters.window === "custom";
+  const isCustomEditorVisible =
+    editorDraft !== null || filters.window === "custom";
+  const fromDraft = editorDraft?.from ?? filters.from ?? "";
+  const toDraft = editorDraft?.to ?? filters.to ?? "";
+  const customError = editorDraft?.error ?? null;
 
   function handleOpenCustom(): void {
     const currentBounds = getTimeBounds();
-    setFromDraft(filters.from ?? currentBounds.from);
-    setToDraft(filters.to ?? currentBounds.to);
-    setCustomError(null);
-    setCustomOpen(true);
+    setEditorDraft({
+      from: filters.from ?? currentBounds.from,
+      to: filters.to ?? currentBounds.to,
+      error: null,
+    });
   }
 
   function handleSelectPreset(preset: "24h" | "7d" | "30d"): void {
-    setCustomOpen(false);
-    setCustomError(null);
+    setEditorDraft(null);
     setWindowPreset(preset);
   }
 
@@ -56,12 +73,19 @@ export function FilterToolbar() {
     event.preventDefault();
     const applied = setCustomRange(fromDraft, toDraft);
     if (!applied) {
-      setCustomError(
-        "Enter valid RFC 3339 timestamps (for example 2026-12-12T00:00:00Z) with From <= To.",
-      );
+      setEditorDraft({
+        from: fromDraft,
+        to: toDraft,
+        error:
+          "Enter valid RFC 3339 timestamps (for example 2026-12-12T00:00:00Z) with From <= To.",
+      });
       return;
     }
-    setCustomError(null);
+    setEditorDraft({
+      from: fromDraft.trim(),
+      to: toDraft.trim(),
+      error: null,
+    });
   }
 
   return (
@@ -126,7 +150,8 @@ export function FilterToolbar() {
               <span className={styles["pillLabel"]}>Window</span>
               <div className={styles["windowButtons"]}>
                 {TIME_WINDOW_PRESETS.map((preset) => {
-                  const active = !customOpen && filters.window === preset.value;
+                  const active =
+                    !isCustomEditorVisible && filters.window === preset.value;
                   return (
                     <button
                       key={preset.value}
@@ -173,7 +198,13 @@ export function FilterToolbar() {
                 type="text"
                 className={styles["customInput"]}
                 value={fromDraft}
-                onChange={(event) => setFromDraft(event.target.value)}
+                onChange={(event) =>
+                  setEditorDraft({
+                    from: event.target.value,
+                    to: toDraft,
+                    error: customError,
+                  })
+                }
                 placeholder="2026-12-11T00:00:00Z"
                 spellCheck={false}
               />
@@ -188,7 +219,13 @@ export function FilterToolbar() {
                 type="text"
                 className={styles["customInput"]}
                 value={toDraft}
-                onChange={(event) => setToDraft(event.target.value)}
+                onChange={(event) =>
+                  setEditorDraft({
+                    from: fromDraft,
+                    to: event.target.value,
+                    error: customError,
+                  })
+                }
                 placeholder="2026-12-12T00:00:00Z"
                 spellCheck={false}
               />
