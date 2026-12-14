@@ -1,10 +1,11 @@
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
 use crate::telemetry::{
-    HostProfile, LogRecord, MetricRecord, RunnerState, WorkflowId, compute_issue_trace_id,
-    deserialize_workflow_or_default, event_fields, events, sha256_hex,
+    HostProfile, LogRecord, MetricRecord, RunnerHeartbeatFields, RunnerState, WorkflowId,
+    compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events, sha256_hex,
+    truncate_error_for_heartbeat,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -221,6 +222,246 @@ pub fn aggregate_fleet_status(statuses: &[FleetAgentStatus]) -> FleetAgentStatus
         .copied()
         .max_by_key(|&s| priority(s))
         .unwrap_or(FleetAgentStatus::Offline)
+}
+
+/// Minimum lead time (in seconds) required before a strictly newer heartbeat from a
+/// different `run_id` can replace an existing non-stopped snapshot for the same
+/// `(repo, agent)`.
+///
+/// Prevents a leftover process from an earlier run (for example, during a container restart
+/// overlap or minor clock skew) from overwriting the active run's snapshot, while allowing a
+/// restarted run to take over promptly after an ungraceful crash.
+///
+/// # Determinism and flapping limits
+///
+/// * Heartbeats from different `run_id`s at the exact same timestamp tie-break
+///   deterministically by `run_id` (`record.run_id > prev.run_id`), and batch projection
+///   ([`project_fleet_events`] / [`project_fleet_states`]) sorts events chronologically before
+///   folding so within-batch results are arrival-order independent.
+/// * Across separate ingestion batches, because [`AgentFleetStateRecord`] does not track a
+///   run start time or monotonic run generation and [`TelemetryStore::upsert_fleet_state`]
+///   enforces monotonic `last_seen_at`, two concurrent runs whose timestamps fall within
+///   `RUN_TAKEOVER_GRACE_SECONDS` of each other remain arrival-order sensitive.
+/// * This window does not prevent steady flapping if a leftover process continues emitting
+///   heartbeats offset by more than `RUN_TAKEOVER_GRACE_SECONDS` from the active run's
+///   heartbeats; eliminating flapping completely requires run-start/generation metadata in
+///   the heartbeat schema or external process fencing.
+pub const RUN_TAKEOVER_GRACE_SECONDS: i64 = 5;
+
+/// Canonical placeholder `runner_version` used when a `runner.stopped` event arrives before
+/// any `runner.heartbeat` has been recorded for `(repo, agent)`, consistent with
+/// [`unknown_host_profile`].
+pub const UNKNOWN_RUNNER_VERSION: &str = "unknown";
+
+/// Canonical placeholder [`HostProfile`] used when a `runner.stopped` event arrives before
+/// any `runner.heartbeat` has been recorded for `(repo, agent)`.
+pub fn unknown_host_profile() -> HostProfile {
+    HostProfile {
+        os: "unknown".to_string(),
+        arch: "unknown".to_string(),
+        cpu_count: 0,
+        containerized: false,
+    }
+}
+
+/// Sorts fleet lifecycle events into a deterministic chronological fold order so batch
+/// projection does not depend on input arrival order.
+pub fn sort_fleet_events(records: &mut [&LogRecord]) {
+    records.sort_by(|a, b| fleet_event_sort_key(a).cmp(&fleet_event_sort_key(b)));
+}
+
+fn fleet_event_sort_key(record: &LogRecord) -> (DateTime<Utc>, u8, &str, &str) {
+    let kind_rank = match record.event.as_str() {
+        events::RUNNER_HEARTBEAT => 0,
+        events::RUNNER_STOPPED => 1,
+        _ => 2,
+    };
+    (
+        record.ts,
+        kind_rank,
+        record.run_id.as_str(),
+        record.event_id.as_str(),
+    )
+}
+
+fn resolve_fleet_issue_trace_id(record: &LogRecord) -> Option<String> {
+    record
+        .issue_trace_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            record
+                .issue_number
+                .map(|n| compute_issue_trace_id(&record.repo, n))
+        })
+}
+
+/// Projects a single [`LogRecord`] (`runner.heartbeat` or `runner.stopped`) onto an optional
+/// existing [`AgentFleetStateRecord`] for the same `(repo, agent)` key.
+///
+/// Returns `Some(updated)` when the event advances or replaces the agent's live snapshot, or
+/// `None` when the event is unrelated, malformed, strictly older than `existing.last_seen_at`,
+/// or an overlapping heartbeat from a different `run_id` within [`RUN_TAKEOVER_GRACE_SECONDS`]
+/// of a non-stopped snapshot.
+pub fn project_fleet_event(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
+        return None;
+    }
+
+    match record.event.as_str() {
+        events::RUNNER_HEARTBEAT => project_fleet_heartbeat(existing, record),
+        events::RUNNER_STOPPED => project_fleet_stopped(existing, record),
+        _ => None,
+    }
+}
+
+fn project_fleet_heartbeat(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if let Some(prev) = existing {
+        if record.ts < prev.last_seen_at {
+            return None;
+        }
+        if let Some(stopped_at) = prev.stopped_at {
+            if record.run_id == prev.run_id && record.ts <= stopped_at {
+                return None;
+            }
+        } else if record.run_id != prev.run_id {
+            if record.ts == prev.last_seen_at {
+                if record.run_id <= prev.run_id {
+                    return None;
+                }
+            } else if record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)
+            {
+                return None;
+            }
+        }
+    }
+
+    let hb: RunnerHeartbeatFields =
+        serde_json::from_value(serde_json::Value::Object(record.fields.clone())).ok()?;
+
+    let stage_started_at = if hb.state == RunnerState::Active {
+        hb.stage_started_at
+    } else {
+        None
+    };
+
+    Some(AgentFleetStateRecord {
+        repo: record.repo.clone(),
+        agent: record.agent.clone(),
+        run_id: record.run_id.clone(),
+        runner_version: hb.runner_version,
+        host_profile: hb.host_profile,
+        reported_state: hb.state,
+        workflow: record.workflow.clone(),
+        stage: record.stage.clone(),
+        stage_started_at,
+        issue_number: record.issue_number,
+        issue_trace_id: resolve_fleet_issue_trace_id(record),
+        pr_number: record.pr_number,
+        model: hb.model,
+        active_issue_count: hb.active_issue_count,
+        polling_interval_seconds: hb.polling_interval_seconds,
+        heartbeat_interval_seconds: hb.heartbeat_interval_seconds,
+        last_error: hb.last_error.map(|e| truncate_error_for_heartbeat(&e)),
+        last_seen_at: record.ts,
+        stopped_at: None,
+    })
+}
+
+fn project_fleet_stopped(
+    existing: Option<&AgentFleetStateRecord>,
+    record: &LogRecord,
+) -> Option<AgentFleetStateRecord> {
+    if let Some(prev) = existing {
+        if record.ts < prev.last_seen_at {
+            return None;
+        }
+        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run,
+        // and tie-break simultaneous stops from different runs deterministically by run_id.
+        if prev.run_id != record.run_id
+            && record.ts == prev.last_seen_at
+            && (prev.stopped_at.is_none() || record.run_id <= prev.run_id)
+        {
+            return None;
+        }
+        let mut next = prev.clone();
+        next.run_id.clone_from(&record.run_id);
+        next.workflow.clone_from(&record.workflow);
+        next.reported_state = RunnerState::Idle;
+        next.stage = None;
+        next.stage_started_at = None;
+        next.active_issue_count = 0;
+        next.last_seen_at = record.ts;
+        next.stopped_at = Some(record.ts);
+        return Some(next);
+    }
+
+    Some(AgentFleetStateRecord {
+        repo: record.repo.clone(),
+        agent: record.agent.clone(),
+        run_id: record.run_id.clone(),
+        runner_version: UNKNOWN_RUNNER_VERSION.to_string(),
+        host_profile: unknown_host_profile(),
+        reported_state: RunnerState::Idle,
+        workflow: record.workflow.clone(),
+        stage: None,
+        stage_started_at: None,
+        issue_number: record.issue_number,
+        issue_trace_id: resolve_fleet_issue_trace_id(record),
+        pr_number: record.pr_number,
+        model: None,
+        active_issue_count: 0,
+        polling_interval_seconds: 0,
+        heartbeat_interval_seconds: 0,
+        last_error: None,
+        last_seen_at: record.ts,
+        stopped_at: Some(record.ts),
+    })
+}
+
+/// Sorts `records` via [`sort_fleet_events`] and folds them onto an optional `existing`
+/// [`AgentFleetStateRecord`] for the same `(repo, agent)` key via [`project_fleet_event`].
+///
+/// Returns `Some(updated)` only if at least one event advanced or replaced the snapshot.
+pub fn project_fleet_events(
+    existing: Option<&AgentFleetStateRecord>,
+    records: &mut [&LogRecord],
+) -> Option<AgentFleetStateRecord> {
+    sort_fleet_events(records);
+    let mut current = existing.cloned();
+    let mut changed = false;
+    for record in records.iter() {
+        if let Some(updated) = project_fleet_event(current.as_ref(), record) {
+            current = Some(updated);
+            changed = true;
+        }
+    }
+    if changed { current } else { None }
+}
+
+/// Projects a stream of [`LogRecord`] events into deterministic sorted `(repo, agent)`
+/// [`AgentFleetStateRecord`] snapshots.
+pub fn project_fleet_states(records: &[LogRecord]) -> Vec<AgentFleetStateRecord> {
+    let mut ordered: Vec<&LogRecord> = records.iter().collect();
+    sort_fleet_events(&mut ordered);
+
+    let mut by_key: BTreeMap<(String, String), AgentFleetStateRecord> = BTreeMap::new();
+
+    for record in ordered {
+        let key = (record.repo.clone(), record.agent.clone());
+        let existing = by_key.get(&key);
+        if let Some(updated) = project_fleet_event(existing, record) {
+            by_key.insert(key, updated);
+        }
+    }
+
+    by_key.into_values().collect()
 }
 
 // ---------- Stored records & query DTOs (ADR 0007 Section 1 & 6) ----------
@@ -3403,5 +3644,199 @@ mod tests {
             project_execution_baselines(&[cmd_ev, tv_ev, check_ev, missing_check_ev, run_ev]);
         let ids: Vec<&str> = projected.iter().map(|r| r.event_id.as_str()).collect();
         assert_eq!(ids, vec!["ev-cmd-1", "ev-check-1", "ev-run-1"]);
+    }
+
+    #[test]
+    fn project_fleet_event_enforces_all_canonical_projection_rules_and_takeover_guards() {
+        use crate::telemetry::{
+            MAX_HEARTBEAT_ERROR_BYTES, RunnerStopReason, RunnerStoppedFields, fields_from_serialize,
+        };
+
+        let t0 = dt("2026-12-13T10:00:00Z");
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 8,
+            containerized: true,
+        };
+
+        // Rule 1 (issue_trace_id fallback), Rule 2 (active preserves stage_started_at),
+        // Rule 3 (last_error truncation via truncate_error_for_heartbeat).
+        let long_error = format!(
+            "line1\n  {}\nline2",
+            "x".repeat(MAX_HEARTBEAT_ERROR_BYTES + 40)
+        );
+        let corr_active = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-2".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(284),
+            issue_trace_id: None,
+            pr_number: Some(300),
+            ..Default::default()
+        };
+        let mut hb_active = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_HEARTBEAT,
+            &corr_active,
+            t0,
+            fields_from_serialize(&RunnerHeartbeatFields {
+                state: RunnerState::Active,
+                runner_version: "0.2.0".to_string(),
+                host_profile: host.clone(),
+                stage_started_at: Some(t0 - Duration::seconds(15)),
+                model: Some("gemini-4-neon".to_string()),
+                active_issue_count: 2,
+                polling_interval_seconds: 60,
+                heartbeat_interval_seconds: 30,
+                last_error: Some(long_error.clone()),
+            }),
+        );
+        hb_active.event_id = "ev-hb-active".to_string();
+
+        let active_state = project_fleet_event(None, &hb_active).expect("active heartbeat");
+        assert_eq!(
+            active_state.issue_trace_id,
+            Some(compute_issue_trace_id("octo/demo", 284))
+        );
+        assert_eq!(
+            active_state.stage_started_at,
+            Some(t0 - Duration::seconds(15))
+        );
+        assert_eq!(
+            active_state.last_error,
+            Some(truncate_error_for_heartbeat(&long_error))
+        );
+        assert!(
+            active_state
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.len() <= MAX_HEARTBEAT_ERROR_BYTES && !e.contains('\n'))
+        );
+
+        // Rule 2: non-active heartbeat clears stage_started_at to None.
+        let mut hb_idle = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_HEARTBEAT,
+            &corr_active,
+            t0 + Duration::seconds(2),
+            fields_from_serialize(&RunnerHeartbeatFields {
+                state: RunnerState::Draining,
+                runner_version: "0.2.0".to_string(),
+                host_profile: host.clone(),
+                stage_started_at: Some(t0),
+                model: None,
+                active_issue_count: 1,
+                polling_interval_seconds: 60,
+                heartbeat_interval_seconds: 30,
+                last_error: None,
+            }),
+        );
+        hb_idle.event_id = "ev-hb-draining".to_string();
+        let draining_state =
+            project_fleet_event(Some(&active_state), &hb_idle).expect("draining heartbeat");
+        assert_eq!(draining_state.stage_started_at, None);
+
+        // Takeover grace window: different run_id within RUN_TAKEOVER_GRACE_SECONDS is ignored;
+        // strictly past RUN_TAKEOVER_GRACE_SECONDS replaces the snapshot.
+        let corr_other = CorrelationContext {
+            run_id: "run-1".to_string(),
+            ..corr_active.clone()
+        };
+        let mut hb_overlap = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_HEARTBEAT,
+            &corr_other,
+            t0 + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS),
+            fields_from_serialize(&RunnerHeartbeatFields {
+                state: RunnerState::Idle,
+                runner_version: "0.1.9".to_string(),
+                host_profile: host.clone(),
+                stage_started_at: None,
+                model: None,
+                active_issue_count: 0,
+                polling_interval_seconds: 60,
+                heartbeat_interval_seconds: 30,
+                last_error: None,
+            }),
+        );
+        hb_overlap.event_id = "ev-hb-overlap".to_string();
+        assert!(project_fleet_event(Some(&active_state), &hb_overlap).is_none());
+
+        let mut hb_takeover = hb_overlap.clone();
+        hb_takeover.event_id = "ev-hb-takeover".to_string();
+        hb_takeover.ts = t0 + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1);
+        let taken_over =
+            project_fleet_event(Some(&active_state), &hb_takeover).expect("takeover after grace");
+        assert_eq!(taken_over.run_id, "run-1");
+
+        // Rule 4: runner.stopped on existing snapshot resets active_issue_count = 0 AND updates run_id.
+        let corr_stop_new = CorrelationContext {
+            run_id: "run-3".to_string(),
+            ..corr_active.clone()
+        };
+        let mut stop_ev = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_STOPPED,
+            &corr_stop_new,
+            t0 + Duration::seconds(10),
+            fields_from_serialize(&RunnerStoppedFields {
+                reason: RunnerStopReason::Signal,
+                exit_code: 0,
+                uptime_ms: 10_000,
+            }),
+        );
+        stop_ev.event_id = "ev-stop-1".to_string();
+        let stopped_state =
+            project_fleet_event(Some(&active_state), &stop_ev).expect("stopped update");
+        assert_eq!(stopped_state.active_issue_count, 0);
+        assert_eq!(stopped_state.run_id, "run-3");
+        assert_eq!(stopped_state.reported_state, RunnerState::Idle);
+        assert_eq!(stopped_state.stage, None);
+        assert_eq!(stopped_state.stage_started_at, None);
+        assert_eq!(stopped_state.stopped_at, Some(t0 + Duration::seconds(10)));
+        assert_eq!(stopped_state.runner_version, "0.2.0");
+
+        // Out-of-order strictly older runner.stopped (even for the same run_id) is ignored.
+        let mut stale_same_run_stop = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_STOPPED,
+            &corr_active,
+            t0 - Duration::seconds(5),
+            fields_from_serialize(&RunnerStoppedFields {
+                reason: RunnerStopReason::CompletedOnce,
+                exit_code: 0,
+                uptime_ms: 1_000,
+            }),
+        );
+        stale_same_run_stop.event_id = "ev-stop-stale".to_string();
+        assert!(project_fleet_event(Some(&active_state), &stale_same_run_stop).is_none());
+
+        // Rule 5: first-seen runner.stopped uses UNKNOWN_RUNNER_VERSION ("unknown") and unknown_host_profile().
+        let first_stop = project_fleet_event(None, &stop_ev).expect("first-seen stop");
+        assert_eq!(first_stop.runner_version, UNKNOWN_RUNNER_VERSION);
+        assert_eq!(first_stop.runner_version, "unknown");
+        assert_eq!(first_stop.host_profile, unknown_host_profile());
+        assert_eq!(first_stop.active_issue_count, 0);
+        assert_eq!(first_stop.stopped_at, Some(t0 + Duration::seconds(10)));
+        assert_eq!(
+            first_stop.issue_trace_id,
+            Some(compute_issue_trace_id("octo/demo", 284))
+        );
+
+        // project_fleet_events sorts deterministically so reversed arrival order yields identical state.
+        let mut forward = vec![&hb_active, &hb_overlap];
+        let mut reversed = vec![&hb_overlap, &hb_active];
+        assert_eq!(
+            project_fleet_events(None, &mut forward),
+            project_fleet_events(None, &mut reversed)
+        );
+        assert_eq!(
+            project_fleet_events(None, &mut reversed)
+                .expect("folded state")
+                .run_id,
+            "run-2"
+        );
     }
 }

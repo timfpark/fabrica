@@ -1,39 +1,13 @@
-use chrono::{DateTime, Duration, Utc};
-use fabrica_core::telemetry::{
-    HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, events,
-    truncate_error_for_heartbeat,
-};
+use chrono::{DateTime, Utc};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, TelemetryStore,
     TelemetryStoreError, compute_fleet_liveness,
 };
-use serde_json::Value;
-use std::collections::BTreeMap;
+pub use fabrica_core::telemetry_api::{
+    RUN_TAKEOVER_GRACE_SECONDS, UNKNOWN_RUNNER_VERSION, project_fleet_event, project_fleet_events,
+    project_fleet_states, sort_fleet_events, unknown_host_profile,
+};
 use std::sync::Arc;
-
-/// Minimum lead time (in seconds) required before a strictly newer heartbeat from a
-/// different `run_id` can replace an existing non-stopped snapshot for the same
-/// `(repo, agent)`.
-///
-/// Prevents a leftover process from an earlier run (for example, during a container restart
-/// overlap or minor clock skew) from overwriting the active run's snapshot, while allowing a
-/// restarted run to take over promptly after an ungraceful crash.
-///
-/// # Determinism and flapping limits
-///
-/// * Heartbeats from different `run_id`s at the exact same timestamp tie-break
-///   deterministically by `run_id` (`record.run_id > prev.run_id`), and batch projection
-///   ([`project_fleet_states`] and per-batch ingestion) sorts events chronologically before
-///   folding so within-batch results are arrival-order independent.
-/// * Across separate ingestion batches, because [`AgentFleetStateRecord`] does not track a
-///   run start time or monotonic run generation and [`TelemetryStore::upsert_fleet_state`]
-///   enforces monotonic `last_seen_at`, two concurrent runs whose timestamps fall within
-///   `RUN_TAKEOVER_GRACE_SECONDS` of each other remain arrival-order sensitive.
-/// * This window does not prevent steady flapping if a leftover process continues emitting
-///   heartbeats offset by more than `RUN_TAKEOVER_GRACE_SECONDS` from the active run's
-///   heartbeats; eliminating flapping completely requires run-start/generation metadata in
-///   the heartbeat schema or external process fencing.
-pub const RUN_TAKEOVER_GRACE_SECONDS: i64 = 5;
 
 /// Classifies effective fleet liveness deterministically from `agent_fleet_state` and
 /// server time `now` per ADR 0007 Section 2.
@@ -42,178 +16,6 @@ pub fn classify_fleet_liveness(
     now: DateTime<Utc>,
 ) -> FleetAgentStatus {
     compute_fleet_liveness(state, now)
-}
-
-/// Projects a single [`LogRecord`] (`runner.heartbeat` or `runner.stopped`) onto an optional
-/// existing [`AgentFleetStateRecord`] for the same `(repo, agent)` key.
-///
-/// Returns `Some(updated)` when the event advances or replaces the agent's live snapshot, or
-/// `None` when the event is unrelated, malformed, strictly older than `existing.last_seen_at`,
-/// or an overlapping heartbeat from a different `run_id` within [`RUN_TAKEOVER_GRACE_SECONDS`]
-/// of a non-stopped snapshot.
-pub fn project_fleet_event(
-    existing: Option<&AgentFleetStateRecord>,
-    record: &LogRecord,
-) -> Option<AgentFleetStateRecord> {
-    if record.repo.trim().is_empty() || record.agent.trim().is_empty() {
-        return None;
-    }
-
-    match record.event.as_str() {
-        events::RUNNER_HEARTBEAT => project_heartbeat(existing, record),
-        events::RUNNER_STOPPED => project_stopped(existing, record),
-        _ => None,
-    }
-}
-
-fn project_heartbeat(
-    existing: Option<&AgentFleetStateRecord>,
-    record: &LogRecord,
-) -> Option<AgentFleetStateRecord> {
-    if let Some(prev) = existing {
-        if record.ts < prev.last_seen_at {
-            return None;
-        }
-        if let Some(stopped_at) = prev.stopped_at {
-            if record.run_id == prev.run_id && record.ts <= stopped_at {
-                return None;
-            }
-        } else if record.run_id != prev.run_id {
-            if record.ts == prev.last_seen_at {
-                if record.run_id <= prev.run_id {
-                    return None;
-                }
-            } else if record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)
-            {
-                return None;
-            }
-        }
-    }
-
-    let hb: RunnerHeartbeatFields =
-        serde_json::from_value(Value::Object(record.fields.clone())).ok()?;
-
-    let stage_started_at = if hb.state == RunnerState::Active {
-        hb.stage_started_at
-    } else {
-        None
-    };
-
-    Some(AgentFleetStateRecord {
-        repo: record.repo.clone(),
-        agent: record.agent.clone(),
-        run_id: record.run_id.clone(),
-        runner_version: hb.runner_version,
-        host_profile: hb.host_profile,
-        reported_state: hb.state,
-        workflow: record.workflow.clone(),
-        stage: record.stage.clone(),
-        stage_started_at,
-        issue_number: record.issue_number,
-        issue_trace_id: record.issue_trace_id.clone(),
-        pr_number: record.pr_number,
-        model: hb.model,
-        active_issue_count: hb.active_issue_count,
-        polling_interval_seconds: hb.polling_interval_seconds,
-        heartbeat_interval_seconds: hb.heartbeat_interval_seconds,
-        last_error: hb.last_error.map(|e| truncate_error_for_heartbeat(&e)),
-        last_seen_at: record.ts,
-        stopped_at: None,
-    })
-}
-
-fn project_stopped(
-    existing: Option<&AgentFleetStateRecord>,
-    record: &LogRecord,
-) -> Option<AgentFleetStateRecord> {
-    if let Some(prev) = existing {
-        if record.ts < prev.last_seen_at {
-            return None;
-        }
-        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run,
-        // and tie-break simultaneous stops from different runs deterministically by run_id.
-        if prev.run_id != record.run_id
-            && record.ts == prev.last_seen_at
-            && (prev.stopped_at.is_none() || record.run_id <= prev.run_id)
-        {
-            return None;
-        }
-        let mut next = prev.clone();
-        next.run_id.clone_from(&record.run_id);
-        next.workflow.clone_from(&record.workflow);
-        next.reported_state = RunnerState::Idle;
-        next.stage = None;
-        next.stage_started_at = None;
-        next.last_seen_at = record.ts;
-        next.stopped_at = Some(record.ts);
-        return Some(next);
-    }
-
-    Some(AgentFleetStateRecord {
-        repo: record.repo.clone(),
-        agent: record.agent.clone(),
-        run_id: record.run_id.clone(),
-        runner_version: String::new(),
-        host_profile: HostProfile {
-            os: "unknown".to_string(),
-            arch: "unknown".to_string(),
-            cpu_count: 0,
-            containerized: false,
-        },
-        reported_state: RunnerState::Idle,
-        workflow: record.workflow.clone(),
-        stage: None,
-        stage_started_at: None,
-        issue_number: record.issue_number,
-        issue_trace_id: record.issue_trace_id.clone(),
-        pr_number: record.pr_number,
-        model: None,
-        active_issue_count: 0,
-        polling_interval_seconds: 0,
-        heartbeat_interval_seconds: 0,
-        last_error: None,
-        last_seen_at: record.ts,
-        stopped_at: Some(record.ts),
-    })
-}
-
-/// Sorts fleet lifecycle events into a deterministic chronological fold order so batch
-/// projection does not depend on input arrival order.
-pub(crate) fn sort_fleet_events(records: &mut [&LogRecord]) {
-    records.sort_by(|a, b| fleet_event_sort_key(a).cmp(&fleet_event_sort_key(b)));
-}
-
-fn fleet_event_sort_key(record: &LogRecord) -> (DateTime<Utc>, u8, &str, &str) {
-    let kind_rank = match record.event.as_str() {
-        events::RUNNER_HEARTBEAT => 0,
-        events::RUNNER_STOPPED => 1,
-        _ => 2,
-    };
-    (
-        record.ts,
-        kind_rank,
-        record.run_id.as_str(),
-        record.event_id.as_str(),
-    )
-}
-
-/// Projects a stream of [`LogRecord`] events into deterministic sorted `(repo, agent)`
-/// [`AgentFleetStateRecord`] snapshots.
-pub fn project_fleet_states(records: &[LogRecord]) -> Vec<AgentFleetStateRecord> {
-    let mut ordered: Vec<&LogRecord> = records.iter().collect();
-    sort_fleet_events(&mut ordered);
-
-    let mut by_key: BTreeMap<(String, String), AgentFleetStateRecord> = BTreeMap::new();
-
-    for record in ordered {
-        let key = (record.repo.clone(), record.agent.clone());
-        let existing = by_key.get(&key);
-        if let Some(updated) = project_fleet_event(existing, record) {
-            by_key.insert(key, updated);
-        }
-    }
-
-    by_key.into_values().collect()
 }
 
 /// Query-time fleet liveness service backed by [`TelemetryStore`].
@@ -255,7 +57,9 @@ mod tests {
     };
     use chrono::Duration as ChronoDuration;
     use fabrica_core::stage::Stage;
+    use fabrica_core::telemetry::RunnerState;
     use fabrica_core::telemetry_api::IngestEventsRequest;
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn projects_all_five_fleet_liveness_states_and_transitions() {

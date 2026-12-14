@@ -9,16 +9,19 @@ use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, HostProfile, LogRecord, MetricKind, MetricRecord, RunnerState, WorkflowId,
-    compute_issue_trace_id, event_fields, events,
+    CorrelationContext, HostProfile, LogRecord, MAX_HEARTBEAT_ERROR_BYTES, MetricKind,
+    MetricRecord, RunnerHeartbeatFields, RunnerState, RunnerStopReason, RunnerStoppedFields,
+    WorkflowId, compute_issue_trace_id, event_fields, events, fields_from_serialize,
+    truncate_error_for_heartbeat,
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
     ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest, IngestResponse,
     IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    compute_host_profile_hash, project_execution_baselines,
+    IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
+    project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
@@ -188,6 +191,7 @@ struct InMemoryBaselineState {
     next_seq: i64,
     event_ids: BTreeSet<String>,
     events: Vec<StoredTelemetryEvent>,
+    fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
     baseline_event_ids: BTreeSet<String>,
     baselines: Vec<ExecutionBaselineRecord>,
 }
@@ -256,25 +260,51 @@ impl TelemetryStore for InMemoryBaselineStore {
 
     fn get_fleet_state<'a>(
         &'a self,
-        _repo: &'a str,
-        _agent: &'a str,
+        repo: &'a str,
+        agent: &'a str,
     ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .fleet_state
+                .get(&(repo.to_string(), agent.to_string()))
+                .cloned())
+        })
     }
 
     fn upsert_fleet_state<'a>(
         &'a self,
-        _state: &'a AgentFleetStateRecord,
+        record: &'a AgentFleetStateRecord,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let key = (record.repo.clone(), record.agent.clone());
+            if let Some(existing) = state.fleet_state.get(&key)
+                && record.last_seen_at < existing.last_seen_at
+            {
+                return Ok(());
+            }
+            state.fleet_state.insert(key, record.clone());
+            Ok(())
+        })
     }
 
     fn list_fleet_agents<'a>(
         &'a self,
-        _repo: Option<&'a str>,
-        _agent: Option<&'a str>,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .fleet_state
+                .values()
+                .filter(|r| repo.is_none_or(|target| r.repo == target))
+                .filter(|r| agent.is_none_or(|target| r.agent == target))
+                .cloned()
+                .collect();
+            Ok(list)
+        })
     }
 
     fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
@@ -1578,6 +1608,507 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .unwrap();
     let windowed_nums: Vec<u64> = windowed.issues.iter().map(|i| i.issue_number).collect();
     assert_eq!(windowed_nums, vec![503, 502]);
+
+    // -------------------------------------------------------------------------
+    // 11. agent_fleet_state projection parity across SQLite/PostgreSQL direct
+    //     ingest, TelemetryIngestionService wrapping the backend, in-memory
+    //     TelemetryIngestionService, and fabrica-core::project_fleet_states
+    // -------------------------------------------------------------------------
+    Box::pin(run_fleet_projection_parity_suite(store)).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_fleet_heartbeat_record(
+    event_id: &str,
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    reported_state: RunnerState,
+    stage: Option<Stage>,
+    stage_started_at: Option<DateTime<Utc>>,
+    issue_number: Option<u64>,
+    issue_trace_id: Option<String>,
+    active_issue_count: u32,
+    last_error: Option<String>,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: run_id.to_string(),
+        stage: stage.map(Into::into),
+        issue_number,
+        issue_trace_id,
+        ..Default::default()
+    };
+    let hb = RunnerHeartbeatFields {
+        state: reported_state,
+        runner_version: "0.2.0".to_string(),
+        host_profile: sample_host_profile(),
+        stage_started_at,
+        model: Some("gemini-4-neon".to_string()),
+        active_issue_count,
+        polling_interval_seconds: 60,
+        heartbeat_interval_seconds: 30,
+        last_error,
+    };
+    let mut rec = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_HEARTBEAT,
+        &corr,
+        ts,
+        fields_from_serialize(&hb),
+    );
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+fn make_fleet_stopped_record(
+    event_id: &str,
+    repo: &str,
+    agent: &str,
+    run_id: &str,
+    ts: DateTime<Utc>,
+) -> LogRecord {
+    let corr = CorrelationContext {
+        agent: agent.to_string(),
+        repo: repo.to_string(),
+        run_id: run_id.to_string(),
+        ..Default::default()
+    };
+    let stopped = RunnerStoppedFields {
+        reason: RunnerStopReason::Signal,
+        exit_code: 0,
+        uptime_ms: 120_000,
+    };
+    let mut rec = LogRecord::new(
+        LogLevel::Info,
+        events::RUNNER_STOPPED,
+        &corr,
+        ts,
+        fields_from_serialize(&stopped),
+    );
+    rec.event_id = event_id.to_string();
+    rec
+}
+
+async fn ingest_fleet_batches<S: TelemetryStore + 'static>(
+    store: &Arc<S>,
+    mem_store: &Arc<InMemoryBaselineStore>,
+    direct_repo: &str,
+    svc_repo: &str,
+    batches: &[Vec<LogRecord>],
+) {
+    let backend_svc = TelemetryIngestionService::new(store.clone());
+    let mem_svc = TelemetryIngestionService::new(mem_store.clone());
+
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        let direct_batch: Vec<LogRecord> = batch
+            .iter()
+            .map(|r| {
+                let mut cloned = r.clone();
+                cloned.repo = direct_repo.to_string();
+                cloned.event_id = format!("direct-{batch_idx}-{}", r.event_id);
+                cloned
+            })
+            .collect();
+        let svc_batch: Vec<LogRecord> = batch
+            .iter()
+            .map(|r| {
+                let mut cloned = r.clone();
+                cloned.repo = svc_repo.to_string();
+                cloned.event_id = format!("svc-{batch_idx}-{}", r.event_id);
+                cloned
+            })
+            .collect();
+
+        store.ingest_events(&direct_batch).await.unwrap();
+        backend_svc
+            .ingest_events(IngestEventsRequest {
+                events: svc_batch.clone(),
+            })
+            .await
+            .unwrap();
+        mem_svc
+            .ingest_events(IngestEventsRequest { events: svc_batch })
+            .await
+            .unwrap();
+    }
+}
+
+async fn assert_fleet_parity<S: TelemetryStore + 'static>(
+    store: &Arc<S>,
+    mem_store: &Arc<InMemoryBaselineStore>,
+    direct_repo: &str,
+    svc_repo: &str,
+    agent: &str,
+) -> AgentFleetStateRecord {
+    let mut direct = store
+        .get_fleet_state(direct_repo, agent)
+        .await
+        .unwrap()
+        .expect("direct backend fleet state");
+    let backend_svc = store
+        .get_fleet_state(svc_repo, agent)
+        .await
+        .unwrap()
+        .expect("service backend fleet state");
+    let mem = mem_store
+        .get_fleet_state(svc_repo, agent)
+        .await
+        .unwrap()
+        .expect("in-memory fleet state");
+
+    assert_eq!(
+        backend_svc, mem,
+        "TelemetryIngestionService over backend must match in-memory store for {agent}"
+    );
+    // Normalize repo (and repo-derived issue_trace_id when issue_number is set) to compare direct vs svc.
+    direct.repo = svc_repo.to_string();
+    if let Some(n) = direct.issue_number
+        && direct.issue_trace_id.as_deref() == Some(compute_issue_trace_id(direct_repo, n).as_str())
+    {
+        direct.issue_trace_id = Some(compute_issue_trace_id(svc_repo, n));
+    }
+    assert_eq!(
+        direct, mem,
+        "direct backend ingest_events projection must match in-memory store for {agent}"
+    );
+    mem
+}
+
+async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
+    let mem_store = Arc::new(InMemoryBaselineStore::default());
+    let direct_repo = "octo/fleet-parity-direct";
+    let svc_repo = "octo/fleet-parity-svc";
+    let base_ts = dt("2026-12-13T14:00:00Z");
+
+    // Scenario A: Active heartbeat with missing issue_trace_id + oversized multiline last_error
+    // followed by non-active heartbeat carrying stage_started_at -> stage_started_at cleared.
+    let agent_hb = "fleet-parity-hb[bot]";
+    let raw_err = format!(
+        "panic:\n  {}\n  stack",
+        "e".repeat(MAX_HEARTBEAT_ERROR_BYTES + 32)
+    );
+    let hb_active = make_fleet_heartbeat_record(
+        "fp-hb-1",
+        svc_repo,
+        agent_hb,
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts - Duration::seconds(20)),
+        Some(284),
+        None,
+        2,
+        Some(raw_err.clone()),
+        base_ts,
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![hb_active.clone()]],
+    )
+    .await;
+    let active_state =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
+    assert_eq!(
+        active_state.issue_trace_id,
+        Some(compute_issue_trace_id(svc_repo, 284))
+    );
+    assert_eq!(
+        active_state.stage_started_at,
+        Some(base_ts - Duration::seconds(20))
+    );
+    assert_eq!(
+        active_state.last_error,
+        Some(truncate_error_for_heartbeat(&raw_err))
+    );
+    assert_eq!(
+        project_fleet_states(&[hb_active]),
+        vec![active_state.clone()]
+    );
+
+    let hb_idle = make_fleet_heartbeat_record(
+        "fp-hb-2",
+        svc_repo,
+        agent_hb,
+        "run-1",
+        RunnerState::Idle,
+        None,
+        Some(base_ts),
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(10),
+    );
+    ingest_fleet_batches(&store, &mem_store, direct_repo, svc_repo, &[vec![hb_idle]]).await;
+    let idle_state = assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_hb).await;
+    assert_eq!(idle_state.stage_started_at, None);
+    assert_eq!(idle_state.reported_state, RunnerState::Idle);
+
+    // Scenario B: Takeover grace window across separate batches (previously bypassed on SQLite/PG),
+    // followed by takeover strictly past RUN_TAKEOVER_GRACE_SECONDS.
+    let agent_grace = "fleet-parity-grace[bot]";
+    let grace_run2 = make_fleet_heartbeat_record(
+        "fp-grace-run2",
+        svc_repo,
+        agent_grace,
+        "run-2",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(285),
+        None,
+        1,
+        None,
+        base_ts,
+    );
+    let grace_overlap_same_ts = make_fleet_heartbeat_record(
+        "fp-grace-overlap-same",
+        svc_repo,
+        agent_grace,
+        "run-1",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts,
+    );
+    let grace_overlap_in_window = make_fleet_heartbeat_record(
+        "fp-grace-overlap-window",
+        svc_repo,
+        agent_grace,
+        "run-1",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS),
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[
+            vec![grace_run2],
+            vec![grace_overlap_same_ts],
+            vec![grace_overlap_in_window],
+        ],
+    )
+    .await;
+    let grace_held =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_grace).await;
+    assert_eq!(grace_held.run_id, "run-2");
+    assert_eq!(grace_held.reported_state, RunnerState::Active);
+    assert_eq!(grace_held.last_seen_at, base_ts);
+
+    let grace_takeover = make_fleet_heartbeat_record(
+        "fp-grace-takeover",
+        svc_repo,
+        agent_grace,
+        "run-3",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1),
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![grace_takeover]],
+    )
+    .await;
+    let grace_after =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_grace).await;
+    assert_eq!(grace_after.run_id, "run-3");
+    assert_eq!(grace_after.reported_state, RunnerState::Idle);
+    assert_eq!(
+        grace_after.last_seen_at,
+        base_ts + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1)
+    );
+
+    // Scenario C: Single reversed-order batch within grace window stays arrival-order independent.
+    let agent_reversed = "fleet-parity-reversed[bot]";
+    let rev_later = make_fleet_heartbeat_record(
+        "fp-rev-later",
+        svc_repo,
+        agent_reversed,
+        "run-1",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(3),
+    );
+    let rev_earlier = make_fleet_heartbeat_record(
+        "fp-rev-earlier",
+        svc_repo,
+        agent_reversed,
+        "run-2",
+        RunnerState::Active,
+        Some(Stage::Review),
+        Some(base_ts),
+        Some(286),
+        None,
+        1,
+        None,
+        base_ts,
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![rev_later.clone(), rev_earlier.clone()]],
+    )
+    .await;
+    let rev_state =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_reversed).await;
+    assert_eq!(rev_state.run_id, "run-2");
+    assert_eq!(rev_state.last_seen_at, base_ts);
+    assert_eq!(
+        project_fleet_states(&[rev_later, rev_earlier]),
+        vec![rev_state]
+    );
+
+    // Scenario D: runner.stopped transitions, out-of-order same-run & different-run stops,
+    // and same-timestamp non-resurrection vs restarted run.
+    let agent_stop = "fleet-parity-stop[bot]";
+    let stop_hb = make_fleet_heartbeat_record(
+        "fp-stop-hb",
+        svc_repo,
+        agent_stop,
+        "run-10",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(287),
+        None,
+        3,
+        None,
+        base_ts + Duration::seconds(30),
+    );
+    let stale_same_run_stop = make_fleet_stopped_record(
+        "fp-stop-stale-same-run",
+        svc_repo,
+        agent_stop,
+        "run-10",
+        base_ts + Duration::seconds(10),
+    );
+    let stale_other_run_stop = make_fleet_stopped_record(
+        "fp-stop-stale-other-run",
+        svc_repo,
+        agent_stop,
+        "run-09",
+        base_ts + Duration::seconds(20),
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[
+            vec![stop_hb],
+            vec![stale_same_run_stop, stale_other_run_stop],
+        ],
+    )
+    .await;
+    let still_active =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_stop).await;
+    assert_eq!(still_active.stopped_at, None);
+    assert_eq!(still_active.active_issue_count, 3);
+    assert_eq!(still_active.run_id, "run-10");
+
+    // Newer runner.stopped from run-11 resets active_issue_count = 0 AND updates run_id = "run-11".
+    let newer_stop_ts = base_ts + Duration::seconds(40);
+    let newer_stop = make_fleet_stopped_record(
+        "fp-stop-newer",
+        svc_repo,
+        agent_stop,
+        "run-11",
+        newer_stop_ts,
+    );
+    // Same-timestamp heartbeat for same stopped run-11 must NOT resurrect.
+    let same_ts_hb_same_run = make_fleet_heartbeat_record(
+        "fp-stop-same-ts-hb",
+        svc_repo,
+        agent_stop,
+        "run-11",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(newer_stop_ts),
+        Some(287),
+        None,
+        1,
+        None,
+        newer_stop_ts,
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![newer_stop], vec![same_ts_hb_same_run]],
+    )
+    .await;
+    let stopped_state =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_stop).await;
+    assert_eq!(stopped_state.run_id, "run-11");
+    assert_eq!(stopped_state.active_issue_count, 0);
+    assert_eq!(stopped_state.reported_state, RunnerState::Idle);
+    assert_eq!(stopped_state.stage, None);
+    assert_eq!(stopped_state.stage_started_at, None);
+    assert_eq!(stopped_state.stopped_at, Some(newer_stop_ts));
+    assert_eq!(stopped_state.runner_version, "0.2.0");
+
+    // Scenario E: First-seen runner.stopped uses placeholder runner_version="unknown" and unknown_host_profile().
+    let agent_first_stop = "fleet-parity-first-stop[bot]";
+    let first_stop = make_fleet_stopped_record(
+        "fp-first-stop",
+        svc_repo,
+        agent_first_stop,
+        "run-first",
+        base_ts + Duration::seconds(50),
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![first_stop.clone()]],
+    )
+    .await;
+    let first_stop_state =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_first_stop).await;
+    assert_eq!(first_stop_state.runner_version, UNKNOWN_RUNNER_VERSION);
+    assert_eq!(first_stop_state.runner_version, "unknown");
+    assert_eq!(first_stop_state.host_profile, unknown_host_profile());
+    assert_eq!(first_stop_state.active_issue_count, 0);
+    assert_eq!(
+        first_stop_state.stopped_at,
+        Some(base_ts + Duration::seconds(50))
+    );
+    assert_eq!(project_fleet_states(&[first_stop]), vec![first_stop_state]);
 }
 
 #[tokio::test]

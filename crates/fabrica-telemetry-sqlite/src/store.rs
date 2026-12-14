@@ -6,9 +6,9 @@ use crate::convert::{
 };
 use crate::migrations::{current_schema_version, run_migrations};
 use crate::projections::{
-    insert_baseline_tx, project_execution_baseline, project_fleet_state, upsert_participant_tx,
+    insert_baseline_tx, project_execution_baseline, project_fleet_batch, upsert_participant_tx,
 };
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord};
+use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
     ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleSummary,
@@ -312,6 +312,108 @@ fn decode_fleet_row(row: &Row<'_>) -> Result<AgentFleetStateRecord, TelemetrySto
     })
 }
 
+pub(crate) fn get_fleet_state_conn(
+    conn: &Connection,
+    repo: &str,
+    agent: &str,
+) -> Result<Option<AgentFleetStateRecord>, TelemetryStoreError> {
+    let sql = format!("{AGENT_FLEET_STATE_SELECT} WHERE repo = ?1 AND agent = ?2");
+    let mut stmt = conn.prepare(&sql).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed preparing get_fleet_state: {err}"))
+    })?;
+    let mut rows = stmt.query(params![repo, agent]).map_err(|err| {
+        TelemetryStoreError::Query(format!("failed querying get_fleet_state: {err}"))
+    })?;
+    if let Some(row) = rows.next().map_err(|err| {
+        TelemetryStoreError::Query(format!("failed iterating get_fleet_state: {err}"))
+    })? {
+        Ok(Some(decode_fleet_row(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn upsert_fleet_state_conn(
+    conn: &Connection,
+    state: &AgentFleetStateRecord,
+) -> Result<(), TelemetryStoreError> {
+    let host_profile_json = serde_json::to_string(&state.host_profile).map_err(|err| {
+        TelemetryStoreError::Validation(format!("failed serializing host_profile: {err}"))
+    })?;
+    let stage_str = state
+        .stage
+        .as_ref()
+        .map(fabrica_core::stage::StageId::as_str);
+    let stage_started_at = state.stage_started_at.map(format_ts);
+    let issue_number = opt_u64_to_i64(state.issue_number, "issue_number")?;
+    let pr_number = opt_u64_to_i64(state.pr_number, "pr_number")?;
+    let polling_secs = u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
+    let heartbeat_secs = u64_to_i64(
+        state.heartbeat_interval_seconds,
+        "heartbeat_interval_seconds",
+    )?;
+    let last_seen_at = format_ts(state.last_seen_at);
+    let stopped_at = state.stopped_at.map(format_ts);
+
+    conn.execute(
+        "INSERT INTO agent_fleet_state (
+            repo, agent, run_id, runner_version, host_profile_json, reported_state,
+            workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
+            active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
+            last_error, last_seen_at, stopped_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16,
+            ?17, ?18, ?19
+        )
+        ON CONFLICT(repo, agent) DO UPDATE SET
+            run_id = excluded.run_id,
+            runner_version = excluded.runner_version,
+            host_profile_json = excluded.host_profile_json,
+            reported_state = excluded.reported_state,
+            workflow = excluded.workflow,
+            stage = excluded.stage,
+            stage_started_at = excluded.stage_started_at,
+            issue_number = excluded.issue_number,
+            issue_trace_id = excluded.issue_trace_id,
+            pr_number = excluded.pr_number,
+            model = excluded.model,
+            active_issue_count = excluded.active_issue_count,
+            polling_interval_seconds = excluded.polling_interval_seconds,
+            heartbeat_interval_seconds = excluded.heartbeat_interval_seconds,
+            last_error = excluded.last_error,
+            last_seen_at = excluded.last_seen_at,
+            stopped_at = excluded.stopped_at
+        WHERE excluded.last_seen_at >= agent_fleet_state.last_seen_at",
+        params![
+            state.repo,
+            state.agent,
+            state.run_id,
+            state.runner_version,
+            host_profile_json,
+            state.reported_state.as_str(),
+            state.workflow.as_str(),
+            stage_str,
+            stage_started_at,
+            issue_number,
+            state.issue_trace_id,
+            pr_number,
+            state.model,
+            i64::from(state.active_issue_count),
+            polling_secs,
+            heartbeat_secs,
+            state.last_error,
+            last_seen_at,
+            stopped_at,
+        ],
+    )
+    .map_err(|err| {
+        TelemetryStoreError::Query(format!("failed upserting agent_fleet_state: {err}"))
+    })?;
+    Ok(())
+}
+
 fn decode_github_timeline_row(
     row: &Row<'_>,
 ) -> Result<StoredGitHubTimelineEvent, TelemetryStoreError> {
@@ -570,6 +672,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut resp = IngestResponse::default();
                 let mut accepted_event_ids = Vec::new();
                 let mut accepted_event_seqs = Vec::new();
+                let mut fleet_records: Vec<&LogRecord> = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -633,12 +736,21 @@ impl TelemetryStore for SqliteTelemetryStore {
                     let seq = tx.last_insert_rowid();
                     accepted_event_ids.push(record.event_id.clone());
                     accepted_event_seqs.push((record.event_id.clone(), seq));
-                    project_fleet_state(&tx, record)?;
+                    if matches!(
+                        record.event.as_str(),
+                        events::RUNNER_HEARTBEAT | events::RUNNER_STOPPED
+                    ) && !record.repo.trim().is_empty()
+                        && !record.agent.trim().is_empty()
+                    {
+                        fleet_records.push(record);
+                    }
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
                     }
                     project_execution_baseline(&tx, record)?;
                 }
+
+                project_fleet_batch(&tx, &fleet_records)?;
 
                 tx.commit().map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -805,23 +917,8 @@ impl TelemetryStore for SqliteTelemetryStore {
         let repo = repo.to_owned();
         let agent = agent.to_owned();
         Box::pin(async move {
-            self.with_conn(move |conn| {
-                let sql = format!("{AGENT_FLEET_STATE_SELECT} WHERE repo = ?1 AND agent = ?2");
-                let mut stmt = conn.prepare(&sql).map_err(|err| {
-                    TelemetryStoreError::Query(format!("failed preparing get_fleet_state: {err}"))
-                })?;
-                let mut rows = stmt.query(params![repo, agent]).map_err(|err| {
-                    TelemetryStoreError::Query(format!("failed querying get_fleet_state: {err}"))
-                })?;
-                if let Some(row) = rows.next().map_err(|err| {
-                    TelemetryStoreError::Query(format!("failed iterating get_fleet_state: {err}"))
-                })? {
-                    Ok(Some(decode_fleet_row(row)?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await
+            self.with_conn(move |conn| get_fleet_state_conn(conn, &repo, &agent))
+                .await
         })
     }
 
@@ -831,85 +928,8 @@ impl TelemetryStore for SqliteTelemetryStore {
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
         let state = state.clone();
         Box::pin(async move {
-            self.with_conn(move |conn| {
-                let host_profile_json =
-                    serde_json::to_string(&state.host_profile).map_err(|err| {
-                        TelemetryStoreError::Validation(format!(
-                            "failed serializing host_profile: {err}"
-                        ))
-                    })?;
-                let stage_str = state.stage.as_ref().map(fabrica_core::stage::StageId::as_str);
-                let stage_started_at = state.stage_started_at.map(format_ts);
-                let issue_number = opt_u64_to_i64(state.issue_number, "issue_number")?;
-                let pr_number = opt_u64_to_i64(state.pr_number, "pr_number")?;
-                let polling_secs =
-                    u64_to_i64(state.polling_interval_seconds, "polling_interval_seconds")?;
-                let heartbeat_secs = u64_to_i64(
-                    state.heartbeat_interval_seconds,
-                    "heartbeat_interval_seconds",
-                )?;
-                let last_seen_at = format_ts(state.last_seen_at);
-                let stopped_at = state.stopped_at.map(format_ts);
-
-                conn.execute(
-                    "INSERT INTO agent_fleet_state (
-                        repo, agent, run_id, runner_version, host_profile_json, reported_state,
-                        workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number, model,
-                        active_issue_count, polling_interval_seconds, heartbeat_interval_seconds,
-                        last_error, last_seen_at, stopped_at
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16,
-                        ?17, ?18, ?19
-                    )
-                    ON CONFLICT(repo, agent) DO UPDATE SET
-                        run_id = excluded.run_id,
-                        runner_version = excluded.runner_version,
-                        host_profile_json = excluded.host_profile_json,
-                        reported_state = excluded.reported_state,
-                        workflow = excluded.workflow,
-                        stage = excluded.stage,
-                        stage_started_at = excluded.stage_started_at,
-                        issue_number = excluded.issue_number,
-                        issue_trace_id = excluded.issue_trace_id,
-                        pr_number = excluded.pr_number,
-                        model = excluded.model,
-                        active_issue_count = excluded.active_issue_count,
-                        polling_interval_seconds = excluded.polling_interval_seconds,
-                        heartbeat_interval_seconds = excluded.heartbeat_interval_seconds,
-                        last_error = excluded.last_error,
-                        last_seen_at = excluded.last_seen_at,
-                        stopped_at = excluded.stopped_at
-                    WHERE excluded.last_seen_at >= agent_fleet_state.last_seen_at",
-                    params![
-                        state.repo,
-                        state.agent,
-                        state.run_id,
-                        state.runner_version,
-                        host_profile_json,
-                        state.reported_state.as_str(),
-                        state.workflow.as_str(),
-                        stage_str,
-                        stage_started_at,
-                        issue_number,
-                        state.issue_trace_id,
-                        pr_number,
-                        state.model,
-                        i64::from(state.active_issue_count),
-                        polling_secs,
-                        heartbeat_secs,
-                        state.last_error,
-                        last_seen_at,
-                        stopped_at,
-                    ],
-                )
-                .map_err(|err| {
-                    TelemetryStoreError::Query(format!("failed upserting agent_fleet_state: {err}"))
-                })?;
-                Ok(())
-            })
-            .await
+            self.with_conn(move |conn| upsert_fleet_state_conn(conn, &state))
+                .await
         })
     }
 
