@@ -179,8 +179,9 @@ pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace
     pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
     pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
     remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
-    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
-    total_input_tokens, total_output_tokens, updated_at FROM issue_lifecycles";
+    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms, \
+    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
+    total_ai_credits, total_input_tokens, total_output_tokens, updated_at FROM issue_lifecycles";
 
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
@@ -444,9 +445,10 @@ pub fn build_list_issue_lifecycles_query<'a>(
          l.handoff_at, l.merged_at, l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms, \
          l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms, l.active_agent_execution_ms, \
          l.remote_ci_wait_ms, l.peer_review_queue_wait_ms, l.human_wait_ms, \
-         l.unattributed_gap_ms, l.rework_ms, l.rework_rounds, l.review_rounds, \
-         l.escalation_count, l.total_ai_credits, l.total_input_tokens, l.total_output_tokens, \
-         l.updated_at FROM issue_lifecycles l WHERE TRUE",
+         l.unattributed_gap_ms, l.rework_ms, l.rework_active_agent_execution_ms, \
+         l.rework_remote_ci_wait_ms, l.rework_peer_review_queue_wait_ms, l.rework_rounds, \
+         l.review_rounds, l.escalation_count, l.total_ai_credits, l.total_input_tokens, \
+         l.total_output_tokens, l.updated_at FROM issue_lifecycles l WHERE TRUE",
     );
     if let Some(r) = query.range.repo.as_deref() {
         qb.push(" AND l.repo = ").push_bind(r);
@@ -856,6 +858,9 @@ pub fn row_to_issue_lifecycle(row: &PgRow) -> Result<IssueLifecycleSummary, Tele
         human_wait_ms: get_u64("human_wait_ms")?,
         unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
         rework_ms: get_u64("rework_ms")?,
+        rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
+        rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
+        rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
         rework_rounds: get_u32("rework_rounds")?,
         review_rounds: get_u32("review_rounds")?,
         escalation_count: get_u32("escalation_count")?,

@@ -264,7 +264,9 @@ test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: AGENT_BEATRIZ }),
     ).toBeVisible();
-    await expect(page.getByLabel("Repository")).toHaveValue(REPO_BETA);
+    await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+      REPO_BETA,
+    );
 
     await guards.assertClean(`direct load ${scopedBotPath}`);
   });
@@ -278,7 +280,7 @@ test.describe("All repositories vs. ?repo= scoping transitions", () => {
 
     // 1. Start in All repositories mode on /
     await page.goto("/", { waitUntil: "domcontentloaded" });
-    const repoSelect = page.getByLabel("Repository");
+    const repoSelect = page.getByLabel("Repository", { exact: true });
     await expect(repoSelect).toHaveValue("");
 
     await expect(
