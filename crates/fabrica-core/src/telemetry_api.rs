@@ -841,6 +841,24 @@ pub struct PhaseBreakdownSummary {
     pub human_wait_ms: DurationDistribution,
     pub unattributed_gap_ms: DurationDistribution,
     pub rework_ms: DurationDistribution,
+    /// Additive Option A first-pass execution (`active_agent_execution_ms - rework_active_agent_execution_ms`, ADR 0018 §3.3).
+    #[serde(default)]
+    pub first_pass_active_agent_execution_ms: DurationDistribution,
+    /// Additive Option A first-pass remote CI wait (`remote_ci_wait_ms - rework_remote_ci_wait_ms`, ADR 0018 §3.3).
+    #[serde(default)]
+    pub first_pass_remote_ci_wait_ms: DurationDistribution,
+    /// Additive Option A first-pass peer review queue wait (`peer_review_queue_wait_ms - rework_peer_review_queue_wait_ms`, ADR 0018 §3.3).
+    #[serde(default)]
+    pub first_pass_peer_review_queue_wait_ms: DurationDistribution,
+    /// Disjoint backward-loop rework share of `active_agent_execution_ms` (ADR 0018 §3.3).
+    #[serde(default)]
+    pub rework_active_agent_execution_ms: DurationDistribution,
+    /// Disjoint backward-loop rework share of `remote_ci_wait_ms` (ADR 0018 §3.3).
+    #[serde(default)]
+    pub rework_remote_ci_wait_ms: DurationDistribution,
+    /// Disjoint backward-loop rework share of `peer_review_queue_wait_ms` (ADR 0018 §3.3).
+    #[serde(default)]
+    pub rework_peer_review_queue_wait_ms: DurationDistribution,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1058,12 @@ pub struct IssueLifecycleSummary {
     pub human_wait_ms: u64,
     pub unattributed_gap_ms: u64,
     pub rework_ms: u64,
+    #[serde(default)]
+    pub rework_active_agent_execution_ms: u64,
+    #[serde(default)]
+    pub rework_remote_ci_wait_ms: u64,
+    #[serde(default)]
+    pub rework_peer_review_queue_wait_ms: u64,
     pub rework_rounds: u32,
     pub review_rounds: u32,
     pub escalation_count: u32,
@@ -1283,6 +1307,12 @@ pub struct TimelinePhaseBreakdown {
     #[serde(default)]
     pub post_merge_agent_execution_ms: u64,
     pub rework_ms: u64,
+    #[serde(default)]
+    pub rework_active_agent_execution_ms: u64,
+    #[serde(default)]
+    pub rework_remote_ci_wait_ms: u64,
+    #[serde(default)]
+    pub rework_peer_review_queue_wait_ms: u64,
     pub rework_rounds: u32,
     pub spans: Vec<PhaseSpan>,
 }
@@ -1785,16 +1815,36 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     all_spans.sort_by_key(|s| (s.start_at, s.end_at));
     breakdown.spans = all_spans;
 
-    // 5. Orthogonal rework attribution slice
+    // 5. Orthogonal rework attribution slice (ADR 0007 + ADR 0018 §3.3 Option A sub-totals).
+    //    `active`, `ci`, and `review_queue` are already mutually disjoint merged interval sets,
+    //    so clamping each to `[rework_start, end_ms]` yields exact non-overlapping sub-totals
+    //    summing identically to `rework_ms` while excluding `human_wait_ms`,
+    //    `unattributed_gap_ms`, and pre-rework `local_check_retry` intra-phase loops.
     breakdown.rework_rounds = rework_rounds;
     if let Some(rework_start) = first_rework_ms {
-        let rework_clamped: Vec<Interval> =
-            [active.as_slice(), ci.as_slice(), review_queue.as_slice()]
-                .concat()
-                .into_iter()
-                .filter_map(|iv| iv.clamp(rework_start, end_ms))
-                .collect();
-        breakdown.rework_ms = sum_intervals_ms(&merge_intervals(rework_clamped));
+        let rework_active: Vec<Interval> = active
+            .iter()
+            .copied()
+            .filter_map(|iv| iv.clamp(rework_start, end_ms))
+            .collect();
+        let rework_ci: Vec<Interval> = ci
+            .iter()
+            .copied()
+            .filter_map(|iv| iv.clamp(rework_start, end_ms))
+            .collect();
+        let rework_review_queue: Vec<Interval> = review_queue
+            .iter()
+            .copied()
+            .filter_map(|iv| iv.clamp(rework_start, end_ms))
+            .collect();
+
+        breakdown.rework_active_agent_execution_ms = sum_intervals_ms(&rework_active);
+        breakdown.rework_remote_ci_wait_ms = sum_intervals_ms(&rework_ci);
+        breakdown.rework_peer_review_queue_wait_ms = sum_intervals_ms(&rework_review_queue);
+        breakdown.rework_ms = breakdown
+            .rework_active_agent_execution_ms
+            .saturating_add(breakdown.rework_remote_ci_wait_ms)
+            .saturating_add(breakdown.rework_peer_review_queue_wait_ms);
     }
 
     breakdown
@@ -3430,6 +3480,402 @@ mod tests {
         assert_eq!(active_spans[3].duration_ms, 60_000);
         assert_eq!(active_spans[4].stage, None);
         assert_eq!(active_spans[4].duration_ms, 60_000);
+    }
+
+    #[test]
+    fn timeline_decomposition_computes_disjoint_option_a_rework_subtotals_and_8_bucket_identity() {
+        let created = dt("2026-12-14T10:00:00Z");
+        let triage_done = dt("2026-12-14T10:05:00Z"); // 5m = 300_000 ms
+        let claimed = dt("2026-12-14T10:15:00Z"); // 10m backlog = 600_000 ms
+        let merged = dt("2026-12-14T11:15:00Z"); // 75m lead = 4_500_000 ms, 60m cycle = 3_600_000 ms
+
+        let base_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-371".to_string(),
+            issue_number: Some(371),
+            pr_number: Some(471),
+            ..Default::default()
+        };
+        let impl_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Implementation)),
+            ..base_corr.clone()
+        };
+        let review_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            ..base_corr.clone()
+        };
+        let feedback_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Feedback)),
+            ..base_corr.clone()
+        };
+
+        // First-pass Stage 3 implementation + intra-phase local_check_retry (must stay in first_pass_active):
+        // 10:15..10:20 (5m copilot) + 10:20..10:21 (1m runner_gate failure) + 10:21..10:23 (2m retry copilot) = 8m = 480_000 ms
+        let mut impl_1_fields = Map::new();
+        impl_1_fields.insert(event_fields::DURATION_MS.to_string(), json!(300_000u64));
+        let mut impl_gate_fields = Map::new();
+        impl_gate_fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        impl_gate_fields.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+        let mut impl_retry_fields = Map::new();
+        impl_retry_fields.insert(event_fields::DURATION_MS.to_string(), json!(120_000u64));
+
+        // First-pass CI wait: 10:23..10:28 (5m = 300_000 ms)
+        let mut ci_1_fields = Map::new();
+        ci_1_fields.insert(event_fields::WAIT_MS.to_string(), json!(300_000u64));
+
+        // First-pass PR review queue wait: 10:28..10:31 (3m = 180_000 ms)
+        let mut review_claim_1 = Map::new();
+        review_claim_1.insert("tier".to_string(), json!(2));
+        review_claim_1.insert("target_type".to_string(), json!("pr"));
+        review_claim_1.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(180_000u64));
+
+        // Backward loop begins at 10:35:00 via REQUEST_CHANGES
+        let mut req_changes = Map::new();
+        req_changes.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
+
+        // Rework active execution: 10:36..10:40 (4m feedback copilot) + 10:40..10:41 (1m feedback runner_gate) = 5m = 300_000 ms
+        let mut fb_copilot = Map::new();
+        fb_copilot.insert(event_fields::DURATION_MS.to_string(), json!(240_000u64));
+        let mut fb_gate = Map::new();
+        fb_gate.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        fb_gate.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+
+        // Rework CI wait: raw 10:40..10:44 (4m), overlapping 1m with active 10:40..10:41 -> disjoint 10:41..10:44 = 3m = 180_000 ms
+        let mut ci_2_fields = Map::new();
+        ci_2_fields.insert(event_fields::WAIT_MS.to_string(), json!(240_000u64));
+
+        // Rework PR review queue wait: 10:45..10:47 (2m = 120_000 ms)
+        let mut review_claim_2 = Map::new();
+        review_claim_2.insert("tier".to_string(), json!(2));
+        review_claim_2.insert("target_type".to_string(), json!("pr"));
+        review_claim_2.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(120_000u64));
+
+        // Post-rework human wait via `needs-human` (10:50..10:56 = 6m = 360_000 ms) and Stage 6 handoff (11:05..11:15 = 10m = 600_000 ms),
+        // plus unattributed inter-poll gaps after 10:35:00 (must NOT be attributed to rework_ms).
+        let github_events = vec![
+            gh_label_event("ev-triage", 371, "unlabeled", "needs-triage", triage_done),
+            gh_label_event(
+                "ev-nh-on",
+                371,
+                "labeled",
+                "needs-human",
+                dt("2026-12-14T10:50:00Z"),
+            ),
+            gh_label_event(
+                "ev-nh-off",
+                371,
+                "unlabeled",
+                "needs-human",
+                dt("2026-12-14T10:56:00Z"),
+            ),
+        ];
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &impl_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:20:00Z"),
+                    impl_1_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:21:00Z"),
+                    impl_gate_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:23:00Z"),
+                    impl_retry_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:28:00Z"),
+                    ci_1_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &review_corr,
+                    dt("2026-12-14T10:31:00Z"),
+                    review_claim_1,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::REVIEW_SUBMITTED,
+                    &review_corr,
+                    dt("2026-12-14T10:35:00Z"),
+                    req_changes,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:40:00Z"),
+                    fb_copilot,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:41:00Z"),
+                    fb_gate,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:44:00Z"),
+                    ci_2_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &review_corr,
+                    dt("2026-12-14T10:47:00Z"),
+                    review_claim_2,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::PR_HANDOFF_HUMAN_MERGE,
+                    &base_corr,
+                    dt("2026-12-14T11:05:00Z"),
+                    Map::new(),
+                ),
+            ],
+            github_events,
+        });
+
+        assert_eq!(result.lead_time_ms, Some(4_500_000));
+        assert_eq!(result.pre_claim_triage_wait_ms, 300_000);
+        assert_eq!(result.pre_claim_backlog_wait_ms, 600_000);
+        // Raw totals include first-pass + rework
+        assert_eq!(result.active_agent_execution_ms, 780_000); // 480k first-pass (incl. local_check_retry) + 300k rework
+        assert_eq!(result.remote_ci_wait_ms, 480_000); // 300k first-pass + 180k disjoint rework
+        assert_eq!(result.peer_review_queue_wait_ms, 300_000); // 180k first-pass + 120k rework
+        assert_eq!(result.human_wait_ms, 960_000); // 360k needs-human + 600k handoff (excluded from rework)
+        assert!(result.unattributed_gap_ms > 0);
+
+        // Exact disjoint Option A rework sub-totals
+        assert_eq!(result.rework_active_agent_execution_ms, 300_000);
+        assert_eq!(result.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(result.rework_peer_review_queue_wait_ms, 120_000);
+        assert_eq!(
+            result.rework_active_agent_execution_ms
+                + result.rework_remote_ci_wait_ms
+                + result.rework_peer_review_queue_wait_ms,
+            result.rework_ms
+        );
+        assert_eq!(result.rework_ms, 600_000);
+
+        // Exact 8-bucket 100% Lead Time additive identity (zero double-counting)
+        let first_pass_active =
+            result.active_agent_execution_ms - result.rework_active_agent_execution_ms;
+        let first_pass_ci = result.remote_ci_wait_ms - result.rework_remote_ci_wait_ms;
+        let first_pass_review =
+            result.peer_review_queue_wait_ms - result.rework_peer_review_queue_wait_ms;
+        assert_eq!(first_pass_active, 480_000);
+        assert_eq!(first_pass_ci, 300_000);
+        assert_eq!(first_pass_review, 180_000);
+
+        let eight_bucket_sum = result.pre_claim_triage_wait_ms
+            + result.pre_claim_backlog_wait_ms
+            + first_pass_active
+            + first_pass_ci
+            + first_pass_review
+            + result.rework_ms
+            + result.human_wait_ms
+            + result.unattributed_gap_ms;
+        assert_eq!(Some(eight_bucket_sum), result.lead_time_ms);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_splits_interval_straddling_rework_boundary_and_handles_zero_rework() {
+        let created = dt("2026-12-14T10:00:00Z");
+        let claimed = dt("2026-12-14T10:05:00Z");
+        let merged = dt("2026-12-14T10:30:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-371-straddle".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(372),
+            pr_number: Some(472),
+            ..Default::default()
+        };
+
+        // Zero-rework case: all rework sub-totals must be 0.
+        let mut impl_fields = Map::new();
+        impl_fields.insert(event_fields::DURATION_MS.to_string(), json!(180_000u64));
+        let no_rework = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &corr,
+                    dt("2026-12-14T10:10:00Z"),
+                    impl_fields.clone(),
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+        assert_eq!(no_rework.rework_ms, 0);
+        assert_eq!(no_rework.rework_active_agent_execution_ms, 0);
+        assert_eq!(no_rework.rework_remote_ci_wait_ms, 0);
+        assert_eq!(no_rework.rework_peer_review_queue_wait_ms, 0);
+
+        // CI wait straddling `first_rework_ms` (10:12..10:18, transition to ci_fix at 10:15):
+        // 10:12..10:15 (180s) stays first-pass CI; 10:15..10:18 (180s) is rework CI.
+        let mut straddle_ci = Map::new();
+        straddle_ci.insert(event_fields::WAIT_MS.to_string(), json!(360_000u64));
+        let mut transition_fields = Map::new();
+        transition_fields.insert("to".to_string(), json!("ci_fix"));
+
+        let straddled = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &corr,
+                    dt("2026-12-14T10:10:00Z"),
+                    impl_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::STAGE_TRANSITION,
+                    &corr,
+                    dt("2026-12-14T10:15:00Z"),
+                    transition_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-14T10:18:00Z"),
+                    straddle_ci,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(straddled.remote_ci_wait_ms, 360_000);
+        assert_eq!(straddled.rework_active_agent_execution_ms, 0);
+        assert_eq!(straddled.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(straddled.rework_peer_review_queue_wait_ms, 0);
+        assert_eq!(straddled.rework_ms, 180_000);
+        assert_eq!(
+            Some(
+                straddled.pre_claim_triage_wait_ms
+                    + straddled.pre_claim_backlog_wait_ms
+                    + (straddled.active_agent_execution_ms
+                        - straddled.rework_active_agent_execution_ms)
+                    + (straddled.remote_ci_wait_ms - straddled.rework_remote_ci_wait_ms)
+                    + (straddled.peer_review_queue_wait_ms
+                        - straddled.rework_peer_review_queue_wait_ms)
+                    + straddled.rework_ms
+                    + straddled.human_wait_ms
+                    + straddled.unattributed_gap_ms
+            ),
+            straddled.lead_time_ms
+        );
+    }
+
+    #[test]
+    fn phase_breakdown_summary_and_lifecycle_deserialize_legacy_payloads_with_defaults() {
+        let legacy_breakdown = json!({
+            "pre_claim_triage_wait_ms": { "count": 1, "mean_ms": 100.0, "p50_ms": 100.0, "p90_ms": 100.0, "p95_ms": 100.0 },
+            "pre_claim_backlog_wait_ms": { "count": 1, "mean_ms": 200.0, "p50_ms": 200.0, "p90_ms": 200.0, "p95_ms": 200.0 },
+            "active_agent_execution_ms": { "count": 1, "mean_ms": 300.0, "p50_ms": 300.0, "p90_ms": 300.0, "p95_ms": 300.0 },
+            "remote_ci_wait_ms": { "count": 1, "mean_ms": 400.0, "p50_ms": 400.0, "p90_ms": 400.0, "p95_ms": 400.0 },
+            "peer_review_queue_wait_ms": { "count": 1, "mean_ms": 500.0, "p50_ms": 500.0, "p90_ms": 500.0, "p95_ms": 500.0 },
+            "human_wait_ms": { "count": 1, "mean_ms": 0.0, "p50_ms": 0.0, "p90_ms": 0.0, "p95_ms": 0.0 },
+            "unattributed_gap_ms": { "count": 1, "mean_ms": 50.0, "p50_ms": 50.0, "p90_ms": 50.0, "p95_ms": 50.0 },
+            "rework_ms": { "count": 1, "mean_ms": 150.0, "p50_ms": 150.0, "p90_ms": 150.0, "p95_ms": 150.0 }
+        });
+        let parsed: PhaseBreakdownSummary =
+            serde_json::from_value(legacy_breakdown).expect("legacy PhaseBreakdownSummary parses");
+        assert_eq!(parsed.rework_ms.mean_ms, Some(150.0));
+        assert_eq!(parsed.first_pass_active_agent_execution_ms.count, 0);
+        assert_eq!(parsed.first_pass_remote_ci_wait_ms.count, 0);
+        assert_eq!(parsed.first_pass_peer_review_queue_wait_ms.count, 0);
+        assert_eq!(parsed.rework_active_agent_execution_ms.count, 0);
+        assert_eq!(parsed.rework_remote_ci_wait_ms.count, 0);
+        assert_eq!(parsed.rework_peer_review_queue_wait_ms.count, 0);
+
+        let legacy_lifecycle = json!({
+            "repo": "octo/demo",
+            "issue_number": 9,
+            "issue_trace_id": "trace-9",
+            "status": "merged",
+            "pre_claim_triage_wait_ms": 0,
+            "pre_claim_backlog_wait_ms": 0,
+            "active_agent_execution_ms": 500,
+            "remote_ci_wait_ms": 200,
+            "peer_review_queue_wait_ms": 100,
+            "human_wait_ms": 0,
+            "unattributed_gap_ms": 0,
+            "rework_ms": 250,
+            "rework_rounds": 1,
+            "review_rounds": 1,
+            "escalation_count": 0,
+            "total_ai_credits": 1.0,
+            "total_input_tokens": 100,
+            "total_output_tokens": 50,
+            "updated_at": "2026-12-14T10:00:00Z"
+        });
+        let lc: IssueLifecycleSummary =
+            serde_json::from_value(legacy_lifecycle).expect("legacy IssueLifecycleSummary parses");
+        assert_eq!(lc.rework_ms, 250);
+        assert_eq!(lc.rework_active_agent_execution_ms, 0);
+        assert_eq!(lc.rework_remote_ci_wait_ms, 0);
+        assert_eq!(lc.rework_peer_review_queue_wait_ms, 0);
     }
 
     #[test]

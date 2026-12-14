@@ -28,10 +28,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0003_conwip_cap",
         sql: include_str!("../migrations/0003_conwip_cap.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_phase_rework_subtotals",
+        sql: include_str!("../migrations/0004_phase_rework_subtotals.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

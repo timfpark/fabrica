@@ -1719,6 +1719,9 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -1755,6 +1758,9 @@ async fn end_to_end_agents_roster_and_activity_over_sqlite() {
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 1,
             escalation_count: 1,
@@ -1976,6 +1982,9 @@ async fn issues_list_and_timeline_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 1_200_000,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_active_agent_execution_ms: 0,
+        rework_remote_ci_wait_ms: 0,
+        rework_peer_review_queue_wait_ms: 0,
         rework_rounds: 0,
         review_rounds: 1,
         escalation_count: 0,
@@ -2568,6 +2577,9 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 0,
         unattributed_gap_ms: 300_000,
         rework_ms: 450_000,
+        rework_active_agent_execution_ms: 250_000,
+        rework_remote_ci_wait_ms: 100_000,
+        rework_peer_review_queue_wait_ms: 100_000,
         rework_rounds: 1,
         review_rounds: 1,
         escalation_count: 0,
@@ -2601,6 +2613,9 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 1_200_000,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_active_agent_execution_ms: 0,
+        rework_remote_ci_wait_ms: 0,
+        rework_peer_review_queue_wait_ms: 0,
         rework_rounds: 0,
         review_rounds: 1,
         escalation_count: 0,
@@ -2634,6 +2649,9 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
         human_wait_ms: 0,
         unattributed_gap_ms: 0,
         rework_ms: 0,
+        rework_active_agent_execution_ms: 0,
+        rework_remote_ci_wait_ms: 0,
+        rework_peer_review_queue_wait_ms: 0,
         rework_rounds: 0,
         review_rounds: 0,
         escalation_count: 0,
@@ -2934,6 +2952,23 @@ async fn kpis_summary_and_locks_health_endpoints_end_to_end_over_sqlite() {
     assert!((phase_mean_sum - all_kpis.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
     assert_eq!(pb.rework_ms.count, 2);
     assert!((pb.rework_ms.mean_ms.unwrap() - 225_000.0).abs() < 1e-6);
+    // Option A additive first-pass and rework sub-totals sum cleanly to 100% of mean Lead Time
+    assert_eq!(pb.first_pass_active_agent_execution_ms.count, 2);
+    assert!((pb.first_pass_active_agent_execution_ms.mean_ms.unwrap() - 1_075_000.0).abs() < 1e-6);
+    assert!((pb.first_pass_remote_ci_wait_ms.mean_ms.unwrap() - 250_000.0).abs() < 1e-6);
+    assert!((pb.first_pass_peer_review_queue_wait_ms.mean_ms.unwrap() - 400_000.0).abs() < 1e-6);
+    assert!((pb.rework_active_agent_execution_ms.mean_ms.unwrap() - 125_000.0).abs() < 1e-6);
+    assert!((pb.rework_remote_ci_wait_ms.mean_ms.unwrap() - 50_000.0).abs() < 1e-6);
+    assert!((pb.rework_peer_review_queue_wait_ms.mean_ms.unwrap() - 50_000.0).abs() < 1e-6);
+    let option_a_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
+        + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
+        + pb.first_pass_active_agent_execution_ms.mean_ms.unwrap()
+        + pb.first_pass_remote_ci_wait_ms.mean_ms.unwrap()
+        + pb.first_pass_peer_review_queue_wait_ms.mean_ms.unwrap()
+        + pb.rework_ms.mean_ms.unwrap()
+        + pb.human_wait_ms.mean_ms.unwrap()
+        + pb.unattributed_gap_ms.mean_ms.unwrap();
+    assert!((option_a_mean_sum - all_kpis.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
 
     // 3. GET /v1/kpis/summary — single repo (octo/alpha)
     let alpha_kpis: KpisSummaryResponse = client
@@ -3127,6 +3162,9 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -3165,6 +3203,9 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 0,
             unattributed_gap_ms: 300_000,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 1,
             escalation_count: 0,
@@ -3203,6 +3244,9 @@ async fn kpis_summary_http_excludes_untracked_merges_counts_human_merged_by_and_
             human_wait_ms: 34_200_000,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 1,
@@ -3320,6 +3364,9 @@ async fn kpis_summary_and_fleet_http_expose_conwip_capacity_across_single_multi_
             human_wait_ms: 0,
             unattributed_gap_ms: 0,
             rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: u32::from(status == IssueLifecycleStatus::Escalated),

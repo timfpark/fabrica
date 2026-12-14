@@ -7,10 +7,14 @@ export type PhaseBreakdownSummary =
   components["schemas"]["PhaseBreakdownSummary"];
 export type PhaseBucket = components["schemas"]["PhaseBucket"];
 
-export type PhaseBreakdownBucketKey = Exclude<
-  keyof PhaseBreakdownSummary,
-  "rework_ms"
->;
+export type PhaseBreakdownBucketKey =
+  | "pre_claim_triage_wait_ms"
+  | "pre_claim_backlog_wait_ms"
+  | "active_agent_execution_ms"
+  | "remote_ci_wait_ms"
+  | "peer_review_queue_wait_ms"
+  | "human_wait_ms"
+  | "unattributed_gap_ms";
 
 export interface PhaseWaitBucketSpec {
   readonly bucket: PhaseBucket;

@@ -195,6 +195,31 @@ mod tests {
         assert!(parsed["components"]["schemas"]["ConwipCapacitySummary"].is_object());
         assert!(parsed["components"]["schemas"]["RepoConwipCapacity"].is_object());
         assert!(parsed["components"]["schemas"]["PhaseBreakdownSummary"].is_object());
+        for field in [
+            "first_pass_active_agent_execution_ms",
+            "first_pass_remote_ci_wait_ms",
+            "first_pass_peer_review_queue_wait_ms",
+            "rework_active_agent_execution_ms",
+            "rework_remote_ci_wait_ms",
+            "rework_peer_review_queue_wait_ms",
+        ] {
+            assert!(
+                parsed["components"]["schemas"]["PhaseBreakdownSummary"]["properties"][field]
+                    .is_object(),
+                "PhaseBreakdownSummary missing Option A property {field}"
+            );
+        }
+        for field in [
+            "rework_active_agent_execution_ms",
+            "rework_remote_ci_wait_ms",
+            "rework_peer_review_queue_wait_ms",
+        ] {
+            assert!(
+                parsed["components"]["schemas"]["IssueLifecycleSummary"]["properties"][field]
+                    .is_object(),
+                "IssueLifecycleSummary missing Option A property {field}"
+            );
+        }
         assert!(parsed["components"]["schemas"]["KpisSummaryResponse"].is_object());
         assert!(parsed["components"]["schemas"]["LocksHealthResponse"].is_object());
         assert!(parsed["components"]["schemas"]["ReviewsEffectivenessResponse"].is_object());
