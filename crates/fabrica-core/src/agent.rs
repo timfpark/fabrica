@@ -12,6 +12,7 @@ use crate::copilot::{
     BoxFuture, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent, StageOutcome,
     ThrashingAlert,
 };
+use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::output::{
     ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
 };
@@ -874,12 +875,10 @@ pub fn format_pr_body(
     let _ = writeln!(out, "## Summary\n");
     let _ = writeln!(out, "{}\n", impl_output.summary.trim());
 
-    if !impl_output.pr_summary_bullets.is_empty() {
-        for bullet in &impl_output.pr_summary_bullets {
-            let trimmed = bullet.trim();
-            if !trimmed.is_empty() {
-                let _ = writeln!(out, "- {trimmed}");
-            }
+    let cleaned_bullets = clean_pr_summary_bullets(&impl_output.pr_summary_bullets);
+    if !cleaned_bullets.is_empty() {
+        for bullet in &cleaned_bullets {
+            let _ = writeln!(out, "- {bullet}");
         }
         let _ = writeln!(out);
     }
@@ -933,37 +932,54 @@ pub fn format_pr_body(
     Ok(out)
 }
 
-/// Cleans PR summary bullet entries by trimming whitespace, stripping redundant leading
-/// Markdown bullet markers (`- ` / `* `), and dropping empty entries.
-pub fn clean_pr_summary_bullets(bullets: &[String]) -> Vec<&str> {
-    bullets
-        .iter()
-        .map(|b| {
-            let trimmed = b.trim();
-            if trimmed == "-" || trimmed == "*" {
-                ""
-            } else {
-                trimmed
-                    .strip_prefix("- ")
-                    .or_else(|| trimmed.strip_prefix("* "))
-                    .map_or(trimmed, str::trim)
-            }
-        })
-        .filter(|b| !b.is_empty())
-        .collect()
+fn normalize_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for segment in raw.split(['\r', '\n']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
-fn opening_markdown_fence(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count >= 3 {
-        Some((first, count))
-    } else {
+/// Normalizes a PR title by trimming whitespace and collapsing any embedded
+/// line breaks (`\r` / `\n`) into single ASCII spaces. Returns `None` when empty.
+pub fn clean_pr_title(title: &str) -> Option<String> {
+    let normalized = normalize_single_line(title);
+    if normalized.is_empty() {
         None
+    } else {
+        Some(normalized)
     }
+}
+
+/// Cleans PR summary bullet entries by collapsing embedded line breaks (`\r` / `\n`)
+/// into single spaces, trimming whitespace, stripping redundant leading Markdown bullet
+/// markers (`- ` / `* `), and dropping empty entries.
+pub fn clean_pr_summary_bullets(bullets: &[String]) -> Vec<String> {
+    bullets
+        .iter()
+        .filter_map(|b| {
+            let normalized = normalize_single_line(b);
+            if normalized.is_empty() || normalized == "-" || normalized == "*" {
+                return None;
+            }
+            let stripped = normalized
+                .strip_prefix("- ")
+                .or_else(|| normalized.strip_prefix("* "))
+                .map_or(normalized.as_str(), str::trim);
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        })
+        .collect()
 }
 
 fn is_summary_section_boundary(trimmed: &str) -> bool {
@@ -1000,7 +1016,7 @@ pub fn refresh_pr_body_summary(existing_body: &str, summary_bullets: &[String]) 
         new_summary.push_str(nl);
     }
 
-    let mut active_fence: Option<(char, usize)> = None;
+    let mut active_fence: Option<MarkdownFence> = None;
     let mut summary_start: Option<usize> = None;
     let mut summary_end: Option<usize> = None;
     let mut offset = 0usize;
@@ -1011,19 +1027,14 @@ pub fn refresh_pr_body_summary(existing_body: &str, summary_bullets: &[String]) 
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim();
 
-        if let Some((fence_char, fence_len)) = active_fence {
-            let trimmed_start = line.trim_start();
-            let count = trimmed_start
-                .chars()
-                .take_while(|&c| c == fence_char)
-                .count();
-            if count >= fence_len && trimmed_start[count..].trim().is_empty() {
+        if let Some(fence) = active_fence {
+            if fence.is_closed_by(line) {
                 active_fence = None;
             }
             continue;
         }
 
-        if let Some(fence) = opening_markdown_fence(line.trim_start()) {
+        if let Some(fence) = detect_opening_fence(line) {
             active_fence = Some(fence);
             continue;
         }
@@ -1068,17 +1079,18 @@ pub fn resolve_pr_title(
     issue_number: u64,
     issue_title: &str,
 ) -> String {
-    if let Some(title) = &impl_output.pr_title
-        && !title.trim().is_empty()
-    {
-        return title.trim().to_string();
+    if let Some(title) = impl_output.pr_title.as_deref().and_then(clean_pr_title) {
+        return title;
     }
-    if let Some(commit) = &impl_output.commit_summary
-        && !commit.trim().is_empty()
+    if let Some(commit) = impl_output
+        .commit_summary
+        .as_deref()
+        .and_then(clean_pr_title)
     {
-        return commit.trim().to_string();
+        return commit;
     }
-    format!("feat: resolve #{issue_number}: {}", issue_title.trim())
+    let fallback_title = clean_pr_title(issue_title).unwrap_or_default();
+    format!("feat: resolve #{issue_number}: {fallback_title}")
 }
 
 // ---------- Outbound contract port traits ----------
@@ -2062,6 +2074,109 @@ Closes #42
         assert_eq!(
             crlf_refreshed,
             "## Summary\r\n\r\n- New bullet\r\n\r\n## Notes\r\n\r\nHuman note\r\n\r\n## Validation\r\n\r\nCloses #8\r\n"
+        );
+    }
+
+    #[test]
+    fn refresh_pr_body_summary_preserves_sections_after_inline_triple_backtick_and_indented_fences()
+    {
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 316);
+        let inline_span_body = format!(
+            "## Summary\n\n\
+             ```json``` blocks are rendered inline without opening a code fence.\n\n\
+             ## Validation\n\n\
+             - **Runner local gate (`runner_gate`):** `./tools/check` — **PASSED**\n\n\
+             Closes #316\n\n\
+             <!-- fabrica:trace v=1 issue=316 trace_id={trace_id} claimed_at=2026-12-14T00:00:00Z -->\n"
+        );
+        let refreshed_inline = refresh_pr_body_summary(
+            &inline_span_body,
+            &["Fix CommonMark fence handling".to_string()],
+        )
+        .unwrap();
+        assert!(refreshed_inline.contains("## Validation"));
+        assert!(refreshed_inline.contains("Closes #316"));
+        assert!(refreshed_inline.contains(&format!("trace_id={trace_id}")));
+        assert!(!refreshed_inline.contains("```json``` blocks"));
+
+        let indented_fence_body = format!(
+            "## Summary\n\n\
+             Indented code block example:\n\n\
+             {indented_block}\n\n\
+             ## Validation\n\n\
+             - **Runner local gate (`runner_gate`):** `./tools/check` — **PASSED**\n\n\
+             Closes #316\n\n\
+             <!-- fabrica:trace v=1 issue=316 trace_id={trace_id} claimed_at=2026-12-14T00:00:00Z -->\n",
+            indented_block = "    ```rust\n    let x = 1;",
+        );
+        let refreshed_indented = refresh_pr_body_summary(
+            &indented_fence_body,
+            &["Preserve runner-managed footers".to_string()],
+        )
+        .unwrap();
+        assert!(refreshed_indented.contains("## Validation"));
+        assert!(refreshed_indented.contains("Closes #316"));
+        assert!(refreshed_indented.contains(&format!("trace_id={trace_id}")));
+        assert!(!refreshed_indented.contains("let x = 1;"));
+    }
+
+    #[test]
+    fn refresh_pr_body_summary_normalizes_embedded_newlines_in_bullets() {
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 316);
+        let original = format!(
+            "## Summary\n\n\
+             - Initial bullet\n\n\
+             ## Validation\n\n\
+             - PASSED\n\n\
+             Closes #316\n\n\
+             <!-- fabrica:trace v=1 issue=316 trace_id={trace_id} claimed_at=2026-12-14T00:00:00Z -->\n"
+        );
+
+        let refreshed = refresh_pr_body_summary(
+            &original,
+            &[
+                "- First line\n## Fake Heading\r\n  continued detail".to_string(),
+                "Second bullet\rthird part".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert!(refreshed.starts_with(
+            "## Summary\n\n- First line ## Fake Heading continued detail\n- Second bullet third part\n\n## Validation\n"
+        ));
+
+        // Subsequent Stage 5a round must still replace the entire summary cleanly without
+        // getting split on a synthetic `## Fake Heading` boundary.
+        let refreshed_again =
+            refresh_pr_body_summary(&refreshed, &["Final clean summary".to_string()]).unwrap();
+        assert!(!refreshed_again.contains("Fake Heading"));
+        assert!(refreshed_again.contains("## Validation"));
+        assert!(refreshed_again.contains("Closes #316"));
+        assert!(refreshed_again.contains(&format!("trace_id={trace_id}")));
+    }
+
+    #[test]
+    fn clean_pr_title_and_resolve_pr_title_normalize_embedded_newlines() {
+        assert_eq!(clean_pr_title("  \r\n \n  "), None);
+        assert_eq!(
+            clean_pr_title("  feat(core): fix fence\r\n  handling\n\nproperly  "),
+            Some("feat(core): fix fence handling properly".to_string())
+        );
+
+        let impl_out = ImplementationOutput {
+            schema_version: 1,
+            stage: Stage::Implementation,
+            summary: "Summary".to_string(),
+            status: ImplementationStatus::Completed,
+            commit_summary: Some("fix(core): fallback\ntitle".to_string()),
+            pr_title: Some("fix(core): primary\r\ntitle".to_string()),
+            pr_summary_bullets: vec![],
+            tests_run: vec![],
+            blocking_reason: None,
+        };
+        assert_eq!(
+            resolve_pr_title(&impl_out, 316, "Issue\ntitle"),
+            "fix(core): primary title"
         );
     }
 }
