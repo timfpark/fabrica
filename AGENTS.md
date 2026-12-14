@@ -48,7 +48,7 @@ Follow this branch, validation, commit, and pull request workflow for every chan
 
 ### Reserved paths and human merge gates
 
-[.fabrica/config.yml](./.fabrica/config.yml) defines `merge.require_human_paths` (`.fabrica/**`, `.github/workflows/**`, `.github/instructions/**`, `**/AGENTS.md`, `tools/check`, `crates/fabrica-core/prompts/**`, and `deploy/**`). Any pull request touching these paths stops at the Stage 6 human merge gate (`needs-human`).
+[.fabrica/config.yml](./.fabrica/config.yml) defines `merge.require_human_paths` (`.fabrica/**`, `.github/workflows/**`, `.github/instructions/**`, `**/AGENTS.md`, `tools/check`, `tools/tests/**`, `crates/fabrica-core/prompts/**`, and `deploy/**`). Any pull request touching these paths stops at the Stage 6 human merge gate (`needs-human`).
 
 * Avoid incidental edits to reserved paths in unrelated feature or bug-fix PRs so autonomous merges are not blocked unnecessarily.
 * Document routine crate module and capability changes in `crates/<crate>/README.md` rather than duplicating them in `AGENTS.md`.

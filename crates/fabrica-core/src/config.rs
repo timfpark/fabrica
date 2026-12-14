@@ -1857,6 +1857,9 @@ mod tests {
                 "AGENTS.md".to_string(),
                 "docs/AGENTS.md".to_string(),
                 "tools/check".to_string(),
+                "tools/tests/check-adr.sh".to_string(),
+                "tools/tests/nested/helper.sh".to_string(),
+                "tools/cli".to_string(),
                 "crates/fabrica-core/prompts/review.md".to_string(),
                 "deploy/Dockerfile".to_string(),
                 ".github/instructions/rust.instructions.md".to_string(),
@@ -1876,6 +1879,8 @@ mod tests {
                 "deploy/Dockerfile",
                 "docs/AGENTS.md",
                 "tools/check",
+                "tools/tests/check-adr.sh",
+                "tools/tests/nested/helper.sh",
             ]
         );
         assert!(cfg.copilot.sandbox);

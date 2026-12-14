@@ -86,6 +86,7 @@ merge:
     - .github/instructions/**
     - "**/AGENTS.md"
     - tools/check
+    - tools/tests/**
     - crates/fabrica-core/prompts/**
     - deploy/**
 
