@@ -62,6 +62,7 @@ interface AgentActivityFetchResult {
 
 interface AgentDetailState {
   readonly key: string;
+  readonly snapshotSeq: number;
   readonly snapshotOverallStatus: FleetAgentStatus;
   readonly fleetStates: ReadonlyArray<FleetAgentView>;
   readonly totals: AgentActivityTotals | null;
@@ -174,6 +175,7 @@ export function AgentDetailPage() {
 
   const isCurrentLoaded =
     currentScopeKey !== null && detailState?.key === currentScopeKey;
+  const activeSnapshotSeq = isCurrentLoaded ? detailState.snapshotSeq : 0;
   const activeSnapshotOverallStatus: FleetAgentStatus = isCurrentLoaded
     ? detailState.snapshotOverallStatus
     : "offline";
@@ -207,7 +209,7 @@ export function AgentDetailPage() {
   const activeRef = useRef<boolean>(true);
   const currentScopeKeyRef = useRef<string | null>(currentScopeKey);
   const requestSeqRef = useRef<number>(0);
-  const snapshotSeqRef = useRef<number>(0);
+  const appliedSnapshotSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
 
   const applySnapshot = useCallback(
@@ -221,13 +223,16 @@ export function AgentDetailPage() {
         return;
       }
       const { data, errorMessage } = result;
+      let nextSnapshotSeq: number | null = null;
       if (data !== null) {
-        snapshotSeqRef.current += 1;
+        appliedSnapshotSeqRef.current += 1;
+        nextSnapshotSeq = appliedSnapshotSeqRef.current;
       }
       setDetailState((prev) => {
-        if (data !== null) {
+        if (data !== null && nextSnapshotSeq !== null) {
           return {
             key: targetKey,
+            snapshotSeq: nextSnapshotSeq,
             snapshotOverallStatus: data.overall_status,
             fleetStates: data.fleet_states,
             totals: data.totals,
@@ -244,6 +249,7 @@ export function AgentDetailPage() {
         const isSameKey = prev !== null && prev.key === targetKey;
         return {
           key: targetKey,
+          snapshotSeq: isSameKey ? prev.snapshotSeq : 0,
           snapshotOverallStatus: isSameKey
             ? prev.snapshotOverallStatus
             : "offline",
@@ -287,7 +293,7 @@ export function AgentDetailPage() {
     return () => {
       activeRef.current = false;
       requestSeqRef.current += 1;
-      snapshotSeqRef.current += 1;
+      appliedSnapshotSeqRef.current += 1;
     };
   }, [currentScopeKey, loadActivity]);
 
@@ -350,6 +356,8 @@ export function AgentDetailPage() {
       agent.length === 0 ||
       currentScopeKey === null ||
       !isCurrentLoaded ||
+      activeSnapshotSeq === 0 ||
+      activeSnapshotSeq !== appliedSnapshotSeqRef.current ||
       activeNextCursor === null ||
       activeNextCursor.length === 0 ||
       activeIsLoadingMore
@@ -357,14 +365,16 @@ export function AgentDetailPage() {
       return;
     }
     const targetKey = currentScopeKey;
-    const snapshotSeq = snapshotSeqRef.current;
+    const snapshotSeq = activeSnapshotSeq;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
     const bounds = activeSnapshotBounds ?? getTimeBounds();
     const cursor = activeNextCursor;
 
     setDetailState((prev) =>
-      prev !== null && prev.key === targetKey
+      prev !== null &&
+      prev.key === targetKey &&
+      prev.snapshotSeq === snapshotSeq
         ? { ...prev, isLoadingMore: true, loadMoreError: null }
         : prev,
     );
@@ -376,23 +386,21 @@ export function AgentDetailPage() {
       bounds.to,
       cursor,
     ).then((result) => {
-      if (!activeRef.current || currentScopeKeyRef.current !== targetKey) {
+      if (
+        !activeRef.current ||
+        currentScopeKeyRef.current !== targetKey ||
+        appliedSnapshotSeqRef.current !== snapshotSeq
+      ) {
         return;
       }
       const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
-      if (snapshotSeqRef.current !== snapshotSeq) {
-        if (isLatestLoadMore) {
-          setDetailState((prev) =>
-            prev !== null && prev.key === targetKey
-              ? { ...prev, isLoadingMore: false }
-              : prev,
-          );
-        }
-        return;
-      }
       const { data, errorMessage } = result;
       setDetailState((prev) => {
-        if (prev === null || prev.key !== targetKey) {
+        if (
+          prev === null ||
+          prev.key !== targetKey ||
+          prev.snapshotSeq !== snapshotSeq
+        ) {
           return prev;
         }
         if (data !== null) {
@@ -415,6 +423,7 @@ export function AgentDetailPage() {
     agent,
     currentScopeKey,
     isCurrentLoaded,
+    activeSnapshotSeq,
     activeNextCursor,
     activeIsLoadingMore,
     activeSnapshotBounds,

@@ -1503,4 +1503,393 @@ describe("AgentDetailPage (/agents/{agent})", () => {
       ),
     ).toBe(false);
   });
+
+  it("discards stale Load older events response when an in-flight same-scope poll refresh commits first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotRequests = 0;
+    let resolvePollRefresh: ((response: Response) => void) | null = null;
+    let resolveStaleLoadMore: ((response: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+
+        if (cursor === null) {
+          snapshotRequests += 1;
+          if (snapshotRequests === 1) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify(
+                  makeActivityResponse({
+                    recent_events: [
+                      makeStoredEvent(101, { event: "snapshot1.event" }),
+                    ],
+                    next_cursor: "cursor-snap-1",
+                  }),
+                ),
+                {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" },
+                },
+              ),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolvePollRefresh = resolve;
+          });
+        }
+
+        if (cursor === "cursor-snap-1") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleLoadMore = resolve;
+          });
+        }
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              makeActivityResponse({
+                recent_events: [
+                  makeStoredEvent(200, { event: "snapshot2.page2" }),
+                ],
+                next_cursor: null,
+              }),
+            ),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("snapshot1.event")).toBeInTheDocument();
+
+    // Trigger same-scope background poll; leave it in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(resolvePollRefresh).not.toBeNull();
+    expect(calls[1]).toEqual({
+      from: "2026-12-12T10:00:15.000Z",
+      to: "2026-12-13T10:00:15.000Z",
+      cursor: null,
+    });
+
+    // Click Load older events while poll is still in flight -> uses snapshot 1 bounds and cursor.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(resolveStaleLoadMore).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Loading older events…" }),
+    ).toBeDisabled();
+    expect(calls[2]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1",
+    });
+
+    // Background poll commits first with snapshot 2 bounds and cursor.
+    await act(async () => {
+      resolvePollRefresh!(
+        new Response(
+          JSON.stringify(
+            makeActivityResponse({
+              recent_events: [
+                makeStoredEvent(201, { event: "snapshot2.event" }),
+              ],
+              next_cursor: "cursor-snap-2",
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("snapshot2.event")).toBeInTheDocument();
+    expect(screen.queryByText("snapshot1.event")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeEnabled();
+
+    // Stale Load older events resolves next -> must be discarded without corrupting events or nextCursor.
+    await act(async () => {
+      resolveStaleLoadMore!(
+        new Response(
+          JSON.stringify(
+            makeActivityResponse({
+              recent_events: [
+                makeStoredEvent(100, { event: "stale.snap1.page2" }),
+              ],
+              next_cursor: "cursor-snap-1-next",
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("stale.snap1.page2")).not.toBeInTheDocument();
+    expect(screen.getByText("snapshot2.event")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "1 event",
+    );
+
+    // Next pagination click must pair snapshot 2 bounds with cursor-snap-2 (not cursor-snap-1-next).
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:00:15.000Z",
+      to: "2026-12-13T10:00:15.000Z",
+      cursor: "cursor-snap-2",
+    });
+    expect(screen.getByText("snapshot2.page2")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "2 events",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("completes Load older events against surviving snapshot when an in-flight same-scope poll refresh fails first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotRequests = 0;
+    let resolvePollRefresh: ((response: Response) => void) | null = null;
+    let resolveLoadMore: ((response: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+
+        if (cursor === null) {
+          snapshotRequests += 1;
+          if (snapshotRequests === 1) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify(
+                  makeActivityResponse({
+                    recent_events: [
+                      makeStoredEvent(101, { event: "snapshot1.event" }),
+                    ],
+                    next_cursor: "cursor-snap-1",
+                  }),
+                ),
+                {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" },
+                },
+              ),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolvePollRefresh = resolve;
+          });
+        }
+
+        if (cursor === "cursor-snap-1") {
+          return new Promise<Response>((resolve) => {
+            resolveLoadMore = resolve;
+          });
+        }
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              makeActivityResponse({
+                recent_events: [
+                  makeStoredEvent(99, { event: "snapshot1.page3" }),
+                ],
+                next_cursor: null,
+              }),
+            ),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("snapshot1.event")).toBeInTheDocument();
+
+    // Start background poll and leave it in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(resolvePollRefresh).not.toBeNull();
+
+    // Start Load older events against snapshot 1 while poll is in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(resolveLoadMore).not.toBeNull();
+
+    // Background poll fails first -> applied snapshot generation must NOT advance.
+    await act(async () => {
+      resolvePollRefresh!(
+        new Response(JSON.stringify({ error: "transient" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Activity refresh failed")).toBeInTheDocument();
+    expect(screen.getByText("snapshot1.event")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Loading older events…" }),
+    ).toBeDisabled();
+
+    // Load older events resolves -> appends page 2 onto surviving snapshot 1.
+    await act(async () => {
+      resolveLoadMore!(
+        new Response(
+          JSON.stringify(
+            makeActivityResponse({
+              recent_events: [
+                makeStoredEvent(100, { event: "snapshot1.page2" }),
+              ],
+              next_cursor: "cursor-snap-1-next",
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("snapshot1.page2")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-event-count")).toHaveTextContent(
+      "2 events",
+    );
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeEnabled();
+
+    // Next pagination click stays pinned to snapshot 1 bounds with cursor-snap-1-next.
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1-next",
+    });
+    expect(screen.getByText("snapshot1.page3")).toBeInTheDocument();
+  });
 });

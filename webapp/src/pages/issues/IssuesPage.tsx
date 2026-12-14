@@ -53,6 +53,7 @@ interface IssuesFetchResult {
 
 interface IssuesPageState {
   readonly key: string;
+  readonly snapshotSeq: number;
   readonly issues: ReadonlyArray<IssueLifecycleSummary>;
   readonly nextCursor: string | null;
   readonly snapshotBounds: TimeBounds | null;
@@ -186,6 +187,7 @@ export function IssuesPage() {
   const [pageState, setPageState] = useState<IssuesPageState | null>(null);
 
   const isCurrentLoaded = pageState?.key === currentScopeKey;
+  const activeSnapshotSeq = isCurrentLoaded ? pageState.snapshotSeq : 0;
   const activeIssues = isCurrentLoaded ? pageState.issues : EMPTY_ISSUES;
   const activeNextCursor = isCurrentLoaded ? pageState.nextCursor : null;
   const activeSnapshotBounds = isCurrentLoaded
@@ -199,7 +201,7 @@ export function IssuesPage() {
   const activeRef = useRef<boolean>(true);
   const currentScopeKeyRef = useRef<string>(currentScopeKey);
   const requestSeqRef = useRef<number>(0);
-  const snapshotSeqRef = useRef<number>(0);
+  const appliedSnapshotSeqRef = useRef<number>(0);
   const loadMoreSeqRef = useRef<number>(0);
 
   const applyFirstPage = useCallback(
@@ -213,13 +215,16 @@ export function IssuesPage() {
         return;
       }
       const { data, errorMessage } = result;
+      let nextSnapshotSeq: number | null = null;
       if (data !== null) {
-        snapshotSeqRef.current += 1;
+        appliedSnapshotSeqRef.current += 1;
+        nextSnapshotSeq = appliedSnapshotSeqRef.current;
       }
       setPageState((prev) => {
-        if (data !== null) {
+        if (data !== null && nextSnapshotSeq !== null) {
           return {
             key: targetKey,
+            snapshotSeq: nextSnapshotSeq,
             issues: data.issues,
             nextCursor: data.next_cursor ?? null,
             snapshotBounds: bounds,
@@ -231,6 +236,7 @@ export function IssuesPage() {
         const isSameKey = prev !== null && prev.key === targetKey;
         return {
           key: targetKey,
+          snapshotSeq: isSameKey ? prev.snapshotSeq : 0,
           issues: isSameKey ? prev.issues : EMPTY_ISSUES,
           nextCursor: isSameKey ? prev.nextCursor : null,
           snapshotBounds: isSameKey ? prev.snapshotBounds : null,
@@ -276,7 +282,7 @@ export function IssuesPage() {
     return () => {
       activeRef.current = false;
       requestSeqRef.current += 1;
-      snapshotSeqRef.current += 1;
+      appliedSnapshotSeqRef.current += 1;
     };
   }, [currentScopeKey, loadIssues]);
 
@@ -366,6 +372,8 @@ export function IssuesPage() {
   const handleLoadMore = useCallback((): void => {
     if (
       !isCurrentLoaded ||
+      activeSnapshotSeq === 0 ||
+      activeSnapshotSeq !== appliedSnapshotSeqRef.current ||
       activeNextCursor === null ||
       activeNextCursor.length === 0 ||
       activeIsLoadingMore
@@ -373,14 +381,16 @@ export function IssuesPage() {
       return;
     }
     const targetKey = currentScopeKey;
-    const snapshotSeq = snapshotSeqRef.current;
+    const snapshotSeq = activeSnapshotSeq;
     const loadMoreSeq = loadMoreSeqRef.current + 1;
     loadMoreSeqRef.current = loadMoreSeq;
     const bounds = activeSnapshotBounds ?? getTimeBounds();
     const cursor = activeNextCursor;
 
     setPageState((prev) =>
-      prev !== null && prev.key === targetKey
+      prev !== null &&
+      prev.key === targetKey &&
+      prev.snapshotSeq === snapshotSeq
         ? { ...prev, isLoadingMore: true, loadMoreError: null }
         : prev,
     );
@@ -394,23 +404,21 @@ export function IssuesPage() {
       to: bounds.to,
       cursor,
     }).then((result) => {
-      if (!activeRef.current || currentScopeKeyRef.current !== targetKey) {
+      if (
+        !activeRef.current ||
+        currentScopeKeyRef.current !== targetKey ||
+        appliedSnapshotSeqRef.current !== snapshotSeq
+      ) {
         return;
       }
       const isLatestLoadMore = loadMoreSeqRef.current === loadMoreSeq;
-      if (snapshotSeqRef.current !== snapshotSeq) {
-        if (isLatestLoadMore) {
-          setPageState((prev) =>
-            prev !== null && prev.key === targetKey
-              ? { ...prev, isLoadingMore: false }
-              : prev,
-          );
-        }
-        return;
-      }
       const { data, errorMessage } = result;
       setPageState((prev) => {
-        if (prev === null || prev.key !== targetKey) {
+        if (
+          prev === null ||
+          prev.key !== targetKey ||
+          prev.snapshotSeq !== snapshotSeq
+        ) {
           return prev;
         }
         if (data !== null) {
@@ -431,6 +439,7 @@ export function IssuesPage() {
     });
   }, [
     isCurrentLoaded,
+    activeSnapshotSeq,
     activeNextCursor,
     activeIsLoadingMore,
     currentScopeKey,
