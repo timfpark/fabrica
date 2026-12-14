@@ -742,6 +742,8 @@ pub struct StoredGitHubTimelineEvent {
 pub struct ExecutionBaselineRecord {
     pub event_id: String,
     pub repo: String,
+    #[serde(default)]
+    pub agent: String,
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -1812,6 +1814,7 @@ fn project_command_completed(record: &LogRecord) -> Option<ExecutionBaselineReco
     Some(ExecutionBaselineRecord {
         event_id: record.event_id.clone(),
         repo: record.repo.clone(),
+        agent: record.agent.clone(),
         source,
         category,
         command_fingerprint,
@@ -1844,6 +1847,7 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
     Some(ExecutionBaselineRecord {
         event_id: record.event_id.clone(),
         repo: record.repo.clone(),
+        agent: record.agent.clone(),
         source: "ci_check".to_string(),
         category: Some("ci".to_string()),
         command_fingerprint: None,
@@ -1892,6 +1896,7 @@ fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecor
     Some(ExecutionBaselineRecord {
         event_id: record.event_id.clone(),
         repo: record.repo.clone(),
+        agent: record.agent.clone(),
         source: "ci_run".to_string(),
         category: Some("ci".to_string()),
         command_fingerprint: None,
@@ -3275,6 +3280,7 @@ mod tests {
             ExecutionBaselineRecord {
                 event_id: "evt-cmd-1".to_string(),
                 repo: "octo/demo".to_string(),
+                agent: "octo-agent-alejandro[bot]".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
                 command_fingerprint: Some("cmd:abc".to_string()),
@@ -3294,6 +3300,7 @@ mod tests {
             ExecutionBaselineRecord {
                 event_id: "evt-cmd-2".to_string(),
                 repo: "octo/demo".to_string(),
+                agent: "octo-agent-alejandro[bot]".to_string(),
                 source: "runner_gate".to_string(),
                 category: Some("check".to_string()),
                 command_fingerprint: Some("cmd:abc".to_string()),
@@ -3313,6 +3320,7 @@ mod tests {
             ExecutionBaselineRecord {
                 event_id: "evt-ci-1".to_string(),
                 repo: "octo/demo".to_string(),
+                agent: "octo-agent-beatriz[bot]".to_string(),
                 source: "ci_check".to_string(),
                 category: None,
                 command_fingerprint: None,
@@ -3521,6 +3529,7 @@ mod tests {
         cmd_ev.event_id = "ev-cmd-1".to_string();
 
         let cmd_row = project_execution_baseline(&cmd_ev).expect("command baseline");
+        assert_eq!(cmd_row.agent, "octo-agent-beatriz[bot]");
         assert_eq!(cmd_row.source, "runner_gate");
         assert_eq!(cmd_row.category.as_deref(), Some("check"));
         assert_eq!(cmd_row.command_fingerprint.as_deref(), Some("cmd:check"));
@@ -3573,6 +3582,7 @@ mod tests {
         check_ev.event_id = "ev-check-1".to_string();
 
         let check_row = project_execution_baseline(&check_ev).expect("ci check baseline");
+        assert_eq!(check_row.agent, "octo-agent-beatriz[bot]");
         assert_eq!(check_row.source, "ci_check");
         assert_eq!(check_row.category.as_deref(), Some("ci"));
         assert_eq!(check_row.check_name.as_deref(), Some("rust-test"));
@@ -3613,6 +3623,7 @@ mod tests {
         run_ev.event_id = "ev-run-1".to_string();
 
         let run_row = project_execution_baseline(&run_ev).expect("ci run baseline");
+        assert_eq!(run_row.agent, "octo-agent-beatriz[bot]");
         assert_eq!(run_row.source, "ci_run");
         assert_eq!(run_row.category.as_deref(), Some("ci"));
         assert_eq!(run_row.check_name.as_deref(), Some("CI"));
@@ -3636,10 +3647,23 @@ mod tests {
 
         let run_fallback_row =
             project_execution_baseline(&run_fallback_ev).expect("ci run fallback baseline");
+        assert_eq!(run_fallback_row.agent, "octo-agent-beatriz[bot]");
         assert_eq!(run_fallback_row.check_name.as_deref(), Some("ci_run"));
         assert_eq!(run_fallback_row.branch_context.as_deref(), Some("main"));
         assert_eq!(run_fallback_row.conclusion.as_deref(), Some("passed"));
         assert_eq!(run_fallback_row.duration_ms, 12_000);
+
+        // Deserializing a legacy JSON payload without `agent` defaults to empty string
+        let legacy_json = json!({
+            "event_id": "ev-legacy-1",
+            "repo": "octo/demo",
+            "source": "runner_gate",
+            "duration_ms": 500,
+            "ts": ts,
+        });
+        let legacy_row: ExecutionBaselineRecord =
+            serde_json::from_value(legacy_json).expect("deserialize without agent");
+        assert_eq!(legacy_row.agent, "");
 
         // Batch helper returns only projected non-excluded rows
         let projected =

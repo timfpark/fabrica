@@ -581,10 +581,10 @@ fn decode_participant_row(row: &Row<'_>) -> Result<IssueParticipantRecord, Telem
 
 fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, TelemetryStoreError> {
     let duration_raw: i64 = row
-        .get(13)
+        .get(14)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading duration_ms: {err}")))?;
     let exit_code_raw: Option<i64> = row
-        .get(14)
+        .get(15)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading exit_code: {err}")))?;
     let exit_code = exit_code_raw
         .map(|v| {
@@ -594,10 +594,10 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
         })
         .transpose()?;
     let conclusion: Option<String> = row
-        .get(15)
+        .get(16)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading conclusion: {err}")))?;
     let ts_raw: String = row
-        .get(16)
+        .get(17)
         .map_err(|err| TelemetryStoreError::Query(format!("failed reading ts: {err}")))?;
 
     Ok(ExecutionBaselineRecord {
@@ -607,37 +607,40 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
         repo: row
             .get(1)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading repo: {err}")))?,
-        source: row
+        agent: row
             .get(2)
+            .map_err(|err| TelemetryStoreError::Query(format!("failed reading agent: {err}")))?,
+        source: row
+            .get(3)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading source: {err}")))?,
         category: row
-            .get(3)
+            .get(4)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading category: {err}")))?,
-        command_fingerprint: row.get(4).map_err(|err| {
+        command_fingerprint: row.get(5).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading command_fingerprint: {err}"))
         })?,
-        check_name: row.get(5).map_err(|err| {
+        check_name: row.get(6).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading check_name: {err}"))
         })?,
-        cache_state: row.get(6).map_err(|err| {
+        cache_state: row.get(7).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading cache_state: {err}"))
         })?,
-        host_profile_hash: row.get(7).map_err(|err| {
+        host_profile_hash: row.get(8).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading host_profile_hash: {err}"))
         })?,
-        runner_label: row.get(8).map_err(|err| {
+        runner_label: row.get(9).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading runner_label: {err}"))
         })?,
-        branch_context: row.get(9).map_err(|err| {
+        branch_context: row.get(10).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading branch_context: {err}"))
         })?,
         base_sha: row
-            .get(10)
+            .get(11)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading base_sha: {err}")))?,
         head_sha: row
-            .get(11)
+            .get(12)
             .map_err(|err| TelemetryStoreError::Query(format!("failed reading head_sha: {err}")))?,
-        merge_commit_sha: row.get(12).map_err(|err| {
+        merge_commit_sha: row.get(13).map_err(|err| {
             TelemetryStoreError::Query(format!("failed reading merge_commit_sha: {err}"))
         })?,
         duration_ms: i64_to_u64(duration_raw, "duration_ms")?,
@@ -1613,7 +1616,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                             "execution baseline event_id must not be empty".to_string(),
                         ));
                     }
-                    inserted_total += insert_baseline_tx(&tx, "", rec)?;
+                    inserted_total += insert_baseline_tx(&tx, rec)?;
                 }
 
                 tx.commit().map_err(|err| {
@@ -1638,7 +1641,7 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             self.with_conn(move |conn| {
                 let mut sql = String::from(
-                    "SELECT COALESCE(event_id, ''), repo, source, category, command_fingerprint,
+                    "SELECT COALESCE(event_id, ''), repo, agent, source, category, command_fingerprint,
                             check_name, cache_state, host_profile_hash, runner_label, branch_context,
                             base_sha, head_sha, merge_commit_sha, duration_ms, exit_code,
                             conclusion, ts

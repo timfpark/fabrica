@@ -592,6 +592,7 @@ mod tests {
         let legacy_tv = ExecutionBaselineRecord {
             event_id: "cmd-tv-legacy".to_string(),
             repo: "octo/demo".to_string(),
+            agent: "octo-agent-alejandro[bot]".to_string(),
             source: TEST_VALIDITY_SOURCE.to_string(),
             category: Some("test".to_string()),
             command_fingerprint: Some("cmd:cargo-test".to_string()),
