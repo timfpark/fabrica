@@ -154,6 +154,7 @@ mod tests {
             cmd_fields,
         );
         let cmd_baseline = extract_execution_baseline(&cmd_ev).expect("command baseline");
+        assert_eq!(cmd_baseline.agent, "octo-agent-beatriz[bot]");
         assert_eq!(cmd_baseline.source, "runner_gate");
         assert_eq!(
             cmd_baseline.command_fingerprint.as_deref(),
@@ -183,6 +184,7 @@ mod tests {
             check_fields,
         );
         let check_baseline = extract_execution_baseline(&check_ev).expect("ci check baseline");
+        assert_eq!(check_baseline.agent, "octo-agent-beatriz[bot]");
         assert_eq!(check_baseline.source, "ci_check");
         assert_eq!(check_baseline.check_name.as_deref(), Some("rust-test"));
         assert_eq!(check_baseline.conclusion.as_deref(), Some("success"));
@@ -198,6 +200,7 @@ mod tests {
             run_fields,
         );
         let run_baseline = extract_execution_baseline(&run_ev).expect("ci run baseline");
+        assert_eq!(run_baseline.agent, "octo-agent-beatriz[bot]");
         assert_eq!(run_baseline.source, "ci_run");
         assert_eq!(run_baseline.duration_ms, 90_000);
         assert_eq!(run_baseline.conclusion.as_deref(), Some("passed"));

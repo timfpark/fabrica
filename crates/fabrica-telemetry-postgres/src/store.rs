@@ -308,8 +308,6 @@ async fn upsert_participant_tx(
 
 async fn insert_baseline_tx(
     tx: &mut Transaction<'_, Postgres>,
-    event_id: &str,
-    agent: &str,
     baseline: &ExecutionBaselineRecord,
 ) -> Result<bool, TelemetryStoreError> {
     let duration_ms = u64_to_i64(baseline.duration_ms, "duration_ms")?;
@@ -325,9 +323,9 @@ async fn insert_baseline_tx(
          )
          ON CONFLICT (event_id) DO NOTHING",
     )
-    .bind(event_id)
+    .bind(&baseline.event_id)
     .bind(&baseline.repo)
-    .bind(agent)
+    .bind(&baseline.agent)
     .bind(&baseline.source)
     .bind(&baseline.category)
     .bind(&baseline.command_fingerprint)
@@ -479,7 +477,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                     upsert_participant_tx(&mut tx, &participant).await?;
                 }
                 if let Some(baseline) = extract_execution_baseline(record) {
-                    insert_baseline_tx(&mut tx, &record.event_id, &record.agent, &baseline).await?;
+                    insert_baseline_tx(&mut tx, &baseline).await?;
                 }
             }
 
@@ -1054,7 +1052,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                         "execution baseline event_id must not be empty".to_string(),
                     ));
                 }
-                if insert_baseline_tx(&mut tx, &baseline.event_id, "", baseline).await? {
+                if insert_baseline_tx(&mut tx, baseline).await? {
                     inserted += 1;
                 }
             }

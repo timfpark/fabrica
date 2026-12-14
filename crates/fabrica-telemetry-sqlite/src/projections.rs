@@ -85,7 +85,6 @@ pub fn upsert_participant_tx(
 /// `1` if newly inserted or `0` if an entry with the same `event_id` already exists.
 pub fn insert_baseline_tx(
     tx: &Transaction<'_>,
-    agent: &str,
     baseline: &ExecutionBaselineRecord,
 ) -> Result<usize, TelemetryStoreError> {
     let duration_i64 = u64_to_i64(baseline.duration_ms, "duration_ms")?;
@@ -104,7 +103,7 @@ pub fn insert_baseline_tx(
         params![
             baseline.event_id,
             baseline.repo,
-            agent,
+            baseline.agent,
             baseline.source,
             baseline.category,
             baseline.command_fingerprint,
@@ -134,7 +133,7 @@ pub fn project_execution_baseline(
     record: &LogRecord,
 ) -> Result<(), TelemetryStoreError> {
     if let Some(baseline) = core_project_execution_baseline(record) {
-        insert_baseline_tx(tx, &record.agent, &baseline)?;
+        insert_baseline_tx(tx, &baseline)?;
     }
 
     Ok(())

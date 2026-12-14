@@ -380,7 +380,7 @@ pub fn build_query_execution_baselines_query<'a>(
     query: &'a TimeRangeQuery,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new(
-        "SELECT event_id, repo, source, category, command_fingerprint, check_name, cache_state, \
+        "SELECT event_id, repo, agent, source, category, command_fingerprint, check_name, cache_state, \
          host_profile_hash, runner_label, branch_context, base_sha, head_sha, merge_commit_sha, \
          duration_ms, exit_code, conclusion, ts FROM execution_baselines WHERE TRUE",
     );
@@ -745,6 +745,7 @@ pub fn row_to_execution_baseline(
             .try_get("event_id")
             .map_err(|e| map_row_err("event_id", &e))?,
         repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        agent: row.try_get("agent").map_err(|e| map_row_err("agent", &e))?,
         source: row
             .try_get("source")
             .map_err(|e| map_row_err("source", &e))?,
@@ -938,6 +939,7 @@ mod tests {
         assert!(part_qb.sql().contains("AND role = $3"));
 
         let base_qb = build_query_execution_baselines_query(Some("runner_gate"), &range);
+        assert!(base_qb.sql().contains("SELECT event_id, repo, agent,"));
         assert!(base_qb.sql().contains("AND source = $1"));
         assert!(base_qb.sql().contains("AND repo = $2"));
         assert!(base_qb.sql().contains("AND agent = $3"));
