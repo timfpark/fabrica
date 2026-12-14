@@ -343,14 +343,24 @@ pub(crate) fn spawn_sse_stream(
                 };
                 match replay_result {
                     Ok(replayed) if replayed.len() > replay_window => {
-                        let latest_seen = replayed.last().map_or(after_seq, |e| e.seq);
-                        replay_cutoff_seq = Some(latest_seen);
-                        last_emitted_seq = Some(latest_seen);
+                        let latest_seen =
+                            replayed.last().map_or(after_seq, |e| e.seq).max(after_seq);
+                        let latest_seq = tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut shutdown) => return,
+                            res = store.latest_event_seq() => res,
+                        };
+                        let resync_watermark = latest_seq
+                            .ok()
+                            .filter(|&seq| seq >= 0)
+                            .map_or(latest_seen, |seq| seq.max(latest_seen));
+                        replay_cutoff_seq = Some(resync_watermark);
+                        last_emitted_seq = Some(resync_watermark);
                         let frame = build_resync_event(
                             RESYNC_REASON_REPLAY_WINDOW_EXCEEDED,
                             Some(after_seq),
                             replay_window,
-                            Some(latest_seen),
+                            Some(resync_watermark),
                         );
                         if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                             return;
@@ -434,14 +444,23 @@ pub(crate) fn spawn_sse_stream(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let pre_lag_seq = last_emitted_seq.or(initial_watermark);
+                            let latest_seq = tokio::select! {
+                                biased;
+                                () = wait_for_shutdown(&mut shutdown) => break,
+                                res = store.latest_event_seq() => res,
+                            };
+                            let candidate = latest_seq.ok().filter(|&seq| seq >= 0);
                             if last_emitted_seq.is_none() {
                                 last_emitted_seq = initial_watermark;
                             }
+                            let resync_watermark = advance_seq(&mut last_emitted_seq, candidate);
+                            advance_seq(&mut replay_cutoff_seq, resync_watermark);
                             let frame = build_resync_event(
                                 RESYNC_REASON_STREAM_LAGGED,
-                                last_emitted_seq,
+                                pre_lag_seq,
                                 replay_window,
-                                last_emitted_seq,
+                                resync_watermark,
                             );
                             if !send_frame_or_shutdown(&tx, frame, &mut shutdown).await {
                                 break;
@@ -1607,10 +1626,547 @@ mod tests {
             frame.event.as_deref(),
             Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
         );
+        assert_eq!(frame.id.as_deref(), Some("4"));
         let resync: StreamResyncRequiredEvent = serde_json::from_str(&frame.data).unwrap();
         assert_eq!(resync.reason, "replay_window_exceeded");
         assert_eq!(resync.last_event_id, Some(0));
         assert_eq!(resync.replay_window, 2);
+    }
+
+    #[tokio::test]
+    async fn sse_replay_window_exceeded_advances_watermark_to_store_head_for_multi_window_gap() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::new();
+        let now = Utc::now();
+        // Gap of 7 events (> 2 * replay_window where replay_window = 2).
+        let initial: Vec<LogRecord> = (1..=7)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("gap-ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 2,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .header("Last-Event-ID", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("resync frame timeout")
+            .expect("resync frame");
+        assert_eq!(
+            frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(frame.id.as_deref(), Some("7"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_REPLAY_WINDOW_EXCEEDED);
+        assert_eq!(resync.last_event_id, Some(0));
+        assert_eq!(resync.replay_window, 2);
+
+        // A stale buffered event at or below the advanced store head (seq 5 <= 7) must be suppressed.
+        hub.publish_telemetry_event(StoredTelemetryEvent {
+            seq: 5,
+            record: initial[4].clone(),
+        });
+
+        // Immediately reconnecting with the emitted id ("7") must neither re-trigger
+        // replay_window_exceeded nor replay any pre-resync events.
+        let reconnect_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .header("Last-Event-ID", frame.id.as_deref().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconnect_resp.status(), StatusCode::OK);
+        let mut reconnect_reader = SseFrameReader::new(reconnect_resp.into_body());
+
+        let post_ev = sample_heartbeat_event(
+            "gap-ev-8",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Review),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(8),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest {
+            events: vec![post_ev],
+        })
+        .unwrap();
+        let ingest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        // Both the original stream and the reconnected stream receive seq 8 directly.
+        for stream_reader in [&mut reader, &mut reconnect_reader] {
+            let live = tokio::time::timeout(Duration::from_secs(2), stream_reader.next_frame())
+                .await
+                .expect("post-resync live frame timeout")
+                .expect("post-resync live frame");
+            assert_eq!(live.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+            assert_eq!(live.id.as_deref(), Some("8"));
+            let parsed: TelemetryStreamEvent = serde_json::from_str(&live.data).unwrap();
+            assert_eq!(parsed.seq, 8);
+            assert_eq!(parsed.record.event_id, "gap-ev-8");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_replay_window_exceeded_falls_back_to_latest_seen_on_store_error() {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = Utc::now();
+        let initial: Vec<LogRecord> = (1..=7)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("err-gap-ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&initial).await.unwrap();
+        store.fail_next_latest_event_seq("simulated latest_event_seq error");
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 2,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .header("Last-Event-ID", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("fallback resync frame timeout")
+            .expect("fallback resync frame");
+        assert_eq!(
+            frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        // Falls back to latest_seen (3rd row fetched for replay_window=2).
+        assert_eq!(frame.id.as_deref(), Some("3"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_REPLAY_WINDOW_EXCEEDED);
+        assert_eq!(resync.last_event_id, Some(0));
+        assert_eq!(resync.replay_window, 2);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_lagged_advances_watermark_to_store_head_and_suppresses_stale_buffered_events()
+     {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::with_capacity(2);
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 2,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        // Deliver live event seq 1 so last_emitted_seq is 1 before lagging.
+        let now = Utc::now();
+        let ev1 = sample_heartbeat_event(
+            "lag-ev-1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(1),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest { events: vec![ev1] }).unwrap();
+        let ingest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("first live frame timeout")
+            .expect("first live frame");
+        assert_eq!(first.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+        assert_eq!(first.id.as_deref(), Some("1"));
+
+        // Persist seqs 2..=7 in the store, then synchronously overflow the capacity-2 hub so the
+        // subscriber hits RecvError::Lagged with seqs 6 and 7 still sitting in the ring buffer.
+        let lag_batch: Vec<LogRecord> = (2..=7)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("lag-ev-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&lag_batch).await.unwrap();
+        for (seq, record) in (2_i64..).zip(lag_batch) {
+            hub.publish_telemetry_event(StoredTelemetryEvent { seq, record });
+        }
+
+        let resync_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("stream_lagged resync frame timeout")
+            .expect("stream_lagged resync frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("7"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_STREAM_LAGGED);
+        assert_eq!(resync.last_event_id, Some(1));
+        assert_eq!(resync.replay_window, 2);
+
+        // Reconnecting with the advanced watermark ("7") replays zero pre-resync events, and the
+        // existing stream suppresses the stale buffered seqs 6 and 7 before delivering seq 8.
+        let reconnect_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .header("Last-Event-ID", resync_frame.id.as_deref().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconnect_resp.status(), StatusCode::OK);
+        let mut reconnect_reader = SseFrameReader::new(reconnect_resp.into_body());
+
+        let ev8 = sample_heartbeat_event(
+            "lag-ev-8",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Review),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(8),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest { events: vec![ev8] }).unwrap();
+        let ingest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        for stream_reader in [&mut reader, &mut reconnect_reader] {
+            let live = tokio::time::timeout(Duration::from_secs(2), stream_reader.next_frame())
+                .await
+                .expect("post-lag live frame timeout")
+                .expect("post-lag live frame");
+            assert_eq!(live.event.as_deref(), Some(SSE_EVENT_TELEMETRY_EVENT));
+            assert_eq!(live.id.as_deref(), Some("8"));
+            let parsed: TelemetryStreamEvent = serde_json::from_str(&live.data).unwrap();
+            assert_eq!(parsed.seq, 8);
+            assert_eq!(parsed.record.event_id, "lag-ev-8");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_stream_lagged_falls_back_to_pre_lag_watermark_on_store_error_and_stays_monotonic()
+    {
+        use crate::http::{
+            NoopRepoSyncStatusProvider, TelemetryServerConfig, build_telemetry_router,
+        };
+        use crate::test_support::{InMemoryTelemetryStore, sample_heartbeat_event};
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use fabrica_core::secret::SecretRedactor;
+        use fabrica_core::stage::Stage;
+        use fabrica_core::telemetry::RunnerState;
+        use fabrica_core::telemetry_api::IngestEventsRequest;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let hub = TelemetryEventHub::with_capacity(2);
+        let app = build_telemetry_router(
+            store.clone(),
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::new(),
+            TelemetryServerConfig {
+                stream_replay_window: 2,
+                stream_heartbeat_interval: Duration::from_secs(60),
+                event_hub: Some(hub.clone()),
+                ..TelemetryServerConfig::default()
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stream/events?topics=events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut reader = SseFrameReader::new(resp.into_body());
+
+        let now = Utc::now();
+        let ev1 = sample_heartbeat_event(
+            "lag-err-1",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(1),
+        );
+        let body = serde_json::to_vec(&IngestEventsRequest { events: vec![ev1] }).unwrap();
+        let ingest_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ingest_resp.status(), StatusCode::OK);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("first live frame timeout")
+            .expect("first live frame");
+        assert_eq!(first.id.as_deref(), Some("1"));
+
+        let lag_batch: Vec<LogRecord> = (2..=6)
+            .map(|i| {
+                sample_heartbeat_event(
+                    &format!("lag-err-{i}"),
+                    "octo/demo",
+                    "agent-a[bot]",
+                    "run-1",
+                    RunnerState::Active,
+                    Some(Stage::Implementation),
+                    Some(now),
+                    30,
+                    now + chrono::Duration::seconds(i),
+                )
+            })
+            .collect();
+        store.ingest_events(&lag_batch).await.unwrap();
+        store.fail_next_latest_event_seq("simulated lag latest_event_seq error");
+        for (seq, record) in (2_i64..).zip(lag_batch) {
+            hub.publish_telemetry_event(StoredTelemetryEvent { seq, record });
+        }
+
+        let resync_frame = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("stream_lagged fallback frame timeout")
+            .expect("stream_lagged fallback frame");
+        assert_eq!(
+            resync_frame.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(resync_frame.id.as_deref(), Some("1"));
+        let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+        assert_eq!(resync.reason, RESYNC_REASON_STREAM_LAGGED);
+        assert_eq!(resync.last_event_id, Some(1));
+        assert_eq!(resync.replay_window, 2);
+
+        // Now verify monotonicity when the connection's watermark is ahead of latest_event_seq():
+        // publish a synthetic seq 20 event (store head is still 6), read it, then lag again.
+        let synthetic_high = sample_heartbeat_event(
+            "lag-high-20",
+            "octo/demo",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now),
+            30,
+            now + chrono::Duration::seconds(20),
+        );
+        hub.publish_telemetry_event(StoredTelemetryEvent {
+            seq: 20,
+            record: synthetic_high.clone(),
+        });
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+                .await
+                .expect("wait for seq 20 timeout")
+                .expect("wait for seq 20");
+            if f.id.as_deref() == Some("20") {
+                break;
+            }
+        }
+        for offset in 1..=5 {
+            hub.publish_telemetry_event(StoredTelemetryEvent {
+                seq: 20 + offset,
+                record: synthetic_high.clone(),
+            });
+        }
+
+        let monotonic_resync = tokio::time::timeout(Duration::from_secs(2), reader.next_frame())
+            .await
+            .expect("monotonic resync timeout")
+            .expect("monotonic resync");
+        assert_eq!(
+            monotonic_resync.event.as_deref(),
+            Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+        );
+        assert_eq!(monotonic_resync.id.as_deref(), Some("20"));
+        let parsed: StreamResyncRequiredEvent =
+            serde_json::from_str(&monotonic_resync.data).unwrap();
+        assert_eq!(parsed.reason, RESYNC_REASON_STREAM_LAGGED);
+        assert_eq!(parsed.last_event_id, Some(20));
     }
 
     #[tokio::test]
