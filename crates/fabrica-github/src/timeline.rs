@@ -2,15 +2,16 @@ use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::agent::pr_body_links_issue_authoritatively;
 use fabrica_core::diagnostics::validate_read_only_token;
+use fabrica_core::http::{parse_next_link_url, requested_per_page};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
     BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
     GitHubTimelineClientError, StoredGitHubTimelineEvent,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, LINK, RETRY_AFTER};
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration as StdDuration;
@@ -21,9 +22,10 @@ use url::Url;
 pub const DEFAULT_TIMELINE_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 /// Default per-request timeout for [`HttpGitHubTimelineClient`].
 pub const DEFAULT_TIMELINE_REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// Default safety cap on REST pages followed per paginated timeline/issues read.
+pub const DEFAULT_TIMELINE_MAX_PAGINATION_PAGES: usize = 20;
 
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
-const MAX_PAGINATION_PAGES: usize = 20;
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
@@ -61,6 +63,7 @@ struct CachedRepoToken {
 pub struct HttpGitHubTimelineClient {
     credential_source: TimelineCredentialSource,
     api_base_url: String,
+    max_pagination_pages: usize,
     http: Client,
     redactor: Arc<RwLock<SecretRedactor>>,
     cached_tokens: AsyncMutex<BTreeMap<String, CachedRepoToken>>,
@@ -101,6 +104,7 @@ impl HttpGitHubTimelineClient {
         Ok(Self {
             credential_source,
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            max_pagination_pages: DEFAULT_TIMELINE_MAX_PAGINATION_PAGES,
             http,
             redactor: Arc::new(RwLock::new(redactor)),
             cached_tokens: AsyncMutex::new(BTreeMap::new()),
@@ -166,6 +170,14 @@ impl HttpGitHubTimelineClient {
     #[must_use]
     pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.api_base_url = base_url.into();
+        self
+    }
+
+    /// Overrides the deterministic safety cap on REST pages followed per paginated read
+    /// (minimum `1`).
+    #[must_use]
+    pub fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
+        self.max_pagination_pages = max_pages.max(1);
         self
     }
 
@@ -250,7 +262,7 @@ impl HttpGitHubTimelineClient {
         repo: &str,
         url: &str,
         etag: Option<&str>,
-    ) -> Result<ConditionalResponse<RawPage>, GitHubTimelineClientError> {
+    ) -> Result<RawConditionalPage, GitHubTimelineClientError> {
         let can_retry_auth = matches!(
             self.credential_source,
             TimelineCredentialSource::GitHubApp { .. }
@@ -279,7 +291,8 @@ impl HttpGitHubTimelineClient {
 
             let status = resp.status();
             if status == StatusCode::NOT_MODIFIED {
-                return Ok(ConditionalResponse::NotModified);
+                let link = combine_link_headers(resp.headers())?;
+                return Ok(RawConditionalPage::NotModified { link });
             }
 
             let response_etag = resp
@@ -287,11 +300,7 @@ impl HttpGitHubTimelineClient {
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned);
-            let next_url = resp
-                .headers()
-                .get(LINK)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|link| parse_next_link(link, &self.api_base_url));
+            let link_result = combine_link_headers(resp.headers());
             let rate_limit_remaining = resp
                 .headers()
                 .get("x-ratelimit-remaining")
@@ -337,8 +346,9 @@ impl HttpGitHubTimelineClient {
                 return Err(GitHubTimelineClientError::Request(detail));
             }
 
-            return Ok(ConditionalResponse::Modified {
-                value: RawPage { body, next_url },
+            let link = link_result?;
+            return Ok(RawConditionalPage::Modified {
+                page: RawPage { body, link },
                 etag: response_etag,
             });
         }
@@ -355,44 +365,148 @@ impl HttpGitHubTimelineClient {
     where
         T: serde::de::DeserializeOwned,
     {
+        let redactor = self.redactor_snapshot();
+        let per_page = requested_per_page(initial_url);
+        let canonical_initial_url = Url::parse(initial_url).map_or_else(
+            |_| initial_url.to_string(),
+            |mut parsed| {
+                parsed.set_fragment(None);
+                parsed.to_string()
+            },
+        );
+
+        let mut visited_urls = HashSet::new();
+        visited_urls.insert(canonical_initial_url);
+
         let first = self.get_conditional_raw(repo, initial_url, etag).await?;
         let (first_page, first_etag) = match first {
-            ConditionalResponse::NotModified => return Ok(ConditionalResponse::NotModified),
-            ConditionalResponse::Modified { value, etag } => (value, etag),
+            RawConditionalPage::NotModified { link } => {
+                let next_on_304 = match link.as_deref() {
+                    Some(header) => {
+                        parse_next_link_url(header, &self.api_base_url).map_err(|e| {
+                            GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
+                        })?
+                    }
+                    None => None,
+                };
+                if next_on_304.is_none() {
+                    return Ok(ConditionalResponse::NotModified);
+                }
+                // A 304 Not Modified carrying `Link: ...; rel="next"` indicates that a full page 1
+                // now spills onto page 2+ while page 1's ETag stayed unchanged. Re-fetch page 1
+                // uncached so the caller receives the full collection and evicts the stale ETag.
+                match self.get_conditional_raw(repo, initial_url, None).await? {
+                    RawConditionalPage::NotModified { .. } => {
+                        return Err(GitHubTimelineClientError::Request(
+                            "unexpected HTTP 304 Not Modified on uncached pagination re-fetch"
+                                .to_string(),
+                        ));
+                    }
+                    RawConditionalPage::Modified { page, etag } => (page, etag),
+                }
+            }
+            RawConditionalPage::Modified { page, etag } => (page, etag),
         };
 
-        let redactor = self.redactor_snapshot();
         let mut items: Vec<T> = serde_json::from_str(&first_page.body)
             .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
-        let mut next_url = first_page.next_url;
+        let first_page_len = items.len();
+        let mut next_url = match first_page.link.as_deref() {
+            Some(header) => parse_next_link_url(header, &self.api_base_url)
+                .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?,
+            None => None,
+        };
         let is_multi_page = next_url.is_some();
 
-        for _ in 1..MAX_PAGINATION_PAGES {
-            let Some(url) = next_url.take() else {
-                break;
+        for page_index in 0..self.max_pagination_pages {
+            let Some(next) = next_url.take() else {
+                // Only return page 1's ETag for strictly partial single-page responses
+                // (`first_page_len < per_page`); full-page (`>= per_page`) and multi-page
+                // responses suppress ETag so newly appended items on page 2+ are never masked
+                // by a page-1 304 Not Modified.
+                let etag = if is_multi_page || first_page_len >= per_page {
+                    None
+                } else {
+                    first_etag
+                };
+                return Ok(ConditionalResponse::Modified { value: items, etag });
             };
-            let page = match self.get_conditional_raw(repo, &url, None).await? {
-                ConditionalResponse::NotModified => break,
-                ConditionalResponse::Modified { value, .. } => value,
+
+            if !visited_urls.insert(next.clone()) {
+                return Err(GitHubTimelineClientError::Request(redactor.redact(
+                    &format!("pagination loop detected: repeated next URL '{next}'"),
+                )));
+            }
+
+            if page_index + 1 >= self.max_pagination_pages {
+                return Err(GitHubTimelineClientError::Request(redactor.redact(
+                    &format!(
+                        "pagination safety limit of {} pages exceeded for '{initial_url}'",
+                        self.max_pagination_pages
+                    ),
+                )));
+            }
+
+            let page = match self.get_conditional_raw(repo, &next, None).await? {
+                RawConditionalPage::NotModified { .. } => {
+                    return Err(GitHubTimelineClientError::Request(redactor.redact(
+                        &format!(
+                            "unexpected HTTP 304 Not Modified on uncached pagination page '{next}'"
+                        ),
+                    )));
+                }
+                RawConditionalPage::Modified { page, .. } => page,
             };
             let mut page_items: Vec<T> = serde_json::from_str(&page.body)
                 .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
             items.append(&mut page_items);
-            next_url = page.next_url;
+            next_url = match page.link.as_deref() {
+                Some(header) => parse_next_link_url(header, &self.api_base_url).map_err(|e| {
+                    GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
+                })?,
+                None => None,
+            };
         }
 
-        // Only return page 1's ETag for single-page responses; on multi-page chronological
-        // timelines, new events append to later pages while page 1's ETag remains unchanged.
-        Ok(ConditionalResponse::Modified {
-            value: items,
-            etag: if is_multi_page { None } else { first_etag },
-        })
+        Err(GitHubTimelineClientError::Request(redactor.redact(
+            &format!(
+                "pagination safety limit of {} pages exceeded for '{initial_url}'",
+                self.max_pagination_pages
+            ),
+        )))
     }
+}
+
+enum RawConditionalPage {
+    NotModified { link: Option<String> },
+    Modified { page: RawPage, etag: Option<String> },
 }
 
 struct RawPage {
     body: String,
-    next_url: Option<String>,
+    link: Option<String>,
+}
+
+fn combine_link_headers(headers: &HeaderMap) -> Result<Option<String>, GitHubTimelineClientError> {
+    let mut combined = String::new();
+    for value in headers.get_all(LINK) {
+        let raw = value.to_str().map_err(|e| {
+            GitHubTimelineClientError::Request(format!("invalid Link header value: {e}"))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        combined.push_str(trimmed);
+    }
+    if combined.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(combined))
+    }
 }
 
 fn validate_repo_slug(repo: &str) -> Result<(&str, &str), GitHubTimelineClientError> {
@@ -416,27 +530,6 @@ fn validate_repo_slug(repo: &str) -> Result<(&str, &str), GitHubTimelineClientEr
         )));
     }
     Ok((owner, name))
-}
-
-fn parse_next_link(link_header: &str, api_base_url: &str) -> Option<String> {
-    let base = Url::parse(api_base_url).ok()?;
-    for part in link_header.split(',') {
-        let mut sections = part.split(';').map(str::trim);
-        let url_part = sections.next()?;
-        let is_next = sections.any(|param| param.eq_ignore_ascii_case("rel=\"next\""));
-        if !is_next {
-            continue;
-        }
-        let raw_url = url_part.strip_prefix('<')?.strip_suffix('>')?.trim();
-        let candidate = Url::parse(raw_url).ok()?;
-        if candidate.scheme() == base.scheme()
-            && candidate.host_str() == base.host_str()
-            && candidate.port_or_known_default() == base.port_or_known_default()
-        {
-            return Some(candidate.to_string());
-        }
-    }
-    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -698,10 +791,10 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
             let redactor = self.redactor_snapshot();
 
             match self.get_conditional_raw(repo, &url, etag).await? {
-                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
-                ConditionalResponse::Modified { value, etag } => {
+                RawConditionalPage::NotModified { .. } => Ok(ConditionalResponse::NotModified),
+                RawConditionalPage::Modified { page, etag } => {
                     let parsed: ApiIssueResponse =
-                        serde_json::from_str(&value.body).map_err(|e| {
+                        serde_json::from_str(&page.body).map_err(|e| {
                             GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
                         })?;
                     Ok(ConditionalResponse::Modified {
@@ -729,9 +822,9 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
             let redactor = self.redactor_snapshot();
 
             match self.get_conditional_raw(repo, &url, etag).await? {
-                ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
-                ConditionalResponse::Modified { value, etag } => {
-                    let parsed: ApiPrResponse = serde_json::from_str(&value.body).map_err(|e| {
+                RawConditionalPage::NotModified { .. } => Ok(ConditionalResponse::NotModified),
+                RawConditionalPage::Modified { page, etag } => {
+                    let parsed: ApiPrResponse = serde_json::from_str(&page.body).map_err(|e| {
                         GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
                     })?;
                     Ok(ConditionalResponse::Modified {
@@ -1351,5 +1444,428 @@ mod tests {
         .expect("client request timeout should fire well before outer timeout");
 
         assert!(matches!(result, Err(GitHubTimelineClientError::Request(_))));
+    }
+
+    fn make_timeline_events_json(start_id: u64, count: usize) -> String {
+        let events: Vec<serde_json::Value> = (0..count)
+            .map(|offset| {
+                let id = start_id + offset as u64;
+                serde_json::json!({
+                    "id": id,
+                    "event": "labeled",
+                    "actor": { "login": "octocat" },
+                    "label": { "name": format!("tag-{id}") },
+                    "created_at": "2026-12-13T10:00:00Z"
+                })
+            })
+            .collect();
+        serde_json::to_string(&events).unwrap()
+    }
+
+    fn extract_host(req: &str) -> &str {
+        req.lines()
+            .find_map(|l| {
+                l.strip_prefix("host: ")
+                    .or_else(|| l.strip_prefix("Host: "))
+            })
+            .expect("HTTP Host header present")
+            .trim()
+    }
+
+    #[tokio::test]
+    async fn full_100_item_timeline_suppresses_etag_and_discovers_event_101_on_next_poll() {
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_srv = Arc::clone(&phase);
+
+        let base_url = spawn_mock_server(move |req| {
+            let host = extract_host(&req);
+            if req.contains("/issues?") {
+                // 50 issues + 50 PRs = 100 raw items on page 1 -> full page must suppress ETag
+                // even though PRs are filtered out afterwards.
+                let items: Vec<serde_json::Value> = (1..=100)
+                    .map(|num| {
+                        let mut obj = serde_json::json!({
+                            "number": num,
+                            "state": "open",
+                            "state_reason": null,
+                            "labels": [],
+                            "created_at": "2026-12-13T10:00:00Z",
+                            "closed_at": null,
+                            "updated_at": "2026-12-13T10:05:00Z"
+                        });
+                        if num > 50 {
+                            obj["pull_request"] = serde_json::json!({
+                                "url": format!("https://api.github.com/repos/octo/demo/pulls/{num}")
+                            });
+                        }
+                        obj
+                    })
+                    .collect();
+                let body = serde_json::to_string(&items).unwrap();
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"issues-100\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            if req.contains("page=2") {
+                let body = make_timeline_events_json(101, 1);
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            match phase_srv.load(Ordering::SeqCst) {
+                0 => {
+                    // Poll 1: 99 events (partial page -> ETag retained).
+                    let body = make_timeline_events_json(1, 99);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"tl-99\"\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                1 => {
+                    // Poll 2: still 99 events -> 304 Not Modified.
+                    assert!(req.contains("if-none-match: W/\"tl-99\""));
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                }
+                2 => {
+                    // Poll 3: grows to exactly 100 events with no Link header.
+                    assert!(req.contains("if-none-match: W/\"tl-99\""));
+                    let body = make_timeline_events_json(1, 100);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"tl-100\"\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                _ => {
+                    // Poll 4: event 101 arrives on page 2. Client must NOT send If-None-Match
+                    // because the 100-item response suppressed the ETag.
+                    assert!(!req.to_ascii_lowercase().contains("if-none-match:"));
+                    let body = make_timeline_events_json(1, 100);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"tl-100\"\r\nLink: <http://{host}/repos/octo/demo/issues/262/timeline?per_page=100&page=2>; rel=\"next\"\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            }
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_100_boundary"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        // Poll 1: 99 events -> returns ETag.
+        let ConditionalResponse::Modified {
+            value: evs_99,
+            etag: etag_99,
+        } = client
+            .fetch_issue_timeline("octo/demo", 262, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified for 99-item timeline");
+        };
+        assert_eq!(evs_99.len(), 99);
+        assert_eq!(etag_99.as_deref(), Some("W/\"tl-99\""));
+
+        // Poll 2: 99 events unchanged -> 304 Not Modified.
+        phase.store(1, Ordering::SeqCst);
+        let not_mod = client
+            .fetch_issue_timeline("octo/demo", 262, etag_99.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(not_mod, ConditionalResponse::NotModified);
+
+        // Poll 3: 100 events (exact page boundary) -> ETag must be suppressed (`None`).
+        phase.store(2, Ordering::SeqCst);
+        let ConditionalResponse::Modified {
+            value: evs_100,
+            etag: etag_100,
+        } = client
+            .fetch_issue_timeline("octo/demo", 262, etag_99.as_deref())
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified for 100-item timeline");
+        };
+        assert_eq!(evs_100.len(), 100);
+        assert_eq!(etag_100, None);
+
+        // Poll 4: event 101 arrives on page 2 -> reconciler polls with `etag_100` (`None`) and sees it.
+        phase.store(3, Ordering::SeqCst);
+        let ConditionalResponse::Modified {
+            value: evs_101,
+            etag: etag_101,
+        } = client
+            .fetch_issue_timeline("octo/demo", 262, etag_100.as_deref())
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified for 101-item timeline");
+        };
+        assert_eq!(evs_101.len(), 101);
+        assert_eq!(evs_101[100].github_event_id, "101");
+        assert_eq!(etag_101, None);
+
+        // Full 100-item raw `/issues` page (50 issues + 50 filtered PRs) also suppresses ETag.
+        let since = DateTime::parse_from_rfc3339("2026-12-13T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ConditionalResponse::Modified {
+            value: issues,
+            etag: issues_etag,
+        } = client
+            .list_recently_updated_issues("octo/demo", since, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified for full /issues page");
+        };
+        assert_eq!(issues.len(), 50);
+        assert_eq!(issues_etag, None);
+    }
+
+    #[tokio::test]
+    async fn not_modified_304_with_next_link_refetches_uncached_and_evicts_etag() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let base_url = spawn_mock_server(move |req| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+            let host = extract_host(&req);
+
+            if n == 0 {
+                assert!(req.contains("if-none-match: W/\"stale-100\""));
+                return format!(
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: W/\"stale-100\"\r\nLink: <http://{host}/repos/octo/demo/issues/262/timeline?per_page=100&page=2>; rel=\"next\"\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+
+            if req.contains("page=2") {
+                let body = make_timeline_events_json(101, 1);
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+
+            // Uncached page 1 re-fetch triggered by 304 + rel="next".
+            assert!(!req.to_ascii_lowercase().contains("if-none-match:"));
+            let body = make_timeline_events_json(1, 100);
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nETag: W/\"stale-100\"\r\nLink: <http://{host}/repos/octo/demo/issues/262/timeline?per_page=100&page=2>; rel=\"next\"\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_304_link"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_issue_timeline("octo/demo", 262, Some("W/\"stale-100\""))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified after 304 carrying rel=next");
+        };
+        assert_eq!(value.len(), 101);
+        assert_eq!(value[100].github_event_id, "101");
+        assert_eq!(etag, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn combines_multiple_link_headers_comma_query_params_and_rfc8288_rels() {
+        let base_url = spawn_mock_server(|req| {
+            let host = extract_host(&req);
+            if req.contains("page=3") {
+                assert!(req.contains("labels=a,b"));
+                let body = make_timeline_events_json(3, 1);
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            if req.contains("page=2") {
+                assert!(req.contains("labels=a,b"));
+                let body = make_timeline_events_json(2, 1);
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://{host}/api/v3/repos/octo/demo/issues/45/timeline?labels=a,b&per_page=100&page=3>; rel=\"collection next\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            // Page 1 returns two separate Link headers, with rel=next unquoted in the second
+            // header and a comma inside the query string.
+            let body = make_timeline_events_json(1, 1);
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://{host}/api/v3/repos/octo/demo/issues/45/timeline?page=1>; rel=\"first\"\r\nLink: <http://{host}/api/v3/repos/octo/demo/issues/45/timeline?labels=a,b&per_page=100&page=2>; rel=next\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_multi_link"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(format!("{base_url}/api/v3"));
+
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_issue_timeline("octo/demo", 45, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified response across 3 pages");
+        };
+        assert_eq!(etag, None);
+        let ids: Vec<&str> = value.iter().map(|e| e.github_event_id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_host_userinfo_and_outside_base_path_links() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let base_url = spawn_mock_server(move |req| {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            let host = extract_host(&req);
+
+            if req.contains("/issues/1/timeline") {
+                return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <https://evil.example.com/repos/octo/demo/issues/1/timeline?page=2>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+                    .to_string();
+            }
+            if req.contains("/issues/2/timeline") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://attacker@{host}/api/v3/repos/octo/demo/issues/2/timeline?page=2>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+                );
+            }
+            if req.contains("/issues/3/timeline") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://{host}/repos/octo/demo/issues/3/timeline?page=2>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+                );
+            }
+            // Issue 4: cross-host Link on 304 Not Modified must also fail closed without re-fetching.
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nLink: <https://evil.example.com/api/v3/repos/octo/demo/issues/4/timeline?page=2>; rel=\"next\"\r\nContent-Length: 0\r\n\r\n"
+                .to_string()
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_link_security"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(format!("{base_url}/api/v3"));
+
+        for (issue, etag) in [(1, None), (2, None), (3, None), (4, Some("W/\"e4\""))] {
+            let err = client
+                .fetch_issue_timeline("octo/demo", issue, etag)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, GitHubTimelineClientError::Request(_)),
+                "issue {issue} should reject unsafe Link with Request error, got {err:?}"
+            );
+        }
+        // Exactly one request per rejected case — no second request ever issued.
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn detects_pagination_loops_and_enforces_page_cap() {
+        // 1. Self-looping next link fails on page 1 without issuing a second request.
+        let self_loop_calls = Arc::new(AtomicUsize::new(0));
+        let self_loop_srv = Arc::clone(&self_loop_calls);
+        let self_loop_base = spawn_mock_server(move |req| {
+            self_loop_srv.fetch_add(1, Ordering::SeqCst);
+            let host = extract_host(&req);
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://{host}/repos/octo/demo/issues/10/timeline?per_page=100>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+            )
+        })
+        .await;
+        let client_self = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_loop_1"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(self_loop_base);
+        let err = client_self
+            .fetch_issue_timeline("octo/demo", 10, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GitHubTimelineClientError::Request(msg) if msg.contains("loop")));
+        assert_eq!(self_loop_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Two-page cycle (page 1 -> page 2 -> page 1) fails without re-fetching page 1.
+        let cycle_calls = Arc::new(AtomicUsize::new(0));
+        let cycle_srv = Arc::clone(&cycle_calls);
+        let cycle_base = spawn_mock_server(move |req| {
+            cycle_srv.fetch_add(1, Ordering::SeqCst);
+            let host = extract_host(&req);
+            let next = if req.contains("page=2") {
+                format!("http://{host}/repos/octo/demo/issues/11/timeline?per_page=100")
+            } else {
+                format!("http://{host}/repos/octo/demo/issues/11/timeline?per_page=100&page=2")
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <{next}>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+            )
+        })
+        .await;
+        let client_cycle = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_loop_2"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(cycle_base);
+        let err = client_cycle
+            .fetch_issue_timeline("octo/demo", 11, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GitHubTimelineClientError::Request(msg) if msg.contains("loop")));
+        assert_eq!(cycle_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Deterministic page cap errors explicitly instead of silently truncating.
+        let cap_calls = Arc::new(AtomicUsize::new(0));
+        let cap_srv = Arc::clone(&cap_calls);
+        let cap_base = spawn_mock_server(move |req| {
+            let n = cap_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let host = extract_host(&req);
+            let next_page = n + 1;
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nLink: <http://{host}/repos/octo/demo/issues/12/timeline?per_page=100&page={next_page}>; rel=\"next\"\r\nContent-Length: 2\r\n\r\n[]"
+            )
+        })
+        .await;
+        let client_cap = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_cap"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(cap_base)
+        .with_max_pagination_pages(2);
+        let err = client_cap
+            .fetch_issue_timeline("octo/demo", 12, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GitHubTimelineClientError::Request(msg) if msg.contains("safety limit"))
+        );
+        assert_eq!(cap_calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -1,11 +1,14 @@
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use url::Url;
 
 /// Remaining primary rate-limit threshold at which adaptive backoff activates proactively.
 pub const LOW_RATE_LIMIT_THRESHOLD: u32 = 25;
 pub const DEFAULT_BASE_BACKOFF_MS: u64 = 500;
 pub const MAX_ADAPTIVE_BACKOFF_SECONDS: u64 = 120;
+/// Default page size used by GitHub REST list endpoints when `per_page` is omitted.
+pub const DEFAULT_GITHUB_REST_PER_PAGE: usize = 30;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RateLimitInfo {
@@ -31,6 +34,44 @@ pub enum HttpParseError {
 
     #[error("invalid HTTP status line: '{0}'")]
     InvalidStatusLine(String),
+}
+
+/// Validated `rel="next"` target parsed from one or more RFC 8288 HTTP `Link` headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedNextLink {
+    /// Canonical absolute URL (fragment stripped) validated against the configured API base URL.
+    pub url: String,
+    /// Path relative to the configured API base path, plus optional query string (for `gh api`).
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HttpLinkError {
+    #[error("empty rel=\"next\" URL in Link header")]
+    EmptyNextUrl,
+
+    #[error("invalid configured GitHub API base URL '{base_url}': {detail}")]
+    InvalidApiBaseUrl { base_url: String, detail: String },
+
+    #[error("configured GitHub API base URL '{0}' must be an http(s) URL with a host")]
+    UnsupportedApiBaseUrl(String),
+
+    #[error("rejected protocol-relative pagination Link URL '{0}'")]
+    ProtocolRelativeUrl(String),
+
+    #[error("invalid relative pagination Link URL '{url}': {detail}")]
+    InvalidRelativeUrl { url: String, detail: String },
+
+    #[error("invalid pagination Link URL '{url}': {detail}")]
+    InvalidUrl { url: String, detail: String },
+
+    #[error(
+        "rejected cross-host or mismatched-origin pagination Link URL (expected origin '{expected_origin}')"
+    )]
+    OriginMismatch { expected_origin: String },
+
+    #[error("rejected pagination Link URL outside configured API base path '{base_prefix}'")]
+    OutsideBasePath { base_prefix: String },
 }
 
 /// Parses `gh api --include` raw stdout containing HTTP response headers and body.
@@ -232,6 +273,228 @@ fn scale_jitter_ms(max_ms: u64, jitter_unit: f64) -> u64 {
     max_ms.saturating_mul(basis_points) / 10_000
 }
 
+fn split_link_header_entries(header: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '<' => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            '"' if !in_angle => in_quotes = true,
+            ',' if !in_angle => {
+                entries.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&header[start..]);
+    entries
+}
+
+fn split_link_params(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in params.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ';' => {
+                parts.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
+}
+
+fn link_entry_target_and_is_next(entry: &str) -> Option<(&str, bool)> {
+    let trimmed = entry.trim();
+    let rest = trimmed.strip_prefix('<')?;
+    let (target, params) = rest.split_once('>')?;
+    let mut is_next = false;
+    for param in split_link_params(params) {
+        let Some((name, val)) = param.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("rel") {
+            continue;
+        }
+        let val_trimmed = val.trim();
+        let unquoted = val_trimmed
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(val_trimmed);
+        if unquoted
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("next"))
+        {
+            is_next = true;
+            break;
+        }
+    }
+    Some((target.trim(), is_next))
+}
+
+/// Returns `true` if `link_header` contains an RFC 8288 link entry whose `rel` parameter includes
+/// the `next` relation token (quoted, unquoted, or space-separated).
+#[must_use]
+pub fn link_header_has_next_rel(link_header: &str) -> bool {
+    split_link_header_entries(link_header)
+        .into_iter()
+        .filter_map(link_entry_target_and_is_next)
+        .any(|(_, is_next)| is_next)
+}
+
+/// Extracts the requested `per_page` query parameter from a REST URL or relative endpoint,
+/// falling back to GitHub's default REST page size (`30`) when absent or unparseable.
+#[must_use]
+pub fn requested_per_page(url_or_endpoint: &str) -> usize {
+    let Some((_, query)) = url_or_endpoint.split_once('?') else {
+        return DEFAULT_GITHUB_REST_PER_PAGE;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| *k == "per_page")
+        .filter_map(|(_, v)| v.parse::<usize>().ok())
+        .next_back()
+        .unwrap_or(DEFAULT_GITHUB_REST_PER_PAGE)
+}
+
+/// Parses an RFC 8288 `Link` header value (possibly comma-combined from multiple `Link` headers),
+/// locates the first `rel="next"` entry, and validates that its target shares `api_base_url`'s
+/// scheme, host, port, empty userinfo, and API base path prefix.
+pub fn parse_next_link(
+    link_header: &str,
+    api_base_url: &str,
+) -> Result<Option<ValidatedNextLink>, HttpLinkError> {
+    let next_target = split_link_header_entries(link_header)
+        .into_iter()
+        .filter_map(link_entry_target_and_is_next)
+        .find_map(|(target, is_next)| is_next.then_some(target));
+
+    let Some(raw_url) = next_target else {
+        return Ok(None);
+    };
+    if raw_url.is_empty() {
+        return Err(HttpLinkError::EmptyNextUrl);
+    }
+
+    let base = Url::parse(api_base_url).map_err(|e| HttpLinkError::InvalidApiBaseUrl {
+        base_url: api_base_url.to_string(),
+        detail: e.to_string(),
+    })?;
+    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+        return Err(HttpLinkError::UnsupportedApiBaseUrl(
+            api_base_url.to_string(),
+        ));
+    }
+
+    if raw_url.starts_with("//") {
+        return Err(HttpLinkError::ProtocolRelativeUrl(raw_url.to_string()));
+    }
+
+    let mut candidate = if raw_url.starts_with('/') {
+        base.join(raw_url)
+            .map_err(|e| HttpLinkError::InvalidRelativeUrl {
+                url: raw_url.to_string(),
+                detail: e.to_string(),
+            })?
+    } else {
+        Url::parse(raw_url).map_err(|e| HttpLinkError::InvalidUrl {
+            url: raw_url.to_string(),
+            detail: e.to_string(),
+        })?
+    };
+
+    if candidate.scheme() != base.scheme()
+        || candidate.host_str() != base.host_str()
+        || candidate.port_or_known_default() != base.port_or_known_default()
+        || !candidate.username().is_empty()
+        || candidate.password().is_some()
+    {
+        return Err(HttpLinkError::OriginMismatch {
+            expected_origin: base.origin().ascii_serialization(),
+        });
+    }
+
+    candidate.set_fragment(None);
+
+    let base_prefix = base.path().trim_end_matches('/');
+    let rel_path = if base_prefix.is_empty() {
+        candidate.path()
+    } else if candidate.path() == base_prefix {
+        "/"
+    } else if candidate.path().starts_with(&format!("{base_prefix}/")) {
+        &candidate.path()[base_prefix.len()..]
+    } else {
+        return Err(HttpLinkError::OutsideBasePath {
+            base_prefix: base_prefix.to_string(),
+        });
+    };
+
+    let endpoint = match candidate.query() {
+        Some(query) => format!("{rel_path}?{query}"),
+        None => rel_path.to_string(),
+    };
+
+    Ok(Some(ValidatedNextLink {
+        url: candidate.to_string(),
+        endpoint,
+    }))
+}
+
+/// Parses and validates a `rel="next"` `Link` header target, returning the relative API endpoint
+/// (path relative to `api_base_url` plus optional query string).
+pub fn parse_next_link_endpoint(
+    link_header: &str,
+    api_base_url: &str,
+) -> Result<Option<String>, HttpLinkError> {
+    Ok(parse_next_link(link_header, api_base_url)?.map(|next| next.endpoint))
+}
+
+/// Parses and validates a `rel="next"` `Link` header target, returning the canonical absolute URL.
+pub fn parse_next_link_url(
+    link_header: &str,
+    api_base_url: &str,
+) -> Result<Option<String>, HttpLinkError> {
+    Ok(parse_next_link(link_header, api_base_url)?.map(|next| next.url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +591,125 @@ Link: <https://api.github.com/repos/o/r/issues?page=5>; rel=\"last\"\r\n\
             retry_after_seconds: None,
         };
         assert_eq!(compute_rate_limit_backoff(200, &healthy, now, 0, 0.5), None);
+    }
+
+    #[test]
+    fn parses_rfc8288_link_headers_with_commas_unquoted_and_multitoken_rels() {
+        let base = "https://api.github.com";
+
+        // Comma-bearing query parameter and quoted semicolon inside another parameter.
+        let header = "<https://api.github.com/repos/o/r/issues?page=1>; rel=\"prev\", \
+                      <https://api.github.com/repos/o/r/issues?labels=a,b&page=2#frag>; title=\"p2; rel=last\"; rel=\"collection next\"";
+        assert!(link_header_has_next_rel(header));
+        let parsed = parse_next_link(header, base).unwrap().unwrap();
+        assert_eq!(
+            parsed.url,
+            "https://api.github.com/repos/o/r/issues?labels=a,b&page=2"
+        );
+        assert_eq!(parsed.endpoint, "/repos/o/r/issues?labels=a,b&page=2");
+
+        // Unquoted rel=next.
+        let unquoted = "<https://api.github.com/repos/o/r/issues?page=3>; rel=next";
+        assert!(link_header_has_next_rel(unquoted));
+        assert_eq!(
+            parse_next_link_url(unquoted, base).unwrap().as_deref(),
+            Some("https://api.github.com/repos/o/r/issues?page=3")
+        );
+
+        // Quoted parameter containing `rel=next` must not falsely trigger next relation.
+        let deceptive_title = "<https://api.github.com/repos/o/r/issues?page=9>; title=\"foo; rel=next; bar\"; rel=\"last\"";
+        assert!(!link_header_has_next_rel(deceptive_title));
+        assert_eq!(parse_next_link(deceptive_title, base).unwrap(), None);
+
+        // Relative path under GHE base path prefix.
+        let ghe_base = "https://ghe.example.com/api/v3";
+        let ghe_rel = "</api/v3/repos/o/r/issues?labels=x,y&page=2>; rel=\"next\"";
+        let ghe_parsed = parse_next_link(ghe_rel, ghe_base).unwrap().unwrap();
+        assert_eq!(
+            ghe_parsed.url,
+            "https://ghe.example.com/api/v3/repos/o/r/issues?labels=x,y&page=2"
+        );
+        assert_eq!(ghe_parsed.endpoint, "/repos/o/r/issues?labels=x,y&page=2");
+    }
+
+    #[test]
+    fn rejects_unsafe_or_out_of_scope_next_links() {
+        let base = "https://api.github.com";
+
+        assert!(matches!(
+            parse_next_link(
+                "<https://evil.example.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                base
+            ),
+            Err(HttpLinkError::OriginMismatch { .. })
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<http://api.github.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                base
+            ),
+            Err(HttpLinkError::OriginMismatch { .. })
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<https://api.github.com:8443/repos/o/r/issues?page=2>; rel=\"next\"",
+                base
+            ),
+            Err(HttpLinkError::OriginMismatch { .. })
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<https://attacker@api.github.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                base
+            ),
+            Err(HttpLinkError::OriginMismatch { .. })
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<//evil.example.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                base
+            ),
+            Err(HttpLinkError::ProtocolRelativeUrl(_))
+        ));
+        assert!(matches!(
+            parse_next_link("<>; rel=\"next\"", base),
+            Err(HttpLinkError::EmptyNextUrl)
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<https://ghe.example.com/repos/o/r/issues?page=2>; rel=\"next\"",
+                "https://ghe.example.com/api/v3"
+            ),
+            Err(HttpLinkError::OutsideBasePath { .. })
+        ));
+        assert!(matches!(
+            parse_next_link(
+                "<https://ghe.example.com/api/v30/repos/o/r/issues?page=2>; rel=\"next\"",
+                "https://ghe.example.com/api/v3"
+            ),
+            Err(HttpLinkError::OutsideBasePath { .. })
+        ));
+    }
+
+    #[test]
+    fn requested_per_page_parses_urls_and_endpoints_with_github_default() {
+        assert_eq!(
+            requested_per_page("/repos/o/r/issues/45/timeline?per_page=100"),
+            100
+        );
+        assert_eq!(
+            requested_per_page(
+                "https://api.github.com/repos/o/r/issues?state=all&per_page=50&page=2#top"
+            ),
+            50
+        );
+        assert_eq!(
+            requested_per_page("https://api.github.com/repos/o/r/issues?per_page=20&per_page=75"),
+            75
+        );
+        assert_eq!(
+            requested_per_page("/repos/o/r/issues"),
+            DEFAULT_GITHUB_REST_PER_PAGE
+        );
     }
 }
