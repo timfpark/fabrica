@@ -684,12 +684,17 @@ async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
     Ok(all)
 }
 
+/// Returns `true` when a merged issue carries post-claim runner telemetry.
+///
+/// `human_wait_ms` is intentionally excluded because `decompose_issue_timeline` derives it
+/// from GitHub `needs-human` / `needs-clarification` labels even on unclaimed GitHub-only
+/// issues (`cycle_time_ms == None`), which would otherwise inject `0ms` post-claim samples
+/// into `phase_breakdown`.
 fn has_post_claim_phase_telemetry(phases: &ResolvedPhases) -> bool {
     phases.cycle_time_ms.is_some()
         || phases.active_agent_execution_ms > 0
         || phases.remote_ci_wait_ms > 0
         || phases.peer_review_queue_wait_ms > 0
-        || phases.human_wait_ms > 0
         || phases.unattributed_gap_ms > 0
         || phases.rework_ms > 0
 }
@@ -1579,6 +1584,175 @@ mod tests {
                 .is_none()
         );
         assert_eq!(summary.phase_breakdown.rework_ms.count, 0);
+    }
+
+    #[tokio::test]
+    async fn excludes_unclaimed_github_only_merges_with_human_wait_labels_from_phase_breakdown() {
+        use fabrica_core::telemetry_api::StoredGitHubTimelineEvent;
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // #1: Materialized unclaimed GitHub-only merge carrying `needs-human` human_wait_ms > 0
+        // (cycle_time_ms = None, active/ci/review/gap/rework = 0).
+        let mut lc_unclaimed_materialized = make_untracked_merged_lifecycle(
+            "octo/alpha",
+            1,
+            dt("2026-12-12T09:00:00Z"),
+            10_000_000,
+            Some("maintainer-tim"),
+        );
+        lc_unclaimed_materialized.pre_claim_backlog_wait_ms = 6_400_000;
+        lc_unclaimed_materialized.human_wait_ms = 3_600_000;
+        store
+            .upsert_issue_lifecycle(&lc_unclaimed_materialized)
+            .await
+            .unwrap();
+
+        // #2: Unmaterialized unclaimed GitHub-only merge whose raw GitHub timeline carries
+        // `needs-clarification` label intervals resolved via `decompose_issue_timeline`.
+        let lc_unclaimed_raw = IssueLifecycleSummary {
+            repo: "octo/alpha".to_string(),
+            issue_number: 2,
+            issue_trace_id: compute_issue_trace_id("octo/alpha", 2),
+            status: IssueLifecycleStatus::Merged,
+            owner_agent: None,
+            pr_number: Some(102),
+            issue_created_at: Some(dt("2026-12-12T07:00:00Z")),
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: Some(dt("2026-12-12T09:00:00Z")),
+            closed_at: Some(dt("2026-12-12T09:00:00Z")),
+            merged_by: Some("maintainer-tim".to_string()),
+            lead_time_ms: None,
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: 0,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_active_agent_execution_ms: 0,
+            rework_remote_ci_wait_ms: 0,
+            rework_peer_review_queue_wait_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: dt("2026-12-12T09:00:00Z"),
+        };
+        store
+            .upsert_issue_lifecycle(&lc_unclaimed_raw)
+            .await
+            .unwrap();
+        store
+            .upsert_github_timeline_events(&[
+                StoredGitHubTimelineEvent {
+                    repo: "octo/alpha".to_string(),
+                    entity_type: "issue".to_string(),
+                    entity_number: 2,
+                    github_event_id: "gh-2-labeled".to_string(),
+                    event_type: "labeled".to_string(),
+                    actor: Some("maintainer-tim".to_string()),
+                    label_name: Some("needs-clarification".to_string()),
+                    pr_number: None,
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: dt("2026-12-12T07:30:00Z"),
+                },
+                StoredGitHubTimelineEvent {
+                    repo: "octo/alpha".to_string(),
+                    entity_type: "issue".to_string(),
+                    entity_number: 2,
+                    github_event_id: "gh-2-unlabeled".to_string(),
+                    event_type: "unlabeled".to_string(),
+                    actor: Some("maintainer-tim".to_string()),
+                    label_name: Some("needs-clarification".to_string()),
+                    pr_number: None,
+                    merge_commit_sha: None,
+                    state_reason: None,
+                    occurred_at: dt("2026-12-12T08:30:00Z"),
+                },
+            ])
+            .await
+            .unwrap();
+
+        // #10 & #11: Tracked agent-claimed merged issues with post-claim telemetry.
+        let tracked_10 = make_merged_lifecycle(
+            "octo/alpha",
+            10,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-12T10:00:00Z"),
+            Some(dt("2026-12-12T09:50:00Z")),
+            600_000,
+            300_000,
+            60_000,
+        );
+        let tracked_11 = make_merged_lifecycle(
+            "octo/alpha",
+            11,
+            "octo-agent-beatriz[bot]",
+            dt("2026-12-12T10:30:00Z"),
+            Some(dt("2026-12-12T10:20:00Z")),
+            1_200_000,
+            900_000,
+            120_000,
+        );
+        store.upsert_issue_lifecycle(&tracked_10).await.unwrap();
+        store.upsert_issue_lifecycle(&tracked_11).await.unwrap();
+
+        let service = KpisQueryService::new(store);
+        let summary = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        // Throughput and lead time still include all 4 merged issues; cycle time has only the 2 claimed issues.
+        assert_eq!(summary.merged_prs, 4);
+        assert_eq!(summary.lead_time_ms.count, 4);
+        assert_eq!(summary.cycle_time_ms.count, 2);
+
+        // Phase breakdown must sample ONLY the 2 claimed issues across all 14 distributions.
+        let pb = &summary.phase_breakdown;
+        for dist in [
+            &pb.pre_claim_triage_wait_ms,
+            &pb.pre_claim_backlog_wait_ms,
+            &pb.active_agent_execution_ms,
+            &pb.remote_ci_wait_ms,
+            &pb.peer_review_queue_wait_ms,
+            &pb.human_wait_ms,
+            &pb.unattributed_gap_ms,
+            &pb.rework_ms,
+            &pb.first_pass_active_agent_execution_ms,
+            &pb.first_pass_remote_ci_wait_ms,
+            &pb.first_pass_peer_review_queue_wait_ms,
+            &pb.rework_active_agent_execution_ms,
+            &pb.rework_remote_ci_wait_ms,
+            &pb.rework_peer_review_queue_wait_ms,
+        ] {
+            assert_eq!(dist.count, 2);
+        }
+
+        // Active execution for #10/#11 is [150_000, 450_000] -> mean 300_000 (not diluted by 0ms).
+        assert_eq!(pb.active_agent_execution_ms.mean_ms, Some(300_000.0));
+        // Human wait for #10/#11 is [30_000, 90_000] -> mean 60_000 (not skewed by unclaimed labels).
+        assert_eq!(pb.human_wait_ms.mean_ms, Some(60_000.0));
+        // 7-bucket additive invariant holds over the sampled 2-issue cohort
+        // (tracked lead times: [600_000, 1_200_000] -> cohort mean = 900_000).
+        let seven_bucket_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
+            + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
+            + pb.active_agent_execution_ms.mean_ms.unwrap()
+            + pb.remote_ci_wait_ms.mean_ms.unwrap()
+            + pb.peer_review_queue_wait_ms.mean_ms.unwrap()
+            + pb.human_wait_ms.mean_ms.unwrap()
+            + pb.unattributed_gap_ms.mean_ms.unwrap();
+        assert!((seven_bucket_mean_sum - 900_000.0).abs() < 1e-6);
     }
 
     #[tokio::test]
