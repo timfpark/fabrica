@@ -4,14 +4,18 @@
 #
 # Stage 1 (`webapp-builder`): Builds the static Observability Web UI bundle (`webapp/dist/`)
 # using the exact Node.js LTS version pinned in `webapp/package.json` and `.devcontainer/devcontainer.json`.
-# Stage 2 (`builder`): Copies `webapp/dist/` into the Rust workspace and compiles the release
+# Stage 2 (`webapp-dist`): Exposes the compiled `webapp/dist/` files as a standalone stage so
+# local `docker build -f deploy/Dockerfile.telemetry .` builds the frontend automatically, while
+# `.github/workflows/release.yml` can override this stage via Buildx `--build-context webapp-dist=webapp/dist`
+# to inject the shared `build-webapp` artifact without re-running Node.js inside Docker.
+# Stage 3 (`builder`): Copies `webapp/dist/` into the Rust workspace and compiles the release
 # `fabrica-telemetry-api` binary (embedding `webapp/dist/` via `rust-embed`) using the exact
 # Rust toolchain pinned in `rust-toolchain.toml` on Ubuntu 24.04 so libc matches the runtime stage.
-# Stage 3 (`runtime`): Minimal non-root Ubuntu 24.04 image with only `ca-certificates`,
+# Stage 4 (`runtime`): Minimal non-root Ubuntu 24.04 image with only `ca-certificates`,
 # UID 10001 user `fabrica`, `/var/lib/fabrica` for SQLite WAL persistence, and the stripped
 # `fabrica-telemetry-api` binary (no Node.js, npm, git, gh, copilot, curl, or wget).
 
-FROM node:26.13.1-slim AS webapp-builder
+FROM --platform=$BUILDPLATFORM node:26.13.1-slim AS webapp-builder
 
 WORKDIR /src/webapp
 
@@ -20,6 +24,10 @@ RUN npm ci
 
 COPY webapp ./
 RUN npm run build
+
+
+FROM scratch AS webapp-dist
+COPY --from=webapp-builder /src/webapp/dist /
 
 
 FROM ubuntu:24.04 AS builder
@@ -49,7 +57,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY --from=webapp-builder /src/webapp/dist ./webapp/dist
+COPY --from=webapp-dist / ./webapp/dist
 
 RUN cargo build --release --locked -p fabrica-telemetry-api \
     && strip /src/target/release/fabrica-telemetry-api
