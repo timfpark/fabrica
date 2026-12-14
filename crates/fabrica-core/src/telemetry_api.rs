@@ -574,6 +574,17 @@ pub struct PhaseBreakdownSummary {
     pub rework_ms: DurationDistribution,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ActiveWorkSummary {
+    pub issue_count: u64,
+    pub in_progress_count: u64,
+    pub awaiting_human_merge_count: u64,
+    pub escalated_count: u64,
+    pub total_active_agent_execution_ms: u64,
+    pub total_human_wait_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KpisSummaryResponse {
@@ -582,6 +593,8 @@ pub struct KpisSummaryResponse {
     pub lead_time_ms: DurationDistribution,
     pub cycle_time_ms: DurationDistribution,
     pub phase_breakdown: PhaseBreakdownSummary,
+    #[serde(default)]
+    pub active_work: ActiveWorkSummary,
     pub escalations_by_reason: BTreeMap<String, u64>,
     pub total_ai_credits: f64,
     #[serde(skip_serializing_if = "Option::is_none")]

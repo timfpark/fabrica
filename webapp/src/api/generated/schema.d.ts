@@ -292,6 +292,20 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ActiveWorkSummary: {
+            /** Format: int64 */
+            awaiting_human_merge_count: number;
+            /** Format: int64 */
+            escalated_count: number;
+            /** Format: int64 */
+            in_progress_count: number;
+            /** Format: int64 */
+            issue_count: number;
+            /** Format: int64 */
+            total_active_agent_execution_ms: number;
+            /** Format: int64 */
+            total_human_wait_ms: number;
+        };
         /** @description Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`. */
         AgentActivityResponse: {
             agent: string;
@@ -582,6 +596,7 @@ export interface components {
         KpisSummaryResponse: {
             /** Format: int64 */
             active_conwip: number;
+            active_work?: components["schemas"]["ActiveWorkSummary"];
             /** Format: int64 */
             backlog_prerequisite_anomaly_count: number;
             /** Format: int64 */

@@ -1400,6 +1400,49 @@
   },
   "components": {
     "schemas": {
+      "ActiveWorkSummary": {
+        "type": "object",
+        "required": [
+          "issue_count",
+          "in_progress_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "total_active_agent_execution_ms",
+          "total_human_wait_ms"
+        ],
+        "properties": {
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_progress_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "issue_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_active_agent_execution_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_human_wait_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "AgentActivityResponse": {
         "type": "object",
         "description": "Cross-repo drill-down response for `GET /v1/agents/{agent}/activity`.",
@@ -2469,6 +2512,9 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "active_work": {
+            "$ref": "#/components/schemas/ActiveWorkSummary"
           },
           "backlog_prerequisite_anomaly_count": {
             "type": "integer",
