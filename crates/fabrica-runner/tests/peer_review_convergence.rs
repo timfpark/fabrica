@@ -2399,10 +2399,11 @@ EOF
     grep -q 'feat(adr): add ADR 0014 visual review' "$PROMPT_FILE"
     grep -q 'Add ADR 0014 read-only visual review spec' "$PROMPT_FILE"
     grep -q '## Validation' "$PROMPT_FILE"
-    if grep -q 'ADR 0012' "$PROMPT_FILE"; then
+    if sed -n '/<untrusted_pr_title>/,/<\/untrusted_pr_body>/p' "$PROMPT_FILE" | grep -q 'ADR 0012'; then
       echo "ERROR: stale ADR 0012 title remained in PR metadata" >&2
       exit 96
     fi
+    grep -q 'review:1' "$PROMPT_FILE"
     cat <<'EOF'
 {"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"PR title and description now match ADR 0014.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
 EOF
