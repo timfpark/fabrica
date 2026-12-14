@@ -14,7 +14,8 @@ use fabrica_core::convergence::{
 };
 use fabrica_core::diagnostics::{BacklogDiscoveryError, resolve_backlog_issue_number};
 use fabrica_core::http::{
-    HttpParseError, RateLimitInfo, compute_rate_limit_backoff, parse_gh_api_include_output,
+    HttpParseError, RateLimitInfo, compute_rate_limit_backoff, link_header_has_next_rel,
+    parse_gh_api_include_output, parse_next_link_endpoint, requested_per_page,
 };
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
@@ -26,7 +27,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
-use url::Url;
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
@@ -958,7 +958,7 @@ impl<E: GhExecutor> GhClient<E> {
 
             let mut next_endpoint = match resp.link.as_deref() {
                 Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
-                    .map_err(|e| GhError::Pagination(self.redact(&e)))?,
+                    .map_err(|e| GhError::Pagination(self.redact(&e.to_string())))?,
                 None => None,
             };
 
@@ -977,7 +977,7 @@ impl<E: GhExecutor> GhClient<E> {
                     page_items = extract_page(fresh_page);
                     next_endpoint = match resp.link.as_deref() {
                         Some(link) => parse_next_link_endpoint(link, &self.api_base_url)
-                            .map_err(|e| GhError::Pagination(self.redact(&e)))?,
+                            .map_err(|e| GhError::Pagination(self.redact(&e.to_string())))?,
                         None => None,
                     };
                 }
@@ -2284,160 +2284,6 @@ query($owner: String!, $name: String!, $number: Int!) {
         }
         Ok(())
     }
-}
-
-fn split_link_header_entries(header: &str) -> Vec<&str> {
-    let mut entries = Vec::new();
-    let mut start = 0;
-    let mut in_angle = false;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    for (idx, ch) in header.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_quotes = false,
-                _ => {}
-            }
-            continue;
-        }
-        match ch {
-            '<' => in_angle = true,
-            '>' if in_angle => in_angle = false,
-            '"' if !in_angle => in_quotes = true,
-            ',' if !in_angle => {
-                entries.push(&header[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    entries.push(&header[start..]);
-    entries
-}
-
-fn link_entry_target_and_is_next(entry: &str) -> Option<(&str, bool)> {
-    let trimmed = entry.trim();
-    let rest = trimmed.strip_prefix('<')?;
-    let (target, params) = rest.split_once('>')?;
-    let mut is_next = false;
-    for param in params.split(';') {
-        let Some((name, val)) = param.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("rel") {
-            continue;
-        }
-        let val_trimmed = val.trim();
-        let unquoted = val_trimmed
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(val_trimmed);
-        if unquoted
-            .split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case("next"))
-        {
-            is_next = true;
-            break;
-        }
-    }
-    Some((target.trim(), is_next))
-}
-
-fn link_header_has_next_rel(link_header: &str) -> bool {
-    split_link_header_entries(link_header)
-        .into_iter()
-        .filter_map(link_entry_target_and_is_next)
-        .any(|(_, is_next)| is_next)
-}
-
-fn requested_per_page(endpoint: &str) -> usize {
-    const DEFAULT_GITHUB_REST_PER_PAGE: usize = 30;
-    let Some((_, query)) = endpoint.split_once('?') else {
-        return DEFAULT_GITHUB_REST_PER_PAGE;
-    };
-    let query = query.split('#').next().unwrap_or(query);
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(k, _)| *k == "per_page")
-        .filter_map(|(_, v)| v.parse::<usize>().ok())
-        .next_back()
-        .unwrap_or(DEFAULT_GITHUB_REST_PER_PAGE)
-}
-
-fn parse_next_link_endpoint(
-    link_header: &str,
-    api_base_url: &str,
-) -> Result<Option<String>, String> {
-    let next_target = split_link_header_entries(link_header)
-        .into_iter()
-        .filter_map(link_entry_target_and_is_next)
-        .find_map(|(target, is_next)| is_next.then_some(target));
-
-    let Some(raw_url) = next_target else {
-        return Ok(None);
-    };
-    if raw_url.is_empty() {
-        return Err("empty rel=\"next\" URL in Link header".to_string());
-    }
-
-    let base = Url::parse(api_base_url)
-        .map_err(|e| format!("invalid configured GitHub API base URL '{api_base_url}': {e}"))?;
-    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-        return Err(format!(
-            "configured GitHub API base URL '{api_base_url}' must be an http(s) URL with a host"
-        ));
-    }
-
-    if raw_url.starts_with("//") {
-        return Err(format!(
-            "rejected protocol-relative pagination Link URL '{raw_url}'"
-        ));
-    }
-
-    let candidate = if raw_url.starts_with('/') {
-        base.join(raw_url)
-            .map_err(|e| format!("invalid relative pagination Link URL '{raw_url}': {e}"))?
-    } else {
-        Url::parse(raw_url).map_err(|e| format!("invalid pagination Link URL '{raw_url}': {e}"))?
-    };
-
-    if candidate.scheme() != base.scheme()
-        || candidate.host_str() != base.host_str()
-        || candidate.port_or_known_default() != base.port_or_known_default()
-        || !candidate.username().is_empty()
-        || candidate.password().is_some()
-    {
-        return Err(format!(
-            "rejected cross-host or mismatched-origin pagination Link URL (expected origin '{}')",
-            base.origin().ascii_serialization()
-        ));
-    }
-
-    let base_prefix = base.path().trim_end_matches('/');
-    let rel_path = if base_prefix.is_empty() {
-        candidate.path()
-    } else if candidate.path() == base_prefix {
-        "/"
-    } else if candidate.path().starts_with(&format!("{base_prefix}/")) {
-        &candidate.path()[base_prefix.len()..]
-    } else {
-        return Err(format!(
-            "rejected pagination Link URL outside configured API base path '{base_prefix}'"
-        ));
-    };
-
-    let endpoint = match candidate.query() {
-        Some(query) => format!("{rel_path}?{query}"),
-        None => rel_path.to_string(),
-    };
-    Ok(Some(endpoint))
 }
 
 fn diff_side_str(side: DiffSide) -> &'static str {
