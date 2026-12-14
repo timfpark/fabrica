@@ -39,3 +39,4 @@ See [tools/README.md](./README.md) for prerequisites, flags, and detailed usage 
 * Use `./tools/backlog-lock` (`acquire`/`verify`/`release` or `exec`) to guard manual or scripted Backlog Issue updates per [ADR 0004](../docs/adrs/0004-backlog-schema-parser-and-lock-protocol.md); pass `--gh-user timfpark` (or set `FABRICA_BACKLOG_GH_USER=timfpark`) when using the `timfpark` `gh` keyring profile.
 * Keep scripts in `tools/` self-contained, executable, and deterministic so both humans and agents can invoke them consistently.
 * When adding or changing a script in `tools/`, update both [tools/README.md](./README.md) and this inventory.
+* **Reserved paths:** `tools/check` and `tools/tests/**` are listed in `merge.require_human_paths` ([.fabrica/config.yml](../.fabrica/config.yml)); PRs modifying the verification gate or its self-tests stop at the Stage 6 human merge gate (`needs-human`). Avoid incidental edits to these paths on unrelated PRs.
