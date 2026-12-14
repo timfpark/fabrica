@@ -7852,6 +7852,274 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5a_empty_body_changes_requested_without_peer_approvals_escalates_before_copilot()
+    {
+        let sha_cur = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(80, 12, "agent-alpha", &sha_cur, &[], &[])];
+        // Active CHANGES_REQUESTED reviews with empty/whitespace-only bodies and zero peer approvals
+        // on `sha_cur`, plus a thread already replied to by the PR author (not actionable).
+        gh_state.pr_reviews.insert(
+            80,
+            vec![
+                PrReview {
+                    id: 501,
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_cur.clone()),
+                    body: String::new(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 502,
+                    author: "human-maintainer".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_cur.clone()),
+                    body: "  \n\t ".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 5, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.pr_review_threads.insert(
+            80,
+            vec![PrReviewThread {
+                id: "PRRT_REPLIED".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![
+                    fabrica_core::convergence::PrReviewThreadComment {
+                        id: "PRRC_1".to_string(),
+                        database_id: Some(10),
+                        author: "human-reviewer".to_string(),
+                        author_association: AuthorAssociation::Owner,
+                        body: "Please clarify this check.".to_string(),
+                        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+                    },
+                    fabrica_core::convergence::PrReviewThreadComment {
+                        id: "PRRC_2".to_string(),
+                        database_id: Some(11),
+                        author: "agent-alpha".to_string(),
+                        author_association: AuthorAssociation::Member,
+                        body: "Clarified in latest commit.".to_string(),
+                        created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 2, 0).unwrap()),
+                    },
+                ],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        // Zero scripted stages: any Copilot invocation fails the test.
+        let stages = FakeStageRunner::new(vec![]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "changes_requested_awaiting_reviewer".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(*git.pushed_branches.lock().unwrap(), Vec::<String>::new());
+
+        let guard = github.0.lock().unwrap();
+        let pr80 = guard.open_prs.iter().find(|p| p.number == 80).unwrap();
+        assert!(
+            !pr80.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW),
+            "must not re-apply needs-review when only empty-body CHANGES_REQUESTED reviews remain"
+        );
+        assert!(pr80.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 80
+                    && body.contains("@human-reviewer")
+                    && body.contains("review:501")
+                    && body.contains("@human-maintainer")
+                    && body.contains("review:502")
+            }),
+            "escalation comment should name all active empty-body CHANGES_REQUESTED reviewers and review IDs"
+        );
+        assert!(
+            !guard
+                .posted_comments
+                .iter()
+                .any(|(num, body)| *num == 80 && body.contains("type=feedback")),
+            "must not post a type=feedback attempt comment when Stage 5a is short-circuited"
+        );
+        assert!(
+            !telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_COMPLETED),
+            "must not emit feedback.completed when Stage 5a is short-circuited"
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::ESCALATION_TRIGGERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_empty_body_changes_requested_with_peer_approvals_met_escalates_before_copilot()
+    {
+        let sha_cur = "c".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(81, 12, "agent-alpha", &sha_cur, &[], &[])];
+        // Peer approval is already met on `sha_cur`, and a fresh empty-body CHANGES_REQUESTED
+        // review (with no subsequent `type=feedback` marker) is active alongside a resolved thread.
+        gh_state.pr_reviews.insert(
+            81,
+            vec![
+                PrReview {
+                    id: 510,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_cur.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 511,
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_cur.clone()),
+                    body: String::new(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 10, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.pr_review_threads.insert(
+            81,
+            vec![PrReviewThread {
+                id: "PRRT_RESOLVED".to_string(),
+                is_resolved: true,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(25),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "PRRC_3".to_string(),
+                    database_id: Some(12),
+                    author: "human-reviewer".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    body: "Fixed inline.".to_string(),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 10, 0).unwrap()),
+                }],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        // Zero scripted stages: any Copilot invocation fails the test.
+        let stages = FakeStageRunner::new(vec![]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "changes_requested_awaiting_reviewer".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert_eq!(*git.pushed_branches.lock().unwrap(), Vec::<String>::new());
+
+        let guard = github.0.lock().unwrap();
+        let pr81 = guard.open_prs.iter().find(|p| p.number == 81).unwrap();
+        assert!(!pr81.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr81.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 81 && body.contains("@human-reviewer") && body.contains("review:511")
+            }),
+            "escalation comment should name the active empty-body CHANGES_REQUESTED reviewer and review ID"
+        );
+        assert!(
+            !guard
+                .posted_comments
+                .iter()
+                .any(|(num, body)| *num == 81 && body.contains("type=feedback")),
+            "must not post a type=feedback attempt comment when Stage 5a is short-circuited"
+        );
+        assert!(
+            !telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_COMPLETED)
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::ESCALATION_TRIGGERED)
+        );
+    }
+
+    #[tokio::test]
     async fn stage5a_noop_with_active_changes_requested_without_peer_approvals_reapplies_needs_review()
      {
         let sha_cur = "b".repeat(40);
