@@ -1074,4 +1074,315 @@ describe("IssuesPage (/issues)", () => {
     expect(screen.getByRole("link", { name: "#202" })).toBeInTheDocument();
     expect(screen.queryByText("Unable to load issues")).not.toBeInTheDocument();
   });
+
+  it("discards stale Load more issues response when an in-flight same-scope poll refresh commits first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotRequests = 0;
+    let resolvePollRefresh: ((response: Response) => void) | null = null;
+    let resolveStaleLoadMore: ((response: Response) => void) | null = null;
+
+    stubIssuesFetch((url) => {
+      const cursor = url.searchParams.get("cursor");
+      calls.push({
+        from: url.searchParams.get("from"),
+        to: url.searchParams.get("to"),
+        cursor,
+      });
+
+      if (cursor === null) {
+        snapshotRequests += 1;
+        if (snapshotRequests === 1) {
+          const snapshot1: IssuesListResponse = {
+            issues: [
+              makeIssueSummary({
+                issue_number: 101,
+                issue_trace_id: "trace-snap1-101",
+              }),
+            ],
+            next_cursor: "cursor-snap-1",
+          };
+          return new Response(JSON.stringify(snapshot1), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolvePollRefresh = resolve;
+        });
+      }
+
+      if (cursor === "cursor-snap-1") {
+        return new Promise<Response>((resolve) => {
+          resolveStaleLoadMore = resolve;
+        });
+      }
+
+      const snapshot2Page2: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 200,
+            issue_trace_id: "trace-snap2-200",
+          }),
+        ],
+        next_cursor: null,
+      };
+      return new Response(JSON.stringify(snapshot2Page2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("link", { name: "#101" })).toBeInTheDocument();
+
+    // Trigger same-scope background poll; leave it in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(resolvePollRefresh).not.toBeNull();
+    expect(calls[1]).toEqual({
+      from: "2026-12-12T10:01:00.000Z",
+      to: "2026-12-13T10:01:00.000Z",
+      cursor: null,
+    });
+
+    // Click Load more issues while poll is still in flight -> uses snapshot 1 bounds and cursor.
+    fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+    expect(resolveStaleLoadMore).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Loading more issues…" }),
+    ).toBeDisabled();
+    expect(calls[2]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1",
+    });
+
+    // Background poll commits first with snapshot 2 bounds and cursor.
+    await act(async () => {
+      const snapshot2: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 201,
+            issue_trace_id: "trace-snap2-201",
+          }),
+        ],
+        next_cursor: "cursor-snap-2",
+      };
+      resolvePollRefresh!(
+        new Response(JSON.stringify(snapshot2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("link", { name: "#201" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#101" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeEnabled();
+
+    // Stale Load more issues resolves next -> must be discarded without corrupting rows or nextCursor.
+    await act(async () => {
+      const stalePage2: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 100,
+            issue_trace_id: "trace-stale-100",
+          }),
+        ],
+        next_cursor: "cursor-snap-1-next",
+      };
+      resolveStaleLoadMore!(
+        new Response(JSON.stringify(stalePage2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.queryByRole("link", { name: "#100" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#201" })).toBeInTheDocument();
+
+    // Next pagination click must pair snapshot 2 bounds with cursor-snap-2 (not cursor-snap-1-next).
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:01:00.000Z",
+      to: "2026-12-13T10:01:00.000Z",
+      cursor: "cursor-snap-2",
+    });
+    expect(screen.getByRole("link", { name: "#200" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("completes Load more issues against surviving snapshot when an in-flight same-scope poll refresh fails first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotRequests = 0;
+    let resolvePollRefresh: ((response: Response) => void) | null = null;
+    let resolveLoadMore: ((response: Response) => void) | null = null;
+
+    stubIssuesFetch((url) => {
+      const cursor = url.searchParams.get("cursor");
+      calls.push({
+        from: url.searchParams.get("from"),
+        to: url.searchParams.get("to"),
+        cursor,
+      });
+
+      if (cursor === null) {
+        snapshotRequests += 1;
+        if (snapshotRequests === 1) {
+          const snapshot1: IssuesListResponse = {
+            issues: [
+              makeIssueSummary({
+                issue_number: 101,
+                issue_trace_id: "trace-snap1-101",
+              }),
+            ],
+            next_cursor: "cursor-snap-1",
+          };
+          return new Response(JSON.stringify(snapshot1), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolvePollRefresh = resolve;
+        });
+      }
+
+      if (cursor === "cursor-snap-1") {
+        return new Promise<Response>((resolve) => {
+          resolveLoadMore = resolve;
+        });
+      }
+
+      const snapshot1Page3: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 99,
+            issue_trace_id: "trace-snap1-99",
+          }),
+        ],
+        next_cursor: null,
+      };
+      return new Response(JSON.stringify(snapshot1Page3), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("link", { name: "#101" })).toBeInTheDocument();
+
+    // Start background poll and leave it in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(resolvePollRefresh).not.toBeNull();
+
+    // Start Load more issues against snapshot 1 while poll is in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+    expect(resolveLoadMore).not.toBeNull();
+
+    // Background poll fails first -> applied snapshot generation must NOT advance.
+    await act(async () => {
+      resolvePollRefresh!(
+        new Response(JSON.stringify({ message: "transient" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Issues refresh failed")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#101" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Loading more issues…" }),
+    ).toBeDisabled();
+
+    // Load more issues resolves -> appends page 2 onto surviving snapshot 1.
+    await act(async () => {
+      const snapshot1Page2: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 100,
+            issue_trace_id: "trace-snap1-100",
+          }),
+        ],
+        next_cursor: "cursor-snap-1-next",
+      };
+      resolveLoadMore!(
+        new Response(JSON.stringify(snapshot1Page2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("link", { name: "#100" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeEnabled();
+
+    // Next pagination click stays pinned to snapshot 1 bounds with cursor-snap-1-next.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1-next",
+    });
+    expect(screen.getByRole("link", { name: "#99" })).toBeInTheDocument();
+  });
 });
