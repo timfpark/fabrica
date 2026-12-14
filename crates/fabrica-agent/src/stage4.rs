@@ -11,8 +11,9 @@ use fabrica_core::attempt::{
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    ReviewSubmissionOutcome, build_review_submission, count_distinct_peer_approvals,
-    format_review_escalation_comment, format_review_failure_comment, parse_diff_commentable_lines,
+    ReviewSubmissionOutcome, build_review_submission, build_stage4_review_context_entries,
+    count_distinct_peer_approvals, format_review_escalation_comment, format_review_failure_comment,
+    parse_diff_commentable_lines,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -26,7 +27,6 @@ use fabrica_core::telemetry::{
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 impl IssueAgentRunner {
     pub(crate) fn pr_corr(
@@ -166,26 +166,24 @@ impl IssueAgentRunner {
             .get_pr_review_threads(&self.ctx.repo, pr.number)
             .await
             .unwrap_or_default();
-        let review_thread_entries: Vec<CommentEntry> = prior_threads
-            .iter()
-            .map(|thread| {
-                let loc = match (&thread.path, thread.line) {
-                    (Some(p), Some(l)) => format!("{p}:{l}"),
-                    (Some(p), None) => p.clone(),
-                    _ => "(general)".to_string(),
-                };
-                let mut body = String::new();
-                let _ = writeln!(body, "Review thread `{}` ({loc}):", thread.id);
-                for c in &thread.comments {
-                    let _ = writeln!(body, "- @{}: {}", c.author, c.body);
-                }
-                CommentEntry {
-                    id: thread.id.clone(),
-                    resolved: thread.is_resolved,
-                    body,
-                }
-            })
-            .collect();
+        let prior_reviews = self
+            .ports
+            .github
+            .get_pr_reviews(&self.ctx.repo, pr.number)
+            .await
+            .unwrap_or_default();
+        let prior_comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, pr.number)
+            .await
+            .unwrap_or_default();
+        let review_thread_entries = build_stage4_review_context_entries(
+            &pr_author,
+            &prior_threads,
+            &prior_reviews,
+            &prior_comments,
+        );
 
         let prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),
