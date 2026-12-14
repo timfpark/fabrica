@@ -13489,12 +13489,17 @@ mod tests {
         let sha_before = "a".repeat(40);
         let sha_after = "b".repeat(40);
         let invalid_agent = "agent--invalid";
+        let initial_body =
+            "## Summary\n\n- Old bullet\n\n## Validation\n\nCloses #12\n".to_string();
 
         let mut gh_state = FakeGitHubState::default();
         gh_state
             .issues
             .insert(12, base_issue(12, &[invalid_agent], &[]));
-        gh_state.open_prs = vec![make_pr(70, 12, invalid_agent, &sha_before, &[], &[])];
+        let mut pr = make_pr(70, 12, invalid_agent, &sha_before, &[], &[]);
+        let initial_title = pr.title.clone();
+        pr.body = initial_body.clone();
+        gh_state.open_prs = vec![pr];
         gh_state.pr_reviews.insert(
             70,
             vec![PrReview {
@@ -13551,8 +13556,8 @@ mod tests {
                         },
                     ],
                     commits_created: true,
-                    pr_title: None,
-                    pr_summary_bullets: None,
+                    pr_title: Some("feat: updated title".to_string()),
+                    pr_summary_bullets: Some(vec!["Updated summary bullet".to_string()]),
                     blocking_reason: None,
                 }),
                 0.8,
@@ -13595,8 +13600,32 @@ mod tests {
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
+        assert!(
+            git.pushed_branches.lock().unwrap().is_empty(),
+            "must not push branch when AttemptMarker formatting fails"
+        );
 
         let g = github.0.lock().unwrap();
+        assert!(
+            g.updated_prs.is_empty(),
+            "must not update PR metadata when AttemptMarker formatting fails"
+        );
+        assert!(
+            g.thread_replies.is_empty(),
+            "must not reply to inline review threads when AttemptMarker formatting fails"
+        );
+        assert!(
+            g.resolved_threads.is_empty(),
+            "must not resolve inline review threads when AttemptMarker formatting fails"
+        );
+        assert!(
+            !g.pr_review_threads
+                .get(&70)
+                .unwrap()
+                .iter()
+                .any(|t| t.is_resolved),
+            "inline review threads must remain unresolved when AttemptMarker formatting fails"
+        );
         assert!(
             !g.posted_comments
                 .iter()
@@ -13609,6 +13638,8 @@ mod tests {
                 && c.contains("attempt_marker_format_failed")
         }));
         let pr70 = g.open_prs.iter().find(|p| p.number == 70).unwrap();
+        assert_eq!(pr70.title, initial_title);
+        assert_eq!(pr70.body, initial_body);
         assert!(!pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
         assert!(
@@ -13631,6 +13662,118 @@ mod tests {
                 && e.fields["reason_code"] == json!("attempt_marker_format_failed")
         }));
         assert!(!evs.iter().any(|e| e.event == events::FEEDBACK_COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn stage5a_no_commits_attempt_marker_format_error_escalates_without_github_mutations() {
+        let sha_cur = "a".repeat(40);
+        let invalid_agent = "agent--invalid";
+        let initial_body =
+            "## Summary\n\n- Old bullet\n\n## Validation\n\nCloses #12\n".to_string();
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &[invalid_agent], &[]));
+        let mut pr = make_pr(71, 12, invalid_agent, &sha_cur, &[], &[]);
+        let initial_title = pr.title.clone();
+        pr.body = initial_body.clone();
+        gh_state.open_prs = vec![pr];
+        gh_state.pr_review_threads.insert(
+            71,
+            vec![PrReviewThread {
+                id: "PRRT_meta".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Updated PR metadata only.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "PRRT_meta".to_string(),
+                        action: DispositionAction::Implemented,
+                        rationale: "Updated PR title and summary.".to_string(),
+                        commit_sha: None,
+                    }],
+                    commits_created: false,
+                    pr_title: Some("feat: updated title".to_string()),
+                    pr_summary_bullets: Some(vec!["Updated summary bullet".to_string()]),
+                    blocking_reason: None,
+                }),
+                0.2,
+            ))
+        })]);
+
+        let mut ctx = test_ctx();
+        ctx.agent_login = invalid_agent.to_string();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: git.clone(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 12,
+                reason_code: "attempt_marker_format_failed".to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert!(git.pushed_branches.lock().unwrap().is_empty());
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            g.updated_prs.is_empty(),
+            "must not update PR metadata when AttemptMarker formatting fails"
+        );
+        assert!(
+            g.thread_replies.is_empty(),
+            "must not reply to inline review threads when AttemptMarker formatting fails"
+        );
+        assert!(
+            g.resolved_threads.is_empty(),
+            "must not resolve inline review threads when AttemptMarker formatting fails"
+        );
+        let pr71 = g.open_prs.iter().find(|p| p.number == 71).unwrap();
+        assert_eq!(pr71.title, initial_title);
+        assert_eq!(pr71.body, initial_body);
+        assert!(pr71.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
     #[tokio::test]
@@ -13735,6 +13878,10 @@ mod tests {
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
+        assert!(
+            git.pushed_branches.lock().unwrap().is_empty(),
+            "must not push branch when AttemptMarker formatting fails in Stage 5b"
+        );
 
         let g = github.0.lock().unwrap();
         assert!(
@@ -13867,6 +14014,10 @@ mod tests {
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
+        assert!(
+            git.pushed_branches.lock().unwrap().is_empty(),
+            "must not push branch when AttemptMarker formatting fails in Stage 5c"
+        );
 
         let g = github.0.lock().unwrap();
         assert!(
