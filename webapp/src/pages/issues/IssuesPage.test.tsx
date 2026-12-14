@@ -683,4 +683,395 @@ describe("IssuesPage (/issues)", () => {
       },
     ]);
   });
+
+  it("clears previous rows and nextCursor when switching status, repo, or agent fails with HTTP 500 or 404", async () => {
+    const initialPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 150,
+          issue_trace_id: "trace-initial-150",
+          status: "in_progress",
+        }),
+      ],
+      next_cursor: "cursor-initial-2",
+    };
+
+    stubIssuesFetch((url) => {
+      if (url.searchParams.get("status") === "merged") {
+        return new Response(JSON.stringify({ message: "boom" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.searchParams.get("repo") === "octo/demo") {
+        return new Response(JSON.stringify({ message: "not found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.searchParams.get("agent") === "octo-agent-beatriz[bot]") {
+        return new Response(JSON.stringify({ message: "agent error" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(initialPage), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "#150" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeInTheDocument();
+
+    // Switching status to a failing scope clears stale rows and pagination cursor.
+    fireEvent.change(screen.getByLabelText("Lifecycle status"), {
+      target: { value: "merged" },
+    });
+
+    expect(
+      await screen.findByText("Unable to load issues"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issues (HTTP 500)"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Issues refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+
+    // Reset status so initial rows and cursor load again before testing repo switch.
+    fireEvent.change(screen.getByLabelText("Lifecycle status"), {
+      target: { value: "" },
+    });
+    expect(
+      await screen.findByRole("link", { name: "#150" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeInTheDocument();
+
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await waitFor(() => {
+      expect(
+        within(repoSelect).getByRole("option", { name: "octo/demo" }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+
+    expect(
+      await screen.findByText("Unable to load issues"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issues (HTTP 404)"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Issues refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+
+    // Reset repo and test agent switch failing with HTTP 500.
+    fireEvent.change(repoSelect, { target: { value: "" } });
+    expect(
+      await screen.findByRole("link", { name: "#150" }),
+    ).toBeInTheDocument();
+
+    const agentSelect = screen.getByRole("combobox", { name: "Agent" });
+    await waitFor(() => {
+      expect(
+        within(agentSelect).getByRole("option", {
+          name: "octo-agent-beatriz[bot]",
+        }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(agentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+
+    expect(
+      await screen.findByText("Unable to load issues"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issues (HTTP 500)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears stale rows, nextCursor, and loadMoreError during pending role switch and discards stale in-flight load-more", async () => {
+    let loadMoreAttempts = 0;
+    let resolveStaleLoadMore: ((response: Response) => void) | null = null;
+    let resolveReviewerScope: ((response: Response) => void) | null = null;
+
+    const initialPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 150,
+          issue_trace_id: "trace-any-150",
+        }),
+      ],
+      next_cursor: "cursor-any-2",
+    };
+
+    const stalePage2: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 999,
+          issue_trace_id: "trace-stale-999",
+        }),
+      ],
+      next_cursor: "cursor-stale-3",
+    };
+
+    const reviewerPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "octo/demo",
+          issue_number: 201,
+          issue_trace_id: "trace-reviewer-201",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    stubIssuesFetch((url) => {
+      if (url.searchParams.get("role") === "reviewer") {
+        return new Promise<Response>((resolve) => {
+          resolveReviewerScope = resolve;
+        });
+      }
+      if (url.searchParams.get("cursor") === "cursor-any-2") {
+        loadMoreAttempts += 1;
+        if (loadMoreAttempts === 1) {
+          return new Response(JSON.stringify({ message: "transient" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStaleLoadMore = resolve;
+        });
+      }
+      return new Response(JSON.stringify(initialPage), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "#150" }),
+    ).toBeInTheDocument();
+
+    // First load-more fails to populate loadMoreError; retry leaves a stale load-more in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Load more issues" }));
+    expect(
+      await screen.findByText("Unable to load more issues"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      screen.getByRole("button", { name: "Loading more issues…" }),
+    ).toBeDisabled();
+
+    // Switch role scope while both the old load-more and new scope fetch remain pending.
+    fireEvent.change(screen.getByLabelText("Agent role"), {
+      target: { value: "reviewer" },
+    });
+
+    expect(screen.getByText("Loading issues")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /load(ing)? more issues/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Unable to load more issues"),
+    ).not.toBeInTheDocument();
+
+    // Resolving the stale load-more from the prior scope must not leak rows or clear loading.
+    expect(resolveStaleLoadMore).not.toBeNull();
+    await act(async () => {
+      resolveStaleLoadMore!(
+        new Response(JSON.stringify(stalePage2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Loading issues")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#999" }),
+    ).not.toBeInTheDocument();
+
+    // Resolving the active scope renders only the new scope's issues and cursor.
+    expect(resolveReviewerScope).not.toBeNull();
+    await act(async () => {
+      resolveReviewerScope!(
+        new Response(JSON.stringify(reviewerPage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("link", { name: "#201" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#999" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("preserves rows under refresh banner on same-scope failure, then clears them on failing time-window switch and recovers on Retry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let defaultWindowAttempts = 0;
+    let sevenDayAttempts = 0;
+
+    stubIssuesFetch((url) => {
+      const from = url.searchParams.get("from");
+      const isSevenDay = from === "2026-12-06T10:01:00.000Z";
+
+      if (isSevenDay) {
+        sevenDayAttempts += 1;
+        if (sevenDayAttempts === 1) {
+          return new Response(JSON.stringify({ message: "window error" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const recovered: IssuesListResponse = {
+          issues: [
+            makeIssueSummary({
+              issue_number: 202,
+              issue_trace_id: "trace-7d-202",
+            }),
+          ],
+          next_cursor: null,
+        };
+        return new Response(JSON.stringify(recovered), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      defaultWindowAttempts += 1;
+      if (defaultWindowAttempts === 2) {
+        return new Response(JSON.stringify({ message: "transient" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const initial: IssuesListResponse = {
+        issues: [
+          makeIssueSummary({
+            issue_number: 150,
+            issue_trace_id: "trace-24h-150",
+          }),
+        ],
+        next_cursor: "cursor-24h-2",
+      };
+      return new Response(JSON.stringify(initial), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("link", { name: "#150" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeInTheDocument();
+
+    // Same-scope poll refresh fails -> keep existing rows and cursor under refresh error banner.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByText("Issues refresh failed")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issues (HTTP 503)"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#150" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load more issues" }),
+    ).toBeInTheDocument();
+
+    // Switching to 7d time window fails -> clear stale rows and cursor, show full error state.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "7d" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Unable to load issues")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load issues (HTTP 500)"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Issues refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "#150" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load more issues" }),
+    ).not.toBeInTheDocument();
+
+    // Retry recovers cleanly for the 7d scope.
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole("alert")).getByRole("button", {
+          name: "Retry",
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("link", { name: "#202" })).toBeInTheDocument();
+    expect(screen.queryByText("Unable to load issues")).not.toBeInTheDocument();
+  });
 });
