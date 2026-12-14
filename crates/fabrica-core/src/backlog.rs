@@ -1,4 +1,5 @@
 use crate::backlog_lock::LockPurpose;
+use crate::markdown::{MarkdownFence, detect_opening_fence};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use url::Url;
@@ -680,15 +681,15 @@ fn scan_fences_comments_and_markers(
     let mut start_markers = Vec::new();
     let mut end_markers = Vec::new();
 
-    let mut active_fence: Option<(u8, usize)> = None;
+    let mut active_fence: Option<MarkdownFence> = None;
     let mut in_html_comment = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let text = &raw[line.line_start..line.content_end];
 
-        if let Some((fence_char, fence_len)) = active_fence {
+        if let Some(fence) = active_fence {
             ignored[idx] = true;
-            if is_closing_fence(text, fence_char, fence_len) {
+            if fence.is_closed_by(text) {
                 active_fence = None;
             }
             continue;
@@ -704,9 +705,9 @@ fn scan_fences_comments_and_markers(
             continue;
         }
 
-        if let Some((fence_char, fence_len)) = detect_opening_fence(text) {
+        if let Some(fence) = detect_opening_fence(text) {
             ignored[idx] = true;
-            active_fence = Some((fence_char, fence_len));
+            active_fence = Some(fence);
             continue;
         }
 
@@ -736,51 +737,6 @@ fn scan_fences_comments_and_markers(
     }
 
     (ignored, start_markers, end_markers)
-}
-
-fn detect_opening_fence(line: &str) -> Option<(u8, usize)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    let ch = bytes[i];
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i] == ch {
-        i += 1;
-    }
-    let len = i - start;
-    if len < 3 {
-        return None;
-    }
-    // CommonMark: backtick fence info strings cannot contain backticks.
-    if ch == b'`' && bytes[i..].contains(&b'`') {
-        return None;
-    }
-    Some((ch, len))
-}
-
-fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i] == fence_char {
-        i += 1;
-    }
-    let len = i - start;
-    if len < min_len {
-        return false;
-    }
-    bytes[i..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
 fn has_unclosed_html_comment(text: &str) -> bool {

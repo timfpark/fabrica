@@ -8253,7 +8253,7 @@ mod tests {
                         commit_sha: None,
                     }],
                     commits_created: false,
-                    pr_title: Some(format!("feat(adr): add ADR 0014 ({secret})")),
+                    pr_title: Some(format!("feat(adr): add ADR 0014\r\n  ({secret})")),
                     pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
@@ -8310,6 +8310,10 @@ mod tests {
         assert!(title_str.contains("ADR 0014"));
         assert!(!title_str.contains(secret), "PR title must be redacted");
         assert!(title_str.contains("[REDACTED]"));
+        assert!(
+            !title_str.contains('\n') && !title_str.contains('\r'),
+            "PR title must be normalized to a single line: {title_str:?}"
+        );
 
         let pr75 = guard.open_prs.iter().find(|p| p.number == 75).unwrap();
         assert_eq!(pr75.body, original_body);

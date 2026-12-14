@@ -9,6 +9,7 @@ pub mod copilot;
 pub mod diagnostics;
 pub mod http;
 pub mod init;
+pub mod markdown;
 pub mod output;
 pub mod pool;
 pub mod prompt;

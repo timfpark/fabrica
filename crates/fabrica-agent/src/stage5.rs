@@ -5,7 +5,7 @@ use crate::runner::{
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
-    AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
+    AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest, clean_pr_title,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
     refresh_pr_body_summary,
 };
@@ -542,9 +542,8 @@ impl IssueAgentRunner {
                 let updated_pr_title = fb_output
                     .pr_title
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| self.redact(s));
+                    .and_then(|s| clean_pr_title(&self.redact(s)))
+                    .map(|s| self.redact(&s));
                 let updated_pr_body = fb_output
                     .pr_summary_bullets
                     .as_deref()
