@@ -8,12 +8,12 @@ use fabrica_core::telemetry::{
     fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    normalize_issue_lifecycle_statuses,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
+    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
+    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
+    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -572,7 +572,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
 
     fn query_execution_baselines<'a>(
         &'a self,
-        source: Option<&'a str>,
+        source: Option<BaselineSourceFilter<'a>>,
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
         Box::pin(async move {
@@ -580,7 +580,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
             let list = state
                 .baselines
                 .iter()
-                .filter(|b| source.is_none_or(|s| b.source == s))
+                .filter(|b| source.is_none_or(|f| f.matches(&b.source)))
                 .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
                 .filter(|b| query.agent.as_deref().is_none_or(|a| b.agent == a))
                 .filter(|b| query.from.is_none_or(|from| b.ts >= from))

@@ -7,9 +7,9 @@ use fabrica_core::telemetry::{
     events, fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, TelemetryStore, TelemetryStoreError,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter,
+    ExecutionBaselineRecord, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, TelemetryStore, TelemetryStoreError,
     TimeRangeQuery,
 };
 use fabrica_telemetry_sqlite::{
@@ -1004,11 +1004,14 @@ async fn github_timeline_and_execution_baselines_round_trip_cleanly() {
         .await
         .expect("ingest baseline events");
 
-    // Command baselines query
+    // Command-family vs. exact-source baselines query
     let cmd_rows = store
-        .query_execution_baselines(Some("command"), &TimeRangeQuery::default())
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::CommandFamily),
+            &TimeRangeQuery::default(),
+        )
         .await
-        .expect("command baselines");
+        .expect("command family baselines");
     assert_eq!(cmd_rows.len(), 1);
     assert_eq!(cmd_rows[0].source, "runner_gate");
     assert_eq!(cmd_rows[0].duration_ms, 12_500);
@@ -1020,12 +1023,64 @@ async fn github_timeline_and_execution_baselines_round_trip_cleanly() {
         Some(compute_host_profile_hash(&sample_host_profile()).as_str())
     );
 
-    // CI baselines query across all repos vs. single agent
-    let ci_rows = store
-        .query_execution_baselines(Some("ci"), &TimeRangeQuery::default())
+    // Exact("command") does not expand to "runner_gate"
+    let exact_cmd_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("command")),
+            &TimeRangeQuery::default(),
+        )
         .await
-        .expect("ci baselines");
+        .expect("exact command baselines");
+    assert_eq!(exact_cmd_rows, Vec::new());
+
+    let exact_gate_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("runner_gate")),
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .expect("exact runner_gate baselines");
+    assert_eq!(exact_gate_rows.len(), 1);
+    assert_eq!(exact_gate_rows[0].event_id, "base-cmd-1");
+
+    // CI-family vs. exact-source baselines query across all repos vs. single agent
+    let ci_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::CiFamily),
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .expect("ci family baselines");
     assert_eq!(ci_rows.len(), 2);
+
+    let exact_ci_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci")),
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .expect("exact ci baselines");
+    assert_eq!(exact_ci_rows, Vec::new());
+
+    let exact_ci_check_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci_check")),
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .expect("exact ci_check baselines");
+    assert_eq!(exact_ci_check_rows.len(), 1);
+    assert_eq!(exact_ci_check_rows[0].event_id, "base-ci-check-1");
+
+    let exact_ci_run_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci_run")),
+            &TimeRangeQuery::default(),
+        )
+        .await
+        .expect("exact ci_run baselines");
+    assert_eq!(exact_ci_run_rows.len(), 1);
+    assert_eq!(exact_ci_run_rows[0].event_id, "base-ci-run-1");
 
     let all_rows = store
         .query_execution_baselines(None, &TimeRangeQuery::default())
@@ -1175,7 +1230,7 @@ async fn insert_execution_baselines_deduplicates_by_event_id() {
 
     let rows = store
         .query_execution_baselines(
-            Some("command"),
+            Some(BaselineSourceFilter::CommandFamily),
             &TimeRangeQuery {
                 agent: Some("agent-a[bot]".to_string()),
                 ..Default::default()
@@ -1187,7 +1242,7 @@ async fn insert_execution_baselines_deduplicates_by_event_id() {
 
     let wrong_agent_rows = store
         .query_execution_baselines(
-            Some("command"),
+            Some(BaselineSourceFilter::CommandFamily),
             &TimeRangeQuery {
                 agent: Some("agent-b[bot]".to_string()),
                 ..Default::default()
