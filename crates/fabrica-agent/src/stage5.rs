@@ -5,6 +5,7 @@ use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
+    refresh_pr_body_summary,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
 use fabrica_core::backlog::BacklogMutation;
@@ -151,7 +152,7 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
 
-            let live_detail = self
+            let mut live_detail = self
                 .ports
                 .github
                 .get_pr_uncached(&self.ctx.repo, pr_number)
@@ -460,6 +461,45 @@ impl IssueAgentRunner {
                     }
                 }
 
+                // Apply optional PR metadata updates (`pr_title` and/or `pr_summary_bullets`)
+                // via the outer runner with credential redaction, even when no new commits
+                // were created.
+                let updated_pr_title = fb_output
+                    .pr_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| self.redact(s));
+                let updated_pr_body = fb_output
+                    .pr_summary_bullets
+                    .as_deref()
+                    .and_then(|bullets| {
+                        let redacted_bullets: Vec<String> =
+                            bullets.iter().map(|b| self.redact(b)).collect();
+                        refresh_pr_body_summary(&live_detail.pr.body, &redacted_bullets)
+                    })
+                    .map(|b| self.redact(&b));
+
+                let pr_title_updated = updated_pr_title.is_some();
+                let pr_body_updated = updated_pr_body.is_some();
+                if pr_title_updated || pr_body_updated {
+                    self.ports
+                        .github
+                        .update_pull_request(
+                            &self.ctx.repo,
+                            pr_number,
+                            updated_pr_title.as_deref(),
+                            updated_pr_body.as_deref(),
+                        )
+                        .await?;
+                    if let Some(title) = updated_pr_title {
+                        live_detail.pr.title = title;
+                    }
+                    if let Some(body) = updated_pr_body {
+                        live_detail.pr.body = body;
+                    }
+                }
+
                 // Post itemized replies on inline review threads, resolve them on GitHub, and post a
                 // summary comment for non-thread items.
                 let mut non_thread_dispositions = Vec::new();
@@ -549,6 +589,8 @@ impl IssueAgentRunner {
                 fb_fields.insert("declined_count".to_string(), json!(declined_count));
                 fb_fields.insert("deferred_count".to_string(), json!(deferred_count));
                 fb_fields.insert("commits_created".to_string(), json!(actual_commits_created));
+                fb_fields.insert("pr_title_updated".to_string(), json!(pr_title_updated));
+                fb_fields.insert("pr_body_updated".to_string(), json!(pr_body_updated));
                 fb_fields.insert("review_round".to_string(), json!(review_rounds));
                 self.ports.telemetry.emit(LogRecord::new(
                     LogLevel::Info,
@@ -592,6 +634,11 @@ impl IssueAgentRunner {
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let metadata_note = if pr_title_updated || pr_body_updated {
+                        "updated PR metadata and "
+                    } else {
+                        ""
+                    };
                     let _ = worktree.cleanup();
                     return self
                         .escalate_pr_to_human(
@@ -600,7 +647,7 @@ impl IssueAgentRunner {
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
-                                "Stage 5a made no new commits on `{new_head_sha}` while required peer approvals ({peer_approvals_on_head}/{}) are already satisfied, but active CHANGES_REQUESTED review(s) remain from {reviewers}. The active CHANGES_REQUESTED reviewer(s) must re-review, approve, or dismiss their review before the PR can proceed.",
+                                "Stage 5a {metadata_note}made no new commits on `{new_head_sha}` while required peer approvals ({peer_approvals_on_head}/{}) are already satisfied, but active CHANGES_REQUESTED review(s) remain from {reviewers}. The active CHANGES_REQUESTED reviewer(s) must re-review, approve, or dismiss their review before the PR can proceed.",
                                 self.config.review.required_approvals
                             ),
                             &issue_budget,

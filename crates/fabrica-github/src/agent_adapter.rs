@@ -362,6 +362,21 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn update_pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        title: Option<&'a str>,
+        body: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .update_pull_request(repo, pr_number, title, body)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn resolve_human_owner<'a>(
         &'a self,
         repo: &'a str,

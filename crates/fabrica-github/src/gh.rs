@@ -1609,6 +1609,40 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    /// Updates a pull request's title and/or Markdown body via
+    /// `PATCH /repos/{owner}/{repo}/pulls/{pr_number}` with credential redaction.
+    ///
+    /// Returns `Ok(())` without making an API request when both `title` and `body_markdown` are `None`.
+    pub async fn update_pull_request(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        title: Option<&str>,
+        body_markdown: Option<&str>,
+    ) -> Result<(), GhError> {
+        let mut payload = serde_json::Map::new();
+        if let Some(t) = title {
+            payload.insert(
+                "title".to_string(),
+                serde_json::Value::String(self.redact(t)),
+            );
+        }
+        if let Some(b) = body_markdown {
+            payload.insert(
+                "body".to_string(),
+                serde_json::Value::String(self.redact(b)),
+            );
+        }
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}");
+        let body = serde_json::Value::Object(payload);
+        self.api_request("PATCH", &endpoint, Some(&body), false)
+            .await?;
+        Ok(())
+    }
+
     /// Fetches a pull request bypassing conditional `ETag` caching (for Stage 4 freshness checks
     /// and Stage 5c mergeability inspection).
     pub async fn get_pr_uncached(
@@ -3770,5 +3804,74 @@ X-RateLimit-Remaining: 4990\r\n\
                     .any(|c| c.args.iter().any(|a| a.starts_with("If-None-Match:")))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn update_pull_request_patches_selected_fields_with_redaction_and_skips_noop() {
+        let secret = "ghp_synthetic_pr_patch_secret_123456";
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new(secret));
+
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers("", r#"{"number":223}"#),
+            http_200_with_headers("", r#"{"number":223}"#),
+        ]);
+        let client = GhClient::with_executor(mock, None, redactor).without_sleep();
+
+        // Both None -> no API call issued.
+        client
+            .update_pull_request("example-org/example-repo", 223, None, None)
+            .await
+            .unwrap();
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 0);
+
+        // Title-only PATCH omits "body" and redacts secrets.
+        client
+            .update_pull_request(
+                "example-org/example-repo",
+                223,
+                Some(&format!("feat(adr): add ADR 0014 ({secret})")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Title + body PATCH sends both redacted fields to PATCH /repos/{repo}/pulls/{pr}.
+        client
+            .update_pull_request(
+                "example-org/example-repo",
+                223,
+                Some("feat(adr): add ADR 0014"),
+                Some(&format!("## Summary\n\n- Clean bullet ({secret})\n")),
+            )
+            .await
+            .unwrap();
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+
+        for call in calls.iter() {
+            assert!(call.args.contains(&"PATCH".to_string()));
+            assert!(
+                call.args
+                    .contains(&"/repos/example-org/example-repo/pulls/223".to_string())
+            );
+        }
+
+        let p1: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_deref().unwrap()).unwrap();
+        assert!(p1.get("body").is_none());
+        let p1_title = p1["title"].as_str().unwrap();
+        assert!(p1_title.contains("ADR 0014"));
+        assert!(!p1_title.contains(secret));
+        assert!(p1_title.contains("[REDACTED]"));
+
+        let p2: serde_json::Value =
+            serde_json::from_str(calls[1].input_body.as_deref().unwrap()).unwrap();
+        assert_eq!(p2["title"].as_str(), Some("feat(adr): add ADR 0014"));
+        let p2_body = p2["body"].as_str().unwrap();
+        assert!(p2_body.contains("- Clean bullet"));
+        assert!(!p2_body.contains(secret));
+        assert!(p2_body.contains("[REDACTED]"));
     }
 }

@@ -537,6 +537,40 @@ impl GhExecutor for MultiAgentMockGh {
             ));
         }
 
+        // Update PR metadata (PATCH /repos/{owner}/{repo}/pulls/{pr_number})
+        if method == "PATCH"
+            && endpoint.contains("/pulls/")
+            && !endpoint.ends_with("/merge")
+            && !endpoint.contains("/reviews")
+        {
+            let pr_num: u64 = endpoint
+                .split("/pulls/")
+                .nth(1)
+                .unwrap()
+                .split(['/', '?'])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let payload = input.unwrap_or_default();
+            let pr = st
+                .prs
+                .iter_mut()
+                .find(|p| p.number == pr_num)
+                .expect("PR must exist for PATCH");
+            if let Some(title) = payload.get("title").and_then(Value::as_str) {
+                pr.title = title.to_string();
+            }
+            if let Some(body) = payload.get("body").and_then(Value::as_str) {
+                pr.body = body.to_string();
+            }
+            return Ok(http_ok(json!({
+                "number": pr.number,
+                "title": pr.title,
+                "body": pr.body,
+            })));
+        }
+
         // Submit PR review via Reviews API
         if method == "POST" && endpoint.contains("/pulls/") && endpoint.ends_with("/reviews") {
             let pr_num: u64 = endpoint
@@ -2310,4 +2344,229 @@ fi
     let pr = st.prs.iter().find(|p| p.number == 100).unwrap();
     assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
     assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+}
+
+#[tokio::test]
+async fn stage5a_metadata_only_pr_title_and_summary_update_converges_without_human_escalation() {
+    let (_repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    let review_counter_file = bin_tmp.path().join("meta_review_count");
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot-pr-metadata-update",
+        &r#"#!/bin/sh
+set -eu
+WORKDIR="$PWD"
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Feature\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 42 }\n' > "$WORKDIR/src/lib.rs"
+  git -C "$WORKDIR" add src/lib.rs
+  git -C "$WORKDIR" commit -q -m "feat: add ADR 0014 visual review"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Initial summary mentioning checks.gates[].\",\"status\":\"completed\",\"commit_summary\":\"feat: add ADR 0014 visual review\",\"pr_title\":\"feat(adr): add ADR 0012 visual review\",\"pr_summary_bullets\":[\"Add checks.gates[] and visual review\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  COUNT=0
+  if [ -f "__COUNTER__" ]; then COUNT=$(cat "__COUNTER__"); fi
+  COUNT=$((COUNT + 1))
+  printf '%s' "$COUNT" > "__COUNTER__"
+  if [ "$COUNT" -eq 1 ]; then
+    cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"Update PR title and summary.\",\"verdict\":\"request_changes\",\"review_body\":\"Please update PR title from ADR 0012 to ADR 0014 and trim checks.gates[] from summary.\",\"findings\":[{\"severity\":\"blocking\",\"path\":\"src/lib.rs\",\"line\":2,\"side\":\"RIGHT\",\"comment\":\"Update PR title to ADR 0014 and refresh PR summary bullets.\"}]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+  else
+    # Verify Stage 4 round 2 sees the refreshed PR title and summary while validation remains intact.
+    grep -q 'feat(adr): add ADR 0014 visual review' "$PROMPT_FILE"
+    grep -q 'Add ADR 0014 read-only visual review spec' "$PROMPT_FILE"
+    grep -q '## Validation' "$PROMPT_FILE"
+    if grep -q 'ADR 0012' "$PROMPT_FILE"; then
+      echo "ERROR: stale ADR 0012 title remained in PR metadata" >&2
+      exit 96
+    fi
+    cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"PR title and description now match ADR 0014.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+  fi
+elif grep -q 'stage (`feedback`)' "$PROMPT_FILE"; then
+  # Metadata-only Stage 5a update: zero new Git commits.
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"feedback\",\"summary\":\"Updated PR title to ADR 0014 and refreshed summary bullets.\",\"status\":\"addressed\",\"dispositions\":[{\"thread_id\":\"PRRT_1_0\",\"action\":\"implemented\",\"rationale\":\"Updated PR title and summary via outer runner.\",\"commit_sha\":null}],\"commits_created\":false,\"pr_title\":\"feat(adr): add ADR 0014 visual review\",\"pr_summary_bullets\":[\"Add ADR 0014 read-only visual review spec\",\"Defer checks.gates[] to a follow-up ADR\"],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"No follow-ups.\",\"proposals\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  echo "ERROR: unexpected stage invocation" >&2
+  exit 97
+fi
+"#
+        .replace("__COUNTER__", &review_counter_file.display().to_string()),
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        51,
+        (
+            "Support Stage 5a PR metadata updates".to_string(),
+            "## Subsystems\n\n`agent`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 51 | #51 Support Stage 5a PR metadata updates | `agent` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 600,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        resolved_threads: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let mut author = build_agent_runner(
+        "agent-adam",
+        "gho_synthetic_author_token_93333",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+    );
+    let mut peer = build_agent_runner(
+        "agent-betty",
+        "gho_synthetic_peer_token_94444",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        SharedBuffer::default(),
+        rx,
+    );
+
+    // 1. Author opens PR #100 with initial ADR 0012 title and stale summary.
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened {
+            pr_number: 100,
+            branch,
+            ..
+        } => branch,
+        other => panic!("expected PrOpened(#100), got {other:?}"),
+    };
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    {
+        let mut st = gh_state.lock().unwrap();
+        st.check_runs_by_sha.insert(
+            head_sha.clone(),
+            vec![json!({
+                "id": 1,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-13T21:00:00Z",
+                "completed_at": "2026-12-13T21:01:00Z"
+            })],
+        );
+    }
+
+    // 2. Peer requests changes on PR title & description.
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::RequestChanges,
+            needs_review_removed: true,
+        }
+    );
+
+    // 3. Author runs Stage 5a with zero new commits, updates PR title & summary via outer runner,
+    //    posts itemized dispositions, and returns PrAwaitingReview (no needs-human escalation).
+    assert_eq!(
+        author.run_once().await.unwrap(),
+        CycleOutcome::PrAwaitingReview {
+            issue_number: 51,
+            pr_number: 100,
+            head_sha: head_sha.clone(),
+        }
+    );
+
+    {
+        let st = gh_state.lock().unwrap();
+        let pr = st.prs.iter().find(|p| p.number == 100).unwrap();
+        assert_eq!(pr.title, "feat(adr): add ADR 0014 visual review");
+        assert!(
+            pr.body
+                .contains("- Add ADR 0014 read-only visual review spec")
+        );
+        assert!(
+            pr.body
+                .contains("- Defer checks.gates[] to a follow-up ADR")
+        );
+        assert!(!pr.body.contains("Initial summary mentioning"));
+        assert!(pr.body.contains("## Validation"));
+        assert!(pr.body.contains("Closes #51"));
+        assert!(pr.body.contains("<!-- fabrica:trace "));
+        assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert_eq!(st.resolved_threads, vec!["PRRT_1_0".to_string()]);
+    }
+
+    // 4. Peer re-reviews PR #100 on the same head_sha, verifies updated title & summary, approves.
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // 5. Author merges PR #100 and completes Stage 7 cleanly.
+    assert!(matches!(
+        author.run_once().await.unwrap(),
+        CycleOutcome::PrMergedAndCompleted {
+            issue_number: 51,
+            pr_number: 100,
+            ..
+        }
+    ));
+    let expected_trace = compute_issue_trace_id("example-org/example-repo", 51);
+    let st = gh_state.lock().unwrap();
+    let pr = st.prs.iter().find(|p| p.number == 100).unwrap();
+    assert!(pr.body.contains(&format!("trace_id={expected_trace}")));
+    assert!(st.merged_prs.iter().any(|(num, _, _)| *num == 100));
 }

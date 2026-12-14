@@ -2741,6 +2741,7 @@ mod tests {
         resolve_thread_error: Option<String>,
         removed_labels: Vec<(u64, String)>,
         created_prs: Vec<(String, String, String, String, u64)>,
+        updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
@@ -3024,6 +3025,32 @@ mod tests {
                     url: format!("https://github.com/example-org/example-repo/pull/{pr_number}"),
                     head_sha: "b".repeat(40),
                 })
+            })
+        }
+
+        fn update_pull_request<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            title: Option<&'a str>,
+            body: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            Box::pin(async move {
+                let mut guard = self.0.lock().unwrap();
+                guard.updated_prs.push((
+                    pr_number,
+                    title.map(ToString::to_string),
+                    body.map(ToString::to_string),
+                ));
+                if let Some(pr) = guard.open_prs.iter_mut().find(|p| p.number == pr_number) {
+                    if let Some(t) = title {
+                        pr.title = t.to_string();
+                    }
+                    if let Some(b) = body {
+                        pr.body = b.to_string();
+                    }
+                }
+                Ok(())
             })
         }
 
@@ -4621,6 +4648,15 @@ mod tests {
         ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>> {
             self.inner.create_pull_request(r, t, b, h, base)
         }
+        fn update_pull_request<'a>(
+            &'a self,
+            r: &'a str,
+            n: u64,
+            t: Option<&'a str>,
+            b: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), AgentPortError>> {
+            self.inner.update_pull_request(r, n, t, b)
+        }
         fn resolve_human_owner<'a>(
             &'a self,
             r: &'a str,
@@ -5894,6 +5930,8 @@ mod tests {
                         },
                     ],
                     commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
                 0.8,
@@ -6167,6 +6205,8 @@ mod tests {
                             commit_sha: Some("bbbbbbb".to_string()),
                         }],
                         commits_created: true,
+                        pr_title: None,
+                        pr_summary_bullets: None,
                         blocking_reason: None,
                     }),
                     0.5,
@@ -6375,6 +6415,8 @@ mod tests {
                         commit_sha: Some("ccccccc".to_string()),
                     }],
                     commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
                 0.4,
@@ -6477,6 +6519,8 @@ mod tests {
                         commit_sha: Some("bbbbbbb".to_string()),
                     }],
                     commits_created: false,
+                    pr_title: None,
+                    pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
                 0.3,
@@ -6581,6 +6625,8 @@ mod tests {
                         commit_sha: None,
                     }],
                     commits_created: false,
+                    pr_title: None,
+                    pr_summary_bullets: None,
                     blocking_reason: None,
                 }),
                 0.2,
@@ -6620,6 +6666,306 @@ mod tests {
         let pr74 = guard.open_prs.iter().find(|p| p.number == 74).unwrap();
         assert!(pr74.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(!pr74.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn stage5a_title_only_update_with_zero_commits_redacts_secrets_and_does_not_escalate() {
+        let sha_cur = "b".repeat(40);
+        let secret = "ghp_synthetic_secret_token_9876543210";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        let mut pr = make_pr(75, 12, "agent-alpha", &sha_cur, &[], &[]);
+        pr.title = "feat(adr): add ADR 0012".to_string();
+        pr.body = "## Summary\n\nInitial summary.\n\n## Validation\n\n- PASSED\n\nCloses #12\n"
+            .to_string();
+        let original_body = pr.body.clone();
+        gh_state.open_prs = vec![pr];
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 410,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "Please update PR title to ADR 0014".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 13, 11, 0, 0).unwrap()),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Updated PR title to ADR 0014.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:410".to_string(),
+                        action: DispositionAction::Implemented,
+                        rationale: "Updated PR title via outer runner.".to_string(),
+                        commit_sha: None,
+                    }],
+                    commits_created: false,
+                    pr_title: Some(format!("feat(adr): add ADR 0014 ({secret})")),
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.2,
+            ))
+        })]);
+
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new(secret));
+        let mut ctx = test_ctx();
+        ctx.agent_login = "agent-alpha".to_string();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: git.clone(),
+                stage_runner: stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(redactor)),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 75,
+                head_sha: sha_cur,
+            }
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), Vec::<String>::new());
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.updated_prs.len(), 1);
+        let (pr_num, title_upd, body_upd) = &guard.updated_prs[0];
+        assert_eq!(*pr_num, 75);
+        assert!(body_upd.is_none(), "title-only update must not mutate body");
+        let title_str = title_upd.as_deref().unwrap();
+        assert!(title_str.contains("ADR 0014"));
+        assert!(!title_str.contains(secret), "PR title must be redacted");
+        assert!(title_str.contains("[REDACTED]"));
+
+        let pr75 = guard.open_prs.iter().find(|p| p.number == 75).unwrap();
+        assert_eq!(pr75.body, original_body);
+        assert!(pr75.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(!pr75.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(guard.posted_comments.iter().any(|(num, body)| {
+            *num == 75
+                && body.contains("review:410")
+                && body.contains("- **PR metadata updated:** title")
+                && body.contains("<!-- fabrica:attempt ")
+        }));
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::FEEDBACK_COMPLETED
+                && e.fields["pr_title_updated"] == json!(true)
+                && e.fields["pr_body_updated"] == json!(false)
+                && e.fields["commits_created"] == json!(false)
+        }));
+    }
+
+    #[tokio::test]
+    async fn stage5a_summary_and_title_update_on_approved_pr_preserves_validation_and_merges() {
+        let sha_cur = "b".repeat(40);
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 12);
+        let initial_body = format!(
+            "## Summary\n\nOld scope mentioning checks.gates[].\n\n- Old bullet\n\n\
+             ## Validation\n\n- **Runner local gate (`runner_gate`):** `./tools/check` — **PASSED** (exit `0`, 100ms, local fix attempts: 0)\n\n\
+             Closes #12\n\n\
+             <!-- fabrica:trace v=1 issue=12 trace_id={trace_id} claimed_at=2026-12-13T10:00:00Z -->\n"
+        );
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        let mut pr = make_pr(76, 12, "agent-alpha", &sha_cur, &[], &[]);
+        pr.title = "feat(adr): add ADR 0012".to_string();
+        pr.body = initial_body.clone();
+        gh_state.open_prs = vec![pr];
+        gh_state.pr_reviews.insert(
+            76,
+            vec![PrReview {
+                id: 420,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "Approved with one PR description note.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 13, 11, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            76,
+            vec![PrReviewThread {
+                id: "PRRT_meta".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("docs/adrs/0014.md".to_string()),
+                line: Some(1),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "c1".to_string(),
+                    database_id: Some(1),
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    body: "Please update the PR title and summary bullets after trimming scope."
+                        .to_string(),
+                    created_at: None,
+                }],
+            }],
+        );
+        gh_state.check_runs.insert(
+            sha_cur.clone(),
+            vec![CheckRunInfo {
+                id: 1,
+                name: "CI".to_string(),
+                workflow_name: Some("CI".to_string()),
+                status: "completed".to_string(),
+                conclusion: Some("success".to_string()),
+                run_id: Some(100),
+                run_attempt: 1,
+                runner_label: None,
+                started_at: None,
+                completed_at: None,
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_cur.clone(),
+            sha_cur.clone(),
+            sha_cur.clone(),
+            sha_cur.clone(),
+        ]);
+        let telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Feedback);
+                Ok(ok_stage_result(
+                    StageOutput::Feedback(FeedbackOutput {
+                        schema_version: 1,
+                        stage: Stage::Feedback,
+                        summary: "Refreshed PR title and summary bullets.".to_string(),
+                        status: FeedbackStatus::Addressed,
+                        dispositions: vec![FeedbackDisposition {
+                            thread_id: "PRRT_meta".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Updated PR title and summary via outer runner.".to_string(),
+                            commit_sha: None,
+                        }],
+                        commits_created: false,
+                        pr_title: Some("feat(adr): add ADR 0014".to_string()),
+                        pr_summary_bullets: Some(vec![
+                            "Add ADR 0014 visual review spec".to_string(),
+                            "Defer checks.gates[] to a follow-up ADR".to_string(),
+                        ]),
+                        blocking_reason: None,
+                    }),
+                    0.2,
+                ))
+            }),
+            Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Followup);
+                Ok(ok_stage_result(
+                    StageOutput::Followup(FollowupOutput {
+                        schema_version: 1,
+                        stage: Stage::Followup,
+                        summary: "No follow-ups.".to_string(),
+                        proposals: vec![],
+                    }),
+                    0.1,
+                ))
+            }),
+        ]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PrMergedAndCompleted {
+                    issue_number: 12,
+                    pr_number: 76,
+                    ..
+                }
+            ),
+            "expected approved PR with metadata-only Stage 5a update to merge without escalation, got {outcome:?}"
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), Vec::<String>::new());
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.updated_prs.len(), 1);
+        let (pr_num, title_upd, body_upd) = &guard.updated_prs[0];
+        assert_eq!(*pr_num, 76);
+        assert_eq!(title_upd.as_deref(), Some("feat(adr): add ADR 0014"));
+        let new_body = body_upd.as_deref().unwrap();
+        assert!(new_body.contains("- Add ADR 0014 visual review spec"));
+        assert!(new_body.contains("- Defer checks.gates[] to a follow-up ADR"));
+        assert!(!new_body.contains("Old scope mentioning"));
+        assert!(!new_body.contains("- Old bullet"));
+
+        // Verify runner-managed sections were preserved verbatim.
+        let orig_val = &initial_body[initial_body.find("## Validation").unwrap()..];
+        let new_val = &new_body[new_body.find("## Validation").unwrap()..];
+        assert_eq!(new_val, orig_val);
+        assert!(new_body.contains("Closes #12"));
+        assert!(new_body.contains(&format!("trace_id={trace_id}")));
+
+        assert_eq!(guard.thread_replies.len(), 1);
+        assert_eq!(guard.resolved_threads, vec![(76, "PRRT_meta".to_string())]);
+        let pr76 = guard.open_prs.iter().find(|p| p.number == 76).unwrap();
+        assert!(!pr76.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
     #[tokio::test]
