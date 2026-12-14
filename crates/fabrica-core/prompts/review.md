@@ -25,7 +25,7 @@ Your workspace is a **read-only** detached worktree checked out at exact PR comm
 * Pin each finding to exact `path`, `line`, optional `end_line`, and `side` (`RIGHT` or `LEFT`, defaulting to `RIGHT`).
 * You may inspect full files in the local read-only worktree and query CI check statuses via read-only `gh` if configured.
 
-## Repository guides from main
+## Repository guides from origin/{{base_branch}}
 
 ### Agent guide
 

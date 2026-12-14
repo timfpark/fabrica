@@ -1,6 +1,6 @@
 ---
 title: Stage 5c Conflict Resolution Prompt
-description: Built-in Fabrica prompt template for Stage 5c (conflict_resolution) merging main cleanly
+description: Built-in Fabrica prompt template for Stage 5c (conflict_resolution) merging the default branch cleanly
 stage: conflict_resolution
 schema_version: 1
 ---

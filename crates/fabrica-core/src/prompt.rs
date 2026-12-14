@@ -783,10 +783,6 @@ fn build_stage_variables(
             }
             vars.insert("pr_diff".to_string(), wrap_untrusted("pr_diff", &pr_diff));
             vars.insert(
-                "base_branch".to_string(),
-                ctx.base_branch.as_deref().unwrap_or("main").to_string(),
-            );
-            vars.insert(
                 "head_branch".to_string(),
                 ctx.head_branch.as_deref().unwrap_or("").to_string(),
             );
@@ -899,10 +895,6 @@ fn build_stage_variables(
         }
         Stage::ConflictResolution => {
             vars.insert("pr_number".to_string(), pr_number_str);
-            vars.insert(
-                "base_branch".to_string(),
-                ctx.base_branch.as_deref().unwrap_or("main").to_string(),
-            );
             vars.insert(
                 "head_branch".to_string(),
                 ctx.head_branch.as_deref().unwrap_or("").to_string(),
@@ -1695,34 +1687,78 @@ mod tests {
     #[test]
     fn prompts_interpolate_non_main_base_branch() {
         let mut ctx = sample_context();
-        ctx.base_branch = Some("master".to_string());
         let budgets = PromptBudgetsConfig::default();
         let overrides = PromptOverrides::default();
-
-        for stage in [
+        let builtin_base_branch_stages = [
             Stage::Readiness,
             Stage::Implementation,
             Stage::Review,
             Stage::ConflictResolution,
             Stage::Followup,
-        ] {
-            let rendered = render_stage_prompt(stage, &ctx, &overrides, &budgets).unwrap();
-            assert!(
-                rendered.content.contains("origin/master"),
-                "stage {} should reference origin/master",
-                stage.as_str()
-            );
-            assert!(
-                !rendered.content.contains("origin/main"),
-                "stage {} should not hardcode origin/main",
-                stage.as_str()
-            );
+        ];
+
+        for raw in ["master", "  master  "] {
+            ctx.base_branch = Some(raw.to_string());
+            for stage in builtin_base_branch_stages {
+                let rendered = render_stage_prompt(stage, &ctx, &overrides, &budgets).unwrap();
+                assert!(
+                    rendered.content.contains("origin/master"),
+                    "stage {} with base_branch={raw:?} should reference origin/master",
+                    stage.as_str()
+                );
+                assert!(
+                    !rendered.content.contains("origin/main"),
+                    "stage {} with base_branch={raw:?} should not hardcode origin/main",
+                    stage.as_str()
+                );
+                if stage == Stage::Review {
+                    assert!(
+                        rendered
+                            .content
+                            .contains("## Repository guides from origin/master"),
+                        "review prompt should parameterize repository guides heading"
+                    );
+                    assert!(
+                        !rendered.content.contains("## Repository guides from main"),
+                        "review prompt should not hardcode main in repository guides heading"
+                    );
+                }
+            }
         }
 
-        // Blank/None base_branch falls back to "main"
-        ctx.base_branch = None;
-        let fallback =
-            render_stage_prompt(Stage::Implementation, &ctx, &overrides, &budgets).unwrap();
-        assert!(fallback.content.contains("origin/main"));
+        // Absent, empty, and whitespace-only base_branch values fall back to "main" across all stages.
+        let append_overrides = PromptOverrides {
+            common_append: Some("Resolved base: origin/{{base_branch}}".to_string()),
+            ..PromptOverrides::default()
+        };
+        for fallback_value in [None, Some(String::new()), Some("  ".to_string())] {
+            ctx.base_branch = fallback_value.clone();
+            for stage in builtin_base_branch_stages {
+                let rendered = render_stage_prompt(stage, &ctx, &overrides, &budgets).unwrap();
+                assert!(
+                    rendered.content.contains("origin/main"),
+                    "stage {} with base_branch={fallback_value:?} should fall back to origin/main",
+                    stage.as_str()
+                );
+                if stage == Stage::Review {
+                    assert!(
+                        rendered
+                            .content
+                            .contains("## Repository guides from origin/main"),
+                        "review prompt with base_branch={fallback_value:?} should fall back heading to origin/main"
+                    );
+                }
+            }
+
+            for stage in Stage::ALL {
+                let rendered =
+                    render_stage_prompt(stage, &ctx, &append_overrides, &budgets).unwrap();
+                assert!(
+                    rendered.content.contains("Resolved base: origin/main"),
+                    "stage {} with base_branch={fallback_value:?} should normalize base_branch to main",
+                    stage.as_str()
+                );
+            }
+        }
     }
 }
