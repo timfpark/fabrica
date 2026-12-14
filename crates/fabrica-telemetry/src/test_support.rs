@@ -8,11 +8,11 @@ use fabrica_core::telemetry::{
     fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
-    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
+    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -607,6 +607,47 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .filter(|e| query.agent.as_deref().is_none_or(|a| e.record.agent == a))
                 .filter(|e| query.from.is_none_or(|from| e.record.ts >= from))
                 .filter(|e| query.to.is_none_or(|to| e.record.ts <= to))
+                .cloned()
+                .collect();
+            list.sort_by_key(|e| (e.record.ts, e.seq));
+            Ok(list)
+        })
+    }
+
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        work_items: &'a [EventWorkItemFilter],
+        to: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if event_names.is_empty() || work_items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let state = self.inner.lock().unwrap();
+            let mut list: Vec<StoredTelemetryEvent> = state
+                .events
+                .iter()
+                .filter(|e| event_names.contains(&e.record.event.as_str()))
+                .filter(|e| to.is_none_or(|end| e.record.ts <= end))
+                .filter(|e| {
+                    work_items.iter().any(|target| match target {
+                        EventWorkItemFilter::Pr { repo, pr_number } => {
+                            e.record.repo == *repo && e.record.pr_number == Some(*pr_number)
+                        }
+                        EventWorkItemFilter::IssueTrace {
+                            repo,
+                            issue_trace_id,
+                        } => {
+                            e.record.repo == *repo
+                                && e.record.issue_trace_id.as_deref()
+                                    == Some(issue_trace_id.as_str())
+                        }
+                        EventWorkItemFilter::Issue { repo, issue_number } => {
+                            e.record.repo == *repo && e.record.issue_number == Some(*issue_number)
+                        }
+                    })
+                })
                 .cloned()
                 .collect();
             list.sort_by_key(|e| (e.record.ts, e.seq));

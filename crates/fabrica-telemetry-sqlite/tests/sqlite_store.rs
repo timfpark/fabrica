@@ -1257,3 +1257,64 @@ async fn migration_0002_workflow_backfills_legacy_rows_to_feature_delivery() {
     assert_eq!(fleet.workflow, WorkflowId::feature_delivery());
     assert_eq!(fleet.stage, Some(Stage::Implementation.into()));
 }
+
+#[tokio::test]
+async fn list_events_for_work_items_chunks_large_filter_sets_and_deduplicates_rows() {
+    use fabrica_core::telemetry_api::EventWorkItemFilter;
+
+    let store = SqliteTelemetryStore::open_in_memory().expect("in-memory");
+    let t0 = dt("2026-12-11T18:00:00Z");
+
+    // Ingest 3 events: two targeted across distinct chunks and one unrelated historical row.
+    let make_ev = |id: &str, issue: u64, pr: u64, offset_secs: i64| {
+        let corr = CorrelationContext {
+            agent: "agent-a[bot]".to_string(),
+            repo: "octo/alpha".to_string(),
+            run_id: format!("run-{id}"),
+            stage: Some(Stage::Implementation.into()),
+            issue_number: Some(issue),
+            issue_trace_id: Some(compute_issue_trace_id("octo/alpha", issue)),
+            pr_number: Some(pr),
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(
+            LogLevel::Info,
+            events::COPILOT_COMPLETED,
+            &corr,
+            t0 + Duration::seconds(offset_secs),
+            Map::new(),
+        );
+        rec.event_id = id.to_string();
+        rec
+    };
+
+    store
+        .ingest_events(&[
+            make_ev("chunk-hit-1", 1, 1001, 10),
+            make_ev("chunk-unrelated", 9999, 19999, 20),
+            make_ev("chunk-hit-2", 250, 1250, 30),
+        ])
+        .await
+        .expect("ingest events");
+
+    // Build > 200 filters so multiple SQL batches execute, with `chunk-hit-1` matching both a
+    // `Pr` filter in batch 1 and an `Issue` filter in a later batch.
+    let mut filters: Vec<EventWorkItemFilter> = (1u64..=250)
+        .map(|n| EventWorkItemFilter::Pr {
+            repo: "octo/alpha".to_string(),
+            pr_number: 1000 + n,
+        })
+        .collect();
+    filters.push(EventWorkItemFilter::Issue {
+        repo: "octo/alpha".to_string(),
+        issue_number: 1,
+    });
+
+    let rows = store
+        .list_events_for_work_items(&[events::COPILOT_COMPLETED], &filters, None)
+        .await
+        .expect("chunked query");
+
+    let ids: Vec<&str> = rows.iter().map(|ev| ev.record.event_id.as_str()).collect();
+    assert_eq!(ids, vec!["chunk-hit-1", "chunk-hit-2"]);
+}

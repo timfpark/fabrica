@@ -15,13 +15,13 @@ use fabrica_core::telemetry::{
     truncate_error_for_heartbeat,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
-    ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest, IngestResponse,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
-    project_fleet_states, unknown_host_profile,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
+    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest,
+    IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash,
+    project_execution_baselines, project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
@@ -336,6 +336,15 @@ impl TelemetryStore for InMemoryBaselineStore {
         &'a self,
         _event_names: &'a [&'a str],
         _query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        _event_names: &'a [&'a str],
+        _work_items: &'a [EventWorkItemFilter],
+        _to: Option<DateTime<Utc>>,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -1034,6 +1043,75 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].record.event_id, "conf-ev-5");
+
+    // list_events_for_work_items: empty inputs return empty Vec.
+    assert_eq!(
+        store
+            .list_events_for_work_items(
+                &[],
+                &[EventWorkItemFilter::Issue {
+                    repo: repo_a.to_string(),
+                    issue_number: 10,
+                }],
+                None,
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .list_events_for_work_items(&[events::REVIEW_SUBMITTED], &[], None)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Matches across IssueTrace / Issue, enforces repo isolation, deduplicates matches,
+    // and respects inclusive `to`.
+    let by_work_items = store
+        .list_events_for_work_items(
+            &[events::PR_MERGED, events::REVIEW_SUBMITTED],
+            &[
+                EventWorkItemFilter::IssueTrace {
+                    repo: repo_a.to_string(),
+                    issue_trace_id: compute_issue_trace_id(repo_a, 10),
+                },
+                EventWorkItemFilter::Issue {
+                    repo: repo_a.to_string(),
+                    issue_number: 10,
+                },
+                // Wrong repo for issue 20 must not match repo_b's conf-ev-4 / conf-ev-5.
+                EventWorkItemFilter::Issue {
+                    repo: repo_a.to_string(),
+                    issue_number: 20,
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let wi_ids: Vec<&str> = by_work_items
+        .iter()
+        .map(|e| e.record.event_id.as_str())
+        .collect();
+    assert_eq!(wi_ids, vec!["conf-ev-3"]);
+
+    let by_work_items_bounded = store
+        .list_events_for_work_items(
+            &[events::PR_MERGED, events::REVIEW_SUBMITTED],
+            &[EventWorkItemFilter::Issue {
+                repo: repo_b.to_string(),
+                issue_number: 20,
+            }],
+            Some(t3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_work_items_bounded.len(), 1);
+    assert_eq!(by_work_items_bounded[0].record.event_id, "conf-ev-4");
 
     // Direct primary-key lookup via get_issue_lifecycle.
     let hit = store
@@ -2392,6 +2470,47 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         Some(base_ts + Duration::seconds(50))
     );
     assert_eq!(project_fleet_states(&[first_stop]), vec![first_stop_state]);
+
+    // -------------------------------------------------------------------------
+    // 12. list_events_for_work_items PR-number matching & cross-repo isolation
+    // -------------------------------------------------------------------------
+    let wi_repo_a = "octo/wi-alpha";
+    let wi_repo_b = "octo/wi-beta";
+    let mut pr_ev_a = make_event(
+        "conf-wi-pr-a",
+        events::PR_OPENED,
+        wi_repo_a,
+        "agent-wi-a[bot]",
+        base_ts + Duration::seconds(60),
+        None,
+        Some(Stage::Implementation),
+    );
+    pr_ev_a.pr_number = Some(777);
+    let mut pr_ev_b = make_event(
+        "conf-wi-pr-b",
+        events::PR_OPENED,
+        wi_repo_b,
+        "agent-wi-b[bot]",
+        base_ts + Duration::seconds(65),
+        None,
+        Some(Stage::Implementation),
+    );
+    pr_ev_b.pr_number = Some(777);
+    store.ingest_events(&[pr_ev_a, pr_ev_b]).await.unwrap();
+
+    let pr_hits = store
+        .list_events_for_work_items(
+            &[events::PR_OPENED],
+            &[EventWorkItemFilter::Pr {
+                repo: wi_repo_a.to_string(),
+                pr_number: 777,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr_hits.len(), 1);
+    assert_eq!(pr_hits[0].record.event_id, "conf-wi-pr-a");
 }
 
 #[tokio::test]
