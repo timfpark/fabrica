@@ -48,6 +48,10 @@ const MAX_READONLY_TIMEOUT_RETRIES: u32 = 1;
 const MAX_CLOSED_BACKLOG_RECONCILIATIONS_PER_CYCLE: usize = 3;
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_EVENT: &str = "attempt_marker.format_failed";
 pub(crate) const ATTEMPT_MARKER_FORMAT_FAILED_REASON: &str = "attempt_marker_format_failed";
+pub(crate) const REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT: &str =
+    "review_claim_marker.format_failed";
+pub(crate) const TRACE_ANCHOR_FORMAT_FAILED_EVENT: &str = "trace_anchor.format_failed";
+pub(crate) const TRACE_ANCHOR_FORMAT_FAILED_REASON: &str = "trace_anchor_format_failed";
 
 enum ClosedBacklogReconcileOutcome {
     Shutdown,
@@ -733,11 +737,19 @@ impl IssueAgentRunner {
                     agent: self.ctx.agent_login.clone(),
                     sha: candidate_pr.head_sha.clone(),
                     state: ReviewClaimState::Claimed,
-                }
-                .format_comment_line();
+                };
+                let issue_num = Self::resolve_pr_issue_number(candidate_pr);
+                let mut claim_corr =
+                    self.pr_corr(issue_num, candidate_pr.number, Some(Stage::Review));
+                claim_corr.head_sha = Some(self.redact(&candidate_pr.head_sha));
+                let Ok(claim_comment) =
+                    self.format_review_claim_marker_or_log(&claim_marker, &claim_corr)
+                else {
+                    continue;
+                };
                 self.ports
                     .github
-                    .comment_issue(&self.ctx.repo, candidate_pr.number, &claim_marker)
+                    .comment_issue(&self.ctx.repo, candidate_pr.number, &claim_comment)
                     .await?;
 
                 let jitter = self.ports.runtime.claim_jitter_duration();
@@ -1207,12 +1219,18 @@ impl IssueAgentRunner {
                 agent: self.ctx.agent_login.clone(),
                 sha: head_sha.to_string(),
                 state: ReviewClaimState::Released,
-            }
-            .format_comment_line();
+            };
+            let mut corr = self.pr_corr(None, pr_number, Some(Stage::Review));
+            corr.head_sha = Some(self.redact(head_sha));
+            let Ok(release_comment) =
+                self.format_review_claim_marker_or_log(&release_marker, &corr)
+            else {
+                return;
+            };
             let _ = self
                 .ports
                 .github
-                .comment_issue(&self.ctx.repo, pr_number, &release_marker)
+                .comment_issue(&self.ctx.repo, pr_number, &release_comment)
                 .await;
         } else {
             let _ = self
@@ -1667,8 +1685,54 @@ impl IssueAgentRunner {
             }
         };
 
-        // ---------- Push branch, open PR, apply `needs-review`, update Backlog ----------
+        // ---------- Format PR body, push branch, open PR, apply `needs-review`, update Backlog ----------
         let head_sha = self.ports.git.current_head_sha(feature_wt.path())?;
+        let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
+        let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
+        let pr_body = match format_pr_body(
+            issue.number,
+            &trace_id,
+            claimed_at,
+            &impl_output,
+            self.config.checks.local_command.as_deref(),
+            last_gate_result.as_ref(),
+            local_fix_attempts,
+            &observed_commands,
+        ) {
+            Ok(body) => self.redact(&body),
+            Err(err) => {
+                let err_msg = self.redact(&err.to_string());
+                let mut trace_corr = self.issue_corr(issue.number, Some(Stage::Implementation));
+                trace_corr.base_sha = Some(base_sha.clone());
+                trace_corr.head_sha = Some(self.redact(&head_sha));
+                let mut fields = Map::new();
+                fields.insert("issue".to_string(), json!(issue.number));
+                fields.insert("error".to_string(), json!(err_msg));
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Error,
+                    TRACE_ANCHOR_FORMAT_FAILED_EVENT,
+                    &trace_corr,
+                    self.ports.runtime.now_utc(),
+                    fields,
+                ));
+                let _ = feature_wt.cleanup();
+                let detail = format!(
+                    "Failed to format canonical `fabrica:trace` anchor for PR body (issue #{}): {err_msg}",
+                    issue.number
+                );
+                return self
+                    .escalate_to_human(
+                        issue.number,
+                        Stage::Implementation,
+                        TRACE_ANCHOR_FORMAT_FAILED_REASON,
+                        &detail,
+                        local_fix_attempts,
+                        &issue_budget,
+                    )
+                    .await;
+            }
+        };
+
         let push_token = self.resolve_git_push_token().await?;
         if let Err(err) =
             self.ports
@@ -1687,19 +1751,6 @@ impl IssueAgentRunner {
                 )
                 .await;
         }
-
-        let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
-        let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
-        let pr_body = self.redact(&format_pr_body(
-            issue.number,
-            &trace_id,
-            claimed_at,
-            &impl_output,
-            self.config.checks.local_command.as_deref(),
-            last_gate_result.as_ref(),
-            local_fix_attempts,
-            &observed_commands,
-        ));
 
         let pr = match self
             .ports
@@ -2585,6 +2636,33 @@ impl IssueAgentRunner {
                     "Failed to format canonical `fabrica:attempt` marker (type=`{}`, count={}): {err_msg}",
                     marker.attempt_type.as_str(),
                     marker.count
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn format_review_claim_marker_or_log(
+        &self,
+        marker: &ReviewClaimMarker,
+        corr: &CorrelationContext,
+    ) -> Result<String, String> {
+        match marker.format_comment_line() {
+            Ok(line) => Ok(line),
+            Err(err) => {
+                let err_msg = self.redact(&err.to_string());
+                let mut fields = Map::new();
+                fields.insert("state".to_string(), json!(marker.state.as_str()));
+                fields.insert("error".to_string(), json!(err_msg));
+                self.ports.telemetry.emit(LogRecord::new(
+                    LogLevel::Error,
+                    REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT,
+                    corr,
+                    self.ports.runtime.now_utc(),
+                    fields,
+                ));
+                Err(format!(
+                    "Failed to format canonical `fabrica:review-claim` marker (state=`{}`): {err_msg}",
+                    marker.state.as_str()
                 ))
             }
         }
@@ -14163,6 +14241,287 @@ mod tests {
         assert!(evs.iter().any(|e| {
             e.event == events::ESCALATION_TRIGGERED
                 && e.fields["reason_code"] == json!("attempt_marker_format_failed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tier2_bot_review_claim_marker_format_error_emits_redacted_telemetry_and_skips_pr() {
+        let secret = "ghp_SyntheticClaimSecret1234567890";
+        let invalid_sha = format!("invalid-sha-{secret}");
+        let valid_sha = "5".repeat(40);
+
+        let mut gh_state = FakeGitHubState {
+            comment_author: Some("fabrica-beatriz[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state.issues.insert(36, base_issue(36, &[], &[]));
+        gh_state.open_prs.push(make_pr(
+            55,
+            36,
+            "fabrica-alejandro[bot]",
+            &invalid_sha,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        ));
+        gh_state.check_runs.insert(
+            invalid_sha.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let telemetry = RecordingTelemetry::new();
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new(secret));
+        let mut ctx = test_ctx();
+        ctx.agent_login = "fabrica-beatriz[bot]".to_string();
+
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([36]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(redactor)),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(outcome, CycleOutcome::Idle);
+        assert!(
+            github.0.lock().unwrap().posted_comments.is_empty(),
+            "must never post a malformed fabrica:review-claim comment"
+        );
+
+        let evs = telemetry.events();
+        let err_event = evs
+            .iter()
+            .find(|e| e.event == REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT)
+            .expect("expected review_claim_marker.format_failed telemetry event");
+        assert_eq!(err_event.level, LogLevel::Error);
+        assert_eq!(err_event.fields["state"], json!("claimed"));
+        assert_eq!(err_event.pr_number, Some(55));
+        let serialized = serde_json::to_string(err_event).unwrap();
+        assert!(
+            !serialized.contains(secret),
+            "telemetry event must redact secrets from invalid marker fields"
+        );
+
+        // Also verify invalid bot login (containing `--`) fails closed without posting.
+        let mut gh_state_bad_login = FakeGitHubState {
+            comment_author: Some("fabrica--bad[bot]".to_string()),
+            ..Default::default()
+        };
+        gh_state_bad_login
+            .issues
+            .insert(37, base_issue(37, &[], &[]));
+        gh_state_bad_login.open_prs.push(make_pr(
+            56,
+            37,
+            "fabrica-alejandro[bot]",
+            &valid_sha,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        ));
+        gh_state_bad_login.check_runs.insert(
+            valid_sha.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(10))],
+        );
+        let github_bad_login = FakeGitHub::new(gh_state_bad_login);
+        let telemetry_bad_login = RecordingTelemetry::new();
+        let mut bad_login_ctx = test_ctx();
+        bad_login_ctx.agent_login = "fabrica--bad[bot]".to_string();
+        let mut runner_bad_login = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bad_login_ctx,
+            RunnerPorts {
+                github: github_bad_login.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([37]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry_bad_login.clone(),
+                metrics: telemetry_bad_login.clone(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        assert_eq!(
+            runner_bad_login.run_once().await.unwrap(),
+            CycleOutcome::Idle
+        );
+        assert!(
+            github_bad_login
+                .0
+                .lock()
+                .unwrap()
+                .posted_comments
+                .is_empty(),
+            "must never post a malformed fabrica:review-claim comment for invalid bot login"
+        );
+        assert!(telemetry_bad_login.events().iter().any(|e| {
+            e.event == REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT
+                && e.level == LogLevel::Error
+                && e.fields["state"] == json!("claimed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn release_peer_review_claim_marker_format_error_emits_redacted_telemetry_without_posting()
+     {
+        let secret = "ghp_SyntheticReleaseSecret987654321";
+        let invalid_sha = format!("bad-sha-{secret}");
+
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let telemetry = RecordingTelemetry::new();
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&SecretString::new(secret));
+        let mut ctx = test_ctx();
+        ctx.agent_login = "fabrica-beatriz[bot]".to_string();
+
+        let runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github: github.clone(),
+                backlog: FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 0,
+                        active_owner_issues: BTreeSet::new(),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git: FakeGitWorkspace::new(),
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: telemetry.clone(),
+                redactor: Arc::new(RwLock::new(redactor)),
+            },
+        );
+
+        runner.release_peer_review_claim(55, &invalid_sha).await;
+
+        assert!(
+            github.0.lock().unwrap().posted_comments.is_empty(),
+            "must never post a malformed release review-claim comment"
+        );
+        let evs = telemetry.events();
+        let err_event = evs
+            .iter()
+            .find(|e| e.event == REVIEW_CLAIM_MARKER_FORMAT_FAILED_EVENT)
+            .expect("expected review_claim_marker.format_failed telemetry event");
+        assert_eq!(err_event.level, LogLevel::Error);
+        assert_eq!(err_event.fields["state"], json!("released"));
+        assert_eq!(err_event.pr_number, Some(55));
+        let serialized = serde_json::to_string(err_event).unwrap();
+        assert!(
+            !serialized.contains(secret),
+            "telemetry event must redact secrets from invalid marker fields"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_trace_anchor_format_error_escalates_without_pushing_or_opening_pr() {
+        let mut gh_state = FakeGitHubState::default();
+        // Issue #0 violates ADR 0016's `issue >= 1` invariant on TraceAnchor.
+        gh_state
+            .issues
+            .insert(0, base_issue(0, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([0]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            ready_and_impl_stage_runner(),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Escalated {
+                issue_number: 0,
+                reason_code: TRACE_ANCHOR_FORMAT_FAILED_REASON.to_string(),
+            }
+        );
+        assert_eq!(git.live_worktree_count(), 0);
+        assert!(
+            git.pushed_branches.lock().unwrap().is_empty(),
+            "must not push branch when TraceAnchor formatting fails"
+        );
+
+        let g = github.0.lock().unwrap();
+        assert!(
+            g.open_prs.is_empty(),
+            "must never open a markerless PR when TraceAnchor formatting fails"
+        );
+        assert!(g.posted_comments.iter().any(|(n, c)| {
+            *n == 0
+                && c.contains("## Human Escalation Required")
+                && c.contains(TRACE_ANCHOR_FORMAT_FAILED_REASON)
+        }));
+        assert!(
+            g.issues
+                .get(&0)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_HUMAN)
+        );
+
+        let evs = telemetry.events();
+        assert!(evs.iter().any(|e| {
+            e.event == TRACE_ANCHOR_FORMAT_FAILED_EVENT
+                && e.level == LogLevel::Error
+                && e.fields["issue"] == json!(0)
+        }));
+        assert!(evs.iter().any(|e| {
+            e.event == events::ESCALATION_TRIGGERED
+                && e.fields["reason_code"] == json!(TRACE_ANCHOR_FORMAT_FAILED_REASON)
         }));
     }
 }

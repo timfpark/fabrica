@@ -79,6 +79,9 @@ pub enum MarkerError {
     #[error("attempt count must be >= 1")]
     InvalidCount,
 
+    #[error("issue number must be >= 1")]
+    InvalidIssue,
+
     #[error("commit SHA '{0}' must be exactly 40 lowercase hex characters")]
     InvalidSha(String),
 
@@ -160,6 +163,9 @@ impl TraceAnchor {
     pub fn format_comment_line(&self) -> Result<String, MarkerError> {
         if self.v != TRACE_ANCHOR_VERSION {
             return Err(MarkerError::InvalidVersion(self.v));
+        }
+        if self.issue == 0 {
+            return Err(MarkerError::InvalidIssue);
         }
         if !is_valid_trace_id(&self.trace_id) {
             return Err(MarkerError::InvalidFieldValue {
@@ -260,6 +266,9 @@ pub fn parse_trace_anchor(body: &str) -> Option<TraceAnchor> {
             continue;
         }
         let issue = pairs.get("issue")?.parse::<u64>().ok()?;
+        if issue == 0 {
+            continue;
+        }
         let trace_id = pairs.get("trace_id")?;
         if !is_valid_trace_id(trace_id) {
             continue;
@@ -534,7 +543,7 @@ fn is_valid_trace_id(s: &str) -> bool {
         && s.bytes().any(|b| b != b'0')
 }
 
-fn is_valid_marker_value(s: &str) -> bool {
+pub fn is_valid_marker_value(s: &str) -> bool {
     !s.is_empty()
         && !s.contains("--")
         && s.bytes().all(|b| {
@@ -764,6 +773,61 @@ mod tests {
             parse_trace_anchor(&format!("Closes #42\n\n{line}")),
             Some(anchor)
         );
+    }
+
+    #[test]
+    fn trace_anchor_rejects_zero_issue_invalid_version_and_invalid_trace_id() {
+        let valid_trace_id = "4d8f2a1c9b7e3051a6c4e2d8f0193b7a";
+        let claimed_at = ts("2026-12-10T18:05:12Z");
+
+        let zero_issue = TraceAnchor {
+            v: 1,
+            issue: 0,
+            trace_id: valid_trace_id.to_string(),
+            claimed_at,
+        };
+        assert_eq!(
+            zero_issue.format_comment_line(),
+            Err(MarkerError::InvalidIssue)
+        );
+        assert_eq!(
+            parse_trace_anchor(&format!(
+                "<!-- fabrica:trace v=1 issue=0 trace_id={valid_trace_id} claimed_at=2026-12-10T18:05:12Z -->"
+            )),
+            None
+        );
+
+        let bad_version = TraceAnchor {
+            v: 2,
+            issue: 42,
+            trace_id: valid_trace_id.to_string(),
+            claimed_at,
+        };
+        assert_eq!(
+            bad_version.format_comment_line(),
+            Err(MarkerError::InvalidVersion(2))
+        );
+
+        for bad_trace_id in [
+            "",
+            "00000000000000000000000000000000",
+            "4D8F2A1C9B7E3051A6C4E2D8F0193B7A",
+            "not-a-valid-trace-id",
+        ] {
+            let bad_trace = TraceAnchor {
+                v: 1,
+                issue: 42,
+                trace_id: bad_trace_id.to_string(),
+                claimed_at,
+            };
+            assert_eq!(
+                bad_trace.format_comment_line(),
+                Err(MarkerError::InvalidFieldValue {
+                    field: "trace_id",
+                    value: bad_trace_id.to_string(),
+                })
+            );
+        }
     }
 
     #[test]

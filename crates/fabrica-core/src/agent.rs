@@ -1,5 +1,6 @@
 use crate::attempt::{
-    NeedsHumanUnlabelEvent, PrConversationComment, TraceAnchor, parse_trace_anchor,
+    MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
+    parse_trace_anchor,
 };
 use crate::backlog::{BacklogMutation, BacklogSchemaError, IssueStateReason, RowMalformedReason};
 use crate::config::{FabricaConfig, MergeStrategy};
@@ -860,7 +861,15 @@ pub fn format_pr_body(
     local_gate_result: Option<&LocalGateCommandResult>,
     local_fix_attempts: u32,
     observed_commands: &[ObservedCommandEvent],
-) -> String {
+) -> Result<String, MarkerError> {
+    let anchor = TraceAnchor {
+        v: TRACE_ANCHOR_VERSION,
+        issue: issue_number,
+        trace_id: trace_id.to_string(),
+        claimed_at,
+    };
+    let trace_line = anchor.format_comment_line()?;
+
     let mut out = String::new();
     let _ = writeln!(out, "## Summary\n");
     let _ = writeln!(out, "{}\n", impl_output.summary.trim());
@@ -919,18 +928,9 @@ pub fn format_pr_body(
     }
 
     let _ = writeln!(out, "\nCloses #{issue_number}");
+    let _ = writeln!(out, "\n{trace_line}");
 
-    let anchor = TraceAnchor {
-        v: 1,
-        issue: issue_number,
-        trace_id: trace_id.to_string(),
-        claimed_at,
-    };
-    if let Ok(line) = anchor.format_comment_line() {
-        let _ = writeln!(out, "\n{line}");
-    }
-
-    out
+    Ok(out)
 }
 
 /// Cleans PR summary bullet entries by trimming whitespace, stripping redundant leading
@@ -1723,7 +1723,8 @@ mod tests {
             Some(&gate),
             1,
             &observed,
-        );
+        )
+        .unwrap();
 
         assert!(body.contains("## Validation"));
         assert!(body.contains("./tools/check"));
@@ -1735,6 +1736,44 @@ mod tests {
         assert!(body.contains(&format!(
             "<!-- fabrica:trace v=1 issue=11 trace_id={trace_id} claimed_at=2026-12-10T15:00:00Z -->"
         )));
+    }
+
+    #[test]
+    fn format_pr_body_fails_closed_on_invalid_trace_anchor_fields() {
+        let impl_out = ImplementationOutput {
+            schema_version: 1,
+            stage: Stage::Implementation,
+            summary: "Implemented feature.".to_string(),
+            status: ImplementationStatus::Completed,
+            commit_summary: Some("feat: implement".to_string()),
+            pr_title: Some("feat: implement".to_string()),
+            pr_summary_bullets: vec!["Add logic".to_string()],
+            tests_run: vec![],
+            blocking_reason: None,
+        };
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 11);
+        let claimed_at = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        assert_eq!(
+            format_pr_body(0, &trace_id, claimed_at, &impl_out, None, None, 0, &[]),
+            Err(MarkerError::InvalidIssue)
+        );
+        assert_eq!(
+            format_pr_body(
+                11,
+                "not-a-trace-id",
+                claimed_at,
+                &impl_out,
+                None,
+                None,
+                0,
+                &[]
+            ),
+            Err(MarkerError::InvalidFieldValue {
+                field: "trace_id",
+                value: "not-a-trace-id".to_string(),
+            })
+        );
     }
 
     #[test]
@@ -1938,7 +1977,8 @@ mod tests {
             Some(&gate),
             0,
             &[],
-        );
+        )
+        .unwrap();
 
         let refreshed = refresh_pr_body_summary(
             &original,
