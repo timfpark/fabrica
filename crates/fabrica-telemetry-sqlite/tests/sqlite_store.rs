@@ -1057,6 +1057,7 @@ async fn insert_execution_baselines_deduplicates_by_event_id() {
     let rec = ExecutionBaselineRecord {
         event_id: "baseline-evt-1".to_string(),
         repo: "octo/alpha".to_string(),
+        agent: "agent-a[bot]".to_string(),
         source: "runner_gate".to_string(),
         category: Some("check".to_string()),
         command_fingerprint: Some("cmd:abcd1234".to_string()),
@@ -1087,10 +1088,28 @@ async fn insert_execution_baselines_deduplicates_by_event_id() {
     assert_eq!(inserted_dup, 0);
 
     let rows = store
-        .query_execution_baselines(Some("command"), &TimeRangeQuery::default())
+        .query_execution_baselines(
+            Some("command"),
+            &TimeRangeQuery {
+                agent: Some("agent-a[bot]".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .expect("query inserted baseline");
     assert_eq!(rows, vec![rec]);
+
+    let wrong_agent_rows = store
+        .query_execution_baselines(
+            Some("command"),
+            &TimeRangeQuery {
+                agent: Some("agent-b[bot]".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query wrong agent baseline");
+    assert_eq!(wrong_agent_rows, Vec::new());
 }
 
 #[tokio::test]

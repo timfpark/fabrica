@@ -513,6 +513,7 @@ async fn exercises_full_telemetry_store_multi_repo_and_per_agent_contract() {
         .await
         .unwrap();
     assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].agent, "octo-agent-alejandro[bot]");
     assert_eq!(baselines[0].duration_ms, 1500);
     // Explicit baseline insert deduplicates by event_id
     assert_eq!(

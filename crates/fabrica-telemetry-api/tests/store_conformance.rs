@@ -435,15 +435,7 @@ impl TelemetryStore for InMemoryBaselineStore {
                 .iter()
                 .filter(|b| source.is_none_or(|s| b.source == s))
                 .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
-                .filter(|b| {
-                    query.agent.as_deref().is_none_or(|a| {
-                        state
-                            .events
-                            .iter()
-                            .find(|e| e.record.event_id == b.event_id)
-                            .is_some_and(|e| e.record.agent == a)
-                    })
-                })
+                .filter(|b| query.agent.as_deref().is_none_or(|a| b.agent == a))
                 .filter(|b| query.from.is_none_or(|from| b.ts >= from))
                 .filter(|b| query.to.is_none_or(|to| b.ts <= to))
                 .cloned()
@@ -1183,6 +1175,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     let b1 = ExecutionBaselineRecord {
         event_id: "conf-base-1".to_string(),
         repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
         source: "runner_gate".to_string(),
         category: Some("test".to_string()),
         command_fingerprint: Some("cargo test".to_string()),
@@ -1202,6 +1195,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     let b2 = ExecutionBaselineRecord {
         event_id: "conf-base-2".to_string(),
         repo: repo_b.to_string(),
+        agent: agent_b.to_string(),
         source: "ci_check".to_string(),
         category: None,
         command_fingerprint: None,
@@ -1227,29 +1221,65 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         2
     );
     // Re-inserting existing event_id is idempotent (0 newly inserted).
-    assert_eq!(store.insert_execution_baselines(&[b1]).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .insert_execution_baselines(std::slice::from_ref(&b1))
+            .await
+            .unwrap(),
+        0
+    );
 
     let cmd_rows = store
         .query_execution_baselines(
             Some("runner_gate"),
             &TimeRangeQuery {
                 repo: Some(repo_a.to_string()),
+                agent: Some(agent_a.to_string()),
                 from: Some(t1),
                 to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_rows, vec![b1.clone()]);
+
+    let cmd_rows_wrong_agent = store
+        .query_execution_baselines(
+            Some("runner_gate"),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                agent: Some(agent_b.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_rows_wrong_agent, Vec::new());
+
+    let ci_rows = store
+        .query_execution_baselines(
+            Some("ci_check"),
+            &TimeRangeQuery {
+                agent: Some(agent_b.to_string()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(cmd_rows.len(), 1);
-    assert_eq!(cmd_rows[0].event_id, "conf-base-1");
+    assert_eq!(ci_rows, vec![b2.clone()]);
 
-    let ci_rows = store
-        .query_execution_baselines(Some("ci_check"), &TimeRangeQuery::default())
+    let ci_rows_wrong_agent = store
+        .query_execution_baselines(
+            Some("ci_check"),
+            &TimeRangeQuery {
+                agent: Some(agent_a.to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(ci_rows.len(), 1);
-    assert_eq!(ci_rows[0].event_id, "conf-base-2");
+    assert_eq!(ci_rows_wrong_agent, Vec::new());
 
     // -------------------------------------------------------------------------
     // 8. execution_baselines projection parity across store, fabrica-core, and
@@ -1306,6 +1336,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     let legacy_tv_row = ExecutionBaselineRecord {
         event_id: "conf-proj-legacy-tv".to_string(),
         repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
         source: TEST_VALIDITY_SOURCE.to_string(),
         category: Some("test".to_string()),
         command_fingerprint: Some("cmd:parity".to_string()),
@@ -1444,6 +1475,160 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
             .as_deref(),
         Some("failure")
     );
+
+    // Verify `?agent=` filtering parity across direct `ingest_events`, in-memory
+    // `TelemetryIngestionService::ingest_events`, and backend `reproject_events`
+    // (which writes through `TelemetryStore::insert_execution_baselines`).
+    for target_agent in [agent_a, agent_b] {
+        let agent_range = TimeRangeQuery {
+            agent: Some(target_agent.to_string()),
+            from: Some(parity_ts),
+            to: Some(parity_ts + Duration::seconds(45)),
+            ..Default::default()
+        };
+        let mut expected_agent_rows: Vec<ExecutionBaselineRecord> = expected_rows
+            .iter()
+            .filter(|r| r.agent == target_agent)
+            .cloned()
+            .collect();
+        expected_agent_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(expected_agent_rows.len(), 2);
+
+        let mut backend_agent_rows = store
+            .query_execution_baselines(None, &agent_range)
+            .await
+            .unwrap();
+        backend_agent_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(backend_agent_rows, expected_agent_rows);
+
+        let mut mem_agent_rows = mem_store
+            .query_execution_baselines(None, &agent_range)
+            .await
+            .unwrap();
+        mem_agent_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(mem_agent_rows, expected_agent_rows);
+    }
+
+    // Reproject a fresh batch of events (distinct event_ids not previously passed to
+    // `store.ingest_events`) so `reproject_events` exercises `insert_execution_baselines`
+    // against the backend store and retains full `?agent=` filtering parity.
+    let reproject_ts = parity_ts + Duration::minutes(10);
+    let mut reproject_events =
+        make_baseline_parity_events(repo_a, repo_b, agent_a, agent_b, reproject_ts);
+    for ev in &mut reproject_events {
+        ev.event_id = format!("reproj-{}", ev.event_id);
+    }
+    let backend_ingestion = TelemetryIngestionService::new(store.clone());
+    backend_ingestion
+        .reproject_events(&reproject_events)
+        .await
+        .unwrap();
+    mem_ingest
+        .reproject_events(&reproject_events)
+        .await
+        .unwrap();
+
+    let mut expected_reproject_rows = project_execution_baselines(&reproject_events);
+    expected_reproject_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(expected_reproject_rows.len(), 4);
+
+    for (target_agent, expected_cmd_groups, expected_ci_check_groups, expected_ci_run_groups) in [
+        (agent_a, 2usize, 0usize, 0usize),
+        (agent_b, 0usize, 1usize, 1usize),
+    ] {
+        let reproject_agent_range = TimeRangeQuery {
+            agent: Some(target_agent.to_string()),
+            from: Some(reproject_ts),
+            ..Default::default()
+        };
+        let mut expected_for_agent: Vec<ExecutionBaselineRecord> = expected_reproject_rows
+            .iter()
+            .filter(|r| r.agent == target_agent)
+            .cloned()
+            .collect();
+        expected_for_agent.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(expected_for_agent.len(), 2);
+
+        let mut backend_reproj_rows = store
+            .query_execution_baselines(None, &reproject_agent_range)
+            .await
+            .unwrap();
+        backend_reproj_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(backend_reproj_rows, expected_for_agent);
+
+        let mut mem_reproj_rows = mem_store
+            .query_execution_baselines(None, &reproject_agent_range)
+            .await
+            .unwrap();
+        mem_reproj_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        assert_eq!(mem_reproj_rows, expected_for_agent);
+
+        let backend_cmd_for_agent = backend_service
+            .query_command_baselines(
+                &reproject_agent_range,
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        let mem_cmd_for_agent = mem_service
+            .query_command_baselines(
+                &reproject_agent_range,
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend_cmd_for_agent, mem_cmd_for_agent);
+        assert_eq!(backend_cmd_for_agent.groups.len(), expected_cmd_groups);
+
+        let backend_ci_for_agent = backend_service
+            .query_ci_baselines(
+                &reproject_agent_range,
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        let mem_ci_for_agent = mem_service
+            .query_ci_baselines(
+                &reproject_agent_range,
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend_ci_for_agent, mem_ci_for_agent);
+        assert_eq!(backend_ci_for_agent.groups.len(), expected_ci_check_groups);
+
+        let backend_ci_run_for_agent = backend_service
+            .query_ci_baselines(
+                &reproject_agent_range,
+                &CiBaselineFilter {
+                    source: Some("ci_run".to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        let mem_ci_run_for_agent = mem_service
+            .query_ci_baselines(
+                &reproject_agent_range,
+                &CiBaselineFilter {
+                    source: Some("ci_run".to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend_ci_run_for_agent, mem_ci_run_for_agent);
+        assert_eq!(
+            backend_ci_run_for_agent.groups.len(),
+            expected_ci_run_groups
+        );
+    }
 
     // -------------------------------------------------------------------------
     // 9. delete_issue_lifecycle scoping, atomic participant cleanup, and idempotency
