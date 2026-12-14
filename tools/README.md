@@ -235,8 +235,14 @@ When iterating on the UI with `tools/start-webapp`, you can run `./tools/start-a
 2. Validates that non-merge commits on the current branch ahead of the base branch use Conventional Commits subject formatting (`<type>[(<scope>)][!]: <description>`, at most 100 characters).
 3. Checks YAML frontmatter delimiters, required fields, and `ms.date` ISO 8601 formatting across repository Markdown files.
 4. Runs a pinned version of `markdownlint-cli2` against the repository's `.markdownlint.json` configuration.
-5. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
-6. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
+5. Validates ADR structural integrity in `docs/adrs/` (runs on full-repository checks, under `--skip-rust` / `--skip-webapp`, and when explicit path arguments target `docs/adrs/`):
+   * **Unique 4-digit ADR numbers:** every `docs/adrs/[0-9][0-9][0-9][0-9]-*.md` file has a unique `NNNN` prefix.
+   * **Filename-to-frontmatter title parity:** each ADR's YAML `title` starts with `ADR NNNN:` matching its filename prefix.
+   * **1:1 `docs/adrs/README.md` index parity:** every ADR file appears exactly once in the `## Records` table with a matching `[NNNN](./NNNN-slug.md)` link, and every index link targets an existing file.
+   * **Valid relative ADR links:** every `./NNNN-*.md` link across `docs/adrs/*.md` (including `Status` amendment cross-links) resolves to an existing file in `docs/adrs/`.
+6. Runs executable tool self-test scripts in `tools/tests/*.sh` (including `tools/tests/check-adr.sh` covering ADR integrity pass and failure modes; skipped when explicit Markdown path arguments are passed).
+7. Runs `webapp/` validation checks (`npm ci`, `npm run api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run test`, and `npm run build`) when `webapp/package.json` is present so `webapp/dist/` is generated before Rust embedding (skipped when `--skip-webapp` or explicit Markdown path arguments are passed).
+8. Runs Rust Cargo workspace checks (`cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`) when `Cargo.toml` is present (automatically passing `--no-default-features` when `--skip-webapp` is set and `webapp/dist/index.html` is absent; skipped when `--skip-rust` or explicit Markdown path arguments are passed).
 
 ### Check prerequisites
 
