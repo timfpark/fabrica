@@ -2250,7 +2250,7 @@ impl IssueAgentRunner {
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
-                self.ctx.backlog_issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
                 std::slice::from_ref(&self.ctx.agent_login),
             )
             .await?;
@@ -2288,7 +2288,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 &backlog_mutation,
                 &corr,

@@ -33,6 +33,10 @@ pub async fn resolve_issue_human_owner<E: GhExecutor>(
         return Ok(preliminary);
     }
 
+    if backlog_issue_number == 0 {
+        return Ok(preliminary);
+    }
+
     let backlog_issue = gh.get_issue(repo, backlog_issue_number).await?;
     let backlog_creator = backlog_issue.author();
     Ok(resolve_human_owner(

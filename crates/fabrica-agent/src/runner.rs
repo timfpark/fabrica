@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentRuntimePort, BacklogMutationStatus, BacklogPort,
-    BacklogScanResult, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
+    BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
     LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
     LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
     StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
@@ -75,7 +75,7 @@ pub enum AgentError {
 pub struct RunnerContext {
     pub repo: String,
     pub default_branch: String,
-    pub backlog_issue_number: u64,
+    pub backlog_target: BacklogTarget,
     pub agent_login: String,
     pub run_id: String,
     pub host_profile: HostProfile,
@@ -411,7 +411,7 @@ impl IssueAgentRunner {
                 .backlog
                 .list_owned_backlog_issues(
                     &self.ctx.repo,
-                    self.ctx.backlog_issue_number,
+                    &self.ctx.backlog_target,
                     &self.ctx.agent_login,
                 )
                 .await?;
@@ -500,7 +500,7 @@ impl IssueAgentRunner {
             is_issue_resumable_in_tier1(
                 issue,
                 &self.ctx.agent_login,
-                self.ctx.backlog_issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
                 &open_prs,
             )
         }) {
@@ -525,13 +525,13 @@ impl IssueAgentRunner {
         }
 
         // ---------- Stage 1 Tier 1c: Advance actionable authored PR (Stage 5) ----------
-        let backlog_issue_number = self.ctx.backlog_issue_number;
+        let backlog_issue_number = self.ctx.backlog_target.issue_number();
         let mut authored_candidates: Vec<u64> = owned_issues
             .iter()
             .filter(|issue| {
                 issue.is_open()
                     && !issue.is_pull_request
-                    && issue.number != backlog_issue_number
+                    && backlog_issue_number != Some(issue.number)
                     && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
             })
             .map(|i| i.number)
@@ -880,7 +880,7 @@ impl IssueAgentRunner {
             .filter(|issue| {
                 issue.is_open()
                     && !issue.is_pull_request
-                    && issue.number != self.ctx.backlog_issue_number
+                    && self.ctx.backlog_target.issue_number() != Some(issue.number)
                     && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
             })
             .count();
@@ -892,10 +892,12 @@ impl IssueAgentRunner {
         let mut scan = match self
             .ports
             .backlog
-            .scan_backlog(&self.ctx.repo, self.ctx.backlog_issue_number, &base_corr)
+            .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
             .await?
         {
-            BacklogScanResult::SchemaError(_) => return Ok(CycleOutcome::Idle),
+            BacklogScanResult::MarkdownSchemaError(_) | BacklogScanResult::BackendError { .. } => {
+                return Ok(CycleOutcome::Idle);
+            }
             BacklogScanResult::Ready(snapshot) => snapshot,
         };
 
@@ -913,10 +915,13 @@ impl IssueAgentRunner {
                     scan = match self
                         .ports
                         .backlog
-                        .scan_backlog(&self.ctx.repo, self.ctx.backlog_issue_number, &base_corr)
+                        .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
                         .await?
                     {
-                        BacklogScanResult::SchemaError(_) => return Ok(CycleOutcome::Idle),
+                        BacklogScanResult::MarkdownSchemaError(_)
+                        | BacklogScanResult::BackendError { .. } => {
+                            return Ok(CycleOutcome::Idle);
+                        }
                         BacklogScanResult::Ready(snapshot) => snapshot,
                     };
                 }
@@ -1009,7 +1014,7 @@ impl IssueAgentRunner {
                 .backlog
                 .apply_claim_mutation(
                     &self.ctx.repo,
-                    self.ctx.backlog_issue_number,
+                    &self.ctx.backlog_target,
                     &self.config,
                     &claim_mutation,
                     extra_pr_only_count,
@@ -1156,7 +1161,7 @@ impl IssueAgentRunner {
                 .backlog
                 .apply_mutation(
                     &self.ctx.repo,
-                    self.ctx.backlog_issue_number,
+                    &self.ctx.backlog_target,
                     &self.config,
                     &mutation,
                     &corr,
@@ -1171,10 +1176,14 @@ impl IssueAgentRunner {
                     reconciled_any = true;
                     if !no_op {
                         let mut fields = Map::new();
-                        fields.insert(
-                            "backlog_issue".to_string(),
-                            json!(self.ctx.backlog_issue_number),
-                        );
+                        match &self.ctx.backlog_target {
+                            BacklogTarget::Issue { issue_number } => {
+                                fields.insert("backlog_issue".to_string(), json!(issue_number));
+                            }
+                            BacklogTarget::ProjectV2 { number, .. } => {
+                                fields.insert("project_number".to_string(), json!(number));
+                            }
+                        }
                         fields.insert("had_owner".to_string(), json!(item.had_owner));
                         fields.insert("previous_outcome".to_string(), json!(item.outcome));
                         fields.insert("state_reason".to_string(), json!(live_issue.state_reason));
@@ -1813,7 +1822,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 &backlog_update,
                 &pr_corr,
@@ -2139,7 +2148,7 @@ impl IssueAgentRunner {
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
-                self.ctx.backlog_issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
                 std::slice::from_ref(&self.ctx.agent_login),
             )
             .await?;
@@ -2166,7 +2175,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 backlog_mutation,
                 &corr,
@@ -2215,7 +2224,7 @@ impl IssueAgentRunner {
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
-                self.ctx.backlog_issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
                 std::slice::from_ref(&self.ctx.agent_login),
             )
             .await?;
@@ -2244,7 +2253,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 &backlog_mutation,
                 &corr,
@@ -3594,7 +3603,7 @@ mod tests {
         fn scan_backlog<'a>(
             &'a self,
             _repo: &'a str,
-            _backlog_issue_number: u64,
+            _target: &'a BacklogTarget,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
@@ -3609,7 +3618,7 @@ mod tests {
         fn apply_mutation<'a>(
             &'a self,
             _repo: &'a str,
-            _backlog_issue_number: u64,
+            _target: &'a BacklogTarget,
             _config: &'a FabricaConfig,
             mutation: &'a BacklogMutation,
             _corr: &'a CorrelationContext,
@@ -4052,7 +4061,7 @@ mod tests {
         let ctx = RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: "main".to_string(),
-            backlog_issue_number: 1,
+            backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "agent-alpha".to_string(),
             run_id: "run-test-1".to_string(),
             host_profile: HostProfile {
@@ -5036,7 +5045,7 @@ mod tests {
         let ctx = RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: "main".to_string(),
-            backlog_issue_number: 1,
+            backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "agent-alpha".to_string(),
             run_id: "run-race".to_string(),
             host_profile: HostProfile {
@@ -12342,7 +12351,7 @@ mod tests {
         let ctx_author = RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: "main".to_string(),
-            backlog_issue_number: 1,
+            backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "fabrica-alejandro[bot]".to_string(),
             run_id: "run-alejandro".to_string(),
             host_profile: HostProfile {
@@ -12428,7 +12437,7 @@ mod tests {
         let ctx_peer = RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: "main".to_string(),
-            backlog_issue_number: 1,
+            backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "fabrica-beatriz[bot]".to_string(),
             run_id: "run-beatriz".to_string(),
             host_profile: HostProfile {
@@ -12501,7 +12510,7 @@ mod tests {
         RunnerContext {
             repo: "example-org/example-repo".to_string(),
             default_branch: "main".to_string(),
-            backlog_issue_number: 1,
+            backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "agent-alice".to_string(),
             run_id: "run-reconcile".to_string(),
             host_profile: HostProfile {
@@ -13151,7 +13160,7 @@ mod tests {
         fn scan_backlog<'a>(
             &'a self,
             _repo: &'a str,
-            _backlog_issue_number: u64,
+            _target: &'a BacklogTarget,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
@@ -13188,18 +13197,18 @@ mod tests {
         fn apply_mutation<'a>(
             &'a self,
             repo: &'a str,
-            backlog_issue_number: u64,
+            target: &'a BacklogTarget,
             config: &'a FabricaConfig,
             mutation: &'a BacklogMutation,
             corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-            self.apply_claim_mutation(repo, backlog_issue_number, config, mutation, 0, corr)
+            self.apply_claim_mutation(repo, target, config, mutation, 0, corr)
         }
 
         fn apply_claim_mutation<'a>(
             &'a self,
             _repo: &'a str,
-            _backlog_issue_number: u64,
+            _target: &'a BacklogTarget,
             config: &'a FabricaConfig,
             mutation: &'a BacklogMutation,
             extra_pr_only_count: usize,
@@ -13687,7 +13696,7 @@ mod tests {
         let in_lock_status = shared_backlog
             .apply_claim_mutation(
                 "example-org/example-repo",
-                1,
+                &BacklogTarget::Issue { issue_number: 1 },
                 &FabricaConfig::default(),
                 &BacklogMutation::claim(45, "fabrica-alejandro[bot]"),
                 0,
@@ -13826,6 +13835,44 @@ mod tests {
                 && e.issue_number == Some(45)
                 && e.fields["reason"] == json!("already_claimed")
         }));
+    }
+
+    #[tokio::test]
+    async fn scan_backlog_schema_and_backend_errors_return_idle() {
+        for scan_result in [
+            BacklogScanResult::MarkdownSchemaError(
+                fabrica_core::backlog::BacklogSchemaError::MissingBacklogTable {
+                    details: "missing table".to_string(),
+                },
+            ),
+            BacklogScanResult::BackendError {
+                reason_code: "missing_project_field".to_string(),
+                details: "Project v2 is missing required Owner field".to_string(),
+            },
+        ] {
+            let backlog = Arc::new(FakeBacklog {
+                scan_results: Mutex::new(VecDeque::from([scan_result])),
+                fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
+                mutation_statuses: Mutex::new(VecDeque::new()),
+                recorded_mutations: Mutex::new(Vec::new()),
+            });
+            let mut runner = IssueAgentRunner::new(
+                FabricaConfig::default(),
+                test_ctx(),
+                RunnerPorts {
+                    github: FakeGitHub::new(FakeGitHubState::default()),
+                    backlog,
+                    git: FakeGitWorkspace::new(),
+                    stage_runner: FakeStageRunner::new(vec![]),
+                    local_checks: FakeLocalChecks::new(vec![]),
+                    runtime: FakeRuntime::new(),
+                    telemetry: RecordingTelemetry::new(),
+                    metrics: Arc::new(NoopMetricsSinkPort),
+                    redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+                },
+            );
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        }
     }
 
     #[tokio::test]

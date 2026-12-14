@@ -19,6 +19,7 @@ use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
 use fabrica_copilot::settings::resolve_copilot_home;
+use fabrica_core::agent::BacklogTarget;
 use fabrica_core::config::{EnvOverrides, LogFormat, LogLevel};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
@@ -577,7 +578,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let runner_ctx = RunnerContext {
         repo: target_repo,
         default_branch: default_branch.clone(),
-        backlog_issue_number,
+        backlog_target: BacklogTarget::Issue {
+            issue_number: backlog_issue_number,
+        },
         agent_login: actor_login.clone(),
         run_id: run_id.clone(),
         host_profile,

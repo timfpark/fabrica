@@ -1,6 +1,8 @@
 use crate::config_loader::{LoadedConfig, load_config};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
-use fabrica_core::config::{CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning};
+use fabrica_core::config::{
+    BacklogBackend, CliOverrides, FabricaConfig, LogFormat, ModelDiversityWarning,
+};
 use fabrica_core::diagnostics::{
     CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION,
     is_default_personal_copilot_home, min_version, parse_copilot_sandbox_settings,
@@ -492,10 +494,16 @@ where
         resolved_default_branch = Some(gh_branch);
     }
 
-    // 7. Central Backlog Issue discovery (fatal on 0 or >1 open matches when backlog.issue unset)
+    // 7. Central Backlog target discovery (fatal on 0 or >1 open matches when backlog.issue unset)
     let mut backlog_issue: Option<u64> = None;
     if let (Some(repo), Some(cfg)) = (resolved_repo.as_deref(), loaded_config.as_ref()) {
-        if actor_login.is_some() {
+        if cfg.backlog.backend == BacklogBackend::ProjectV2 {
+            checks.push(CheckResult {
+                name: "backlog_issue".to_string(),
+                status: CheckStatus::Fail,
+                detail: "backlog.backend 'project_v2' is configured, but GitHub Projects v2 runtime adapter is not yet enabled; use backlog.backend 'issue'".to_string(),
+            });
+        } else if actor_login.is_some() {
             match gh_client
                 .discover_backlog_issue(repo, cfg.backlog.issue, &cfg.backlog.label)
                 .await
