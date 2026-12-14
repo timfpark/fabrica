@@ -3,8 +3,9 @@ use crate::agent::{
     LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
-    AuthorAssociation, MarkerError, PrConversationComment, is_valid_marker_value, is_valid_sha40,
-    latest_author_feedback_marker_at, strip_fenced_code_blocks,
+    AttemptType, AuthorAssociation, MarkerError, PrConversationComment, is_valid_marker_value,
+    is_valid_sha40, latest_author_feedback_marker_at, parse_attempt_markers,
+    strip_fenced_code_blocks,
 };
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
@@ -797,6 +798,141 @@ pub fn build_stage5a_feedback_entries(
         expected_ids,
         real_thread_ids,
     }
+}
+
+fn format_pr_review_thread_entry(thread: &PrReviewThread) -> CommentEntry {
+    let loc = match (&thread.path, thread.line) {
+        (Some(p), Some(l)) => format!("{p}:{l}"),
+        (Some(p), None) => p.clone(),
+        _ => "(general)".to_string(),
+    };
+    let mut body = String::new();
+    let _ = writeln!(body, "Review thread `{}` ({loc}):", thread.id);
+    for c in &thread.comments {
+        let _ = writeln!(body, "- @{}: {}", c.author, c.body);
+    }
+    CommentEntry {
+        id: thread.id.clone(),
+        resolved: thread.is_resolved,
+        body,
+    }
+}
+
+fn format_pr_review_body_entry(review: &PrReview, resolved: bool) -> Option<CommentEntry> {
+    let trimmed_body = review.body.trim();
+    if trimmed_body.is_empty() {
+        return None;
+    }
+    let id = format!("review:{}", review.id);
+    let state = review.state.trim().to_ascii_uppercase();
+    let state_label = if state.is_empty() {
+        "UNKNOWN"
+    } else {
+        state.as_str()
+    };
+    Some(CommentEntry {
+        id: id.clone(),
+        resolved,
+        body: format!(
+            "Review `{id}` by @{} ({state_label}):\n{trimmed_body}",
+            review.author
+        ),
+    })
+}
+
+fn is_stage5a_feedback_summary_comment(pr_author: &str, comment: &PrConversationComment) -> bool {
+    if !author_matches_pr_author(&comment.author_login, pr_author) {
+        return false;
+    }
+    if comment.body.trim().is_empty() {
+        return false;
+    }
+    if !parse_review_claim_markers(&comment.body).is_empty() {
+        return false;
+    }
+    parse_attempt_markers(&comment.body)
+        .into_iter()
+        .any(|marker| marker.attempt_type == AttemptType::Feedback)
+}
+
+/// Formats non-empty `PrReview` bodies (skipping empty or whitespace-only bodies) into
+/// deterministic `(submitted_at, id)`-ordered `CommentEntry` records using synthetic
+/// `review:<id>` IDs.
+pub fn build_review_body_entries(reviews: &[PrReview], resolved: bool) -> Vec<CommentEntry> {
+    let mut ordered: Vec<&PrReview> = reviews.iter().collect();
+    ordered.sort_by_key(|r| (r.submitted_at, r.id));
+    ordered
+        .into_iter()
+        .filter_map(|review| format_pr_review_body_entry(review, resolved))
+        .collect()
+}
+
+/// Builds Stage 4 (`review`) `review_threads` prompt entries combining:
+/// 1. Prior inline review threads (`PrReviewThread`),
+/// 2. Prior non-empty `PrReview` bodies (marking active `CHANGES_REQUESTED` reviews unresolved),
+/// 3. PR-author Stage 5a `type=feedback` PR conversation summary comments (carrying `review:<id>`
+///    dispositions) while excluding `fabrica:review-claim` chatter and non-feedback comments.
+pub fn build_stage4_review_context_entries(
+    pr_author: &str,
+    threads: &[PrReviewThread],
+    reviews: &[PrReview],
+    pr_comments: &[PrConversationComment],
+) -> Vec<CommentEntry> {
+    let mut entries: Vec<CommentEntry> =
+        threads.iter().map(format_pr_review_thread_entry).collect();
+
+    let active_cr_ids: BTreeSet<u64> = active_changes_requested_reviews(pr_author, reviews)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    let mut ordered_reviews: Vec<&PrReview> = reviews.iter().collect();
+    ordered_reviews.sort_by_key(|r| (r.submitted_at, r.id));
+    for review in ordered_reviews {
+        let resolved = !active_cr_ids.contains(&review.id);
+        if let Some(entry) = format_pr_review_body_entry(review, resolved) {
+            entries.push(entry);
+        }
+    }
+
+    let mut feedback_comments: Vec<&PrConversationComment> = pr_comments
+        .iter()
+        .filter(|comment| is_stage5a_feedback_summary_comment(pr_author, comment))
+        .collect();
+    feedback_comments.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for comment in feedback_comments {
+        entries.push(CommentEntry {
+            id: format!("pr-comment:{}", comment.id),
+            resolved: true,
+            body: format!(
+                "PR feedback summary by @{}:\n{}",
+                comment.author_login,
+                comment.body.trim()
+            ),
+        });
+    }
+
+    entries
+}
+
+/// Builds Stage 7 (`followup`) `review_threads` prompt entries combining inline review threads,
+/// PR conversation comments, and all non-empty `PrReview` bodies (`APPROVED` `## Non-blocking
+/// notes`, `CHANGES_REQUESTED` `## Findings`, and human `COMMENTED` summaries).
+pub fn build_stage7_followup_review_entries(
+    threads: &[PrReviewThread],
+    reviews: &[PrReview],
+    pr_comments: &[PrConversationComment],
+) -> Vec<CommentEntry> {
+    let mut entries: Vec<CommentEntry> =
+        threads.iter().map(format_pr_review_thread_entry).collect();
+    for c in pr_comments {
+        entries.push(CommentEntry {
+            id: format!("pr-comment:{}", c.id),
+            resolved: true,
+            body: format!("PR comment by @{}: {}", c.author_login, c.body),
+        });
+    }
+    entries.extend(build_review_body_entries(reviews, true));
+    entries
 }
 
 // ---------- Stage 1 Tier 1 & Tier 2 Selection Helpers ----------
@@ -2701,5 +2837,294 @@ index 1111111..2222222 100644
             &comments_with_feedback_and_ci_fix[1..2],
             None,
         ));
+    }
+
+    #[test]
+    fn build_review_body_entries_orders_chronologically_and_skips_empty_bodies() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 10, 0).unwrap();
+
+        let reviews = vec![
+            PrReview {
+                id: 30,
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "approved".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "LGTM\n\n## Non-blocking notes\n\n- Extract helper.".to_string(),
+                submitted_at: Some(t3),
+            },
+            PrReview {
+                id: 10,
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "  ## Findings\n\n- **[blocking]** `src/lib.rs:5`: Fix bug.  ".to_string(),
+                submitted_at: Some(t1),
+            },
+            PrReview {
+                id: 20,
+                author: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Human convention note.".to_string(),
+                submitted_at: Some(t2),
+            },
+            PrReview {
+                id: 21,
+                author: "agent-empty".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "   \n\t\r\n ".to_string(),
+                submitted_at: Some(t2),
+            },
+            PrReview {
+                id: 22,
+                author: "agent-blank".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: String::new(),
+                submitted_at: Some(t2),
+            },
+        ];
+
+        let entries = build_review_body_entries(&reviews, true);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["review:10", "review:20", "review:30"]);
+        assert!(entries.iter().all(|e| e.resolved));
+        assert!(
+            entries[0]
+                .body
+                .starts_with("Review `review:10` by @agent-peer (CHANGES_REQUESTED):\n")
+        );
+        assert!(
+            entries[1]
+                .body
+                .starts_with("Review `review:20` by @human-reviewer (COMMENTED):\n")
+        );
+        assert!(
+            entries[2]
+                .body
+                .starts_with("Review `review:30` by @agent-peer (APPROVED):\n")
+        );
+        assert!(entries[2].body.contains("## Non-blocking notes"));
+    }
+
+    #[test]
+    fn build_stage7_followup_review_entries_appends_non_empty_review_bodies() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+
+        let threads = vec![PrReviewThread {
+            id: "PRRT_1".to_string(),
+            is_resolved: true,
+            is_outdated: false,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(12),
+            comments: vec![PrReviewThreadComment {
+                id: "PRRC_1".to_string(),
+                database_id: Some(1),
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                body: "Inline note".to_string(),
+                created_at: Some(t1),
+            }],
+        }];
+        let pr_comments = vec![PrConversationComment {
+            id: "c1".to_string(),
+            author_login: "agent-author".to_string(),
+            author_association: AuthorAssociation::Member,
+            created_at: t1,
+            body: "Synced branch.".to_string(),
+        }];
+        let reviews = vec![
+            PrReview {
+                id: 401,
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "Approved.\n\n## Non-blocking notes\n\n- Follow up on docs.".to_string(),
+                submitted_at: Some(t2),
+            },
+            PrReview {
+                id: 402,
+                author: "human-alice".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "   ".to_string(),
+                submitted_at: Some(t2),
+            },
+        ];
+
+        let entries = build_stage7_followup_review_entries(&threads, &reviews, &pr_comments);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["PRRT_1", "pr-comment:c1", "review:401"]);
+        assert!(entries[2].body.contains("## Non-blocking notes"));
+        assert!(entries[2].body.contains("Follow up on docs."));
+    }
+
+    #[test]
+    fn build_stage4_review_context_entries_includes_reviews_and_author_feedback_excluding_claims() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 10, 0).unwrap();
+        let t4 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 15, 0).unwrap();
+
+        let threads = vec![PrReviewThread {
+            id: "PRRT_1".to_string(),
+            is_resolved: true,
+            is_outdated: false,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(7),
+            comments: vec![PrReviewThreadComment {
+                id: "PRRC_1".to_string(),
+                database_id: Some(1),
+                author: "agent-peer".to_string(),
+                author_association: AuthorAssociation::Member,
+                body: "Prior inline comment.".to_string(),
+                created_at: Some(t1),
+            }],
+        }];
+        let reviews = vec![
+            // Superseded CHANGES_REQUESTED by peer-1 -> included with resolved: true
+            PrReview {
+                id: 501,
+                author: "agent-peer-1".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Round 1 issue".to_string(),
+                submitted_at: Some(t1),
+            },
+            // Newer APPROVED by peer-1 -> included with resolved: true
+            PrReview {
+                id: 502,
+                author: "agent-peer-1".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "Round 2 approved".to_string(),
+                submitted_at: Some(t2),
+            },
+            // Active CHANGES_REQUESTED by peer-2 -> included with resolved: false
+            PrReview {
+                id: 503,
+                author: "agent-peer-2".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "## Findings\n\n- **[blocking]** `src/x.rs:3`: Fix panic.".to_string(),
+                submitted_at: Some(t2),
+            },
+            // Whitespace-only review -> skipped
+            PrReview {
+                id: 504,
+                author: "human-bob".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "\n\t".to_string(),
+                submitted_at: Some(t2),
+            },
+        ];
+        let pr_comments = vec![
+            // Internal review-claim marker by peer -> excluded
+            PrConversationComment {
+                id: "c_claim".to_string(),
+                author_login: "agent-peer-2".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t1,
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-peer-2 sha={SHA_1} state=claimed -->"
+                ),
+            },
+            // Author comment with BOTH review-claim and feedback marker -> excluded
+            PrConversationComment {
+                id: "c_mixed_claim".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t2,
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent=agent-author sha={SHA_2} state=claimed -->\n<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_2} -->"
+                ),
+            },
+            // Author Stage 5a feedback summary (out of order by timestamp) -> included
+            PrConversationComment {
+                id: "c_fb_2".to_string(),
+                author_login: "Agent-Author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t4,
+                body: format!(
+                    "## Review Feedback Addressed (Round 2)\n\n- `review:503`: **Implemented**\n\n<!-- fabrica:attempt v=1 type=feedback count=2 head={SHA_2} -->"
+                ),
+            },
+            PrConversationComment {
+                id: "c_fb_1".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t3,
+                body: format!(
+                    "## Review Feedback Addressed (Round 1)\n\n- `review:501`: **Implemented**\n\n<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_1} -->"
+                ),
+            },
+            // Author ci_fix comment -> excluded
+            PrConversationComment {
+                id: "c_cifix".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t3,
+                body: format!(
+                    "## CI Fix Applied\n\n<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_2} -->"
+                ),
+            },
+            // Author comment with fenced feedback marker only -> excluded
+            PrConversationComment {
+                id: "c_fenced".to_string(),
+                author_login: "agent-author".to_string(),
+                author_association: AuthorAssociation::Member,
+                created_at: t3,
+                body: format!(
+                    "Example:\n```\n<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_2} -->\n```"
+                ),
+            },
+            // Non-author spoofed feedback marker -> excluded
+            PrConversationComment {
+                id: "c_spoof".to_string(),
+                author_login: "other-user".to_string(),
+                author_association: AuthorAssociation::None,
+                created_at: t4,
+                body: format!(
+                    "Spoofed\n\n<!-- fabrica:attempt v=1 type=feedback count=3 head={SHA_2} -->"
+                ),
+            },
+        ];
+
+        let entries =
+            build_stage4_review_context_entries("agent-author", &threads, &reviews, &pr_comments);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "PRRT_1",
+                "review:501",
+                "review:502",
+                "review:503",
+                "pr-comment:c_fb_1",
+                "pr-comment:c_fb_2",
+            ]
+        );
+        // Active CHANGES_REQUESTED review:503 is unresolved; superseded review:501 and review:502 are resolved.
+        assert!(entries[1].resolved);
+        assert!(entries[2].resolved);
+        assert!(!entries[3].resolved);
+        assert!(entries[4].body.contains("`review:501`"));
+        assert!(entries[5].body.contains("`review:503`"));
     }
 }
