@@ -169,7 +169,9 @@ function makeLogRecord(overrides: TestLogRecordInput = {}) {
 }
 
 function stubFetch(
-  fleetHandler: (url: URL) => FleetAgentsResponse | Response | Error,
+  fleetHandler: (
+    url: URL,
+  ) => FleetAgentsResponse | Response | Promise<Response> | Error,
   healthPayload: HealthResponse = makeFreshHealth(),
 ) {
   const fleetUrls: string[] = [];
@@ -198,6 +200,9 @@ function stubFetch(
         const outcome = fleetHandler(parsed);
         if (outcome instanceof Error) {
           return Promise.reject(outcome);
+        }
+        if (outcome instanceof Promise) {
+          return outcome;
         }
         if (outcome instanceof Response) {
           return Promise.resolve(outcome);
@@ -1041,5 +1046,395 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
         screen.getByText("No agents reporting for this scope"),
       ).toBeInTheDocument();
     });
+  });
+
+  it("resets snapshot state to loading on repo and agent scope changes and ignores interleaved fleet.updated frames until the scoped snapshot resolves", async () => {
+    const alejandro = makeAgent({
+      repo: "timfpark/fabrica",
+      agent: "octo-agent-alejandro[bot]",
+      status: "active",
+    });
+    const beatriz = makeAgent({
+      repo: "octo/demo",
+      agent: "octo-agent-beatriz[bot]",
+      status: "idle",
+      stage: null,
+      stage_started_at: null,
+      issue_number: null,
+      pr_number: null,
+    });
+    const carlos = makeAgent({
+      repo: "octo/demo",
+      agent: "octo-agent-carlos[bot]",
+      status: "stale",
+      stage: "review",
+      issue_number: 42,
+      pr_number: null,
+    });
+
+    let resolveDemoFetch: ((response: Response) => void) | null = null;
+    let resolveAgentFetch: ((response: Response) => void) | null = null;
+
+    stubFetch((url) => {
+      const repoParam = url.searchParams.get("repo");
+      const agentParam = url.searchParams.get("agent");
+      if (
+        repoParam === "octo/demo" &&
+        agentParam === "octo-agent-beatriz[bot]"
+      ) {
+        return new Promise<Response>((resolve) => {
+          resolveAgentFetch = resolve;
+        });
+      }
+      if (repoParam === "octo/demo" && agentParam === null) {
+        return new Promise<Response>((resolve) => {
+          resolveDemoFetch = resolve;
+        });
+      }
+      return { agents: [alejandro, beatriz, carlos] };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("1");
+
+    // Narrow global repository filter to octo/demo while its fetch stays pending
+    const globalRepoSelect =
+      screen.getByLabelText<HTMLSelectElement>("Repository");
+    fireEvent.change(globalRepoSelect, { target: { value: "octo/demo" } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=octo%2Fdemo",
+      );
+    });
+
+    // Previous-scope cards and counts disappear immediately while loading
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+
+    // Interleaved fleet.updated SSE frames on the active stream must not mix scopes or exit loading
+    const demoStream = StubEventSource.instances.find(
+      (instance) => !instance.closed,
+    );
+    expect(demoStream).toBeDefined();
+    expect(demoStream?.url).toContain("repo=octo%2Fdemo");
+
+    act(() => {
+      demoStream?.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: makeAgent({
+            repo: "octo/demo",
+            agent: "octo-agent-beatriz[bot]",
+            status: "active",
+            stage: "review",
+          }),
+        },
+        "101",
+      );
+      demoStream?.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: makeAgent({
+            repo: "timfpark/fabrica",
+            agent: "octo-agent-alejandro[bot]",
+            status: "stale",
+          }),
+        },
+        "102",
+      );
+    });
+
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
+
+    // Resolve the scoped octo/demo snapshot
+    expect(resolveDemoFetch).not.toBeNull();
+    await act(async () => {
+      resolveDemoFetch!(
+        new Response(JSON.stringify({ agents: [beatriz, carlos] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("article", {
+        name: "octo-agent-carlos[bot] on octo/demo",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("1");
+
+    // Narrow global agent filter to beatriz while its fetch stays pending
+    const globalAgentSelect = screen.getByLabelText<HTMLSelectElement>("Agent");
+    fireEvent.change(globalAgentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=octo%2Fdemo&agent=octo-agent-beatriz%5Bbot%5D",
+      );
+    });
+
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-carlos[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+
+    expect(resolveAgentFetch).not.toBeNull();
+    await act(async () => {
+      resolveAgentFetch!(
+        new Response(JSON.stringify({ agents: [beatriz] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-carlos[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("fleet-summary-stale")).toHaveTextContent("0");
+  });
+
+  it("renders scoped error state on failed scope transition, clears error on next transition, and preserves rows only on same-scope background refresh failure", async () => {
+    const alejandro = makeAgent({
+      repo: "timfpark/fabrica",
+      agent: "octo-agent-alejandro[bot]",
+      status: "active",
+    });
+    const beatriz = makeAgent({
+      repo: "octo/demo",
+      agent: "octo-agent-beatriz[bot]",
+      status: "idle",
+      stage: null,
+      stage_started_at: null,
+      issue_number: null,
+      pr_number: null,
+    });
+
+    let demoMode: "pending-fail" | "succeed" | "refresh-fail" = "pending-fail";
+    let resolveDemoFetch: ((response: Response) => void) | null = null;
+    let resolveFabricaFetch: ((response: Response) => void) | null = null;
+
+    stubFetch((url) => {
+      const repoParam = url.searchParams.get("repo");
+      if (repoParam === "octo/demo") {
+        if (demoMode === "pending-fail") {
+          return new Promise<Response>((resolve) => {
+            resolveDemoFetch = resolve;
+          });
+        }
+        if (demoMode === "succeed") {
+          return { agents: [beatriz] };
+        }
+        return new Response("internal error", { status: 500 });
+      }
+      if (repoParam === "timfpark/fabrica") {
+        return new Promise<Response>((resolve) => {
+          resolveFabricaFetch = resolve;
+        });
+      }
+      return { agents: [alejandro, beatriz] };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+
+    // Switch to octo/demo; emit an interleaved fleet.updated frame on the active stream before the fetch fails
+    const globalRepoSelect =
+      screen.getByLabelText<HTMLSelectElement>("Repository");
+    fireEvent.change(globalRepoSelect, { target: { value: "octo/demo" } });
+
+    await waitFor(() => {
+      expect(resolveDemoFetch).not.toBeNull();
+    });
+
+    const firstDemoStream = StubEventSource.instances.find(
+      (instance) => !instance.closed,
+    );
+    expect(firstDemoStream).toBeDefined();
+    expect(firstDemoStream?.url).toContain("repo=octo%2Fdemo");
+
+    act(() => {
+      firstDemoStream?.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: makeAgent({
+            repo: "octo/demo",
+            agent: "octo-agent-beatriz[bot]",
+            status: "active",
+          }),
+        },
+        "201",
+      );
+    });
+
+    await act(async () => {
+      resolveDemoFetch!(new Response("upstream unavailable", { status: 503 }));
+      await Promise.resolve();
+    });
+
+    // Scoped error state renders with zero out-of-scope cards or summary counts
+    const errorAlert = await screen.findByRole("alert");
+    expect(errorAlert).toHaveTextContent("Unable to load live agent fleet");
+    expect(errorAlert).toHaveTextContent("HTTP 503");
+    expect(screen.queryByText("Fleet refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-active")).toHaveTextContent("0");
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("0");
+
+    // Switching to timfpark/fabrica immediately clears previous-scope error and enters loading
+    fireEvent.change(globalRepoSelect, {
+      target: { value: "timfpark/fabrica" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=timfpark%2Ffabrica",
+      );
+    });
+
+    expect(screen.getByText("Loading live agent fleet")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Unable to load live agent fleet"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/HTTP 503/)).not.toBeInTheDocument();
+
+    expect(resolveFabricaFetch).not.toBeNull();
+    await act(async () => {
+      resolveFabricaFetch!(
+        new Response(JSON.stringify({ agents: [alejandro] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).toBeInTheDocument();
+
+    // Load octo/demo cleanly, then trigger a same-scope background refresh error -> preserves rows
+    demoMode = "succeed";
+    fireEvent.change(globalRepoSelect, { target: { value: "octo/demo" } });
+
+    expect(
+      await screen.findByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).toBeInTheDocument();
+
+    const activeDemoStream = StubEventSource.instances.find(
+      (instance) => !instance.closed,
+    );
+    expect(activeDemoStream).toBeDefined();
+    expect(activeDemoStream?.url).toContain("repo=octo%2Fdemo");
+
+    demoMode = "refresh-fail";
+    act(() => {
+      activeDemoStream?.emitNamedEvent(SSE_EVENT_STREAM_RESYNC_REQUIRED, {
+        reason: "lagged",
+        replay_window: 256,
+        last_event_id: 205,
+      });
+    });
+
+    const refreshAlert = await screen.findByRole("alert");
+    expect(refreshAlert).toHaveTextContent("Fleet refresh failed");
+    expect(refreshAlert).toHaveTextContent("HTTP 500");
+    expect(
+      screen.getByRole("article", {
+        name: "octo-agent-beatriz[bot] on octo/demo",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("fleet-summary-idle")).toHaveTextContent("1");
   });
 });
