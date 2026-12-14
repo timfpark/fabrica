@@ -216,6 +216,59 @@ describe("PhaseWaitStackedBar component", () => {
     );
   });
 
+  it("pins, switches, and unpins buckets in the docked inspector when SVG segments are clicked", () => {
+    const { container } = render(
+      <PhaseWaitStackedBar breakdown={makeFullBreakdown()} />,
+    );
+
+    const svg = screen.getByRole("img", {
+      name: /7-bucket additive mean phase-wait breakdown/,
+    });
+    const inspector = screen.getByTestId("phase-wait-inspector");
+
+    const findSegmentRect = (labelPrefix: string): SVGRectElement => {
+      const match = Array.from(svg.querySelectorAll("rect")).find((rect) =>
+        rect.querySelector("title")?.textContent?.startsWith(labelPrefix),
+      );
+      expect(match).toBeDefined();
+      return match!;
+    };
+
+    const ciSegment = findSegmentRect("Remote CI wait:");
+    const reviewSegment = findSegmentRect("Peer review queue wait:");
+    const ciButton = screen.getByRole("button", { name: /CI wait/ });
+    const reviewButton = screen.getByRole("button", { name: /Review queue/ });
+
+    expect(ciButton).toHaveAttribute("aria-pressed", "false");
+    expect(reviewButton).toHaveAttribute("aria-pressed", "false");
+
+    // Hovering and clicking an SVG segment pins it so it stays shown after mouseLeave.
+    fireEvent.mouseEnter(ciSegment);
+    fireEvent.click(ciSegment);
+    fireEvent.mouseLeave(ciSegment);
+
+    expect(ciButton).toHaveAttribute("aria-pressed", "true");
+    expect(reviewButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("Remote CI wait");
+    expect(inspector).toHaveTextContent("Mean 3m 00s (18.0%)");
+    expect(inspector).toHaveTextContent("Total 15m 00s");
+
+    // Clicking another SVG segment transfers the pin and updates legend aria-pressed states.
+    fireEvent.click(reviewSegment);
+    expect(ciButton).toHaveAttribute("aria-pressed", "false");
+    expect(reviewButton).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("Peer review queue wait");
+    expect(inspector).toHaveTextContent("Mean 4m 00s (24.0%)");
+
+    // Clicking the pinned SVG segment again unpins back to the aggregate summary.
+    fireEvent.click(reviewSegment);
+    expect(reviewButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent(
+      /Per-issue additive mean across 7 phase buckets/,
+    );
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
   it("communicates sample scope for excluded pre-telemetry merges and surfaces active/escalated work separately", () => {
     const activeWork: ActiveWorkSummary = {
       issue_count: 2,
