@@ -231,13 +231,14 @@ pub fn aggregate_fleet_status(statuses: &[FleetAgentStatus]) -> FleetAgentStatus
         .unwrap_or(FleetAgentStatus::Offline)
 }
 
-/// Minimum lead time (in seconds) required before a strictly newer heartbeat from a
-/// different `run_id` can replace an existing non-stopped snapshot for the same
+/// Minimum lead time (in seconds) required before a strictly newer heartbeat or stop event
+/// from a different `run_id` can replace an existing non-stopped snapshot for the same
 /// `(repo, agent)`.
 ///
-/// Prevents a leftover process from an earlier run (for example, during a container restart
-/// overlap or minor clock skew) from overwriting the active run's snapshot, while allowing a
-/// restarted run to take over promptly after an ungraceful crash.
+/// Prevents a leftover or draining process from an earlier run (for example, during a
+/// container rolling restart or runner self-update overlap, or minor clock skew) from
+/// overwriting or marking offline the active run's snapshot, while allowing a restarted run
+/// to take over promptly after an ungraceful crash.
 ///
 /// # Determinism and flapping limits
 ///
@@ -308,8 +309,8 @@ fn resolve_fleet_issue_trace_id(record: &LogRecord) -> Option<String> {
 ///
 /// Returns `Some(updated)` when the event advances or replaces the agent's live snapshot, or
 /// `None` when the event is unrelated, malformed, strictly older than `existing.last_seen_at`,
-/// or an overlapping heartbeat from a different `run_id` within [`RUN_TAKEOVER_GRACE_SECONDS`]
-/// of a non-stopped snapshot.
+/// or an overlapping heartbeat or stop event from a different `run_id` within
+/// [`RUN_TAKEOVER_GRACE_SECONDS`] of a non-stopped snapshot.
 pub fn project_fleet_event(
     existing: Option<&AgentFleetStateRecord>,
     record: &LogRecord,
@@ -390,13 +391,17 @@ fn project_fleet_stopped(
         if record.ts < prev.last_seen_at {
             return None;
         }
-        // Do not let a stale run_id's simultaneous stop overwrite an active restarted run,
-        // and tie-break simultaneous stops from different runs deterministically by run_id.
-        if prev.run_id != record.run_id
-            && record.ts == prev.last_seen_at
-            && (prev.stopped_at.is_none() || record.run_id <= prev.run_id)
-        {
-            return None;
+        // Do not let a draining run's overlapping stop within RUN_TAKEOVER_GRACE_SECONDS
+        // overwrite an active restarted run, and tie-break simultaneous stops from different
+        // runs deterministically by run_id when already stopped.
+        if prev.run_id != record.run_id {
+            if prev.stopped_at.is_none() {
+                if record.ts <= prev.last_seen_at + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS) {
+                    return None;
+                }
+            } else if record.ts == prev.last_seen_at && record.run_id <= prev.run_id {
+                return None;
+            }
         }
         let mut next = prev.clone();
         next.run_id.clone_from(&record.run_id);
@@ -4592,6 +4597,141 @@ mod tests {
                 .run_id,
             "run-2"
         );
+    }
+
+    #[test]
+    fn project_fleet_stopped_guards_overlapping_different_run_within_grace_window() {
+        use crate::telemetry::{RunnerStopReason, RunnerStoppedFields, fields_from_serialize};
+
+        let t0 = dt("2026-12-13T10:00:00Z");
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 8,
+            containerized: true,
+        };
+        let make_corr = |run_id: &str| CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: run_id.to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(345),
+            pr_number: Some(400),
+            ..Default::default()
+        };
+        let make_stop = |event_id: &str, run_id: &str, ts: DateTime<Utc>| {
+            let mut ev = LogRecord::new(
+                LogLevel::Info,
+                events::RUNNER_STOPPED,
+                &make_corr(run_id),
+                ts,
+                fields_from_serialize(&RunnerStoppedFields {
+                    reason: RunnerStopReason::Signal,
+                    exit_code: 0,
+                    uptime_ms: 5_000,
+                }),
+            );
+            ev.event_id = event_id.to_string();
+            ev
+        };
+
+        let mut hb_active = LogRecord::new(
+            LogLevel::Info,
+            events::RUNNER_HEARTBEAT,
+            &make_corr("run-2"),
+            t0,
+            fields_from_serialize(&RunnerHeartbeatFields {
+                state: RunnerState::Active,
+                runner_version: "0.2.0".to_string(),
+                host_profile: host,
+                stage_started_at: Some(t0 - Duration::seconds(10)),
+                model: Some("gemini-4-neon".to_string()),
+                active_issue_count: 2,
+                polling_interval_seconds: 60,
+                heartbeat_interval_seconds: 30,
+                max_active_backlog_items: Some(4),
+                last_error: None,
+            }),
+        );
+        hb_active.event_id = "ev-hb-active".to_string();
+        let active_state = project_fleet_event(None, &hb_active).expect("active heartbeat");
+
+        // Overlapping different-run stops at t0, +1ms, and exact +RUN_TAKEOVER_GRACE_SECONDS
+        // must all be ignored regardless of whether the stopping run_id sorts before or after.
+        for (idx, (run_id, offset)) in [
+            ("run-1", Duration::zero()),
+            ("run-9", Duration::zero()),
+            ("run-1", Duration::milliseconds(1)),
+            ("run-9", Duration::milliseconds(1)),
+            ("run-1", Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)),
+            ("run-9", Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let overlap_stop = make_stop(&format!("ev-stop-overlap-{idx}"), run_id, t0 + offset);
+            assert!(
+                project_fleet_event(Some(&active_state), &overlap_stop).is_none(),
+                "expected overlapping stop for {run_id} at +{offset} to be ignored"
+            );
+        }
+
+        // Within-batch folding stays arrival-order independent when an overlapping stop arrives
+        // in the same batch as the restarted run's heartbeat.
+        let overlap_in_batch = make_stop("ev-stop-batch", "run-1", t0 + Duration::seconds(2));
+        let mut forward = vec![&hb_active, &overlap_in_batch];
+        let mut reversed = vec![&overlap_in_batch, &hb_active];
+        let folded_fwd = project_fleet_events(None, &mut forward).expect("forward fold");
+        let folded_rev = project_fleet_events(None, &mut reversed).expect("reversed fold");
+        assert_eq!(folded_fwd, folded_rev);
+        assert_eq!(folded_fwd.run_id, "run-2");
+        assert_eq!(folded_fwd.stopped_at, None);
+        assert_eq!(folded_fwd.active_issue_count, 2);
+
+        // Same-run stops at t0 or inside the grace window are accepted immediately.
+        let same_run_same_ts = make_stop("ev-stop-same-t0", "run-2", t0);
+        let stopped_same_t0 = project_fleet_event(Some(&active_state), &same_run_same_ts)
+            .expect("same-run stop at t0");
+        assert_eq!(stopped_same_t0.run_id, "run-2");
+        assert_eq!(stopped_same_t0.stopped_at, Some(t0));
+        assert_eq!(stopped_same_t0.active_issue_count, 0);
+        assert_eq!(stopped_same_t0.stage, None);
+        assert_eq!(stopped_same_t0.stage_started_at, None);
+
+        let same_run_in_grace = make_stop("ev-stop-same-1s", "run-2", t0 + Duration::seconds(1));
+        let stopped_same_1s = project_fleet_event(Some(&active_state), &same_run_in_grace)
+            .expect("same-run stop inside grace window");
+        assert_eq!(stopped_same_1s.run_id, "run-2");
+        assert_eq!(stopped_same_1s.stopped_at, Some(t0 + Duration::seconds(1)));
+
+        // Different-run stop strictly past RUN_TAKEOVER_GRACE_SECONDS (by 1ms) transitions state.
+        let past_grace_ts =
+            t0 + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS) + Duration::milliseconds(1);
+        let past_grace_stop = make_stop("ev-stop-past-grace", "run-1", past_grace_ts);
+        let stopped_past = project_fleet_event(Some(&active_state), &past_grace_stop)
+            .expect("different-run stop past grace window");
+        assert_eq!(stopped_past.run_id, "run-1");
+        assert_eq!(stopped_past.stopped_at, Some(past_grace_ts));
+        assert_eq!(stopped_past.active_issue_count, 0);
+        assert_eq!(stopped_past.stage, None);
+        assert_eq!(stopped_past.stage_started_at, None);
+
+        // Already-stopped snapshot preserves deterministic same-timestamp run_id tie-breaking
+        // and accepts strictly newer stops from a different run even within 5s.
+        let sim_lower = make_stop("ev-stop-sim-lower", "run-1", t0);
+        assert!(project_fleet_event(Some(&stopped_same_t0), &sim_lower).is_none());
+
+        let sim_higher = make_stop("ev-stop-sim-higher", "run-3", t0);
+        let tied = project_fleet_event(Some(&stopped_same_t0), &sim_higher)
+            .expect("higher run_id wins simultaneous stopped tie-break");
+        assert_eq!(tied.run_id, "run-3");
+        assert_eq!(tied.stopped_at, Some(t0));
+
+        let later_while_stopped = make_stop("ev-stop-later", "run-1", t0 + Duration::seconds(1));
+        let updated_stopped = project_fleet_event(Some(&stopped_same_t0), &later_while_stopped)
+            .expect("later stop on already-stopped snapshot");
+        assert_eq!(updated_stopped.run_id, "run-1");
+        assert_eq!(updated_stopped.stopped_at, Some(t0 + Duration::seconds(1)));
     }
 
     #[test]

@@ -2860,8 +2860,10 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     );
 
     // Scenario D: runner.stopped transitions, out-of-order same-run & different-run stops,
-    // and same-timestamp non-resurrection vs restarted run.
+    // overlapping different-run stops inside vs. past RUN_TAKEOVER_GRACE_SECONDS,
+    // simultaneous already-stopped tie-breaks, and same-timestamp non-resurrection.
     let agent_stop = "fleet-parity-stop[bot]";
+    let stop_hb_ts = base_ts + Duration::seconds(30);
     let stop_hb = make_fleet_heartbeat_record(
         "fp-stop-hb",
         svc_repo,
@@ -2874,7 +2876,7 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         None,
         3,
         None,
-        base_ts + Duration::seconds(30),
+        stop_hb_ts,
     );
     let stale_same_run_stop = make_fleet_stopped_record(
         "fp-stop-stale-same-run",
@@ -2890,6 +2892,29 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         "run-09",
         base_ts + Duration::seconds(20),
     );
+    // Overlapping different-run stops at t0, +1ms, and exact +RUN_TAKEOVER_GRACE_SECONDS
+    // must be ignored so a draining old process cannot mark a restarted active run Offline.
+    let overlap_same_ts_stop = make_fleet_stopped_record(
+        "fp-stop-overlap-same-ts",
+        svc_repo,
+        agent_stop,
+        "run-09",
+        stop_hb_ts,
+    );
+    let overlap_1ms_stop = make_fleet_stopped_record(
+        "fp-stop-overlap-1ms",
+        svc_repo,
+        agent_stop,
+        "run-09",
+        stop_hb_ts + Duration::milliseconds(1),
+    );
+    let overlap_grace_edge_stop = make_fleet_stopped_record(
+        "fp-stop-overlap-grace-edge",
+        svc_repo,
+        agent_stop,
+        "run-11",
+        stop_hb_ts + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS),
+    );
     ingest_fleet_batches(
         &store,
         &mem_store,
@@ -2898,6 +2923,9 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         &[
             vec![stop_hb],
             vec![stale_same_run_stop, stale_other_run_stop],
+            vec![overlap_same_ts_stop],
+            vec![overlap_1ms_stop],
+            vec![overlap_grace_edge_stop],
         ],
     )
     .await;
@@ -2906,9 +2934,12 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     assert_eq!(still_active.stopped_at, None);
     assert_eq!(still_active.active_issue_count, 3);
     assert_eq!(still_active.run_id, "run-10");
+    assert_eq!(still_active.stage, Some(Stage::Implementation.into()));
+    assert_eq!(still_active.last_seen_at, stop_hb_ts);
 
-    // Newer runner.stopped from run-11 resets active_issue_count = 0 AND updates run_id = "run-11".
-    let newer_stop_ts = base_ts + Duration::seconds(40);
+    // Different-run runner.stopped strictly past RUN_TAKEOVER_GRACE_SECONDS transitions state,
+    // resetting active_issue_count = 0 AND updating run_id = "run-11".
+    let newer_stop_ts = stop_hb_ts + Duration::seconds(RUN_TAKEOVER_GRACE_SECONDS + 1);
     let newer_stop = make_fleet_stopped_record(
         "fp-stop-newer",
         svc_repo,
@@ -2931,12 +2962,31 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
         None,
         newer_stop_ts,
     );
+    // Simultaneous already-stopped lower run_id is ignored; higher run_id wins tie-break.
+    let sim_stopped_lower = make_fleet_stopped_record(
+        "fp-stop-sim-lower",
+        svc_repo,
+        agent_stop,
+        "run-10",
+        newer_stop_ts,
+    );
+    let sim_stopped_higher = make_fleet_stopped_record(
+        "fp-stop-sim-higher",
+        svc_repo,
+        agent_stop,
+        "run-12",
+        newer_stop_ts,
+    );
     ingest_fleet_batches(
         &store,
         &mem_store,
         direct_repo,
         svc_repo,
-        &[vec![newer_stop], vec![same_ts_hb_same_run]],
+        &[
+            vec![newer_stop],
+            vec![same_ts_hb_same_run],
+            vec![sim_stopped_lower],
+        ],
     )
     .await;
     let stopped_state =
@@ -2948,6 +2998,96 @@ async fn run_fleet_projection_parity_suite<S: TelemetryStore + 'static>(store: A
     assert_eq!(stopped_state.stage_started_at, None);
     assert_eq!(stopped_state.stopped_at, Some(newer_stop_ts));
     assert_eq!(stopped_state.runner_version, "0.2.0");
+
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![sim_stopped_higher]],
+    )
+    .await;
+    let tie_broken_stopped =
+        assert_fleet_parity(&store, &mem_store, direct_repo, svc_repo, agent_stop).await;
+    assert_eq!(tie_broken_stopped.run_id, "run-12");
+    assert_eq!(tie_broken_stopped.stopped_at, Some(newer_stop_ts));
+
+    // Within-batch reversed-order overlapping stop from run-19 inside RUN_TAKEOVER_GRACE_SECONDS
+    // is ignored, while a same-run stop inside the grace window is accepted immediately.
+    let agent_same_run_stop = "fleet-parity-same-run-stop[bot]";
+    let same_run_hb = make_fleet_heartbeat_record(
+        "fp-same-run-hb",
+        svc_repo,
+        agent_same_run_stop,
+        "run-20",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(288),
+        None,
+        1,
+        None,
+        stop_hb_ts,
+    );
+    let same_run_overlap_stop = make_fleet_stopped_record(
+        "fp-same-run-overlap-stop",
+        svc_repo,
+        agent_same_run_stop,
+        "run-19",
+        stop_hb_ts + Duration::seconds(2),
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![same_run_overlap_stop.clone(), same_run_hb.clone()]],
+    )
+    .await;
+    let same_run_active = assert_fleet_parity(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        agent_same_run_stop,
+    )
+    .await;
+    assert_eq!(same_run_active.run_id, "run-20");
+    assert_eq!(same_run_active.stopped_at, None);
+    assert_eq!(same_run_active.active_issue_count, 1);
+    assert_eq!(
+        project_fleet_states(&[same_run_overlap_stop, same_run_hb]),
+        vec![same_run_active]
+    );
+
+    let same_run_stop_ts = stop_hb_ts + Duration::seconds(1);
+    let same_run_stop = make_fleet_stopped_record(
+        "fp-same-run-stop",
+        svc_repo,
+        agent_same_run_stop,
+        "run-20",
+        same_run_stop_ts,
+    );
+    ingest_fleet_batches(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        &[vec![same_run_stop]],
+    )
+    .await;
+    let same_run_stopped = assert_fleet_parity(
+        &store,
+        &mem_store,
+        direct_repo,
+        svc_repo,
+        agent_same_run_stop,
+    )
+    .await;
+    assert_eq!(same_run_stopped.run_id, "run-20");
+    assert_eq!(same_run_stopped.stopped_at, Some(same_run_stop_ts));
+    assert_eq!(same_run_stopped.active_issue_count, 0);
+    assert_eq!(same_run_stopped.stage, None);
 
     // Scenario E: First-seen runner.stopped uses placeholder runner_version="unknown" and unknown_host_profile().
     let agent_first_stop = "fleet-parity-first-stop[bot]";
