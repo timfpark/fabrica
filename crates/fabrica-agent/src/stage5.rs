@@ -14,9 +14,10 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
     actionable_unresolved_review_threads, active_changes_requested_reviews,
-    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
-    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
-    format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    are_changes_requested_already_addressed, are_required_approvals_met,
+    build_stage5a_feedback_entries, check_run_duration_ms, classify_ci_failure,
+    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
+    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
     is_pr_behind_or_conflicted, select_aggregate_ci_failure_class, summarize_check_runs,
@@ -199,6 +200,46 @@ impl IssueAgentRunner {
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
+                // Before spending a Stage 5a Copilot session (or counting against
+                // `limits.max_review_rounds`), escalate immediately when every active
+                // `CHANGES_REQUESTED` review was already addressed by an author-posted
+                // `type=feedback` marker in the active reset window, no actionable unresolved
+                // threads remain, and required peer approvals on `current_head_sha` are met.
+                let peer_approvals_on_head =
+                    count_distinct_peer_approvals(&pr_author, &current_head_sha, &reviews).len();
+                let peer_approvals_on_head_met =
+                    peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
+                if unresolved_threads.is_empty()
+                    && changes_requested
+                    && peer_approvals_on_head_met
+                    && are_changes_requested_already_addressed(
+                        &pr_author,
+                        &active_changes_requested,
+                        &pr_comments,
+                        counts.reset_at,
+                    )
+                {
+                    let reviewers = active_changes_requested
+                        .iter()
+                        .map(|r| format!("@{} (`review:{}`)", r.author, r.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = worktree.cleanup();
+                    return self
+                        .escalate_pr_to_human(
+                            issue.number,
+                            pr_number,
+                            Stage::Feedback,
+                            "changes_requested_awaiting_reviewer",
+                            &format!(
+                                "All active CHANGES_REQUESTED review(s) ({reviewers}) were already addressed by a prior Stage 5a feedback round and required peer approvals ({peer_approvals_on_head}/{}) on `{current_head_sha}` are satisfied, but the active CHANGES_REQUESTED review(s) remain. The active CHANGES_REQUESTED reviewer(s) must re-review, approve, or dismiss their review before the PR can proceed.",
+                                self.config.review.required_approvals
+                            ),
+                            &issue_budget,
+                        )
+                        .await;
+                }
+
                 let mut fb_corr =
                     self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
                 fb_corr.head_sha = Some(current_head_sha.clone());

@@ -11,7 +11,7 @@ pub const NEEDS_HUMAN_LABEL: &str = "needs-human";
 
 static ATTEMPT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^[ \t]*<!-- fabrica:attempt ([a-z][a-z0-9_]*=[A-Za-z0-9._:@/-]+(?: [a-z][a-z0-9_]*=[A-Za-z0-9._:@/-]+)*) -->[ \t]*$",
+        r"^[ \t]*<!-- fabrica:attempt ([a-z][a-z0-9_]*=[A-Za-z0-9._:@/#\[\]-]+(?: [a-z][a-z0-9_]*=[A-Za-z0-9._:@/#\[\]-]+)*) -->[ \t]*$",
     )
     .expect("valid regex")
 });
@@ -289,6 +289,9 @@ fn parse_kv_pairs(kv_str: &str) -> BTreeMap<&str, &str> {
 
 fn parse_attempt_kv(kv_str: &str) -> Option<AttemptMarker> {
     let pairs = parse_kv_pairs(kv_str);
+    if pairs.values().any(|v| v.contains("--")) {
+        return None;
+    }
 
     let v = match pairs.get("v") {
         Some(raw) => raw.parse::<u32>().ok()?,
@@ -487,6 +490,37 @@ pub fn compute_pr_attempt_counts(
     }
 }
 
+/// Returns the latest server-authored GitHub comment `created_at` timestamp among comments
+/// posted by `pr_author` containing a valid `type=feedback` `AttemptMarker` within the active
+/// `needs-human` reset window (`reset_at.is_none_or(|reset| comment.created_at > reset)`).
+pub fn latest_author_feedback_marker_at(
+    pr_author: &str,
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let pr_author_trimmed = pr_author.trim();
+    if pr_author_trimmed.is_empty() {
+        return None;
+    }
+
+    comments
+        .iter()
+        .filter(|comment| {
+            comment
+                .author_login
+                .trim()
+                .eq_ignore_ascii_case(pr_author_trimmed)
+        })
+        .filter(|comment| reset_at.is_none_or(|reset| comment.created_at > reset))
+        .filter(|comment| {
+            parse_attempt_markers(&comment.body)
+                .into_iter()
+                .any(|marker| marker.attempt_type == AttemptType::Feedback)
+        })
+        .map(|comment| comment.created_at)
+        .max()
+}
+
 pub fn is_valid_sha40(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
@@ -502,8 +536,13 @@ fn is_valid_trace_id(s: &str) -> bool {
 
 fn is_valid_marker_value(s: &str) -> bool {
     !s.is_empty()
+        && !s.contains("--")
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-')
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b':' | b'@' | b'/' | b'#' | b'[' | b']' | b'-'
+                )
         })
 }
 
@@ -724,6 +763,122 @@ mod tests {
         assert_eq!(
             parse_trace_anchor(&format!("Closes #42\n\n{line}")),
             Some(anchor)
+        );
+    }
+
+    #[test]
+    fn attempt_marker_supports_bot_logins_and_rejects_double_hyphen() {
+        let bot_marker = AttemptMarker {
+            v: 1,
+            attempt_type: AttemptType::Feedback,
+            count: 1,
+            head: SHA_A.to_string(),
+            from: Some(SHA_B.to_string()),
+            agent: Some("fabrica-alejandro[bot]".to_string()),
+            at: Some(ts("2026-12-10T11:05:00Z")),
+            credits: None,
+        };
+        let line = bot_marker.format_comment_line().unwrap();
+        assert!(line.contains("agent=fabrica-alejandro[bot]"));
+        assert_eq!(parse_attempt_markers(&line), vec![bot_marker]);
+
+        let invalid = AttemptMarker {
+            v: 1,
+            attempt_type: AttemptType::Feedback,
+            count: 1,
+            head: SHA_A.to_string(),
+            from: None,
+            agent: Some("bad--agent".to_string()),
+            at: None,
+            credits: None,
+        };
+        assert!(matches!(
+            invalid.format_comment_line(),
+            Err(MarkerError::InvalidFieldValue { field: "agent", .. })
+        ));
+        assert_eq!(
+            parse_attempt_markers(&format!(
+                "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_A} agent=bad--agent -->"
+            )),
+            Vec::<AttemptMarker>::new()
+        );
+    }
+
+    #[test]
+    fn latest_author_feedback_marker_at_filters_by_author_type_fences_and_reset_window() {
+        let comments = vec![
+            // Author feedback before reset -> excluded when reset_at is 11:00
+            PrConversationComment {
+                id: "c1".to_string(),
+                author_login: "fabrica-alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T10:30:00Z"),
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_A} agent=fabrica-alejandro[bot] -->"
+                ),
+            },
+            // Spoofed feedback by non-author after reset -> ignored
+            PrConversationComment {
+                id: "c2".to_string(),
+                author_login: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                created_at: ts("2026-12-10T11:20:00Z"),
+                body: format!("<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_B} -->"),
+            },
+            // Quoted feedback marker inside code fence by author -> ignored
+            PrConversationComment {
+                id: "c3".to_string(),
+                author_login: "fabrica-alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T11:25:00Z"),
+                body: format!(
+                    "```html\n<!-- fabrica:attempt v=1 type=feedback count=2 head={SHA_B} -->\n```"
+                ),
+            },
+            // Author ci_fix and sync markers after reset -> ignored (not type=feedback)
+            PrConversationComment {
+                id: "c4".to_string(),
+                author_login: "fabrica-alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T11:30:00Z"),
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_B} -->\n\
+                     <!-- fabrica:attempt v=1 type=sync count=1 head={SHA_C} -->"
+                ),
+            },
+            // Valid author feedback marker after reset (case-insensitive login match)
+            PrConversationComment {
+                id: "c5".to_string(),
+                author_login: "Fabrica-Alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: ts("2026-12-10T11:10:00Z"),
+                body: format!(
+                    "Addressed feedback.\n<!-- fabrica:attempt v=1 type=feedback count=2 head={SHA_B} agent=fabrica-alejandro[bot] -->"
+                ),
+            },
+        ];
+
+        assert_eq!(
+            latest_author_feedback_marker_at(
+                "fabrica-alejandro[bot]",
+                &comments,
+                Some(ts("2026-12-10T11:00:00Z")),
+            ),
+            Some(ts("2026-12-10T11:10:00Z"))
+        );
+        // Reset at exact timestamp of c5 excludes c5 (strict `>`).
+        assert_eq!(
+            latest_author_feedback_marker_at(
+                "fabrica-alejandro[bot]",
+                &comments,
+                Some(ts("2026-12-10T11:10:00Z")),
+            ),
+            None
+        );
+        // Empty PR author fails closed.
+        assert_eq!(
+            latest_author_feedback_marker_at("  ", &comments, None),
+            None
         );
     }
 }
