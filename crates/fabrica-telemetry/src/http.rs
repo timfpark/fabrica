@@ -14,9 +14,9 @@ use crate::stream::{
     TelemetryEventHub, parse_last_event_id, spawn_sse_stream,
 };
 use crate::ui::{UiAssetSource, is_v1_api_path, serve_ui_request, ui_disabled_not_found_response};
-use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response, Sse};
@@ -32,6 +32,7 @@ use fabrica_core::telemetry_api::{
     LocksHealthResponse, PaginationQuery, RepoSyncStatus, ReviewsEffectivenessResponse,
     TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -683,6 +684,95 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Custom query extractor returning JSON [`ApiErrorResponse`] (`invalid_query`) on rejection.
+pub(crate) struct ApiQuery<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(err) => Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
+            )
+                .into_response()),
+        }
+    }
+}
+
+/// Custom path extractor returning JSON [`ApiErrorResponse`] (`invalid_path`) on rejection.
+pub(crate) struct ApiPath<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(err) => Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::new("invalid_path", err.body_text())),
+            )
+                .into_response()),
+        }
+    }
+}
+
+/// Custom JSON body extractor preserving Axum's 4xx status codes (`400`, `413`, `415`, `422`)
+/// while returning JSON [`ApiErrorResponse`] (`invalid_body`).
+pub(crate) struct ApiJson<T>(T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(err) => Err((
+                err.status(),
+                Json(ApiErrorResponse::new("invalid_body", err.body_text())),
+            )
+                .into_response()),
+        }
+    }
+}
+
+/// Custom UTF-8 text body extractor preserving Axum's 4xx status codes (`400`, `413`)
+/// while returning JSON [`ApiErrorResponse`] (`invalid_body`).
+pub(crate) struct ApiText(String);
+
+impl<S> FromRequest<S> for ApiText
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match String::from_request(req, state).await {
+            Ok(value) => Ok(Self(value)),
+            Err(err) => Err((
+                err.status(),
+                Json(ApiErrorResponse::new("invalid_body", err.body_text())),
+            )
+                .into_response()),
+        }
+    }
+}
+
 /// Service health, active storage backend, schema version, and per-repo reconciler sync status.
 #[utoipa::path(
     get,
@@ -718,13 +808,17 @@ pub(crate) async fn health_handler(State(state): State<ApiState>) -> Response {
     request_body = IngestEventsRequest,
     responses(
         (status = 200, description = "Batch processed", body = IngestResponse),
+        (status = 400, description = "Malformed JSON body", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 413, description = "Request body exceeds maximum size", body = ApiErrorResponse),
+        (status = 415, description = "Unsupported Content-Type; expected application/json", body = ApiErrorResponse),
+        (status = 422, description = "Invalid JSON payload schema", body = ApiErrorResponse),
         (status = 500, description = "Storage error", body = ApiErrorResponse)
     )
 )]
 pub(crate) async fn ingest_events_handler(
     State(state): State<ApiState>,
-    Json(payload): Json<IngestEventsRequest>,
+    ApiJson(payload): ApiJson<IngestEventsRequest>,
 ) -> Response {
     match state.ingestion.ingest_events(payload).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
@@ -741,13 +835,17 @@ pub(crate) async fn ingest_events_handler(
     request_body = IngestMetricsRequest,
     responses(
         (status = 200, description = "Batch processed", body = IngestResponse),
+        (status = 400, description = "Malformed JSON body", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 413, description = "Request body exceeds maximum size", body = ApiErrorResponse),
+        (status = 415, description = "Unsupported Content-Type; expected application/json", body = ApiErrorResponse),
+        (status = 422, description = "Invalid JSON payload schema", body = ApiErrorResponse),
         (status = 500, description = "Storage error", body = ApiErrorResponse)
     )
 )]
 pub(crate) async fn ingest_metrics_handler(
     State(state): State<ApiState>,
-    Json(payload): Json<IngestMetricsRequest>,
+    ApiJson(payload): ApiJson<IngestMetricsRequest>,
 ) -> Response {
     match state.ingestion.ingest_metrics(payload).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
@@ -764,11 +862,16 @@ pub(crate) async fn ingest_metrics_handler(
     request_body(content = String, content_type = "application/x-ndjson"),
     responses(
         (status = 200, description = "NDJSON stream processed", body = IngestResponse),
+        (status = 400, description = "Invalid UTF-8 request body", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 413, description = "Request body exceeds maximum size", body = ApiErrorResponse),
         (status = 500, description = "Storage error", body = ApiErrorResponse)
     )
 )]
-pub(crate) async fn ingest_ndjson_handler(State(state): State<ApiState>, body: String) -> Response {
+pub(crate) async fn ingest_ndjson_handler(
+    State(state): State<ApiState>,
+    ApiText(body): ApiText,
+) -> Response {
     match state.ingestion.ingest_ndjson(&body).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => store_error_response(&state.redactor, &err),
@@ -784,13 +887,14 @@ pub(crate) async fn ingest_ndjson_handler(State(state): State<ApiState>, body: S
     params(FleetAgentsQuery),
     responses(
         (status = 200, description = "Live fleet snapshots", body = FleetAgentsResponse),
+        (status = 400, description = "Invalid query parameters", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Storage error", body = ApiErrorResponse)
     )
 )]
 pub(crate) async fn list_fleet_agents_handler(
     State(state): State<ApiState>,
-    Query(query): Query<FleetAgentsQuery>,
+    ApiQuery(query): ApiQuery<FleetAgentsQuery>,
 ) -> Response {
     let repo = non_empty_trimmed(query.repo.as_deref());
     let agent = non_empty_trimmed(query.agent.as_deref());
@@ -835,18 +939,8 @@ fn validate_time_range(
 )]
 pub(crate) async fn list_agents_handler(
     State(state): State<ApiState>,
-    query: Result<Query<AgentsQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<AgentsQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -882,29 +976,9 @@ pub(crate) async fn list_agents_handler(
 )]
 pub(crate) async fn get_agent_activity_handler(
     State(state): State<ApiState>,
-    agent: Result<Path<String>, PathRejection>,
-    query: Result<Query<AgentActivityQuery>, QueryRejection>,
+    ApiPath(agent): ApiPath<String>,
+    ApiQuery(query): ApiQuery<AgentActivityQuery>,
 ) -> Response {
-    let Path(agent) = match agent {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_path", err.body_text())),
-            )
-                .into_response();
-        }
-    };
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -948,7 +1022,7 @@ pub(crate) async fn get_agent_activity_handler(
 pub(crate) async fn stream_events_handler(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Query(query): Query<StreamEventsQuery>,
+    ApiQuery(query): ApiQuery<StreamEventsQuery>,
 ) -> Response {
     let topics = match StreamTopics::parse(query.topics.as_deref()) {
         Ok(topics) => topics,
@@ -1008,19 +1082,8 @@ pub(crate) async fn stream_events_handler(
 )]
 pub(crate) async fn list_issues_handler(
     State(state): State<ApiState>,
-    query: Result<Query<ListIssuesQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<ListIssuesQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
-
     let issues_query = IssuesQuery {
         range: TimeRangeQuery {
             repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
@@ -1063,30 +1126,9 @@ pub(crate) async fn list_issues_handler(
 )]
 pub(crate) async fn get_issue_timeline_handler(
     State(state): State<ApiState>,
-    issue_number: Result<Path<u64>, PathRejection>,
-    query: Result<Query<IssueTimelineQuery>, QueryRejection>,
+    ApiPath(issue_number): ApiPath<u64>,
+    ApiQuery(query): ApiQuery<IssueTimelineQuery>,
 ) -> Response {
-    let Path(issue_number) = match issue_number {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_path", err.body_text())),
-            )
-                .into_response();
-        }
-    };
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
-
     let Some(repo) = non_empty_trimmed(query.repo.as_deref()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1134,18 +1176,8 @@ pub(crate) async fn get_issue_timeline_handler(
 )]
 pub(crate) async fn get_kpis_summary_handler(
     State(state): State<ApiState>,
-    query: Result<Query<KpisSummaryQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<KpisSummaryQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -1180,18 +1212,8 @@ pub(crate) async fn get_kpis_summary_handler(
 )]
 pub(crate) async fn get_locks_health_handler(
     State(state): State<ApiState>,
-    query: Result<Query<LocksHealthQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<LocksHealthQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -1225,18 +1247,8 @@ pub(crate) async fn get_locks_health_handler(
 )]
 pub(crate) async fn get_reviews_effectiveness_handler(
     State(state): State<ApiState>,
-    query: Result<Query<ReviewsEffectivenessQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<ReviewsEffectivenessQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -1271,18 +1283,8 @@ pub(crate) async fn get_reviews_effectiveness_handler(
 )]
 pub(crate) async fn get_command_baselines_handler(
     State(state): State<ApiState>,
-    query: Result<Query<CommandBaselinesQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<CommandBaselinesQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -1332,18 +1334,8 @@ pub(crate) async fn get_command_baselines_handler(
 )]
 pub(crate) async fn get_ci_baselines_handler(
     State(state): State<ApiState>,
-    query: Result<Query<CiBaselinesQuery>, QueryRejection>,
+    ApiQuery(query): ApiQuery<CiBaselinesQuery>,
 ) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::new("invalid_query", err.body_text())),
-            )
-                .into_response();
-        }
-    };
     if let Err(resp) = validate_time_range(query.from, query.to) {
         return resp;
     }
@@ -2077,6 +2069,189 @@ mod tests {
             let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(err.error, "invalid_query");
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_stream_and_ingest_routes_return_json_error_on_extractor_rejections() {
+        let store: Arc<dyn TelemetryStore> = Arc::new(InMemoryTelemetryStore::new());
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        let query_and_path_cases = [
+            ("/v1/fleet/agents?repo=a&repo=b", "invalid_query"),
+            (
+                "/v1/stream/events?topics=fleet&topics=events",
+                "invalid_query",
+            ),
+            (
+                "/v1/issues/not-a-number/timeline?repo=octo/demo",
+                "invalid_path",
+            ),
+            ("/v1/issues/7/timeline?repo=a&repo=b", "invalid_query"),
+            ("/v1/kpis/summary?repo=a&repo=b", "invalid_query"),
+        ];
+
+        for (uri, expected_error) in query_and_path_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for {uri}"
+            );
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                content_type.starts_with("application/json"),
+                "expected application/json Content-Type for {uri}, got {content_type:?}"
+            );
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap_or_else(|parse_err| {
+                panic!("expected JSON ApiErrorResponse for {uri}: {parse_err}")
+            });
+            assert_eq!(err.error, expected_error, "unexpected error code for {uri}");
+            assert!(
+                !err.message.trim().is_empty(),
+                "expected non-empty error message for {uri}"
+            );
+        }
+
+        let oversized_body = vec![b'a'; MAX_HTTP_BODY_BYTES + 1];
+        let ingest_cases: Vec<(&str, &str, Vec<u8>, StatusCode)> = vec![
+            (
+                "/v1/ingest/events",
+                "application/json",
+                b"{malformed".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/ingest/events",
+                "text/plain",
+                b"{}".to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "/v1/ingest/events",
+                "application/json",
+                b"{\"unexpected\":1}".to_vec(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "/v1/ingest/events",
+                "application/json",
+                oversized_body.clone(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/ingest/metrics",
+                "application/json",
+                b"{malformed".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/ingest/metrics",
+                "text/plain",
+                b"{}".to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "/v1/ingest/metrics",
+                "application/json",
+                b"{\"unexpected\":1}".to_vec(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "/v1/ingest/metrics",
+                "application/json",
+                oversized_body.clone(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/ingest/ndjson",
+                "application/x-ndjson",
+                vec![0xff, 0xfe],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/ingest/ndjson",
+                "application/x-ndjson",
+                oversized_body,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ];
+
+        for (uri, content_type_hdr, payload, expected_status) in ingest_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("authorization", "Bearer ingest-tok")
+                        .header("content-type", content_type_hdr)
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                resp.status(),
+                expected_status,
+                "expected {expected_status} for POST {uri} ({content_type_hdr})"
+            );
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                content_type.starts_with("application/json"),
+                "expected application/json Content-Type for POST {uri} ({content_type_hdr}), got {content_type:?}"
+            );
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&body).unwrap_or_else(|parse_err| {
+                panic!(
+                    "expected JSON ApiErrorResponse for POST {uri} ({content_type_hdr}): {parse_err}"
+                )
+            });
+            assert_eq!(
+                err.error, "invalid_body",
+                "unexpected error code for POST {uri} ({content_type_hdr})"
+            );
+            assert!(
+                !err.message.trim().is_empty(),
+                "expected non-empty error message for POST {uri} ({content_type_hdr})"
+            );
         }
     }
 
