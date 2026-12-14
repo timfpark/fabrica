@@ -400,6 +400,20 @@ pub fn select_aggregate_ci_failure_class(
     CiFailureClass::Unknown
 }
 
+/// Returns `true` when at least one failing PR check is not classified as an
+/// infrastructure flake and therefore requires default-branch baseline attribution.
+pub fn has_non_infra_ci_failures(
+    failed_pr_checks: &[CheckRunInfo],
+    failed_logs_by_run_id: &BTreeMap<u64, String>,
+) -> bool {
+    failed_pr_checks.iter().any(|check| {
+        let log_opt = check
+            .run_id
+            .and_then(|id| failed_logs_by_run_id.get(&id).map(String::as_str));
+        classify_ci_failure(check, &[], log_opt).classification != CiFailureClass::InfraFlake
+    })
+}
+
 /// Returns `true` when at least one non-infra failing PR check cannot yet be attributed
 /// because the default branch's baseline CI run is still in flight (either the matching
 /// check is `pending`, or it is `missing` while other checks on the default branch have
@@ -418,6 +432,27 @@ pub fn has_pending_main_baseline_for_failures(
         cls.classification == CiFailureClass::Unknown
             && (cls.main_status == "pending"
                 || (cls.main_status == "missing" && !main_all_terminal))
+    })
+}
+
+/// Returns `true` when every check run on the default branch has reached a terminal state
+/// **and** every previously failing check name in `failing_names` has a matching latest
+/// check run on the default branch with a passing terminal conclusion.
+pub fn has_main_baseline_recovered_for_checks<S: AsRef<str>>(
+    failing_names: &[S],
+    main_checks: &[CheckRunInfo],
+) -> bool {
+    if failing_names.is_empty() || !summarize_check_runs(main_checks).all_terminal {
+        return false;
+    }
+    let latest_main = latest_check_runs_by_name(main_checks);
+    failing_names.iter().all(|name| {
+        let target = name.as_ref().trim();
+        latest_main.iter().any(|mc| {
+            mc.name.trim().eq_ignore_ascii_case(target)
+                && is_check_completed(mc)
+                && is_check_passing_conclusion(mc.conclusion.as_deref())
+        })
     })
 }
 
@@ -1512,6 +1547,111 @@ mod tests {
             &infra_failed_pr,
             &pending_main,
             &no_logs,
+        ));
+    }
+
+    #[test]
+    fn has_non_infra_ci_failures_distinguishes_infra_flakes_from_real_failures() {
+        let no_logs = BTreeMap::new();
+        assert!(!has_non_infra_ci_failures(&[], &no_logs));
+
+        let startup_flake = vec![check("Rust CI", "completed", Some("startup_failure"), 1)];
+        assert!(!has_non_infra_ci_failures(&startup_flake, &no_logs));
+
+        let runner_lost_check = check("Rust CI", "completed", Some("failure"), 2);
+        let mut flake_logs = BTreeMap::new();
+        flake_logs.insert(
+            100,
+            "The hosted runner: GitHub Actions 9 lost communication with the server.".to_string(),
+        );
+        assert!(!has_non_infra_ci_failures(
+            std::slice::from_ref(&runner_lost_check),
+            &flake_logs,
+        ));
+
+        let normal_failure = check("Webapp validation", "completed", Some("failure"), 3);
+        assert!(has_non_infra_ci_failures(
+            std::slice::from_ref(&normal_failure),
+            &no_logs,
+        ));
+        assert!(has_non_infra_ci_failures(
+            &[startup_flake[0].clone(), normal_failure],
+            &no_logs,
+        ));
+    }
+
+    #[test]
+    fn has_main_baseline_recovered_for_checks_requires_all_failing_checks_terminal_and_passing() {
+        let failing_names = ["Rust CI", "Webapp validation"];
+
+        // Empty main checks or empty failing_names never count as recovered.
+        assert!(!has_main_baseline_recovered_for_checks(&failing_names, &[]));
+        assert!(!has_main_baseline_recovered_for_checks::<&str>(
+            &[],
+            &[check("Rust CI", "completed", Some("success"), 1)],
+        ));
+
+        // Partial check list (missing downstream check) does not count as recovered.
+        let partial_main = vec![check("Rust CI", "completed", Some("success"), 1)];
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &partial_main,
+        ));
+
+        // Unrelated in-progress check means default branch is not yet all terminal.
+        let still_running_main = vec![
+            check("Rust CI", "completed", Some("success"), 1),
+            check("Webapp validation", "completed", Some("success"), 2),
+            check("Docs lint", "in_progress", None, 3),
+        ];
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &still_running_main,
+        ));
+
+        // Completed check with missing conclusion or non-passing conclusion is not recovered.
+        let none_conclusion_main = vec![
+            check("Rust CI", "completed", Some("success"), 1),
+            check("Webapp validation", "completed", None, 2),
+        ];
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &none_conclusion_main,
+        ));
+
+        let still_failing_main = vec![
+            check("Rust CI", "completed", Some("success"), 1),
+            check("Webapp validation", "completed", Some("failure"), 2),
+        ];
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &still_failing_main,
+        ));
+
+        // Latest attempt governs: attempt 1 failure + attempt 2 success -> recovered.
+        let mut rerun_pass = check("webapp validation", "completed", Some("success"), 20);
+        rerun_pass.run_attempt = 2;
+        let recovered_main = vec![
+            check("Rust CI", "completed", Some("neutral"), 10),
+            check("Webapp validation", "completed", Some("failure"), 11),
+            rerun_pass,
+        ];
+        assert!(has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &recovered_main,
+        ));
+
+        // Latest attempt governs in reverse: attempt 1 success + attempt 2 failure -> not recovered.
+        let mut rerun_fail = check("Webapp validation", "completed", Some("failure"), 21);
+        rerun_fail.run_attempt = 2;
+        let regressed_main = vec![
+            check("Rust CI", "completed", Some("success"), 10),
+            check("Webapp validation", "completed", Some("success"), 11),
+            rerun_fail,
+        ];
+        assert!(!has_main_baseline_recovered_for_checks(
+            &failing_names,
+            &regressed_main,
         ));
     }
 

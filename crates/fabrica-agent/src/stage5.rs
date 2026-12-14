@@ -2,6 +2,7 @@ use crate::runner::{
     AgentError, CycleOutcome, IssueAgentRunner, LocalGateOutcome, StageAttemptOutcome,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
+use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
@@ -16,9 +17,9 @@ use fabrica_core::convergence::{
     are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
     classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
     format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
-    format_feedback_thread_reply, format_sync_comment, has_pending_main_baseline_for_failures,
-    is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
-    summarize_check_runs,
+    format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
+    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
+    is_pr_behind_or_conflicted, select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -695,14 +696,17 @@ impl IssueAgentRunner {
 
                 // Wait for any in-flight default-branch baseline check runs before attributing so a
                 // concurrent merge to `main` does not trigger a spurious `ci_failure_unknown`.
-                let main_checks = match self
+                let (main_checks, main_baseline_error) = match self
                     .fetch_main_ci_baseline_waiting_if_pending(
                         &ci_summary.failed_checks,
                         &logs_by_run_id,
                     )
                     .await
                 {
-                    MainBaselineWatchOutcome::Ready(checks) => checks,
+                    MainBaselineWatchOutcome::Ready {
+                        checks,
+                        baseline_error,
+                    } => (checks, baseline_error),
                     MainBaselineWatchOutcome::Cancelled => {
                         let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Shutdown);
@@ -1021,7 +1025,9 @@ impl IssueAgentRunner {
                         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
                         let poll_interval =
                             Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
+                        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
                         let mut main_recovered = false;
+                        let mut last_poll_error: Option<String> = None;
 
                         loop {
                             let elapsed_ms = self
@@ -1030,30 +1036,32 @@ impl IssueAgentRunner {
                                 .now_utc()
                                 .signed_duration_since(wait_start)
                                 .num_milliseconds();
-                            if u64::try_from(elapsed_ms).unwrap_or(0)
-                                >= u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
-                            {
+                            if elapsed_ms >= timeout_ms {
                                 break;
                             }
                             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
                             }
-                            let refreshed_main = self
+                            match self
                                 .ports
                                 .github
                                 .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
                                 .await
-                                .unwrap_or_default();
-                            let main_summary = summarize_check_runs(&refreshed_main);
-                            let still_failing = main_summary.failed_checks.iter().any(|mc| {
-                                failing_names
-                                    .iter()
-                                    .any(|n| n.eq_ignore_ascii_case(&mc.name))
-                            });
-                            if main_summary.all_terminal && !still_failing {
-                                main_recovered = true;
-                                break;
+                            {
+                                Ok(refreshed_main) => {
+                                    last_poll_error = None;
+                                    if has_main_baseline_recovered_for_checks(
+                                        &failing_names,
+                                        &refreshed_main,
+                                    ) {
+                                        main_recovered = true;
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    last_poll_error = Some(err.to_string());
+                                }
                             }
                         }
 
@@ -1073,6 +1081,18 @@ impl IssueAgentRunner {
                             continue;
                         }
 
+                        let detail = match last_poll_error {
+                            Some(err) => format!(
+                                "Required check(s) {} did not confirm recovery on `{}` before timeout (last check-runs API error: {err}); escalated without consuming ci_fix_attempts.",
+                                failing_names.join(", "),
+                                self.ctx.default_branch
+                            ),
+                            None => format!(
+                                "Required check(s) {} remained red on `{}`; escalated without consuming ci_fix_attempts.",
+                                failing_names.join(", "),
+                                self.ctx.default_branch
+                            ),
+                        };
                         let _ = worktree.cleanup();
                         return self
                             .escalate_pr_to_human(
@@ -1080,11 +1100,7 @@ impl IssueAgentRunner {
                                 pr_number,
                                 Stage::CiFix,
                                 "ci_inherited_from_main",
-                                &format!(
-                                    "Required check(s) {} remained red on `{}`; escalated without consuming ci_fix_attempts.",
-                                    failing_names.join(", "),
-                                    self.ctx.default_branch
-                                ),
+                                &detail,
                                 &issue_budget,
                             )
                             .await;
@@ -1161,6 +1177,18 @@ impl IssueAgentRunner {
                             .iter()
                             .map(|c| format!("{} ({:?})", c.name, c.conclusion))
                             .collect();
+                        let detail = match main_baseline_error {
+                            Some(err) => format!(
+                                "CI failure attribution returned `unknown` because querying `{}` check runs failed until timeout ({err}) for: {}. Refusing to auto-merge.",
+                                self.ctx.default_branch,
+                                failing_names.join(", ")
+                            ),
+                            None => format!(
+                                "CI failure attribution returned `unknown` (missing or inconclusive `{}` baseline) for: {}. Refusing to auto-merge.",
+                                self.ctx.default_branch,
+                                failing_names.join(", ")
+                            ),
+                        };
                         let _ = worktree.cleanup();
                         return self
                             .escalate_pr_to_human(
@@ -1168,11 +1196,7 @@ impl IssueAgentRunner {
                                 pr_number,
                                 Stage::CiFix,
                                 "ci_failure_unknown",
-                                &format!(
-                                    "CI failure attribution returned `unknown` (missing or inconclusive `{}` baseline) for: {}. Refusing to auto-merge.",
-                                    self.ctx.default_branch,
-                                    failing_names.join(", ")
-                                ),
+                                &detail,
                                 &issue_budget,
                             )
                             .await;
@@ -1791,33 +1815,70 @@ impl IssueAgentRunner {
         let wait_start = self.ports.runtime.now_utc();
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
         let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
+        // Allow up to 2 poll intervals (capped at ci_timeout_seconds) for post-merge
+        // GitHub Actions scheduling lag when `get_check_runs` temporarily returns `Ok([])`.
+        let empty_grace_window = poll_interval.saturating_mul(2).min(timeout);
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let empty_grace_ms = i64::try_from(empty_grace_window.as_millis()).unwrap_or(i64::MAX);
+        let has_non_infra = has_non_infra_ci_failures(failed_checks, logs_by_run_id);
+        let mut empty_wait_start: Option<DateTime<Utc>> = None;
 
         loop {
             if self.ports.runtime.is_shutdown() {
                 return MainBaselineWatchOutcome::Cancelled;
             }
 
-            let main_checks = self
+            match self
                 .ports
                 .github
                 .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
                 .await
-                .unwrap_or_default();
-
-            if !has_pending_main_baseline_for_failures(failed_checks, &main_checks, logs_by_run_id)
             {
-                return MainBaselineWatchOutcome::Ready(main_checks);
-            }
+                Ok(main_checks) => {
+                    let now = self.ports.runtime.now_utc();
+                    let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
 
-            let elapsed_ms = self
-                .ports
-                .runtime
-                .now_utc()
-                .signed_duration_since(wait_start)
-                .num_milliseconds();
-            let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-            if elapsed_ms >= timeout_ms {
-                return MainBaselineWatchOutcome::Ready(main_checks);
+                    if main_checks.is_empty() {
+                        if !has_non_infra {
+                            return MainBaselineWatchOutcome::Ready {
+                                checks: main_checks,
+                                baseline_error: None,
+                            };
+                        }
+                        let empty_origin = *empty_wait_start.get_or_insert(now);
+                        let empty_elapsed_ms =
+                            now.signed_duration_since(empty_origin).num_milliseconds();
+                        if empty_elapsed_ms >= empty_grace_ms || elapsed_ms >= timeout_ms {
+                            return MainBaselineWatchOutcome::Ready {
+                                checks: main_checks,
+                                baseline_error: None,
+                            };
+                        }
+                    } else {
+                        empty_wait_start = None;
+                        if !has_pending_main_baseline_for_failures(
+                            failed_checks,
+                            &main_checks,
+                            logs_by_run_id,
+                        ) || elapsed_ms >= timeout_ms
+                        {
+                            return MainBaselineWatchOutcome::Ready {
+                                checks: main_checks,
+                                baseline_error: None,
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    let now = self.ports.runtime.now_utc();
+                    let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
+                    if elapsed_ms >= timeout_ms {
+                        return MainBaselineWatchOutcome::Ready {
+                            checks: Vec::new(),
+                            baseline_error: Some(err.to_string()),
+                        };
+                    }
+                }
             }
 
             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
@@ -2002,6 +2063,9 @@ enum CiWatchOutcome {
 }
 
 enum MainBaselineWatchOutcome {
-    Ready(Vec<CheckRunInfo>),
+    Ready {
+        checks: Vec<CheckRunInfo>,
+        baseline_error: Option<String>,
+    },
     Cancelled,
 }

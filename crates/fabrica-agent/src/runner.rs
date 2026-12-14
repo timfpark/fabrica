@@ -2732,6 +2732,9 @@ mod tests {
         needs_human_unlabels: HashMap<u64, Vec<NeedsHumanUnlabelEvent>>,
         check_runs: HashMap<String, Vec<CheckRunInfo>>,
         check_runs_sequence: HashMap<String, VecDeque<Vec<CheckRunInfo>>>,
+        check_runs_results: HashMap<String, VecDeque<Result<Vec<CheckRunInfo>, String>>>,
+        check_runs_error: HashMap<String, String>,
+        check_runs_calls: Vec<String>,
         failed_run_logs: HashMap<u64, String>,
         rerun_workflows: Vec<u64>,
         submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
@@ -3273,6 +3276,15 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<CheckRunInfo>, AgentPortError>> {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
+                guard.check_runs_calls.push(git_ref.to_string());
+                if let Some(seq) = guard.check_runs_results.get_mut(git_ref)
+                    && let Some(next) = seq.pop_front()
+                {
+                    return next.map_err(AgentPortError::GitHub);
+                }
+                if let Some(err) = guard.check_runs_error.get(git_ref).cloned() {
+                    return Err(AgentPortError::GitHub(err));
+                }
                 if let Some(seq) = guard.check_runs_sequence.get_mut(git_ref)
                     && let Some(next) = seq.pop_front()
                 {
@@ -7780,6 +7792,470 @@ mod tests {
                     issue_number: 12,
                     reason_code: "ci_failure_unknown".to_string(),
                 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_baseline_polling_retries_transient_errors_and_bounds_empty_grace_window() {
+        let sha_fail = "c".repeat(40);
+        let sha_fixed = "d".repeat(40);
+
+        // 1. Transient get_check_runs error then empty post-merge lag then populated passing check
+        //    -> retries cleanly, attributes pr_regression, and invokes ci_fix.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                87,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    70,
+                    "Webapp validation",
+                    "completed",
+                    Some("failure"),
+                    Some(920),
+                )],
+            );
+            gh_state.check_runs_results.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    Err("HTTP 502 Bad Gateway".to_string()),
+                    Ok(vec![]),
+                    Ok(vec![]),
+                    Ok(vec![make_check(
+                        71,
+                        "Webapp validation",
+                        "completed",
+                        Some("success"),
+                        Some(921),
+                    )]),
+                ]),
+            );
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed regression after transient baseline lag.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Test assertion mismatch".to_string()),
+                        failing_checks: vec!["Webapp validation".to_string()],
+                        changes_summary: Some("Updated assertion".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 87,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+            let main_polls = github
+                .0
+                .lock()
+                .unwrap()
+                .check_runs_calls
+                .iter()
+                .filter(|r| r.as_str() == "main")
+                .count();
+            assert_eq!(main_polls, 4);
+        }
+
+        // 2. Persistent get_check_runs error retries until ci_timeout_seconds, then escalates
+        //    ci_failure_unknown with the API failure detail in the escalation note.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(88, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    72,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(922),
+                )],
+            );
+            gh_state.check_runs_error.insert(
+                "main".to_string(),
+                "HTTP 503 Service Unavailable".to_string(),
+            );
+            let github = FakeGitHub::new(gh_state);
+            let runtime = FakeRuntime::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 90;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                runtime.clone(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_failure_unknown".to_string(),
+                }
+            );
+            assert_eq!(runtime.sleeps.lock().unwrap().len(), 3);
+            let g = github.0.lock().unwrap();
+            let main_polls = g
+                .check_runs_calls
+                .iter()
+                .filter(|r| r.as_str() == "main")
+                .count();
+            assert_eq!(main_polls, 4);
+            assert!(
+                g.posted_comments
+                    .iter()
+                    .any(|(_, body)| body.contains("HTTP 503 Service Unavailable"))
+            );
+        }
+
+        // 3. Persistent Ok(vec![]) (repo with no default-branch CI) exits after the bounded
+        //    2-poll-interval grace window instead of stalling for the full ci_timeout_seconds.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(89, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    73,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(923),
+                )],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let runtime = FakeRuntime::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 600;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                runtime.clone(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_failure_unknown".to_string(),
+                }
+            );
+            // 2 poll intervals (60s) -> 2 sleeps, 3 total main polls (not 20 sleeps / 600s).
+            assert_eq!(runtime.sleeps.lock().unwrap().len(), 2);
+            let main_polls = github
+                .0
+                .lock()
+                .unwrap()
+                .check_runs_calls
+                .iter()
+                .filter(|r| r.as_str() == "main")
+                .count();
+            assert_eq!(main_polls, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_inherited_from_main_recovery_requires_verified_passing_checks_and_retries_errors()
+     {
+        let sha_fail = "c".repeat(40);
+
+        // 1. Transient API error, empty check list, and partial check list do NOT trigger false
+        //    recovery; only once every failing check is terminal and passing does Stage 5b rerun.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                91,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs_sequence.insert(
+                sha_fail.clone(),
+                VecDeque::from([
+                    // Stage 1 Tier 1 resume check: PR with needs-review has failed CI -> actionable
+                    vec![
+                        make_check(80, "Rust CI", "completed", Some("failure"), Some(930)),
+                        make_check(
+                            81,
+                            "Webapp validation",
+                            "completed",
+                            Some("failure"),
+                            Some(931),
+                        ),
+                    ],
+                    // Stage 5b initial PR CI poll: both checks failing
+                    vec![
+                        make_check(80, "Rust CI", "completed", Some("failure"), Some(930)),
+                        make_check(
+                            81,
+                            "Webapp validation",
+                            "completed",
+                            Some("failure"),
+                            Some(931),
+                        ),
+                    ],
+                    // Stage 5b poll after verified recovery + rerun: PR checks pass
+                    vec![
+                        make_check(82, "Rust CI", "completed", Some("success"), Some(930)),
+                        make_check(
+                            83,
+                            "Webapp validation",
+                            "completed",
+                            Some("success"),
+                            Some(931),
+                        ),
+                    ],
+                ]),
+            );
+            gh_state.check_runs_results.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    // Baseline attribution poll: both failing on main -> InheritedFromMain
+                    Ok(vec![
+                        make_check(90, "Rust CI", "completed", Some("failure"), Some(940)),
+                        make_check(
+                            91,
+                            "Webapp validation",
+                            "completed",
+                            Some("failure"),
+                            Some(941),
+                        ),
+                    ]),
+                    // Recovery poll 1: transient API error -> must NOT falsely recover
+                    Err("HTTP 502 Bad Gateway".to_string()),
+                    // Recovery poll 2: empty post-merge list -> must NOT falsely recover
+                    Ok(vec![]),
+                    // Recovery poll 3: partial list (Webapp validation omitted) -> must NOT recover
+                    Ok(vec![make_check(
+                        92,
+                        "Rust CI",
+                        "completed",
+                        Some("success"),
+                        Some(942),
+                    )]),
+                    // Recovery poll 4: both checks terminal and passing -> recovered!
+                    Ok(vec![
+                        make_check(92, "Rust CI", "completed", Some("success"), Some(942)),
+                        make_check(
+                            93,
+                            "Webapp validation",
+                            "completed",
+                            Some("success"),
+                            Some(943),
+                        ),
+                    ]),
+                ]),
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 180;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 91,
+                    head_sha: sha_fail.clone(),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            let main_polls = g
+                .check_runs_calls
+                .iter()
+                .filter(|r| r.as_str() == "main")
+                .count();
+            assert_eq!(main_polls, 5);
+            assert_eq!(g.rerun_workflows, vec![930, 931]);
+        }
+
+        // 2. Persistent API error / unverified partial checks until timeout -> never reruns
+        //    PR workflows and escalates ci_inherited_from_main.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(92, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    84,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(932),
+                )],
+            );
+            gh_state.check_runs_results.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    // Initial baseline attribution -> InheritedFromMain
+                    Ok(vec![make_check(
+                        94,
+                        "Rust CI",
+                        "completed",
+                        Some("failure"),
+                        Some(944),
+                    )]),
+                    // Recovery polls: empty then persistent API error until timeout
+                    Ok(vec![]),
+                    Err("HTTP 504 Gateway Timeout".to_string()),
+                ]),
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_inherited_from_main".to_string(),
+                }
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.rerun_workflows, [] as [u64; 0]);
+            assert!(
+                g.posted_comments
+                    .iter()
+                    .any(|(_, body)| body.contains("HTTP 504 Gateway Timeout"))
             );
         }
     }
