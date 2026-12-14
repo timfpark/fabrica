@@ -832,7 +832,7 @@ impl TelemetryStore for PostgresTelemetryStore {
                     .last()
                     .map(|last| -> Result<String, TelemetryStoreError> {
                         Ok(IssuesCursor {
-                            updated_at: last.updated_at,
+                            updated_at: last.effective_recency_at(),
                             repo: last.repo.clone(),
                             issue_number: u64_to_i64(last.issue_number, "issue_number")?,
                         }

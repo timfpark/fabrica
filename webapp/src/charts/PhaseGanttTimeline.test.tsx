@@ -236,6 +236,49 @@ describe("computePhaseGanttLayout", () => {
       DEFAULT_GANTT_MIN_SPAN_WIDTH,
     );
   });
+
+  it("propagates optional pipeline stage onto PhaseGanttBar and formats known and custom stages", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "readiness",
+        start_at: "2026-12-10T09:00:00Z",
+        end_at: "2026-12-10T09:02:00Z",
+        duration_ms: 120_000,
+      },
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:02:00Z",
+        end_at: "2026-12-10T09:12:00Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:12:00Z",
+        end_at: "2026-12-10T09:15:00Z",
+        duration_ms: 180_000,
+      },
+      {
+        bucket: "active_agent_execution",
+        stage: "custom_verify",
+        start_at: "2026-12-10T09:15:00Z",
+        end_at: "2026-12-10T09:17:00Z",
+        duration_ms: 120_000,
+      },
+    ];
+
+    const layout = computePhaseGanttLayout(spans);
+    expect(layout.bars).toHaveLength(4);
+    expect(layout.bars[0]!.stage).toBe("readiness");
+    expect(layout.bars[0]!.stageLabel).toBe("Stage 2 · Readiness");
+    expect(layout.bars[1]!.stage).toBe("implementation");
+    expect(layout.bars[1]!.stageLabel).toBe("Stage 3 · Implementation");
+    expect(layout.bars[2]!.stage).toBeNull();
+    expect(layout.bars[2]!.stageLabel).toBeNull();
+    expect(layout.bars[3]!.stage).toBe("custom_verify");
+    expect(layout.bars[3]!.stageLabel).toBe("Custom Verify");
+  });
 });
 
 describe("PhaseGanttTimeline component", () => {
@@ -447,5 +490,89 @@ describe("PhaseGanttTimeline component", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
     expect(screen.getAllByText(maliciousAgent).length).toBeGreaterThan(0);
+  });
+
+  it("displays attributed pipeline stages in SVG tooltips, docked inspector, and companion Stage column", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "readiness",
+        start_at: "2026-12-10T09:00:00Z",
+        end_at: "2026-12-10T09:02:00Z",
+        duration_ms: 120_000,
+      },
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:02:00Z",
+        end_at: "2026-12-10T09:12:00Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:12:00Z",
+        end_at: "2026-12-10T09:15:00Z",
+        duration_ms: 180_000,
+      },
+      {
+        bucket: "active_agent_execution",
+        start_at: "2026-12-10T09:15:00Z",
+        end_at: "2026-12-10T09:16:00Z",
+        duration_ms: 60_000,
+      },
+    ];
+
+    const { container } = render(<PhaseGanttTimeline phaseSpans={spans} />);
+
+    // Strictly geometric SVG with zero <text> and zero inline styles.
+    const svg = screen.getByRole("img", {
+      name: /Horizontal wall-clock phase-span timeline with 4 spans/,
+    });
+    expect(svg.querySelectorAll("text")).toHaveLength(0);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+
+    // SVG <title> tooltips include formatted stage for stage-attributed execution spans.
+    expect(
+      screen.getByTestId("gantt-bar-0").querySelector("title")?.textContent,
+    ).toContain("Span #1: Active agent execution (Stage 2 · Readiness)");
+    expect(
+      screen.getByTestId("gantt-bar-1").querySelector("title")?.textContent,
+    ).toContain("Span #2: Active agent execution (Stage 3 · Implementation)");
+    expect(
+      screen.getByTestId("gantt-bar-2").querySelector("title")?.textContent,
+    ).toContain("Span #3: Remote CI wait ·");
+    expect(
+      screen.getByTestId("gantt-bar-3").querySelector("title")?.textContent,
+    ).toContain("Span #4: Active agent execution ·");
+
+    // Hovering a stage-attributed bar shows the formatted stage in the docked inspector.
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-1"));
+    expect(inspector).toHaveTextContent("Span #2 · Active agent execution");
+    expect(inspector).toHaveTextContent("Stage 3 · Implementation");
+
+    // Companion table includes a dedicated Stage column with "—" for unattributed/non-execution spans.
+    const table = screen.getByRole("table", { name: "Wall-clock phase spans" });
+    expect(
+      within(table).getByRole("columnheader", { name: "Stage" }),
+    ).toBeInTheDocument();
+
+    const row0Cells = within(
+      screen.getByTestId("gantt-table-row-0"),
+    ).getAllByRole("cell");
+    const row1Cells = within(
+      screen.getByTestId("gantt-table-row-1"),
+    ).getAllByRole("cell");
+    const row2Cells = within(
+      screen.getByTestId("gantt-table-row-2"),
+    ).getAllByRole("cell");
+    const row3Cells = within(
+      screen.getByTestId("gantt-table-row-3"),
+    ).getAllByRole("cell");
+
+    expect(row0Cells[2]).toHaveTextContent("Stage 2 · Readiness");
+    expect(row1Cells[2]).toHaveTextContent("Stage 3 · Implementation");
+    expect(row2Cells[2]).toHaveTextContent("—");
+    expect(row3Cells[2]).toHaveTextContent("—");
   });
 });

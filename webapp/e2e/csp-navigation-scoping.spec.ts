@@ -314,19 +314,28 @@ test.describe("All repositories vs. ?repo= scoping transitions", () => {
       }),
     ).toHaveCount(0);
 
-    // 3. Navigate to /issues and verify ?repo=octo/alpha carries over & filters rows
+    // 3. Navigate to /issues and verify ?repo=octo/alpha carries over & defaults to Merged
     const primaryNav = page.getByRole("navigation", { name: "Primary" });
     await primaryNav.getByRole("link", { name: "Issues" }).click();
     await expect(page).toHaveURL(/\/issues\?.*repo=octo(%2F|\/)alpha/);
+    const statusSelect = page.getByLabel("Lifecycle status");
+    await expect(statusSelect).toHaveValue("merged");
     await expect(
       page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
     ).toBeVisible();
     await expect(
       page.getByRole("link", { name: `#${ISSUE_ALPHA_ACTIVE}` }),
-    ).toBeVisible();
+    ).toHaveCount(0);
     await expect(
       page.getByRole("link", { name: `#${ISSUE_BETA_MERGED}` }),
     ).toHaveCount(0);
+
+    // Switch to All statuses (?status=all) to inspect active rows alongside merged ones
+    await statusSelect.selectOption("all");
+    await expect(page).toHaveURL(/[?&]status=all/);
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_ACTIVE}` }),
+    ).toBeVisible();
 
     // 4. Switch to octo/beta on /issues
     await repoSelect.selectOption(REPO_BETA);

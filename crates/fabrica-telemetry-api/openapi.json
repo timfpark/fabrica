@@ -2876,6 +2876,16 @@
             "type": "string",
             "format": "date-time"
           },
+          "stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageId"
+              }
+            ]
+          },
           "start_at": {
             "type": "string",
             "format": "date-time"

@@ -32,8 +32,10 @@ const BUCKET_CLASS_MAP: Readonly<Record<PhaseBucket, string | undefined>> = {
 };
 
 function formatBarTitle(bar: PhaseGanttBar): string {
+  const phaseSummary =
+    bar.stageLabel !== null ? `${bar.label} (${bar.stageLabel})` : bar.label;
   const parts = [
-    `Span #${bar.index + 1}: ${bar.label}`,
+    `Span #${bar.index + 1}: ${phaseSummary}`,
     `${formatDurationMs(bar.durationMs)} (${formatPercent(bar.share)})`,
     `${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`,
   ];
@@ -258,6 +260,11 @@ export function PhaseGanttTimeline({
                     aria-hidden="true"
                   />
                   {`Span #${activeBar.index + 1} · ${activeBar.label}`}
+                  {activeBar.stageLabel !== null ? (
+                    <span className={styles["stagePill"]}>
+                      {activeBar.stageLabel}
+                    </span>
+                  ) : null}
                 </span>
                 <div className={styles["inspectorMetrics"]}>
                   <span>{`Duration ${formatDurationMs(activeBar.durationMs)} (${formatPercent(activeBar.share)})`}</span>
@@ -389,6 +396,7 @@ export function PhaseGanttTimeline({
               #
             </th>
             <th scope="col">Phase</th>
+            <th scope="col">Stage</th>
             <th scope="col">Window (UTC)</th>
             <th scope="col" className={dataTableClasses.numeric}>
               Duration
@@ -420,7 +428,11 @@ export function PhaseGanttTimeline({
                   <button
                     type="button"
                     className={styles["spanSelectButton"]}
-                    aria-label={`Inspect span #${bar.index + 1}: ${bar.label}`}
+                    aria-label={
+                      bar.stageLabel !== null
+                        ? `Inspect span #${bar.index + 1}: ${bar.label} (${bar.stageLabel})`
+                        : `Inspect span #${bar.index + 1}: ${bar.label}`
+                    }
                     aria-pressed={isPinned}
                     onFocus={() => setHoveredSpanId(bar.id)}
                     onBlur={() => setHoveredSpanId(null)}
@@ -438,6 +450,15 @@ export function PhaseGanttTimeline({
                     />
                     <span>{bar.label}</span>
                   </button>
+                </td>
+                <td>
+                  {bar.stageLabel !== null ? (
+                    <span className={styles["stagePill"]}>
+                      {bar.stageLabel}
+                    </span>
+                  ) : (
+                    <span className={styles["inspectorHint"]}>—</span>
+                  )}
                 </td>
                 <td className={styles["monoText"]}>
                   {`${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`}

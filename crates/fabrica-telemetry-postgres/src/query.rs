@@ -297,10 +297,12 @@ pub fn build_list_issue_lifecycles_query<'a>(
         qb.push(" AND l.repo = ").push_bind(r);
     }
     if let Some(from) = query.range.from {
-        qb.push(" AND l.updated_at >= ").push_bind(from);
+        qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ")
+            .push_bind(from);
     }
     if let Some(to) = query.range.to {
-        qb.push(" AND l.updated_at <= ").push_bind(to);
+        qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ")
+            .push_bind(to);
     }
     if let Some(status) = query.status {
         qb.push(" AND l.status = ")
@@ -324,9 +326,9 @@ pub fn build_list_issue_lifecycles_query<'a>(
         qb.push(")");
     }
     if let Some(cur) = cursor {
-        qb.push(" AND (l.updated_at < ")
+        qb.push(" AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < ")
             .push_bind(cur.updated_at)
-            .push(" OR (l.updated_at = ")
+            .push(" OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ")
             .push_bind(cur.updated_at)
             .push(" AND (l.repo > ")
             .push_bind(cur.repo.as_str())
@@ -336,8 +338,10 @@ pub fn build_list_issue_lifecycles_query<'a>(
             .push_bind(cur.issue_number)
             .push("))))");
     }
-    qb.push(" ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT ")
-        .push_bind(fetch_limit);
+    qb.push(
+        " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT ",
+    )
+    .push_bind(fetch_limit);
     qb
 }
 
@@ -880,13 +884,16 @@ mod tests {
         let sql = qb.sql();
 
         assert!(!sql.contains("AND l.repo ="));
-        assert!(sql.contains("AND l.updated_at >= $1"));
-        assert!(sql.contains("AND l.updated_at <= $2"));
+        assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= $1"));
+        assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= $2"));
         assert!(sql.contains("AND l.status = $3"));
         assert!(sql.contains("EXISTS (SELECT 1 FROM issue_participants p"));
         assert!(sql.contains("AND p.agent = $4"));
         assert!(sql.contains("AND p.role = 'reviewer'"));
-        assert!(sql.contains("ORDER BY l.updated_at DESC, l.repo ASC, l.issue_number DESC LIMIT"));
+        assert!(sql.contains("AND (COALESCE(l.merged_at, l.closed_at, l.updated_at) < $5"));
+        assert!(sql.contains(
+            "ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT"
+        ));
     }
 
     #[test]
