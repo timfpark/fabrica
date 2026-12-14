@@ -277,6 +277,13 @@ impl TelemetryStore for InMemoryBaselineStore {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state.events.iter().map(|e| e.seq).max().unwrap_or(0))
+        })
+    }
+
     fn list_events_after_seq<'a>(
         &'a self,
         _repo: Option<&'a str>,
@@ -568,6 +575,7 @@ fn make_baseline_parity_events(
 async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expected_backend: &str) {
     assert_eq!(store.backend_name(), expected_backend);
     assert!(store.schema_version().await.unwrap() >= 1);
+    assert_eq!(store.latest_event_seq().await.unwrap(), 0);
 
     let t0 = dt("2026-12-12T10:00:00Z");
     let t1 = t0 + Duration::minutes(1);
@@ -1052,6 +1060,10 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .unwrap();
     assert_eq!(all_after.len(), 5);
     assert!(all_after.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(
+        store.latest_event_seq().await.unwrap(),
+        all_after.last().unwrap().seq
+    );
 
     let after_second = store
         .list_events_after_seq(None, None, all_after[1].seq, 100)

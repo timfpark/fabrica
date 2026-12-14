@@ -953,6 +953,22 @@ impl TelemetryStore for SqliteTelemetryStore {
         })
     }
 
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+        Box::pin(async move {
+            self.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM telemetry_events",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|err| {
+                    TelemetryStoreError::Query(format!("failed to query latest_event_seq: {err}"))
+                })
+            })
+            .await
+        })
+    }
+
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,
