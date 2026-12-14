@@ -457,6 +457,60 @@ pub fn has_main_baseline_recovered_for_checks<S: AsRef<str>>(
     })
 }
 
+/// Snapshot of a failing PR check run captured immediately before triggering
+/// `rerun_failed_workflow`, used to ignore stale pre-rerun terminal check runs
+/// while GitHub Actions asynchronously schedules the new attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerunCheckBaseline {
+    pub check_name: String,
+    pub check_run_id: u64,
+    pub run_attempt: u32,
+}
+
+impl RerunCheckBaseline {
+    /// Builds deduplicated rerun baselines from the latest failed check runs per check name.
+    pub fn from_check_runs(checks: &[CheckRunInfo]) -> Vec<Self> {
+        latest_check_runs_by_name(checks)
+            .into_iter()
+            .map(|c| Self {
+                check_name: c.name.clone(),
+                check_run_id: c.id,
+                run_attempt: c.run_attempt,
+            })
+            .collect()
+    }
+}
+
+/// Returns `true` while any rerun check baseline has neither been observed in a
+/// non-terminal state nor advanced beyond its pre-rerun terminal failure snapshot.
+pub fn is_post_rerun_snapshot_stale(
+    baselines: &[RerunCheckBaseline],
+    checks: &[CheckRunInfo],
+    observed_non_terminal: &BTreeSet<String>,
+) -> bool {
+    if baselines.is_empty() {
+        return false;
+    }
+    let latest = latest_check_runs_by_name(checks);
+    baselines.iter().any(|baseline| {
+        let target = baseline.check_name.trim().to_ascii_lowercase();
+        if observed_non_terminal.contains(&target) {
+            return false;
+        }
+        let Some(mc) = latest
+            .iter()
+            .copied()
+            .find(|c| c.name.trim().eq_ignore_ascii_case(&target))
+        else {
+            return true;
+        };
+        is_check_completed(mc)
+            && mc.id == baseline.check_run_id
+            && mc.run_attempt <= baseline.run_attempt
+            && is_check_failing_conclusion(mc.conclusion.as_deref())
+    })
+}
+
 // ---------- Review Approval, Changes-Requested & Round Counting ----------
 
 pub fn is_decisive_review_state(state: &str) -> bool {
@@ -1683,6 +1737,64 @@ mod tests {
         assert!(!has_main_baseline_recovered_for_checks(
             &failing_names,
             &regressed_main,
+        ));
+    }
+
+    #[test]
+    fn is_post_rerun_snapshot_stale_detects_pre_rerun_failures_until_checks_advance() {
+        let pre_rerun = vec![
+            check("Rust CI", "completed", Some("failure"), 80),
+            check("Webapp validation", "completed", Some("failure"), 81),
+        ];
+        let baselines = RerunCheckBaseline::from_check_runs(&pre_rerun);
+        let empty_seen = BTreeSet::new();
+
+        // No baselines -> never stale.
+        assert!(!is_post_rerun_snapshot_stale(&[], &pre_rerun, &empty_seen));
+
+        // Exact pre-rerun terminal snapshot -> stale.
+        assert!(is_post_rerun_snapshot_stale(
+            &baselines,
+            &pre_rerun,
+            &empty_seen,
+        ));
+
+        // Transiently empty or partial check list right after rerun -> stale.
+        assert!(is_post_rerun_snapshot_stale(&baselines, &[], &empty_seen));
+        assert!(is_post_rerun_snapshot_stale(
+            &baselines,
+            &[check("Rust CI", "completed", Some("success"), 82)],
+            &empty_seen,
+        ));
+
+        // Only one check advanced while the other is still on the old terminal failure -> stale.
+        let partial_advance = vec![
+            check("Rust CI", "completed", Some("success"), 82),
+            check("Webapp validation", "completed", Some("failure"), 81),
+        ];
+        assert!(is_post_rerun_snapshot_stale(
+            &baselines,
+            &partial_advance,
+            &empty_seen,
+        ));
+
+        // Both checks advanced (new IDs or higher run_attempt), even if one failed again -> fresh.
+        let mut second_attempt_fail = check("Webapp validation", "completed", Some("failure"), 81);
+        second_attempt_fail.run_attempt = 2;
+        let both_advanced = vec![
+            check("Rust CI", "completed", Some("success"), 82),
+            second_attempt_fail,
+        ];
+        assert!(!is_post_rerun_snapshot_stale(
+            &baselines,
+            &both_advanced,
+            &empty_seen,
+        ));
+
+        // Checks previously observed non-terminal clear staleness even if ID/attempt are unchanged.
+        let seen_both = BTreeSet::from(["rust ci".to_string(), "webapp validation".to_string()]);
+        assert!(!is_post_rerun_snapshot_stale(
+            &baselines, &pre_rerun, &seen_both,
         ));
     }
 
