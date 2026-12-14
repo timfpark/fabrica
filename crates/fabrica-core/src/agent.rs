@@ -62,6 +62,13 @@ static CLOSING_ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid closing issue-link regex")
 });
 
+static CLOSING_FOOTER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*\b",
+    )
+    .expect("valid closing footer regex")
+});
+
 static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^issue/([1-9][0-9]*)(?:-|$)").expect("valid branch regex"));
 
@@ -926,6 +933,135 @@ pub fn format_pr_body(
     out
 }
 
+/// Cleans PR summary bullet entries by trimming whitespace, stripping redundant leading
+/// Markdown bullet markers (`- ` / `* `), and dropping empty entries.
+pub fn clean_pr_summary_bullets(bullets: &[String]) -> Vec<&str> {
+    bullets
+        .iter()
+        .map(|b| {
+            let trimmed = b.trim();
+            if trimmed == "-" || trimmed == "*" {
+                ""
+            } else {
+                trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix("* "))
+                    .map_or(trimmed, str::trim)
+            }
+        })
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+fn opening_markdown_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+fn is_summary_section_boundary(trimmed: &str) -> bool {
+    trimmed.starts_with("# ")
+        || trimmed.starts_with("## ")
+        || trimmed.starts_with("<!--")
+        || CLOSING_FOOTER_LINE_RE.is_match(trimmed)
+}
+
+/// Refreshes the `## Summary` section of `existing_body` with `summary_bullets` while preserving
+/// all runner-managed and surrounding sections (`## Validation`, `Closes #N`,
+/// `<!-- fabrica:trace ... -->`, and any other headings or structured blocks) verbatim.
+///
+/// Returns `None` when `summary_bullets` contains no non-empty bullet entries.
+pub fn refresh_pr_body_summary(existing_body: &str, summary_bullets: &[String]) -> Option<String> {
+    let cleaned = clean_pr_summary_bullets(summary_bullets);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let nl = if existing_body.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut new_summary = String::new();
+    new_summary.push_str("## Summary");
+    new_summary.push_str(nl);
+    new_summary.push_str(nl);
+    for bullet in &cleaned {
+        new_summary.push_str("- ");
+        new_summary.push_str(bullet);
+        new_summary.push_str(nl);
+    }
+
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut summary_start: Option<usize> = None;
+    let mut summary_end: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for raw_line in existing_body.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            let trimmed_start = line.trim_start();
+            let count = trimmed_start
+                .chars()
+                .take_while(|&c| c == fence_char)
+                .count();
+            if count >= fence_len && trimmed_start[count..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(fence) = opening_markdown_fence(line.trim_start()) {
+            active_fence = Some(fence);
+            continue;
+        }
+
+        if summary_start.is_none() {
+            if trimmed.eq_ignore_ascii_case("## summary") {
+                summary_start = Some(line_start);
+            }
+        } else if is_summary_section_boundary(trimmed) {
+            summary_end = Some(line_start);
+            break;
+        }
+    }
+
+    if let Some(start) = summary_start {
+        let end = summary_end.unwrap_or(existing_body.len());
+        let prefix = &existing_body[..start];
+        let suffix = &existing_body[end..];
+        let mut out = String::with_capacity(prefix.len() + new_summary.len() + suffix.len() + 4);
+        out.push_str(prefix);
+        out.push_str(&new_summary);
+        if !suffix.is_empty() {
+            out.push_str(nl);
+            out.push_str(suffix);
+        }
+        Some(out)
+    } else if existing_body.trim().is_empty() {
+        Some(new_summary)
+    } else {
+        let rest = existing_body.trim_start_matches(['\r', '\n']);
+        let mut out = String::with_capacity(new_summary.len() + rest.len() + 4);
+        out.push_str(&new_summary);
+        out.push_str(nl);
+        out.push_str(rest);
+        Some(out)
+    }
+}
+
 /// Resolves a deterministic PR title from `ImplementationOutput` and issue metadata.
 pub fn resolve_pr_title(
     impl_output: &ImplementationOutput,
@@ -1039,6 +1175,14 @@ pub trait GitHubAgentPort: Send + Sync {
         head: &'a str,
         base: &'a str,
     ) -> BoxFuture<'a, Result<CreatedPullRequest, AgentPortError>>;
+
+    fn update_pull_request<'a>(
+        &'a self,
+        repo: &'a str,
+        pr_number: u64,
+        title: Option<&'a str>,
+        body: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentPortError>>;
 
     fn resolve_human_owner<'a>(
         &'a self,
@@ -1752,5 +1896,132 @@ mod tests {
         let mut closed = make_issue(45, &[], &["agent-alpha"]);
         closed.state = "closed".to_string();
         assert!(check_issue_eligible_for_in_lock_claim(&closed, "agent-alpha").is_err());
+    }
+
+    #[test]
+    fn refresh_pr_body_summary_replaces_summary_and_preserves_runner_managed_sections() {
+        let impl_out = ImplementationOutput {
+            schema_version: 1,
+            stage: Stage::Implementation,
+            summary: "Old summary mentioning deferred checks.gates[].".to_string(),
+            status: ImplementationStatus::Completed,
+            commit_summary: Some("feat(adr): add ADR 0014".to_string()),
+            pr_title: Some("feat(adr): add ADR 0014".to_string()),
+            pr_summary_bullets: vec![
+                "Add checks.gates[] section".to_string(),
+                "Add visual review spec".to_string(),
+            ],
+            tests_run: vec![],
+            blocking_reason: None,
+        };
+        let gate = LocalGateCommandResult {
+            command: "./tools/check".to_string(),
+            category: CommandCategory::Check,
+            command_fingerprint: "cmd:1234".to_string(),
+            cache_state: CacheState::Cold,
+            exit_code: Some(0),
+            passed: true,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 4200,
+            output_tail: String::new(),
+        };
+        let trace_id = compute_issue_trace_id("example-org/example-repo", 21);
+        let claimed_at = Utc.with_ymd_and_hms(2026, 12, 13, 15, 0, 0).unwrap();
+
+        let original = format_pr_body(
+            21,
+            &trace_id,
+            claimed_at,
+            &impl_out,
+            Some("./tools/check"),
+            Some(&gate),
+            0,
+            &[],
+        );
+
+        let refreshed = refresh_pr_body_summary(
+            &original,
+            &[
+                "- Add ADR 0014 visual review spec".to_string(),
+                "  ".to_string(),
+                "* Defer checks.gates[] to a follow-up ADR".to_string(),
+            ],
+        )
+        .expect("should refresh non-empty bullets");
+
+        assert!(refreshed.starts_with("## Summary\n\n- Add ADR 0014 visual review spec\n- Defer checks.gates[] to a follow-up ADR\n\n## Validation\n"));
+        assert!(!refreshed.contains("Old summary mentioning"));
+        assert!(!refreshed.contains("Add checks.gates[] section"));
+
+        // Everything from `## Validation` onward must remain byte-for-byte identical.
+        let orig_val = &original[original.find("## Validation").unwrap()..];
+        let new_val = &refreshed[refreshed.find("## Validation").unwrap()..];
+        assert_eq!(new_val, orig_val);
+        assert!(refreshed.contains("Closes #21"));
+        assert!(refreshed.contains(&format!("trace_id={trace_id}")));
+    }
+
+    #[test]
+    fn refresh_pr_body_summary_handles_edge_cases_and_preserves_footers_and_fences() {
+        // Empty / whitespace-only bullets return None so caller skips body mutation.
+        assert_eq!(
+            refresh_pr_body_summary("## Summary\n\nKeep me\n", &[]),
+            None
+        );
+        assert_eq!(
+            refresh_pr_body_summary(
+                "## Summary\n\nKeep me\n",
+                &["  ".to_string(), "-   ".to_string()]
+            ),
+            None
+        );
+
+        // No `## Validation` heading, fenced code inside `## Summary` containing `## Validation`,
+        // followed by standalone `Closes #42` and trace anchor.
+        let fenced_body = "\
+## Summary
+
+Example snippet:
+```markdown
+## Validation
+Closes #999
+```
+
+Closes #42
+
+<!-- fabrica:trace v=1 issue=42 trace_id=abc claimed_at=2026-12-13T00:00:00Z -->
+";
+        let refreshed =
+            refresh_pr_body_summary(fenced_body, &["Updated concise summary".to_string()]).unwrap();
+        assert_eq!(
+            refreshed,
+            "\
+## Summary
+
+- Updated concise summary
+
+Closes #42
+
+<!-- fabrica:trace v=1 issue=42 trace_id=abc claimed_at=2026-12-13T00:00:00Z -->
+"
+        );
+
+        // Body without `## Summary` prepends it while preserving existing validation & footer.
+        let no_summary = "## Validation\n\n- Passed\n\nCloses #7\n";
+        let prepended =
+            refresh_pr_body_summary(no_summary, &["Clarify PR scope".to_string()]).unwrap();
+        assert_eq!(
+            prepended,
+            "## Summary\n\n- Clarify PR scope\n\n## Validation\n\n- Passed\n\nCloses #7\n"
+        );
+
+        // CRLF preservation and extra human section after `## Summary`.
+        let crlf = "## Summary\r\n\r\nOld\r\n\r\n## Notes\r\n\r\nHuman note\r\n\r\n## Validation\r\n\r\nCloses #8\r\n";
+        let crlf_refreshed = refresh_pr_body_summary(crlf, &["New bullet".to_string()]).unwrap();
+        assert_eq!(
+            crlf_refreshed,
+            "## Summary\r\n\r\n- New bullet\r\n\r\n## Notes\r\n\r\nHuman note\r\n\r\n## Validation\r\n\r\nCloses #8\r\n"
+        );
     }
 }

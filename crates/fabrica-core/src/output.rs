@@ -270,6 +270,10 @@ pub struct FeedbackOutput {
     #[serde(default)]
     pub commits_created: bool,
     #[serde(default)]
+    pub pr_title: Option<String>,
+    #[serde(default)]
+    pub pr_summary_bullets: Option<Vec<String>>,
+    #[serde(default)]
     pub blocking_reason: Option<String>,
 }
 
@@ -979,6 +983,40 @@ mod tests {
             ),
             Err(StageOutputError::ValidationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn feedback_optional_pr_metadata_deserializes_with_backward_compatibility() {
+        // Legacy payload omitting pr_title and pr_summary_bullets still parses with None defaults.
+        let legacy = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"feedback","summary":"Handled","status":"addressed","dispositions":[{"thread_id":"T1","action":"implemented","rationale":"fixed"}],"commits_created":false}"#,
+        );
+        let ctx = OutputValidationContext {
+            expected_unresolved_thread_ids: vec!["T1".to_string()],
+        };
+        let parsed = parse_and_validate_stage_output(Stage::Feedback, &legacy, &ctx).unwrap();
+        let StageOutput::Feedback(fb) = parsed.output else {
+            panic!("expected feedback output");
+        };
+        assert_eq!(fb.pr_title, None);
+        assert_eq!(fb.pr_summary_bullets, None);
+
+        // Payload supplying pr_title and pr_summary_bullets parses both fields cleanly.
+        let with_meta = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"feedback","summary":"Updated PR metadata","status":"addressed","dispositions":[{"thread_id":"T1","action":"implemented","rationale":"Updated title and summary"}],"commits_created":false,"pr_title":"feat(adr): add ADR 0014","pr_summary_bullets":["Add ADR 0014 visual review spec","Remove deferred gates section"]}"#,
+        );
+        let parsed = parse_and_validate_stage_output(Stage::Feedback, &with_meta, &ctx).unwrap();
+        let StageOutput::Feedback(fb) = parsed.output else {
+            panic!("expected feedback output");
+        };
+        assert_eq!(fb.pr_title.as_deref(), Some("feat(adr): add ADR 0014"));
+        assert_eq!(
+            fb.pr_summary_bullets,
+            Some(vec![
+                "Add ADR 0014 visual review spec".to_string(),
+                "Remove deferred gates section".to_string(),
+            ])
+        );
     }
 
     #[test]

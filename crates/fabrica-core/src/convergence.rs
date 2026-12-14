@@ -1181,6 +1181,24 @@ pub fn format_feedback_summary_comment(
     let mut out = String::new();
     let _ = writeln!(out, "## Review Feedback Addressed (Round {review_round})\n");
     let _ = writeln!(out, "{}\n", output.summary.trim());
+    let has_pr_title = output
+        .pr_title
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_pr_summary = output
+        .pr_summary_bullets
+        .as_deref()
+        .is_some_and(|bullets| !crate::agent::clean_pr_summary_bullets(bullets).is_empty());
+    if has_pr_title || has_pr_summary {
+        let mut updated = Vec::new();
+        if has_pr_title {
+            updated.push("title");
+        }
+        if has_pr_summary {
+            updated.push("summary");
+        }
+        let _ = writeln!(out, "- **PR metadata updated:** {}\n", updated.join(", "));
+    }
     if !non_thread_dispositions.is_empty() {
         let _ = writeln!(out, "### Dispositions\n");
         for disp in non_thread_dispositions {
@@ -1991,5 +2009,23 @@ index 1111111..2222222 100644
         let conflict_comment = format_sync_comment(Some(&resolved), "trunk", marker);
         assert!(conflict_comment.contains("`origin/trunk`"));
         assert!(conflict_comment.contains("### Resolved Conflicts"));
+    }
+
+    #[test]
+    fn format_feedback_summary_comment_notes_pr_metadata_updates() {
+        let fb = FeedbackOutput {
+            schema_version: 1,
+            stage: crate::stage::Stage::Feedback,
+            summary: "Updated PR title and summary.".to_string(),
+            status: crate::output::FeedbackStatus::Addressed,
+            dispositions: vec![],
+            commits_created: false,
+            pr_title: Some("feat(adr): add ADR 0014".to_string()),
+            pr_summary_bullets: Some(vec!["Add visual review spec".to_string()]),
+            blocking_reason: None,
+        };
+        let comment = format_feedback_summary_comment(&fb, 2, &[], "<!-- fabrica:attempt -->");
+        assert!(comment.contains("- **PR metadata updated:** title, summary"));
+        assert!(comment.contains("<!-- fabrica:attempt -->"));
     }
 }

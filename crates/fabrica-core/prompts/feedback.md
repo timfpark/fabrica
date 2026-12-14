@@ -19,7 +19,8 @@ Assess and address every unresolved peer review thread below.
 * Decline `blocking` feedback only with concrete technical or ADR evidence.
 * Mark out-of-scope or optional non-blocking improvements as `deferred` so Stage 7 follow-up discovery can evaluate them after merge; never create issues directly.
 * Set `commits_created` accurately to match whether you committed new changes beyond `{{head_sha}}`.
-* Do **not** run `git push` or mutating `gh` commands; the outer runner pushes commits and posts itemized thread replies.
+* When feedback asks to update the PR title or PR description (or when scope changes make them stale), set optional `pr_title` and/or `pr_summary_bullets` in your JSON output so the outer runner updates PR metadata while preserving runner-managed sections (`## Validation`, `Closes #{{issue_number}}`, and trace markers); leave them `null` when no PR metadata update is needed. Metadata-only updates are valid with `commits_created: false`.
+* Do **not** run `git push` or mutating `gh` commands; the outer runner pushes commits, applies any requested `pr_title`/`pr_summary_bullets` updates, and posts itemized thread replies.
 * Set `status: "blocked"` with a concrete `blocking_reason` if human intervention is required.
 
 ## Repository context

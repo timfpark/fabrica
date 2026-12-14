@@ -303,6 +303,8 @@ pub fn immutable_output_contract(stage: Stage) -> String {
     }
   ],
   "commits_created": true,
+  "pr_title": null,
+  "pr_summary_bullets": null,
   "blocking_reason": null
 }"#
         }
@@ -1724,5 +1726,20 @@ mod tests {
         let fallback =
             render_stage_prompt(Stage::Implementation, &ctx, &overrides, &budgets).unwrap();
         assert!(fallback.content.contains("origin/main"));
+    }
+
+    #[test]
+    fn feedback_prompt_documents_optional_pr_metadata_fields() {
+        let ctx = sample_context();
+        let rendered = render_stage_prompt(
+            Stage::Feedback,
+            &ctx,
+            &PromptOverrides::default(),
+            &PromptBudgetsConfig::default(),
+        )
+        .unwrap();
+        assert!(rendered.content.contains("\"pr_title\": null"));
+        assert!(rendered.content.contains("\"pr_summary_bullets\": null"));
+        assert!(rendered.content.contains("Metadata-only updates are valid"));
     }
 }
