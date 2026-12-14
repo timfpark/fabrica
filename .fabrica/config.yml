@@ -57,8 +57,8 @@ review:
   required_approvals: 1        # Distinct non-author peer approvals required before merge (1 or 2)
 
 limits:
-  max_active_issues_per_agent: 1
-  max_active_backlog_items: 3  # Repo-wide CONWIP cap across all agents (checked in Stage 1 Tier 3)
+  max_active_issues_per_agent: 2
+  max_active_backlog_items: 4  # Repo-wide CONWIP cap across all agents (checked in Stage 1 Tier 3)
   max_local_fix_attempts: 2    # Local worktree fix loops when checks.local_command fails before push
   max_review_rounds: 3
   max_ci_fix_attempts: 2
