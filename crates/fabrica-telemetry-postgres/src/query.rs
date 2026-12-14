@@ -174,6 +174,14 @@ const TELEMETRY_EVENT_SELECT: &str = "SELECT seq, event_id, telemetry_schema_ver
     event, agent, repo, run_id, workflow, stage, issue_number, issue_trace_id, pr_number, base_sha, \
     head_sha, merge_commit_sha, copilot_session_id, fields_json FROM telemetry_events";
 
+pub const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
+    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
+    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
+    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
+    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
+    rework_ms, rework_rounds, review_rounds, escalation_count, total_ai_credits, \
+    total_input_tokens, total_output_tokens, updated_at FROM issue_lifecycles";
+
 /// Builds the parameterized `list_fleet_agents` query supporting optional `repo` and `agent`.
 pub fn build_list_fleet_agents_query<'a>(
     repo: Option<&'a str>,
@@ -384,6 +392,41 @@ pub fn build_list_events_for_work_items_query<'a>(
         qb.push(" AND ts <= ").push_bind(end);
     }
     qb.push(" ORDER BY ts ASC, seq ASC");
+    Ok(qb)
+}
+
+/// Builds the `get_issue_lifecycles_batch` query for non-empty `(repo, issue_number)` keys,
+/// grouped by `repo` to preserve primary-key index seeks and deduplicated within each repo.
+pub fn build_get_issue_lifecycles_batch_query<'a>(
+    keys: &'a [(String, u64)],
+) -> Result<QueryBuilder<'a, Postgres>, TelemetryStoreError> {
+    if keys.is_empty() {
+        return Err(TelemetryStoreError::Validation(
+            "keys must be non-empty".to_string(),
+        ));
+    }
+
+    let mut by_repo: BTreeMap<&'a str, BTreeSet<i64>> = BTreeMap::new();
+    for (repo, issue_number) in keys {
+        let issue_i64 = u64_to_i64(*issue_number, "issue_number")?;
+        by_repo.entry(repo.as_str()).or_default().insert(issue_i64);
+    }
+
+    let mut qb = QueryBuilder::<Postgres>::new(ISSUE_LIFECYCLE_SELECT);
+    qb.push(" WHERE ");
+    for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
+        if repo_idx > 0 {
+            qb.push(" OR ");
+        }
+        qb.push("(repo = ")
+            .push_bind(repo)
+            .push(" AND issue_number IN (");
+        let mut sep = qb.separated(", ");
+        for issue_i64 in issue_numbers {
+            sep.push_bind(issue_i64);
+        }
+        sep.push_unseparated("))");
+    }
     Ok(qb)
 }
 
@@ -1095,5 +1138,31 @@ mod tests {
         ));
         assert!(sql.contains("AND ts <= $9"));
         assert!(sql.contains("ORDER BY ts ASC, seq ASC"));
+    }
+
+    #[test]
+    fn get_issue_lifecycles_batch_query_groups_by_repo_and_deduplicates_keys() {
+        let keys = vec![
+            ("octo/beta".to_string(), 20),
+            ("octo/alpha".to_string(), 10),
+            ("octo/alpha".to_string(), 10),
+            ("octo/alpha".to_string(), 12),
+        ];
+        let qb = build_get_issue_lifecycles_batch_query(&keys).expect("query builds");
+        let sql = qb.sql();
+
+        assert!(sql.contains("FROM issue_lifecycles WHERE "));
+        assert!(sql.contains(
+            "WHERE (repo = $1 AND issue_number IN ($2, $3)) OR (repo = $4 AND issue_number IN ($5))"
+        ));
+
+        assert!(matches!(
+            build_get_issue_lifecycles_batch_query(&[]),
+            Err(TelemetryStoreError::Validation(_))
+        ));
+        assert!(matches!(
+            build_get_issue_lifecycles_batch_query(&[("octo/alpha".to_string(), u64::MAX)]),
+            Err(TelemetryStoreError::Validation(_))
+        ));
     }
 }

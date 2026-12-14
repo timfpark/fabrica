@@ -2073,6 +2073,12 @@ pub enum TelemetryStoreError {
     Validation(String),
 }
 
+/// Primary-key `(repo, issue_number)` tuple for `issue_lifecycles` lookups.
+pub type IssueLifecycleKey = (String, u64);
+
+/// Batch lookup result mapping `(repo, issue_number)` keys to [`IssueLifecycleSummary`].
+pub type IssueLifecycleMap = BTreeMap<IssueLifecycleKey, IssueLifecycleSummary>;
+
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 pub trait TelemetryStore: Send + Sync {
@@ -2186,6 +2192,16 @@ pub trait TelemetryStore: Send + Sync {
         repo: &'a str,
         issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>>;
+
+    /// Batch primary-key lookup on `(repo, issue_number)` pairs in `issue_lifecycles`.
+    ///
+    /// Returns a map containing an entry for each matched key; missing keys are omitted.
+    /// Duplicate keys are deduplicated, and an empty `keys` slice returns an empty map
+    /// without querying storage.
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>>;
 
     fn list_issue_lifecycles<'a>(
         &'a self,

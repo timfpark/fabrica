@@ -1104,6 +1104,16 @@ mod tests {
             self.inner.get_issue_lifecycle(repo, issue_number)
         }
 
+        fn get_issue_lifecycles_batch<'a>(
+            &'a self,
+            keys: &'a [fabrica_core::telemetry_api::IssueLifecycleKey],
+        ) -> fabrica_core::telemetry_api::BoxFuture<
+            'a,
+            Result<fabrica_core::telemetry_api::IssueLifecycleMap, TelemetryStoreError>,
+        > {
+            self.inner.get_issue_lifecycles_batch(keys)
+        }
+
         fn list_known_repos(
             &self,
         ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>>

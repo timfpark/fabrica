@@ -10,9 +10,9 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -666,6 +666,25 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .lifecycles
                 .get(&(repo.to_string(), issue_number))
                 .cloned())
+        })
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let state = self.inner.lock().unwrap();
+            let mut out = BTreeMap::new();
+            for key in keys {
+                if let Some(summary) = state.lifecycles.get(key) {
+                    out.insert(key.clone(), summary.clone());
+                }
+            }
+            Ok(out)
         })
     }
 

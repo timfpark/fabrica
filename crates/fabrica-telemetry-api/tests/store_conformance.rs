@@ -17,11 +17,12 @@ use fabrica_core::telemetry::{
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest,
-    IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash,
-    project_execution_baselines, project_fleet_states, unknown_host_profile,
+    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
+    project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
@@ -371,6 +372,13 @@ impl TelemetryStore for InMemoryBaselineStore {
         _issue_number: u64,
     ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        _keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
     }
 
     fn list_issue_lifecycles<'a>(
@@ -1130,6 +1138,36 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
             .unwrap()
             .is_none()
     );
+
+    // Batch primary-key lookup via get_issue_lifecycles_batch: empty slice, multi-repo
+    // hits, duplicate keys, missing keys, and repo isolation.
+    assert_eq!(
+        store.get_issue_lifecycles_batch(&[]).await.unwrap().len(),
+        0
+    );
+    let batch = store
+        .get_issue_lifecycles_batch(&[
+            (repo_a.to_string(), 10),
+            (repo_a.to_string(), 10), // duplicate
+            (repo_b.to_string(), 20),
+            (repo_a.to_string(), 20), // wrong repo for issue #20
+            (repo_d.to_string(), 30),
+            (repo_a.to_string(), 9999), // missing
+        ])
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch.get(&(repo_a.to_string(), 10)), Some(&hit));
+    assert_eq!(
+        batch.get(&(repo_b.to_string(), 20)).map(|lc| lc.status),
+        Some(IssueLifecycleStatus::InProgress)
+    );
+    assert_eq!(
+        batch.get(&(repo_d.to_string(), 30)).map(|lc| lc.status),
+        Some(IssueLifecycleStatus::Open)
+    );
+    assert!(!batch.contains_key(&(repo_a.to_string(), 20)));
+    assert!(!batch.contains_key(&(repo_a.to_string(), 9999)));
 
     // list_known_repos returns sorted, deduplicated union across fleet_state, lifecycles, events.
     let known_repos = store.list_known_repos().await.unwrap();
