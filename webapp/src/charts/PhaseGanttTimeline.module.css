@@ -46,12 +46,6 @@
   transition: opacity 120ms ease;
 }
 
-.bar:focus-visible {
-  outline: none;
-  stroke: var(--color-focus-ring);
-  stroke-width: 2;
-}
-
 .barDimmed {
   opacity: 0.4;
 }

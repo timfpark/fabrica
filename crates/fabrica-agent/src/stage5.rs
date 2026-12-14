@@ -15,8 +15,9 @@ use fabrica_core::convergence::{
     are_required_approvals_met, check_run_duration_ms, classify_ci_failure,
     count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
-    format_feedback_thread_reply, format_sync_comment, is_check_completed,
-    is_pr_behind_or_conflicted, select_aggregate_ci_failure_class, summarize_check_runs,
+    format_feedback_thread_reply, format_sync_comment, has_pending_main_baseline_for_failures,
+    is_check_completed, is_pr_behind_or_conflicted, select_aggregate_ci_failure_class,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -667,13 +668,6 @@ impl IssueAgentRunner {
             };
 
             if ci_summary.status == CiCheckStatus::Failed {
-                let main_checks = self
-                    .ports
-                    .github
-                    .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
-                    .await
-                    .unwrap_or_default();
-
                 // Fetch failed run logs (deduplicated per workflow run_id) for attribution & ci_fix context.
                 let mut logs_by_run_id: BTreeMap<u64, String> = BTreeMap::new();
                 for check in &ci_summary.failed_checks {
@@ -688,6 +682,22 @@ impl IssueAgentRunner {
                         logs_by_run_id.insert(run_id, log);
                     }
                 }
+
+                // Wait for any in-flight default-branch baseline check runs before attributing so a
+                // concurrent merge to `main` does not trigger a spurious `ci_failure_unknown`.
+                let main_checks = match self
+                    .fetch_main_ci_baseline_waiting_if_pending(
+                        &ci_summary.failed_checks,
+                        &logs_by_run_id,
+                    )
+                    .await
+                {
+                    MainBaselineWatchOutcome::Ready(checks) => checks,
+                    MainBaselineWatchOutcome::Cancelled => {
+                        let _ = worktree.cleanup();
+                        return Ok(CycleOutcome::Shutdown);
+                    }
+                };
 
                 let mut classifications = Vec::with_capacity(ci_summary.failed_checks.len());
                 for check in &ci_summary.failed_checks {
@@ -1763,6 +1773,49 @@ impl IssueAgentRunner {
         }
     }
 
+    async fn fetch_main_ci_baseline_waiting_if_pending(
+        &self,
+        failed_checks: &[CheckRunInfo],
+        logs_by_run_id: &BTreeMap<u64, String>,
+    ) -> MainBaselineWatchOutcome {
+        let wait_start = self.ports.runtime.now_utc();
+        let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
+        let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
+
+        loop {
+            if self.ports.runtime.is_shutdown() {
+                return MainBaselineWatchOutcome::Cancelled;
+            }
+
+            let main_checks = self
+                .ports
+                .github
+                .get_check_runs(&self.ctx.repo, &self.ctx.default_branch)
+                .await
+                .unwrap_or_default();
+
+            if !has_pending_main_baseline_for_failures(failed_checks, &main_checks, logs_by_run_id)
+            {
+                return MainBaselineWatchOutcome::Ready(main_checks);
+            }
+
+            let elapsed_ms = self
+                .ports
+                .runtime
+                .now_utc()
+                .signed_duration_since(wait_start)
+                .num_milliseconds();
+            let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+            if elapsed_ms >= timeout_ms {
+                return MainBaselineWatchOutcome::Ready(main_checks);
+            }
+
+            if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
+                return MainBaselineWatchOutcome::Cancelled;
+            }
+        }
+    }
+
     fn emit_ci_check_completed(
         &self,
         corr: &CorrelationContext,
@@ -1936,4 +1989,9 @@ enum CiWatchOutcome {
     Completed(fabrica_core::convergence::CiChecksSummary),
     Cancelled,
     TimedOut { elapsed_secs: u64 },
+}
+
+enum MainBaselineWatchOutcome {
+    Ready(Vec<CheckRunInfo>),
+    Cancelled,
 }

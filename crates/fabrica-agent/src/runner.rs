@@ -6950,6 +6950,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5b_waits_for_pending_main_baseline_before_attributing_ci_failure() {
+        let sha_fail = "c".repeat(40);
+        let sha_fixed = "d".repeat(40);
+
+        // 1. main check is in_progress (e.g. concurrent merge) then completes success ->
+        //    waits for terminal baseline, classifies as pr_regression, and runs ci_fix
+        //    instead of escalating ci_failure_unknown.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                85,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    60,
+                    "Webapp validation",
+                    "completed",
+                    Some("failure"),
+                    Some(910),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![make_check(
+                        61,
+                        "Webapp validation",
+                        "in_progress",
+                        None,
+                        Some(911),
+                    )],
+                    vec![make_check(
+                        61,
+                        "Webapp validation",
+                        "completed",
+                        Some("success"),
+                        Some(911),
+                    )],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(910, "expected 15s, received 10s".to_string());
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed flaky timer test.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Timer race".to_string()),
+                        failing_checks: vec!["Webapp validation".to_string()],
+                        changes_summary: Some("Flushed passive effects".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.4,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 120;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 85,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+            let classified: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| e.event == events::CI_FAILURE_CLASSIFIED)
+                .collect();
+            assert_eq!(classified.len(), 1);
+            assert_eq!(
+                classified[0].fields.get("classification"),
+                Some(&json!("pr_regression"))
+            );
+            assert_eq!(
+                classified[0].fields.get("main_status"),
+                Some(&json!("passed"))
+            );
+        }
+
+        // 2. main check remains in_progress past ci_timeout_seconds -> escalates ci_failure_unknown
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(86, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    62,
+                    "Webapp validation",
+                    "completed",
+                    Some("failure"),
+                    Some(912),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    63,
+                    "Webapp validation",
+                    "in_progress",
+                    None,
+                    Some(913),
+                )],
+            );
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_failure_unknown".to_string(),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn stage5c_syncs_conflicts_and_converges_to_ready_for_merge_and_aborts_on_unresolvable() {
         let sha_1 = "e".repeat(40);
         let sha_2 = "f".repeat(40);
