@@ -13,6 +13,9 @@ keywords:
 estimated_reading_time: 3
 ---
 
+> [!CAUTION]
+> ☢️ **This is dangerous prototype code. Do not use.** ☢️
+
 ## Overview
 
 Fabrica is a GitHub-native software factory runner and observability stack built as a 10-crate Rust workspace ([Cargo.toml](./Cargo.toml)). Multiple GitHub Copilot CLI Issue Agents take prioritized GitHub Issues from a pinned central Backlog Issue through readiness, isolated worktree implementation, deterministic local validation, cross-model peer review, PR convergence, automated merging with reserved-path human gates, backlog unblocking, and follow-up discovery—coordinating solely through GitHub primitives (`Issues`, `Pull Requests`, `Reviews`, `Actions`, and an atomic Git-ref lock).
