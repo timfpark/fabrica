@@ -4,10 +4,11 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, EventWorkItemFilter,
-    ExecutionBaselineRecord, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStoreError, TimeRangeQuery, normalize_issue_lifecycle_statuses,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter,
+    CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, ExecutionBaselineRecord,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
+    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStoreError,
+    TimeRangeQuery, normalize_issue_lifecycle_statuses,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -538,7 +539,7 @@ pub fn build_list_issue_participants_query(
 
 /// Builds the `query_execution_baselines` query with optional `source`, `repo`, `agent`, and time range.
 pub fn build_query_execution_baselines_query<'a>(
-    source: Option<&'a str>,
+    source: Option<BaselineSourceFilter<'a>>,
     query: &'a TimeRangeQuery,
 ) -> QueryBuilder<'a, Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new(
@@ -546,8 +547,28 @@ pub fn build_query_execution_baselines_query<'a>(
          host_profile_hash, runner_label, branch_context, base_sha, head_sha, merge_commit_sha, \
          duration_ms, exit_code, conclusion, ts FROM execution_baselines WHERE TRUE",
     );
-    if let Some(src) = source {
-        qb.push(" AND source = ").push_bind(src);
+    if let Some(filter) = source {
+        match filter {
+            BaselineSourceFilter::Exact(src) => {
+                qb.push(" AND source = ").push_bind(src);
+            }
+            BaselineSourceFilter::CommandFamily => {
+                qb.push(" AND source IN (");
+                let mut separated = qb.separated(", ");
+                for src in COMMAND_BASELINE_SOURCES {
+                    separated.push_bind(*src);
+                }
+                separated.push_unseparated(")");
+            }
+            BaselineSourceFilter::CiFamily => {
+                qb.push(" AND source IN (");
+                let mut separated = qb.separated(", ");
+                for src in CI_BASELINE_SOURCES {
+                    separated.push_bind(*src);
+                }
+                separated.push_unseparated(")");
+            }
+        }
     }
     if let Some(r) = query.repo.as_deref() {
         qb.push(" AND repo = ").push_bind(r);
@@ -1128,11 +1149,42 @@ mod tests {
         assert!(part_qb.sql().contains("AND agent = $2"));
         assert!(part_qb.sql().contains("AND role = $3"));
 
-        let base_qb = build_query_execution_baselines_query(Some("runner_gate"), &range);
+        let base_qb = build_query_execution_baselines_query(
+            Some(BaselineSourceFilter::Exact("runner_gate")),
+            &range,
+        );
         assert!(base_qb.sql().contains("SELECT event_id, repo, agent,"));
         assert!(base_qb.sql().contains("AND source = $1"));
         assert!(base_qb.sql().contains("AND repo = $2"));
         assert!(base_qb.sql().contains("AND agent = $3"));
+
+        let exact_cmd_qb = build_query_execution_baselines_query(
+            Some(BaselineSourceFilter::Exact("command")),
+            &range,
+        );
+        assert!(exact_cmd_qb.sql().contains("AND source = $1"));
+        assert!(!exact_cmd_qb.sql().contains("AND source IN ("));
+        assert!(exact_cmd_qb.sql().contains("AND repo = $2"));
+        assert!(exact_cmd_qb.sql().contains("AND agent = $3"));
+
+        let cmd_family_qb = build_query_execution_baselines_query(
+            Some(BaselineSourceFilter::CommandFamily),
+            &range,
+        );
+        assert!(cmd_family_qb.sql().contains("AND source IN ($1, $2, $3)"));
+        assert!(cmd_family_qb.sql().contains("AND repo = $4"));
+        assert!(cmd_family_qb.sql().contains("AND agent = $5"));
+
+        let ci_family_qb =
+            build_query_execution_baselines_query(Some(BaselineSourceFilter::CiFamily), &range);
+        assert!(ci_family_qb.sql().contains("AND source IN ($1, $2, $3)"));
+        assert!(ci_family_qb.sql().contains("AND repo = $4"));
+        assert!(ci_family_qb.sql().contains("AND agent = $5"));
+
+        let unfiltered_qb = build_query_execution_baselines_query(None, &range);
+        assert!(!unfiltered_qb.sql().contains("AND source"));
+        assert!(unfiltered_qb.sql().contains("AND repo = $1"));
+        assert!(unfiltered_qb.sql().contains("AND agent = $2"));
     }
 
     #[test]

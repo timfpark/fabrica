@@ -21,11 +21,11 @@ use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord, events};
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventWorkItemFilter, EventsPageResponse,
-    ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
-    IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
+    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
+    IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
+    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
 };
 use serde_json::Value;
 use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
@@ -1112,7 +1112,7 @@ impl TelemetryStore for PostgresTelemetryStore {
 
     fn query_execution_baselines<'a>(
         &'a self,
-        source: Option<&'a str>,
+        source: Option<BaselineSourceFilter<'a>>,
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
         Box::pin(async move {
