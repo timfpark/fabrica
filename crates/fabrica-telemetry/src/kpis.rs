@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::diagnostics::is_bot_login;
-use fabrica_core::telemetry::events;
+use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
-    FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
-    KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
+    EventWorkItemFilter, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssuesQuery, KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
     TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
     compute_duration_distribution, compute_fleet_liveness, decompose_issue_timeline,
 };
@@ -84,7 +84,10 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         let lifecycles = collect_all_issue_lifecycles(&*self.store, &lifecycle_query).await?;
 
         let mut merged_keys: BTreeSet<MergedPrKey> = BTreeSet::new();
+        let mut runner_merges = RunnerMergeIndex::default();
         let mut human_merged_keys: BTreeSet<MergedPrKey> = BTreeSet::new();
+        let mut pending_human_merged_candidates: Vec<(MergedPrKey, &IssueLifecycleSummary)> =
+            Vec::new();
         let mut escalations_by_reason: BTreeMap<String, u64> = BTreeMap::new();
         let mut total_ai_credits: f64 = 0.0;
         let mut total_tokens: u64 = 0;
@@ -110,12 +113,10 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                     *escalations_by_reason.entry(reason).or_insert(0) += 1;
                 }
                 events::PR_MERGED => {
-                    merged_keys.insert(merged_pr_key(
-                        &rec.repo,
-                        rec.issue_number,
-                        rec.pr_number,
-                        &rec.event_id,
-                    ));
+                    let key =
+                        merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
+                    merged_keys.insert(key.clone());
+                    runner_merges.record(rec, key);
                 }
                 events::PR_MERGED_RECONCILED => {
                     let key =
@@ -203,8 +204,16 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
 
             let key = MergedPrKey::Issue(lc.repo.clone(), lc.issue_number);
             merged_keys.insert(key.clone());
-            if lc.handoff_at.is_some() || is_human_merger(lc.merged_by.as_deref()) {
+            if lc.handoff_at.is_some() {
                 human_merged_keys.insert(key);
+            } else if !runner_merges.contains_lifecycle(lc, &key)
+                && is_human_merger(lc.merged_by.as_deref(), lc.owner_agent.as_deref())
+            {
+                if agent.is_some() || query.from.is_some() || query.to.is_some() {
+                    pending_human_merged_candidates.push((key, lc));
+                } else {
+                    human_merged_keys.insert(key);
+                }
             }
 
             lifecycle_credits_fallback += lc.total_ai_credits;
@@ -251,6 +260,16 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 rework_ci_waits.push(phases.rework_remote_ci_wait_ms);
                 rework_review_waits.push(phases.rework_peer_review_queue_wait_ms);
             }
+        }
+
+        if !pending_human_merged_candidates.is_empty() {
+            resolve_pending_human_merges(
+                &*self.store,
+                &pending_human_merged_candidates,
+                &mut runner_merges,
+                &mut human_merged_keys,
+            )
+            .await?;
         }
 
         // Fetch repository-scoped fleet states once; conwip_capacity is always repository-scoped
@@ -675,11 +694,105 @@ fn has_post_claim_phase_telemetry(phases: &ResolvedPhases) -> bool {
         || phases.rework_ms > 0
 }
 
-fn is_human_merger(merged_by: Option<&str>) -> bool {
-    merged_by
+#[derive(Debug, Default)]
+struct RunnerMergeIndex {
+    keys: BTreeSet<MergedPrKey>,
+    prs: BTreeSet<(String, u64)>,
+    traces: BTreeSet<(String, String)>,
+}
+
+impl RunnerMergeIndex {
+    fn record(&mut self, rec: &LogRecord, key: MergedPrKey) {
+        self.keys.insert(key);
+        if let Some(pr_number) = rec.pr_number {
+            self.prs.insert((rec.repo.clone(), pr_number));
+        }
+        if let Some(trace) = rec
+            .issue_trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.traces.insert((rec.repo.clone(), trace.to_string()));
+        }
+    }
+
+    fn contains_lifecycle(&self, lc: &IssueLifecycleSummary, key: &MergedPrKey) -> bool {
+        if self.keys.contains(key) {
+            return true;
+        }
+        if lc
+            .pr_number
+            .is_some_and(|pr| self.prs.contains(&(lc.repo.clone(), pr)))
+        {
+            return true;
+        }
+        let trace = lc.issue_trace_id.trim();
+        !trace.is_empty() && self.traces.contains(&(lc.repo.clone(), trace.to_string()))
+    }
+}
+
+async fn resolve_pending_human_merges<S: TelemetryStore + ?Sized>(
+    store: &S,
+    candidates: &[(MergedPrKey, &IssueLifecycleSummary)],
+    runner_merges: &mut RunnerMergeIndex,
+    human_merged_keys: &mut BTreeSet<MergedPrKey>,
+) -> Result<(), TelemetryStoreError> {
+    let mut work_items: BTreeSet<EventWorkItemFilter> = BTreeSet::new();
+    for (_, lc) in candidates {
+        work_items.insert(EventWorkItemFilter::Issue {
+            repo: lc.repo.clone(),
+            issue_number: lc.issue_number,
+        });
+        if let Some(pr_number) = lc.pr_number {
+            work_items.insert(EventWorkItemFilter::Pr {
+                repo: lc.repo.clone(),
+                pr_number,
+            });
+        }
+        let trace = lc.issue_trace_id.trim();
+        if !trace.is_empty() {
+            work_items.insert(EventWorkItemFilter::IssueTrace {
+                repo: lc.repo.clone(),
+                issue_trace_id: trace.to_string(),
+            });
+        }
+    }
+
+    let work_items_vec: Vec<EventWorkItemFilter> = work_items.into_iter().collect();
+    let extra_runner_merges = store
+        .list_events_for_work_items(&[events::PR_MERGED], &work_items_vec, None)
+        .await?;
+    for stored in &extra_runner_merges {
+        let rec = &stored.record;
+        let key = merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
+        runner_merges.record(rec, key);
+    }
+
+    for (key, lc) in candidates {
+        if !runner_merges.contains_lifecycle(lc, key) {
+            human_merged_keys.insert(key.clone());
+        }
+    }
+
+    Ok(())
+}
+
+fn is_human_merger(merged_by: Option<&str>, owner_agent: Option<&str>) -> bool {
+    let Some(merger) = merged_by.map(str::trim).filter(|login| !login.is_empty()) else {
+        return false;
+    };
+    if is_bot_login(merger) {
+        return false;
+    }
+    if owner_agent
         .map(str::trim)
-        .filter(|login| !login.is_empty())
-        .is_some_and(|login| !is_bot_login(login))
+        .filter(|owner| !owner.is_empty())
+        .is_some_and(|owner| merger.eq_ignore_ascii_case(owner))
+    {
+        return false;
+    }
+    true
 }
 
 fn normalize_filter(opt: Option<&str>) -> Option<&str> {
@@ -1581,6 +1694,201 @@ mod tests {
             .unwrap();
         assert_eq!(alejandro.merged_prs, 3);
         assert_eq!(alejandro.human_merged_prs, 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_misclassify_machine_user_autonomous_merges_as_human_merged() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // #30: autonomous merge by non-[bot] GH_TOKEN machine-user agent with pr.merged event
+        // and merged_by == owner_agent -> NOT human-merged.
+        let lc_machine_with_event = make_merged_lifecycle(
+            "octo/alpha",
+            30,
+            "fabrica-agent-1",
+            dt("2026-12-12T10:00:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+
+        // #31: autonomous merge by non-[bot] machine-user agent without pr.merged event,
+        // matched via case-insensitive merged_by == owner_agent -> NOT human-merged.
+        let mut lc_machine_case_match = make_merged_lifecycle(
+            "octo/alpha",
+            31,
+            "fabrica-agent-1",
+            dt("2026-12-12T10:10:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_machine_case_match.merged_by = Some("  Fabrica-Agent-1 ".to_string());
+
+        // #32: autonomous merge where another non-[bot] runner agent emitted pr.merged
+        // (merged_by != owner_agent, handoff_at = None) -> NOT human-merged in all-agents
+        // or per-agent views.
+        let mut lc_machine_peer_runner_merge = make_merged_lifecycle(
+            "octo/alpha",
+            32,
+            "fabrica-agent-1",
+            dt("2026-12-12T10:20:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_machine_peer_runner_merge.merged_by = Some("fabrica-agent-2".to_string());
+
+        // #33: manual human merge of a machine-user agent's PR without handoff_at or pr.merged
+        // -> IS human-merged.
+        let mut lc_human_no_handoff = make_merged_lifecycle(
+            "octo/alpha",
+            33,
+            "fabrica-agent-1",
+            dt("2026-12-12T10:30:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_human_no_handoff.merged_by = Some("maintainer-tim".to_string());
+
+        // #34: pre-telemetry human merge (owner_agent = None, handoff_at = None, no pr.merged)
+        // -> IS human-merged.
+        let lc_pre_telemetry_human = make_untracked_merged_lifecycle(
+            "octo/alpha",
+            34,
+            dt("2026-12-12T10:40:00Z"),
+            100_000,
+            Some("maintainer-alice"),
+        );
+
+        // #35: handed-off PR (handoff_at = Some) merged by machine-user agent after human approval
+        // with pr.merged event -> IS human-merged because handoff_at is present.
+        let mut lc_handoff_agent_merged = make_merged_lifecycle(
+            "octo/alpha",
+            35,
+            "fabrica-agent-1",
+            dt("2026-12-12T10:50:00Z"),
+            Some(dt("2026-12-12T10:45:00Z")),
+            100_000,
+            60_000,
+            0,
+        );
+        lc_handoff_agent_merged.merged_by = Some("fabrica-agent-1".to_string());
+
+        // #36: autonomous merge where pr.merged timestamp lands just after query `to` boundary
+        // and owner_agent is None -> NOT human-merged when queried up to merged_at.
+        let lc_boundary_autonomous = make_untracked_merged_lifecycle(
+            "octo/alpha",
+            36,
+            dt("2026-12-12T11:00:00Z"),
+            100_000,
+            Some("fabrica-agent-2"),
+        );
+
+        for lc in [
+            lc_machine_with_event,
+            lc_machine_case_match,
+            lc_machine_peer_runner_merge,
+            lc_human_no_handoff,
+            lc_pre_telemetry_human,
+            lc_handoff_agent_merged,
+            lc_boundary_autonomous,
+        ] {
+            store.upsert_issue_lifecycle(&lc).await.unwrap();
+        }
+
+        store
+            .ingest_events(&[
+                make_event(
+                    "ev-30-merged",
+                    "octo/alpha",
+                    "fabrica-agent-1",
+                    events::PR_MERGED,
+                    Some(30),
+                    Some(130),
+                    dt("2026-12-12T10:00:00Z"),
+                    Map::new(),
+                ),
+                make_event(
+                    "ev-32-merged",
+                    "octo/alpha",
+                    "fabrica-agent-2",
+                    events::PR_MERGED,
+                    Some(32),
+                    Some(132),
+                    dt("2026-12-12T10:20:00Z"),
+                    Map::new(),
+                ),
+                make_event(
+                    "ev-35-merged",
+                    "octo/alpha",
+                    "fabrica-agent-1",
+                    events::PR_MERGED,
+                    Some(35),
+                    Some(135),
+                    dt("2026-12-12T10:50:00Z"),
+                    Map::new(),
+                ),
+                make_event(
+                    "ev-36-merged",
+                    "octo/alpha",
+                    "fabrica-agent-2",
+                    events::PR_MERGED,
+                    Some(36),
+                    Some(136),
+                    dt("2026-12-12T11:00:02Z"),
+                    Map::new(),
+                ),
+            ])
+            .await
+            .unwrap();
+
+        let service = KpisQueryService::new(store);
+
+        // All-agents summary: 7 merged PRs; only #33, #34, #35 are human-merged.
+        let all = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(all.merged_prs, 7);
+        assert_eq!(all.human_merged_prs, 3);
+
+        // Per-agent slice for fabrica-agent-1: #30, #31, #32, #33, #35 (5 merged PRs);
+        // only #33 (manual human merge) and #35 (handoff_at) are human-merged.
+        let agent1 = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    agent: Some("fabrica-agent-1".to_string()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent1.merged_prs, 5);
+        assert_eq!(agent1.human_merged_prs, 2);
+
+        // Time-bounded slice ending right at #36's merged_at (before ev-36-merged ts):
+        // #36 must still be classified as autonomous via its persisted pr.merged event.
+        let bounded = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    from: Some(dt("2026-12-12T10:55:00Z")),
+                    to: Some(dt("2026-12-12T11:00:00Z")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bounded.merged_prs, 1);
+        assert_eq!(bounded.human_merged_prs, 0);
     }
 
     #[tokio::test]
