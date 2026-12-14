@@ -34,6 +34,7 @@ struct StoreState {
     fail_next_github_timeline_upsert: Option<String>,
     fail_next_lifecycle_upsert: Option<String>,
     fail_next_lifecycle_delete: Option<String>,
+    fail_next_latest_event_seq: Option<String>,
 }
 
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
@@ -74,6 +75,10 @@ impl InMemoryTelemetryStore {
 
     pub(crate) fn fail_next_lifecycle_delete(&self, msg: impl Into<String>) {
         self.inner.lock().unwrap().fail_next_lifecycle_delete = Some(msg.into());
+    }
+
+    pub(crate) fn fail_next_latest_event_seq(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_latest_event_seq = Some(msg.into());
     }
 }
 
@@ -228,7 +233,10 @@ impl TelemetryStore for InMemoryTelemetryStore {
 
     fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
         Box::pin(async move {
-            let state = self.inner.lock().unwrap();
+            let mut state = self.inner.lock().unwrap();
+            if let Some(msg) = state.fail_next_latest_event_seq.take() {
+                return Err(TelemetryStoreError::Query(msg));
+            }
             Ok(state.events.iter().map(|e| e.seq).max().unwrap_or(0))
         })
     }
