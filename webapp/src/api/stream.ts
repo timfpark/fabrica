@@ -444,6 +444,7 @@ export function createLiveStreamController(
   let generation = 0;
   let status: StreamConnectionStatus = "reconnecting";
   let lastEventId: string | null = null;
+  let activeSourceHasEventId = false;
   let pendingNativeReconnect = false;
   let consecutiveFailures = 0;
   let backoffAttempt = 0;
@@ -497,6 +498,7 @@ export function createLiveStreamController(
 
   function closeActiveSource(): void {
     pendingNativeReconnect = false;
+    activeSourceHasEventId = false;
     if (activeSource !== null) {
       const source = activeSource;
       activeSource = null;
@@ -630,9 +632,15 @@ export function createLiveStreamController(
     }, watchdogTimeoutMs);
   }
 
-  function recordEventId(rawId: string | undefined | null): void {
+  function recordEventId(
+    rawId: string | undefined | null,
+    fromWire: boolean = false,
+  ): void {
     if (typeof rawId === "string" && rawId.length > 0) {
       lastEventId = rawId;
+      if (fromWire) {
+        activeSourceHasEventId = true;
+      }
     }
   }
 
@@ -671,7 +679,7 @@ export function createLiveStreamController(
         return;
       }
       const shouldHydrateOnNativeReconnect =
-        pendingNativeReconnect && lastEventId === null;
+        pendingNativeReconnect && !activeSourceHasEventId;
       pendingNativeReconnect = false;
       setStatus("live");
       armWatchdog(gen);
@@ -694,7 +702,7 @@ export function createLiveStreamController(
           typeof event.lastEventId === "string" && event.lastEventId.length > 0
             ? event.lastEventId
             : null;
-        recordEventId(rawEventId);
+        recordEventId(rawEventId, true);
 
         const rawData = typeof event.data === "string" ? event.data : "";
         const frame = parseStreamFrame(eventType, rawData, rawEventId);
@@ -728,7 +736,7 @@ export function createLiveStreamController(
       markConnectionHealthy();
       armWatchdog(gen);
       if (isMessageEvent(event)) {
-        recordEventId(event.lastEventId);
+        recordEventId(event.lastEventId, true);
       }
     };
 
@@ -764,8 +772,9 @@ export function createLiveStreamController(
     setStatus("reconnecting");
 
     if (readyState === EVENT_SOURCE_CONNECTING && activeSource !== null) {
-      // Native EventSource is reconnecting automatically; if lastEventId is still null,
-      // the browser will omit Last-Event-ID and handleOpen will hydrate on recovery.
+      // Native EventSource is reconnecting automatically; if this source has not yet
+      // received a wire event ID, the browser will omit Last-Event-ID and handleOpen
+      // will hydrate on recovery.
       pendingNativeReconnect = true;
       armWatchdog(gen);
       return;
