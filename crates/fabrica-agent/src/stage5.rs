@@ -448,7 +448,44 @@ impl IssueAgentRunner {
                                 .await;
                         }
                     }
+                }
 
+                // Validate and format the canonical `type=feedback` attempt marker before
+                // pushing or mutating PR metadata/review threads so a formatting failure
+                // escalates cleanly without partial remote side effects.
+                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                fb_corr.head_sha = Some(new_head_sha.clone());
+                let now = self.ports.runtime.now_utc();
+                let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
+                let marker = AttemptMarker {
+                    v: 1,
+                    attempt_type: AttemptType::Feedback,
+                    count: review_rounds,
+                    head: new_head_sha.clone(),
+                    from: Some(prior_head_sha.clone()),
+                    agent: Some(self.ctx.agent_login.clone()),
+                    at: Some(now),
+                    credits: (delta_credits > 0.0).then_some(delta_credits),
+                };
+                let marker_line = match self.format_attempt_marker_or_log(&marker, &fb_corr) {
+                    Ok(line) => line,
+                    Err(detail) => {
+                        let _ = worktree.cleanup();
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                pr_number,
+                                Stage::Feedback,
+                                ATTEMPT_MARKER_FORMAT_FAILED_REASON,
+                                &detail,
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                };
+
+                // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
+                if actual_commits_created {
                     let push_token = self.resolve_git_push_token().await?;
                     if let Err(err) =
                         self.ports
@@ -548,36 +585,6 @@ impl IssueAgentRunner {
                 // Always post a feedback summary comment carrying the canonical `type=feedback`
                 // attempt marker so all Stage 5a cycles are durably bounded by `limits.max_review_rounds`
                 // even without `CHANGES_REQUESTED`.
-                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
-                fb_corr.head_sha = Some(new_head_sha.clone());
-                let now = self.ports.runtime.now_utc();
-                let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
-                let marker = AttemptMarker {
-                    v: 1,
-                    attempt_type: AttemptType::Feedback,
-                    count: review_rounds,
-                    head: new_head_sha.clone(),
-                    from: Some(prior_head_sha.clone()),
-                    agent: Some(self.ctx.agent_login.clone()),
-                    at: Some(now),
-                    credits: (delta_credits > 0.0).then_some(delta_credits),
-                };
-                let marker_line = match self.format_attempt_marker_or_log(&marker, &fb_corr) {
-                    Ok(line) => line,
-                    Err(detail) => {
-                        let _ = worktree.cleanup();
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                pr_number,
-                                Stage::Feedback,
-                                ATTEMPT_MARKER_FORMAT_FAILED_REASON,
-                                &detail,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                };
                 let summary_comment = self.redact(&format_feedback_summary_comment(
                     &fb_output,
                     review_rounds,
@@ -1036,26 +1043,8 @@ impl IssueAgentRunner {
                         }
 
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
-                        // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
-                        let push_token = self.resolve_git_push_token().await?;
-                        if let Err(err) = self.ports.git.push_branch(
-                            worktree.path(),
-                            &pr_branch,
-                            push_token.as_ref(),
-                        ) {
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    pr_number,
-                                    Stage::CiFix,
-                                    "git_push_failed",
-                                    &err.to_string(),
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-
+                        // Validate and format the attempt marker before pushing so a marker
+                        // formatting failure escalates cleanly without pushing unrecorded commits.
                         let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
                         let marker = AttemptMarker {
                             v: 1,
@@ -1085,6 +1074,27 @@ impl IssueAgentRunner {
                                     .await;
                             }
                         };
+
+                        // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+                        let push_token = self.resolve_git_push_token().await?;
+                        if let Err(err) = self.ports.git.push_branch(
+                            worktree.path(),
+                            &pr_branch,
+                            push_token.as_ref(),
+                        ) {
+                            let _ = worktree.cleanup();
+                            return self
+                                .escalate_pr_to_human(
+                                    issue.number,
+                                    pr_number,
+                                    Stage::CiFix,
+                                    "git_push_failed",
+                                    &err.to_string(),
+                                    &issue_budget,
+                                )
+                                .await;
+                        }
+
                         let fix_comment =
                             self.redact(&format_ci_fix_comment(&ci_fix_out, &marker_line));
                         self.ports
@@ -1749,25 +1759,8 @@ impl IssueAgentRunner {
             }
 
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
-            let push_token = self.resolve_git_push_token().await?;
-            if let Err(err) =
-                self.ports
-                    .git
-                    .push_branch(worktree.path(), &pr_branch, push_token.as_ref())
-            {
-                let _ = worktree.cleanup();
-                return self
-                    .escalate_pr_to_human(
-                        issue.number,
-                        pr_number,
-                        Stage::ConflictResolution,
-                        "git_push_failed",
-                        &err.to_string(),
-                        &issue_budget,
-                    )
-                    .await;
-            }
-
+            // Validate and format the attempt marker before pushing so a marker
+            // formatting failure escalates cleanly without pushing unrecorded commits.
             let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
             let marker = AttemptMarker {
                 v: 1,
@@ -1796,6 +1789,27 @@ impl IssueAgentRunner {
                         .await;
                 }
             };
+
+            // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
+            let push_token = self.resolve_git_push_token().await?;
+            if let Err(err) =
+                self.ports
+                    .git
+                    .push_branch(worktree.path(), &pr_branch, push_token.as_ref())
+            {
+                let _ = worktree.cleanup();
+                return self
+                    .escalate_pr_to_human(
+                        issue.number,
+                        pr_number,
+                        Stage::ConflictResolution,
+                        "git_push_failed",
+                        &err.to_string(),
+                        &issue_budget,
+                    )
+                    .await;
+            }
+
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
