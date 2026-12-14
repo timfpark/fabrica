@@ -127,7 +127,7 @@ async function fetchKpisSnapshot(
 }
 
 export function KpisPage() {
-  const { filters, timeBounds, telemetry, subscribeToRefresh } = useShell();
+  const { filters, getTimeBounds, telemetry, subscribeToRefresh } = useShell();
 
   const [summary, setSummary] = useState<KpisSummaryResponse | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -161,21 +161,13 @@ export function KpisPage() {
   const loadKpis = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
-    return fetchKpisSnapshot(
-      filters.repo,
-      filters.agent,
-      timeBounds.from,
-      timeBounds.to,
-    ).then((snapshot) => {
-      applySnapshot(requestSeq, snapshot);
-    });
-  }, [
-    filters.repo,
-    filters.agent,
-    timeBounds.from,
-    timeBounds.to,
-    applySnapshot,
-  ]);
+    const { from, to } = getTimeBounds();
+    return fetchKpisSnapshot(filters.repo, filters.agent, from, to).then(
+      (snapshot) => {
+        applySnapshot(requestSeq, snapshot);
+      },
+    );
+  }, [filters.repo, filters.agent, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -436,9 +428,13 @@ export function KpisPage() {
 
               <Panel
                 title="Phase-Wait Breakdown"
-                subtitle="7-bucket additive mean proportions across reconciled issue lifecycles"
+                subtitle="Per-issue 7-bucket additive means and cumulative totals across merged issues with reconciled phase telemetry (in-flight work surfaced separately)"
               >
-                <PhaseWaitStackedBar breakdown={summary.phase_breakdown} />
+                <PhaseWaitStackedBar
+                  breakdown={summary.phase_breakdown}
+                  mergedPrs={summary.merged_prs}
+                  activeWork={summary.active_work}
+                />
               </Panel>
             </>
           ) : summaryError !== null ? (

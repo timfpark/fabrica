@@ -15,6 +15,7 @@ use crate::query::{
 };
 use crate::watermark::acquire_ingest_seq_lock;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
+use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{LogRecord, MetricRecord};
 use fabrica_core::telemetry_api::{
@@ -26,11 +27,12 @@ use fabrica_core::telemetry_api::{
 use serde_json::Value;
 use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, Postgres};
+use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
 /// Configuration for [`PostgresTelemetryStore`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresStoreConfig {
     /// PostgreSQL connection URL (`postgres://...` or `postgresql://...`).
     pub database_url: String,
@@ -40,6 +42,19 @@ pub struct PostgresStoreConfig {
     pub acquire_timeout: Duration,
     /// Whether to run embedded forward-only migrations during [`PostgresTelemetryStore::connect`].
     pub run_migrations: bool,
+}
+
+impl fmt::Debug for PostgresStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut redactor = SecretRedactor::new();
+        redactor.register_url_credentials(&self.database_url);
+        f.debug_struct("PostgresStoreConfig")
+            .field("database_url", &redactor.redact(&self.database_url))
+            .field("max_connections", &self.max_connections)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("run_migrations", &self.run_migrations)
+            .finish()
+    }
 }
 
 impl PostgresStoreConfig {
@@ -81,8 +96,14 @@ impl PostgresTelemetryStore {
     /// Connects to PostgreSQL using pure-Rust TLS (`rustls`), optionally runs embedded
     /// forward-only migrations, and returns a ready [`PostgresTelemetryStore`].
     pub async fn connect(config: PostgresStoreConfig) -> Result<Self, TelemetryStoreError> {
+        let mut redactor = SecretRedactor::new();
+        redactor.register_url_credentials(&config.database_url);
+
         let connect_options = PgConnectOptions::from_str(&config.database_url).map_err(|e| {
-            TelemetryStoreError::Connection(format!("invalid PostgreSQL connection URL: {e}"))
+            TelemetryStoreError::Connection(format!(
+                "invalid PostgreSQL connection URL: {}",
+                redactor.redact(&e.to_string())
+            ))
         })?;
 
         let pool = PgPoolOptions::new()
@@ -91,7 +112,10 @@ impl PostgresTelemetryStore {
             .connect_with(connect_options)
             .await
             .map_err(|e| {
-                TelemetryStoreError::Connection(format!("failed to connect to PostgreSQL: {e}"))
+                TelemetryStoreError::Connection(format!(
+                    "failed to connect to PostgreSQL: {}",
+                    redactor.redact(&e.to_string())
+                ))
             })?;
 
         let store = Self { pool };
@@ -1088,6 +1112,27 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(async move {
+            let issue_num_i64 = u64_to_i64(issue_number, "issue_number")?;
+            let result = sqlx_core::query::query(
+                "DELETE FROM issue_lifecycles WHERE repo = $1 AND issue_number = $2",
+            )
+            .bind(repo)
+            .bind(issue_num_i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to delete_issue_lifecycle: {e}"))
+            })?;
+            Ok(result.rows_affected() > 0)
+        })
+    }
+
     fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
         Box::pin(async move {
             let rows = sqlx_core::query::query(
@@ -1114,5 +1159,42 @@ impl TelemetryStore for PostgresTelemetryStore {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_store_config_debug_redacts_password() {
+        let secret = "pg-debug-secret-4242";
+        let config = PostgresStoreConfig::new(format!(
+            "postgres://admin:{secret}@db.example.internal:5432/telemetry"
+        ));
+        let formatted = format!("{config:?}");
+        assert!(
+            !formatted.contains(secret),
+            "PostgresStoreConfig Debug leaked password: {formatted}"
+        );
+        assert!(
+            formatted.contains("postgres://admin:[REDACTED]@db.example.internal:5432/telemetry")
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_connect_invalid_url_redacts_password() {
+        let secret = "pg-connect-secret-8181";
+        let config = PostgresStoreConfig::new(format!(
+            "postgres://admin:{secret}@db.example.internal:notaport/telemetry"
+        ));
+        let err = PostgresTelemetryStore::connect(config)
+            .await
+            .expect_err("malformed port should fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(secret),
+            "PostgresTelemetryStore::connect leaked password: {msg}"
+        );
     }
 }

@@ -53,6 +53,12 @@ export interface FleetScopeFilter {
   readonly agent: string | null;
 }
 
+export interface RecentEscalationEntry {
+  readonly repo: string;
+  readonly agent: string;
+  readonly event: string;
+}
+
 export interface LiveTailFilterState {
   readonly repo: string;
   readonly agent: string;
@@ -66,6 +72,10 @@ export const INITIAL_LIVE_TAIL_FILTERS: LiveTailFilterState = {
   stage: "",
   level: "",
 };
+
+export function fleetAgentKey(repo: string, agent: string): string {
+  return `${repo}::${agent}`;
+}
 
 export function countByFleetStatus(
   agents: ReadonlyArray<FleetAgentView>,
@@ -211,6 +221,77 @@ export function filterLiveTailEvents(
     }
     return true;
   });
+}
+
+export function filterLiveTailEventsByScope(
+  events: ReadonlyArray<TelemetryStreamEvent>,
+  scope: FleetScopeFilter,
+): ReadonlyArray<TelemetryStreamEvent> {
+  if (scope.repo === null && scope.agent === null) {
+    return events;
+  }
+  const filtered = events.filter((entry) =>
+    matchesFleetScope(
+      { repo: entry.record.repo, agent: entry.record.agent },
+      scope,
+    ),
+  );
+  return filtered.length === events.length ? events : filtered;
+}
+
+export function filterRecentEscalationsByScope(
+  escalations: Readonly<Record<string, RecentEscalationEntry>>,
+  scope: FleetScopeFilter,
+): Readonly<Record<string, RecentEscalationEntry>> {
+  if (scope.repo === null && scope.agent === null) {
+    return escalations;
+  }
+  const next: Record<string, RecentEscalationEntry> = {};
+  let removed = false;
+  for (const [key, entry] of Object.entries(escalations)) {
+    if (matchesFleetScope(entry, scope)) {
+      next[key] = entry;
+    } else {
+      removed = true;
+    }
+  }
+  return removed ? next : escalations;
+}
+
+export function reconcileLiveTailFilters(
+  filters: LiveTailFilterState,
+  scope: FleetScopeFilter,
+  events: ReadonlyArray<TelemetryStreamEvent>,
+): LiveTailFilterState {
+  const inScopeEvents = filterLiveTailEventsByScope(events, scope);
+
+  let nextRepo = filters.repo;
+  if (
+    nextRepo.length > 0 &&
+    (scope.repo !== null ||
+      !inScopeEvents.some((entry) => entry.record.repo === nextRepo))
+  ) {
+    nextRepo = "";
+  }
+
+  let nextAgent = filters.agent;
+  if (
+    nextAgent.length > 0 &&
+    (scope.agent !== null ||
+      !inScopeEvents.some((entry) => entry.record.agent === nextAgent))
+  ) {
+    nextAgent = "";
+  }
+
+  if (nextRepo === filters.repo && nextAgent === filters.agent) {
+    return filters;
+  }
+
+  return {
+    ...filters,
+    repo: nextRepo,
+    agent: nextAgent,
+  };
 }
 
 export function isEscalationEvent(eventName: string): boolean {

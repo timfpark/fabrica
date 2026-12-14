@@ -703,6 +703,318 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     ).toBeInTheDocument();
   });
 
+  it("re-filters LiveEventTail and recentEscalations and reconciles local dropdowns when global repo scope narrows or switches", async () => {
+    const allAgents: FleetAgentView[] = [
+      makeAgent({
+        repo: "timfpark/fabrica",
+        agent: "octo-agent-alejandro[bot]",
+      }),
+      makeAgent({
+        repo: "octo/demo",
+        agent: "octo-agent-beatriz[bot]",
+      }),
+    ];
+
+    stubFetch((url) => {
+      const repoParam = url.searchParams.get("repo");
+      const agentParam = url.searchParams.get("agent");
+      return {
+        agents: allAgents.filter(
+          (entry) =>
+            (repoParam === null || entry.repo === repoParam) &&
+            (agentParam === null || entry.agent === agentParam),
+        ),
+      };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    const alejandroCard = await screen.findByRole("article", {
+      name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    const beatrizCard = await screen.findByRole("article", {
+      name: "octo-agent-beatriz[bot] on octo/demo",
+    });
+
+    const sse = StubEventSource.instances[0];
+    expect(sse).toBeDefined();
+
+    act(() => {
+      sse?.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          seq: 1,
+          record: makeLogRecord({
+            event_id: "evt-fabrica-1",
+            event: "issue.escalated",
+            repo: "timfpark/fabrica",
+            agent: "octo-agent-alejandro[bot]",
+            stage: "implementation",
+            level: "warn",
+          }),
+        },
+        "1",
+      );
+      sse?.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          seq: 2,
+          record: makeLogRecord({
+            event_id: "evt-demo-1",
+            event: "pr.escalated",
+            repo: "octo/demo",
+            agent: "octo-agent-beatriz[bot]",
+            stage: "review",
+            level: "error",
+          }),
+        },
+        "2",
+      );
+    });
+
+    expect(alejandroCard).toHaveTextContent("issue.escalated");
+    expect(beatrizCard).toHaveTextContent("pr.escalated");
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "2 / 2 (max 100)",
+    );
+
+    // Select local tail filters pointing at octo/demo + beatriz before narrowing global repo
+    const eventRepoSelect =
+      screen.getByLabelText<HTMLSelectElement>("Event repo");
+    const eventAgentSelect =
+      screen.getByLabelText<HTMLSelectElement>("Event agent");
+    fireEvent.change(eventRepoSelect, { target: { value: "octo/demo" } });
+    fireEvent.change(eventAgentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "1 / 2 (max 100)",
+    );
+
+    // Narrow global repo scope to timfpark/fabrica by clicking the card's repo badge
+    fireEvent.click(
+      within(alejandroCard).getByRole("button", { name: "timfpark/fabrica" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=timfpark%2Ffabrica",
+      );
+    });
+
+    // Out-of-scope octo/demo event is removed and local filters no longer hold stale values
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "1 / 1 (max 100)",
+    );
+    const eventList = screen.getByRole("list", {
+      name: "Live telemetry events",
+    });
+    expect(within(eventList).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(eventList).getByText("issue.escalated")).toBeInTheDocument();
+    expect(
+      within(eventList).queryByText("pr.escalated"),
+    ).not.toBeInTheDocument();
+
+    expect(eventRepoSelect.value).toBe("");
+    expect(eventAgentSelect.value).toBe("");
+    expect(
+      Array.from(eventRepoSelect.options).map((option) => option.value),
+    ).not.toContain("octo/demo");
+    expect(
+      Array.from(eventAgentSelect.options).map((option) => option.value),
+    ).not.toContain("octo-agent-beatriz[bot]");
+
+    // In-scope escalation remains on Alejandro's card
+    expect(
+      screen.getByRole("article", {
+        name: "octo-agent-alejandro[bot] on timfpark/fabrica",
+      }),
+    ).toHaveTextContent("issue.escalated");
+
+    // Switching global repo to octo/demo drops timfpark/fabrica events and does not resurrect evicted escalations
+    const globalRepoSelect =
+      screen.getByLabelText<HTMLSelectElement>("Repository");
+    fireEvent.change(globalRepoSelect, { target: { value: "octo/demo" } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?repo=octo%2Fdemo",
+      );
+    });
+
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "0 / 0 (max 100)",
+    );
+    expect(
+      screen.getByText("Waiting for live telemetry events"),
+    ).toBeInTheDocument();
+
+    const switchedBeatrizCard = await screen.findByRole("article", {
+      name: "octo-agent-beatriz[bot] on octo/demo",
+    });
+    expect(switchedBeatrizCard).not.toHaveTextContent("Recent escalation");
+    expect(switchedBeatrizCard).not.toHaveTextContent("pr.escalated");
+  });
+
+  it("re-filters LiveEventTail and recentEscalations and reconciles local dropdowns when global agent scope narrows or switches", async () => {
+    const allAgents: FleetAgentView[] = [
+      makeAgent({
+        repo: "timfpark/fabrica",
+        agent: "octo-agent-alejandro[bot]",
+      }),
+      makeAgent({
+        repo: "octo/demo",
+        agent: "octo-agent-alejandro[bot]",
+      }),
+      makeAgent({
+        repo: "octo/other",
+        agent: "octo-agent-beatriz[bot]",
+      }),
+    ];
+
+    stubFetch((url) => {
+      const repoParam = url.searchParams.get("repo");
+      const agentParam = url.searchParams.get("agent");
+      return {
+        agents: allAgents.filter(
+          (entry) =>
+            (repoParam === null || entry.repo === repoParam) &&
+            (agentParam === null || entry.agent === agentParam),
+        ),
+      };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("article", {
+      name: "octo-agent-beatriz[bot] on octo/other",
+    });
+
+    const sse = StubEventSource.instances[0];
+    expect(sse).toBeDefined();
+
+    act(() => {
+      sse?.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          seq: 10,
+          record: makeLogRecord({
+            event_id: "evt-alej-fabrica",
+            event: "stage.started",
+            repo: "timfpark/fabrica",
+            agent: "octo-agent-alejandro[bot]",
+          }),
+        },
+        "10",
+      );
+      sse?.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          seq: 11,
+          record: makeLogRecord({
+            event_id: "evt-alej-demo",
+            event: "issue.escalated",
+            repo: "octo/demo",
+            agent: "octo-agent-alejandro[bot]",
+          }),
+        },
+        "11",
+      );
+      sse?.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          seq: 12,
+          record: makeLogRecord({
+            event_id: "evt-beatriz-other",
+            event: "review.escalated",
+            repo: "octo/other",
+            agent: "octo-agent-beatriz[bot]",
+          }),
+        },
+        "12",
+      );
+    });
+
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "3 / 3 (max 100)",
+    );
+
+    // Select local tail filters pointing at octo/other + beatriz
+    const eventRepoSelect =
+      screen.getByLabelText<HTMLSelectElement>("Event repo");
+    const eventAgentSelect =
+      screen.getByLabelText<HTMLSelectElement>("Event agent");
+    fireEvent.change(eventRepoSelect, { target: { value: "octo/other" } });
+    fireEvent.change(eventAgentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "1 / 3 (max 100)",
+    );
+
+    // Narrow global agent scope to alejandro via FilterToolbar
+    const globalAgentSelect = screen.getByLabelText<HTMLSelectElement>("Agent");
+    fireEvent.change(globalAgentSelect, {
+      target: { value: "octo-agent-alejandro[bot]" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?agent=octo-agent-alejandro%5Bbot%5D",
+      );
+    });
+
+    // Beatriz's event is removed and both stale local filters are cleared
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "2 / 2 (max 100)",
+    );
+    const eventList = screen.getByRole("list", {
+      name: "Live telemetry events",
+    });
+    expect(within(eventList).getAllByRole("listitem")).toHaveLength(2);
+    expect(
+      within(eventList).queryByText("review.escalated"),
+    ).not.toBeInTheDocument();
+    expect(eventRepoSelect.value).toBe("");
+    expect(eventAgentSelect.value).toBe("");
+    expect(
+      Array.from(eventRepoSelect.options).map((option) => option.value),
+    ).not.toContain("octo/other");
+    expect(
+      Array.from(eventAgentSelect.options).map((option) => option.value),
+    ).not.toContain("octo-agent-beatriz[bot]");
+
+    // Switching global agent to beatriz removes alejandro's events and does not keep evicted beatriz escalation
+    fireEvent.change(globalAgentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/?agent=octo-agent-beatriz%5Bbot%5D",
+      );
+    });
+
+    expect(screen.getByTestId("live-tail-count")).toHaveTextContent(
+      "0 / 0 (max 100)",
+    );
+    const switchedBeatrizCard = await screen.findByRole("article", {
+      name: "octo-agent-beatriz[bot] on octo/other",
+    });
+    expect(switchedBeatrizCard).not.toHaveTextContent("Recent escalation");
+    expect(switchedBeatrizCard).not.toHaveTextContent("review.escalated");
+  });
+
   it("renders error state with retry recovery and empty state cleanly", async () => {
     let fail = true;
     stubFetch(() => {

@@ -15,15 +15,16 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
 use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, MetricRecord, WorkflowId};
 use fabrica_core::telemetry_api::{
-    AgentActivityResponse, AgentActivityTotals, AgentIssueRole, AgentIssueWorkItem,
-    AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary, AgentsSummaryResponse,
-    CiBaselineGroup, CiBaselineSample, CiBaselinesResponse, CommandBaselineGroup,
-    CommandBaselineSample, CommandBaselinesResponse, DurationDistribution, FleetAgentStatus,
-    FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest, IngestMetricsRequest,
-    IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary, IssueTimelineResponse,
-    IssuesListResponse, KpisSummaryResponse, LocksHealthResponse, PhaseBreakdownSummary,
-    PhaseBucket, PhaseSpan, RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse,
-    StageBreakdownItem, StoredTelemetryEvent, TimelineEntry, TimelineEntrySource,
+    ActiveWorkSummary, AgentActivityResponse, AgentActivityTotals, AgentIssueRole,
+    AgentIssueWorkItem, AgentRepoActivitySummary, AgentRoleFilter, AgentRosterSummary,
+    AgentsSummaryResponse, CiBaselineGroup, CiBaselineSample, CiBaselinesResponse,
+    CommandBaselineGroup, CommandBaselineSample, CommandBaselinesResponse, DurationDistribution,
+    FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse, IngestEventsRequest,
+    IngestMetricsRequest, IngestResponse, IssueLifecycleStatus, IssueLifecycleSummary,
+    IssueTimelineResponse, IssuesListResponse, KpisSummaryResponse, LocksHealthResponse,
+    PhaseBreakdownSummary, PhaseBucket, PhaseSpan, RepoSyncStatus, ReviewEffectivenessGroup,
+    ReviewsEffectivenessResponse, StageBreakdownItem, StoredTelemetryEvent, TimelineEntry,
+    TimelineEntrySource,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -75,6 +76,7 @@ impl Modify for SecurityAddon {
     ),
     components(
         schemas(
+            ActiveWorkSummary,
             AgentActivityResponse,
             AgentActivityTotals,
             AgentIssueRole,
@@ -187,6 +189,7 @@ mod tests {
         assert!(parsed["components"]["schemas"]["AgentsSummaryResponse"].is_object());
         assert!(parsed["components"]["schemas"]["AgentActivityResponse"].is_object());
         assert!(parsed["components"]["schemas"]["DurationDistribution"].is_object());
+        assert!(parsed["components"]["schemas"]["ActiveWorkSummary"].is_object());
         assert!(parsed["components"]["schemas"]["PhaseBreakdownSummary"].is_object());
         assert!(parsed["components"]["schemas"]["KpisSummaryResponse"].is_object());
         assert!(parsed["components"]["schemas"]["LocksHealthResponse"].is_object());

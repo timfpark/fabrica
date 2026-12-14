@@ -434,9 +434,10 @@ fn latest_decisive_peer_reviews<'a>(
     head_sha: Option<&str>,
     reviews: &'a [PrReview],
 ) -> BTreeMap<String, &'a PrReview> {
+    let pr_author_trimmed = pr_author.trim();
     let mut ordered: Vec<&PrReview> = reviews
         .iter()
-        .filter(|r| !r.author.eq_ignore_ascii_case(pr_author))
+        .filter(|r| !r.author.trim().eq_ignore_ascii_case(pr_author_trimmed))
         .filter(|r| is_decisive_review_state(&r.state))
         .filter(|r| match head_sha {
             Some(sha) => r
@@ -492,11 +493,27 @@ pub fn has_peer_active_approval(
         .contains(&peer_login.trim().to_ascii_lowercase())
 }
 
+/// Returns each non-author reviewer's latest decisive review when it is `CHANGES_REQUESTED`,
+/// ordered deterministically by `(submitted_at, id)`.
+///
+/// Superseded historical `CHANGES_REQUESTED` reviews (including earlier `CHANGES_REQUESTED`
+/// reviews by the same reviewer, or reviews later superseded by `APPROVED` or `DISMISSED`)
+/// are excluded. Non-decisive `COMMENTED` reviews do not clear an active `CHANGES_REQUESTED`.
+pub fn active_changes_requested_reviews<'a>(
+    pr_author: &str,
+    reviews: &'a [PrReview],
+) -> Vec<&'a PrReview> {
+    let mut active: Vec<&'a PrReview> = latest_decisive_peer_reviews(pr_author, None, reviews)
+        .into_values()
+        .filter(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        .collect();
+    active.sort_by_key(|r| (r.submitted_at, r.id));
+    active
+}
+
 /// Returns `true` if any non-author reviewer's latest decisive review is `CHANGES_REQUESTED`.
 pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bool {
-    latest_decisive_peer_reviews(pr_author, None, reviews)
-        .values()
-        .any(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+    !active_changes_requested_reviews(pr_author, reviews).is_empty()
 }
 
 /// Counts `CHANGES_REQUESTED` reviews submitted by non-author reviewers after `reset_at`.
@@ -1496,6 +1513,129 @@ mod tests {
             effective_feedback_review_round("agent-author", &reviews, 3, Some(t1)),
             4
         );
+    }
+
+    #[test]
+    fn active_changes_requested_reviews_excludes_superseded_dismissed_and_author_reviews() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let t4 = Utc.with_ymd_and_hms(2026, 12, 10, 13, 0, 0).unwrap();
+
+        let reviews = vec![
+            // Author self-review must always be ignored (case-insensitive / trimmed).
+            PrReview {
+                id: 1,
+                author: " Agent-Author ".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "self".to_string(),
+                submitted_at: Some(t1),
+            },
+            // Peer 1 requested changes twice, then approved on SHA_2 -> superseded, excluded.
+            PrReview {
+                id: 10,
+                author: "agent-peer-1[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "first peer nit".to_string(),
+                submitted_at: Some(t1),
+            },
+            PrReview {
+                id: 11,
+                author: "agent-peer-1[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "second peer nit".to_string(),
+                submitted_at: Some(t2),
+            },
+            PrReview {
+                id: 12,
+                author: "agent-peer-1[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(t3),
+            },
+            // Human reviewer requested changes twice (different casing), followed by non-decisive
+            // COMMENTED -> only the latest CHANGES_REQUESTED (id 21) remains active.
+            PrReview {
+                id: 20,
+                author: "Human-Reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "older human feedback".to_string(),
+                submitted_at: Some(t1),
+            },
+            PrReview {
+                id: 21,
+                author: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "latest human feedback".to_string(),
+                submitted_at: Some(t2),
+            },
+            PrReview {
+                id: 22,
+                author: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "COMMENTED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "follow-up note".to_string(),
+                submitted_at: Some(t4),
+            },
+            // Dismissed reviewer -> excluded.
+            PrReview {
+                id: 30,
+                author: "reviewer-dismissed".to_string(),
+                author_association: AuthorAssociation::Collaborator,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "stale".to_string(),
+                submitted_at: Some(t1),
+            },
+            PrReview {
+                id: 31,
+                author: "reviewer-dismissed".to_string(),
+                author_association: AuthorAssociation::Collaborator,
+                state: "DISMISSED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: String::new(),
+                submitted_at: Some(t3),
+            },
+            // Second active reviewer submitted later -> ordered deterministically after id 21.
+            PrReview {
+                id: 40,
+                author: "another-reviewer".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "second active review".to_string(),
+                submitted_at: Some(t4),
+            },
+        ];
+
+        let active = active_changes_requested_reviews("agent-author", &reviews);
+        let ids: Vec<u64> = active.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![21, 40]);
+        assert!(has_active_changes_requested("agent-author", &reviews));
+
+        // When only superseded/dismissed reviews remain, active list is empty.
+        let cleared: Vec<PrReview> = reviews
+            .into_iter()
+            .filter(|r| r.id != 20 && r.id != 21 && r.id != 40)
+            .collect();
+        assert_eq!(
+            active_changes_requested_reviews("agent-author", &cleared),
+            Vec::<&PrReview>::new()
+        );
+        assert!(!has_active_changes_requested("agent-author", &cleared));
     }
 
     #[test]

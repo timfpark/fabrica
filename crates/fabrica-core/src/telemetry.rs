@@ -443,6 +443,8 @@ pub fn bound_command_for_log(command: &str, max_bytes: usize) -> String {
 
 // ---------- Copilot CLI `--usage-output-file` parser ----------
 
+const NANO_AIU_PER_CREDIT: f64 = 1_000_000_000.0;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CopilotUsage {
     pub input_tokens: Option<u64>,
@@ -451,36 +453,66 @@ pub struct CopilotUsage {
     pub cache_write_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub ai_credits: Option<f64>,
-    pub premium_requests: Option<u64>,
+    pub premium_requests: Option<f64>,
 }
 
 impl CopilotUsage {
-    /// Parses JSON written by `copilot --usage-output-file`, supporting both flat and nested
-    /// (`usage`, `totals`, `tokens`) representations emitted across Copilot CLI versions.
+    /// Returns `true` when no usage metric fields were extracted.
+    pub const fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+            && self.ai_credits.is_none()
+            && self.premium_requests.is_none()
+    }
+
+    /// Parses JSON written by `copilot --usage-output-file`, supporting Copilot CLI 1.0+
+    /// (`modelMetrics`, `totalNanoAiu`, `totalPremiumRequestCost`, `aiCreditsStatus`) as well
+    /// as legacy flat and nested (`usage`, `totals`, `tokens`) representations.
     pub fn parse_json_str(raw: &str) -> Result<Self, serde_json::Error> {
         let value: Value = serde_json::from_str(raw)?;
+        Ok(Self::from_json_value(&value))
+    }
+
+    /// Extracts usage metrics from an already-parsed JSON [`Value`] (such as `--usage-output-file`
+    /// payloads or the stdout `result.usage` fallback object).
+    pub fn from_json_value(value: &Value) -> Self {
         let root = value
             .get("usage")
             .or_else(|| value.get("totals"))
-            .unwrap_or(&value);
+            .unwrap_or(value);
         let tokens = root.get("tokens").unwrap_or(root);
 
+        let finite_f64 = |val: Option<&Value>| -> Option<f64> {
+            val.and_then(Value::as_f64).filter(|v| v.is_finite())
+        };
+        let is_credits_unavailable = |obj: &Value| -> bool {
+            obj.get("aiCreditsStatus")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status.eq_ignore_ascii_case("unavailable"))
+        };
+        let u64_in = |obj: &Value, keys: &[&str]| -> Option<u64> {
+            for &k in keys {
+                if let Some(v) = obj.get(k).and_then(Value::as_u64) {
+                    return Some(v);
+                }
+            }
+            None
+        };
         let u64_of = |keys: &[&str]| -> Option<u64> {
-            for container in [tokens, root, &value] {
-                for &k in keys {
-                    if let Some(v) = container.get(k).and_then(Value::as_u64) {
-                        return Some(v);
-                    }
+            for container in [tokens, root, value] {
+                if let Some(v) = u64_in(container, keys) {
+                    return Some(v);
                 }
             }
             None
         };
         let f64_of = |keys: &[&str]| -> Option<f64> {
-            for container in [root, tokens, &value] {
+            for container in [root, tokens, value] {
                 for &k in keys {
-                    if let Some(v) = container.get(k).and_then(Value::as_f64)
-                        && v.is_finite()
-                    {
+                    if let Some(v) = finite_f64(container.get(k)) {
                         return Some(v);
                     }
                 }
@@ -488,15 +520,99 @@ impl CopilotUsage {
             None
         };
 
-        Ok(Self {
-            input_tokens: u64_of(&["input_tokens", "inputTokens", "prompt_tokens"]),
-            output_tokens: u64_of(&["output_tokens", "outputTokens", "completion_tokens"]),
-            cache_read_tokens: u64_of(&["cache_read_tokens", "cacheReadTokens"]),
-            cache_write_tokens: u64_of(&["cache_write_tokens", "cacheWriteTokens"]),
-            reasoning_tokens: u64_of(&["reasoning_tokens", "reasoningTokens"]),
-            ai_credits: f64_of(&["ai_credits", "aiCredits", "credits"]),
-            premium_requests: u64_of(&["premium_requests", "premiumRequests"]),
-        })
+        // Sum per-model metrics from `modelMetrics` only (ignoring `agentMetrics` and
+        // `providerModelMetrics` to avoid double-counting).
+        let mut mm_input: Option<u64> = None;
+        let mut mm_output: Option<u64> = None;
+        let mut mm_cache_read: Option<u64> = None;
+        let mut mm_cache_write: Option<u64> = None;
+        let mut mm_reasoning: Option<u64> = None;
+        let mut mm_nano_aiu: Option<f64> = None;
+        let mut mm_premium_cost: Option<f64> = None;
+
+        let add_token_count = |acc: &mut Option<u64>, val: Option<u64>| {
+            if let Some(v) = val {
+                *acc = Some(acc.map_or(v, |cur| cur.saturating_add(v)));
+            }
+        };
+        let add_float_metric = |acc: &mut Option<f64>, val: Option<f64>| {
+            if let Some(v) = val {
+                *acc = Some(acc.map_or(v, |cur| cur + v));
+            }
+        };
+
+        if let Some(models) = value
+            .get("modelMetrics")
+            .or_else(|| root.get("modelMetrics"))
+            .and_then(Value::as_object)
+        {
+            for model in models.values() {
+                if let Some(usage) = model.get("usage") {
+                    add_token_count(
+                        &mut mm_input,
+                        u64_in(usage, &["inputTokens", "input_tokens"]),
+                    );
+                    add_token_count(
+                        &mut mm_output,
+                        u64_in(usage, &["outputTokens", "output_tokens"]),
+                    );
+                    add_token_count(
+                        &mut mm_cache_read,
+                        u64_in(usage, &["cacheReadTokens", "cache_read_tokens"]),
+                    );
+                    add_token_count(
+                        &mut mm_cache_write,
+                        u64_in(usage, &["cacheWriteTokens", "cache_write_tokens"]),
+                    );
+                    add_token_count(
+                        &mut mm_reasoning,
+                        u64_in(usage, &["reasoningTokens", "reasoning_tokens"]),
+                    );
+                }
+                if !is_credits_unavailable(model) {
+                    add_float_metric(&mut mm_nano_aiu, finite_f64(model.get("totalNanoAiu")));
+                }
+                if let Some(requests) = model.get("requests") {
+                    add_float_metric(&mut mm_premium_cost, finite_f64(requests.get("cost")));
+                }
+            }
+        }
+
+        let ai_credits = if is_credits_unavailable(value) || is_credits_unavailable(root) {
+            None
+        } else {
+            finite_f64(
+                value
+                    .get("totalNanoAiu")
+                    .or_else(|| root.get("totalNanoAiu")),
+            )
+            .or(mm_nano_aiu)
+            .map(|nano| nano / NANO_AIU_PER_CREDIT)
+            .or_else(|| f64_of(&["ai_credits", "aiCredits", "credits"]))
+        };
+
+        let premium_requests = finite_f64(
+            value
+                .get("totalPremiumRequestCost")
+                .or_else(|| root.get("totalPremiumRequestCost")),
+        )
+        .or(mm_premium_cost)
+        .or_else(|| f64_of(&["premium_requests", "premiumRequests"]));
+
+        Self {
+            input_tokens: mm_input
+                .or_else(|| u64_of(&["input_tokens", "inputTokens", "prompt_tokens"])),
+            output_tokens: mm_output
+                .or_else(|| u64_of(&["output_tokens", "outputTokens", "completion_tokens"])),
+            cache_read_tokens: mm_cache_read
+                .or_else(|| u64_of(&["cache_read_tokens", "cacheReadTokens"])),
+            cache_write_tokens: mm_cache_write
+                .or_else(|| u64_of(&["cache_write_tokens", "cacheWriteTokens"])),
+            reasoning_tokens: mm_reasoning
+                .or_else(|| u64_of(&["reasoning_tokens", "reasoningTokens"])),
+            ai_credits,
+            premium_requests,
+        }
     }
 }
 
@@ -741,6 +857,7 @@ pub mod events {
     pub const GITHUB_READ: &str = "github.read";
     pub const COMMAND_COMPLETED: &str = "command.completed";
     pub const COPILOT_COMPLETED: &str = "copilot.completed";
+    pub const COPILOT_USAGE_UNAVAILABLE: &str = "copilot.usage_unavailable";
     pub const STAGE_OUTPUT_FALLBACK_USED: &str = "stage.output_fallback_used";
     pub const STAGE_OUTPUT_REPAIRED: &str = "stage.output_repaired";
     pub const PR_OPENED: &str = "pr.opened";
@@ -1283,14 +1400,173 @@ mod tests {
         let parsed = CopilotUsage::parse_json_str(flat).unwrap();
         assert_eq!(parsed.input_tokens, Some(100));
         assert_eq!(parsed.output_tokens, Some(50));
+        assert_eq!(parsed.cache_read_tokens, Some(20));
         assert_eq!(parsed.ai_credits, Some(1.5));
+        assert_eq!(parsed.premium_requests, Some(1.0));
+        assert!(!parsed.is_empty());
 
-        let nested =
-            r#"{"usage":{"tokens":{"inputTokens":200,"outputTokens":80},"aiCredits":2.25}}"#;
+        let nested = r#"{"usage":{"tokens":{"inputTokens":200,"outputTokens":80},"aiCredits":2.25,"premiumRequests":0.5}}"#;
         let parsed2 = CopilotUsage::parse_json_str(nested).unwrap();
         assert_eq!(parsed2.input_tokens, Some(200));
         assert_eq!(parsed2.output_tokens, Some(80));
         assert_eq!(parsed2.ai_credits, Some(2.25));
+        assert_eq!(parsed2.premium_requests, Some(0.5));
+    }
+
+    #[test]
+    fn parses_copilot_cli_1_0_usage_json_without_double_counting() {
+        let fixture = r#"{
+            "totalPremiumRequestCost": 1,
+            "totalUserRequests": 1,
+            "totalNanoAiu": 4677850000,
+            "aiCreditsStatus": "complete",
+            "tokenDetails": {
+                "input": { "tokenCount": 3 },
+                "cache_read": { "tokenCount": 0 },
+                "cache_write": { "tokenCount": 18689 },
+                "output": { "tokenCount": 5 }
+            },
+            "totalApiDurationMs": 1675,
+            "sessionStartTime": "2026-12-13T22:41:39.084Z",
+            "codeChanges": {
+                "linesAdded": 0,
+                "linesRemoved": 0,
+                "filesModifiedCount": 0,
+                "filesModified": []
+            },
+            "modelMetrics": {
+                "gpt-6.1-sol": {
+                    "requests": { "count": 1, "cost": 1 },
+                    "usage": {
+                        "inputTokens": 18692,
+                        "outputTokens": 5,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 18689,
+                        "reasoningTokens": 0
+                    },
+                    "cacheExpiresAt": "2026-12-13T23:11:42.003Z",
+                    "totalNanoAiu": 4677850000,
+                    "aiCreditsStatus": "complete"
+                }
+            },
+            "agentMetrics": {
+                "main": {
+                    "totalApiDurationMs": 1675,
+                    "totalNanoAiu": 4677850000,
+                    "modelMetrics": {
+                        "gpt-6.1-sol": {
+                            "requests": { "count": 1, "cost": 1 },
+                            "usage": {
+                                "inputTokens": 18692,
+                                "outputTokens": 5,
+                                "cacheReadTokens": 0,
+                                "cacheWriteTokens": 18689,
+                                "reasoningTokens": 0
+                            },
+                            "totalNanoAiu": 4677850000
+                        }
+                    }
+                }
+            },
+            "providerModelMetrics": [
+                {
+                    "provider": { "id": "copilot", "label": "GitHub Copilot", "kind": "copilot" },
+                    "modelId": "gpt-6.1-sol",
+                    "metrics": {
+                        "requests": { "count": 1, "cost": 1 },
+                        "usage": {
+                            "inputTokens": 18692,
+                            "outputTokens": 5,
+                            "cacheReadTokens": 0,
+                            "cacheWriteTokens": 18689,
+                            "reasoningTokens": 0
+                        },
+                        "totalNanoAiu": 4677850000,
+                        "aiCreditsStatus": "complete"
+                    }
+                }
+            ],
+            "currentModel": "gpt-6.1-sol",
+            "lastCallInputTokens": 18692,
+            "lastCallOutputTokens": 5
+        }"#;
+
+        let parsed = CopilotUsage::parse_json_str(fixture).unwrap();
+        assert_eq!(parsed.input_tokens, Some(18_692));
+        assert_eq!(parsed.output_tokens, Some(5));
+        assert_eq!(parsed.cache_read_tokens, Some(0));
+        assert_eq!(parsed.cache_write_tokens, Some(18_689));
+        assert_eq!(parsed.reasoning_tokens, Some(0));
+        assert!((parsed.ai_credits.unwrap() - 4.677_85).abs() < 1e-9);
+        assert_eq!(parsed.premium_requests, Some(1.0));
+        assert!(!parsed.is_empty());
+    }
+
+    #[test]
+    fn parses_multi_model_fallback_fractional_costs_unavailable_credits_and_empty_json() {
+        // Sums across multiple models in modelMetrics when top-level totals are omitted.
+        let multi_model = r#"{
+            "modelMetrics": {
+                "gpt-6.1-sol": {
+                    "requests": { "count": 1, "cost": 1.0 },
+                    "usage": {
+                        "inputTokens": 10000,
+                        "outputTokens": 500,
+                        "cacheReadTokens": 4000,
+                        "cacheWriteTokens": 6000,
+                        "reasoningTokens": 120
+                    },
+                    "totalNanoAiu": 3000000000,
+                    "aiCreditsStatus": "complete"
+                },
+                "claude-haiku-4.5": {
+                    "requests": { "count": 1, "cost": 0.33 },
+                    "usage": {
+                        "inputTokens": 2000,
+                        "outputTokens": 150,
+                        "cacheReadTokens": 500,
+                        "cacheWriteTokens": 1500,
+                        "reasoningTokens": 30
+                    },
+                    "totalNanoAiu": 500000000,
+                    "aiCreditsStatus": "complete"
+                }
+            }
+        }"#;
+        let parsed = CopilotUsage::parse_json_str(multi_model).unwrap();
+        assert_eq!(parsed.input_tokens, Some(12_000));
+        assert_eq!(parsed.output_tokens, Some(650));
+        assert_eq!(parsed.cache_read_tokens, Some(4_500));
+        assert_eq!(parsed.cache_write_tokens, Some(7_500));
+        assert_eq!(parsed.reasoning_tokens, Some(150));
+        assert!((parsed.ai_credits.unwrap() - 3.5).abs() < 1e-9);
+        assert!((parsed.premium_requests.unwrap() - 1.33).abs() < 1e-9);
+
+        // aiCreditsStatus == "unavailable" omits ai_credits while preserving other fields.
+        let unavailable = r#"{
+            "totalPremiumRequestCost": 0,
+            "totalNanoAiu": 0,
+            "aiCreditsStatus": "unavailable",
+            "modelMetrics": {
+                "gpt-6.1-sol": {
+                    "requests": { "count": 1, "cost": 0 },
+                    "usage": { "inputTokens": 500, "outputTokens": 25 },
+                    "totalNanoAiu": 0,
+                    "aiCreditsStatus": "unavailable"
+                }
+            }
+        }"#;
+        let parsed_unavail = CopilotUsage::parse_json_str(unavailable).unwrap();
+        assert_eq!(parsed_unavail.ai_credits, None);
+        assert_eq!(parsed_unavail.premium_requests, Some(0.0));
+        assert_eq!(parsed_unavail.input_tokens, Some(500));
+        assert_eq!(parsed_unavail.output_tokens, Some(25));
+        assert!(!parsed_unavail.is_empty());
+
+        // Unknown / empty JSON yields an empty CopilotUsage.
+        let empty = CopilotUsage::parse_json_str(r#"{"unexpected":true}"#).unwrap();
+        assert!(empty.is_empty());
+        assert!(CopilotUsage::parse_json_str("not-json").is_err());
     }
 
     #[test]

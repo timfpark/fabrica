@@ -10,12 +10,19 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CorrelationContext, HostProfile, LogRecord, MetricKind, MetricRecord, RunnerState, WorkflowId,
-    compute_issue_trace_id, events,
+    compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, ExecutionBaselineRecord,
-    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, TelemetryStore, TimeRangeQuery,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventsPageResponse,
+    ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest, IngestResponse,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    compute_host_profile_hash, project_execution_baselines,
+};
+use fabrica_telemetry::{
+    BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
+    TelemetryIngestionService,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -27,7 +34,7 @@ use sqlx_core::executor::Executor;
 use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const TEST_POSTGRES_URL_ENV: &str = "FABRICA_TEST_POSTGRES_URL";
@@ -168,8 +175,397 @@ fn make_lifecycle(
     }
 }
 
+/// Minimal in-memory `TelemetryStore` double whose `ingest_events` stores raw events without
+/// projecting `execution_baselines`, exercising `TelemetryIngestionService`'s in-memory
+/// projection path for parity comparison against SQLite and PostgreSQL.
+#[derive(Default)]
+struct InMemoryBaselineStore {
+    inner: Mutex<InMemoryBaselineState>,
+}
+
+#[derive(Default)]
+struct InMemoryBaselineState {
+    next_seq: i64,
+    event_ids: BTreeSet<String>,
+    events: Vec<StoredTelemetryEvent>,
+    baseline_event_ids: BTreeSet<String>,
+    baselines: Vec<ExecutionBaselineRecord>,
+}
+
+impl TelemetryStore for InMemoryBaselineStore {
+    fn backend_name(&self) -> &'static str {
+        "in_memory"
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut accepted = 0usize;
+            let mut duplicates = 0usize;
+            let mut accepted_event_ids = Vec::new();
+            let mut accepted_event_seqs = Vec::new();
+
+            for record in events {
+                if !state.event_ids.insert(record.event_id.clone()) {
+                    duplicates += 1;
+                    continue;
+                }
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.events.push(StoredTelemetryEvent {
+                    seq,
+                    record: record.clone(),
+                });
+                accepted_event_ids.push(record.event_id.clone());
+                accepted_event_seqs.push((record.event_id.clone(), seq));
+                accepted += 1;
+            }
+
+            Ok(IngestEventsOutcome {
+                response: IngestResponse {
+                    accepted,
+                    duplicates,
+                    rejected: 0,
+                },
+                accepted_event_ids,
+                accepted_event_seqs,
+            })
+        })
+    }
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        _metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        Box::pin(async { Ok(IngestResponse::default()) })
+    }
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        _events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        _repo: &'a str,
+        _agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        _state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+        _agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+        _agent: Option<&'a str>,
+        _after_seq: i64,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_agent_events<'a>(
+        &'a self,
+        _query: &'a TimeRangeQuery,
+        _pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+        Box::pin(async { Ok(EventsPageResponse::default()) })
+    }
+
+    fn list_events_by_names<'a>(
+        &'a self,
+        _event_names: &'a [&'a str],
+        _query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_issue_events<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        _query: &'a IssuesQuery,
+        _pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        Box::pin(async { Ok(IssuesListResponse::default()) })
+    }
+
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        _summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        _participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        _query: &'a TimeRangeQuery,
+        _role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            let mut inserted = 0usize;
+            for baseline in baselines {
+                if state.baseline_event_ids.insert(baseline.event_id.clone()) {
+                    state.baselines.push(baseline.clone());
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
+    }
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<&'a str>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let list = state
+                .baselines
+                .iter()
+                .filter(|b| source.is_none_or(|s| b.source == s))
+                .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
+                .filter(|b| {
+                    query.agent.as_deref().is_none_or(|a| {
+                        state
+                            .events
+                            .iter()
+                            .find(|e| e.record.event_id == b.event_id)
+                            .is_some_and(|e| e.record.agent == a)
+                    })
+                })
+                .filter(|b| query.from.is_none_or(|from| b.ts >= from))
+                .filter(|b| query.to.is_none_or(|to| b.ts <= to))
+                .cloned()
+                .collect();
+            Ok(list)
+        })
+    }
+}
+
+fn make_baseline_parity_events(
+    repo_a: &str,
+    repo_b: &str,
+    agent_a: &str,
+    agent_b: &str,
+    base_ts: DateTime<Utc>,
+) -> Vec<LogRecord> {
+    let mixed_case_host = HostProfile {
+        os: " Linux ".to_string(),
+        arch: " X86_64 ".to_string(),
+        cpu_count: 8,
+        containerized: true,
+    };
+
+    // 1. command.completed with inferred branch_context="pr", host_profile hashing, passed->conclusion
+    let corr_cmd_pr = CorrelationContext {
+        agent: agent_a.to_string(),
+        repo: repo_a.to_string(),
+        run_id: "run-parity-1".to_string(),
+        stage: Some(Stage::Implementation.into()),
+        issue_number: Some(41),
+        pr_number: Some(410),
+        head_sha: Some("1111aaaa".to_string()),
+        ..Default::default()
+    };
+    let mut cmd_pr_fields = Map::new();
+    cmd_pr_fields.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+    cmd_pr_fields.insert("category".to_string(), json!("check"));
+    cmd_pr_fields.insert("command_fingerprint".to_string(), json!("cmd:parity"));
+    cmd_pr_fields.insert("cache_state".to_string(), json!("warm"));
+    cmd_pr_fields.insert("host_profile".to_string(), json!(mixed_case_host));
+    cmd_pr_fields.insert("exit_code".to_string(), json!(0));
+    cmd_pr_fields.insert("passed".to_string(), json!(true));
+    cmd_pr_fields.insert(event_fields::DURATION_MS.to_string(), json!(1_500));
+    let mut cmd_pr = LogRecord::new(
+        LogLevel::Info,
+        events::COMMAND_COMPLETED,
+        &corr_cmd_pr,
+        base_ts,
+        cmd_pr_fields,
+    );
+    cmd_pr.event_id = "conf-proj-cmd-pr".to_string();
+
+    // 2. command.completed with inferred branch_context="main" and default source="command"
+    let corr_cmd_main = CorrelationContext {
+        agent: agent_a.to_string(),
+        repo: repo_a.to_string(),
+        run_id: "run-parity-2".to_string(),
+        stage: Some(Stage::Implementation.into()),
+        pr_number: Some(410),
+        merge_commit_sha: Some("2222bbbb".to_string()),
+        ..Default::default()
+    };
+    let mut cmd_main_fields = Map::new();
+    cmd_main_fields.insert("command_fingerprint".to_string(), json!("cmd:parity"));
+    cmd_main_fields.insert("cache_state".to_string(), json!("cold"));
+    cmd_main_fields.insert(
+        "host_profile_hash".to_string(),
+        json!(compute_host_profile_hash(&sample_host_profile())),
+    );
+    cmd_main_fields.insert("exit_code".to_string(), json!(1));
+    cmd_main_fields.insert("conclusion".to_string(), json!("failed"));
+    cmd_main_fields.insert(event_fields::DURATION_MS.to_string(), json!(3_200));
+    let mut cmd_main = LogRecord::new(
+        LogLevel::Info,
+        events::COMMAND_COMPLETED,
+        &corr_cmd_main,
+        base_ts + Duration::seconds(10),
+        cmd_main_fields,
+    );
+    cmd_main.event_id = "conf-proj-cmd-main".to_string();
+
+    // 3. command.completed with source="test_validity" -> MUST be excluded per ADR 0010
+    let mut cmd_tv_fields = Map::new();
+    cmd_tv_fields.insert(
+        event_fields::SOURCE.to_string(),
+        json!(TEST_VALIDITY_SOURCE),
+    );
+    cmd_tv_fields.insert("category".to_string(), json!("test"));
+    cmd_tv_fields.insert("command_fingerprint".to_string(), json!("cmd:parity"));
+    cmd_tv_fields.insert("cache_state".to_string(), json!("warm"));
+    cmd_tv_fields.insert("host_profile".to_string(), json!(sample_host_profile()));
+    cmd_tv_fields.insert("exit_code".to_string(), json!(0));
+    cmd_tv_fields.insert(event_fields::DURATION_MS.to_string(), json!(9_999));
+    let mut cmd_tv = LogRecord::new(
+        LogLevel::Info,
+        events::COMMAND_COMPLETED,
+        &corr_cmd_pr,
+        base_ts + Duration::seconds(20),
+        cmd_tv_fields,
+    );
+    cmd_tv.event_id = "conf-proj-cmd-tv".to_string();
+
+    // 4. ci.check.completed with inferred branch_context="main" and spoofed fields.source ignored
+    let corr_ci_main = CorrelationContext {
+        agent: agent_b.to_string(),
+        repo: repo_b.to_string(),
+        run_id: "run-parity-3".to_string(),
+        stage: Some(Stage::CiFix.into()),
+        pr_number: Some(420),
+        merge_commit_sha: Some("3333cccc".to_string()),
+        ..Default::default()
+    };
+    let mut ci_check_fields = Map::new();
+    ci_check_fields.insert(event_fields::SOURCE.to_string(), json!("spoofed_source"));
+    ci_check_fields.insert("check_name".to_string(), json!("rust-test"));
+    ci_check_fields.insert("runner_label".to_string(), json!("ubuntu-latest"));
+    ci_check_fields.insert("conclusion".to_string(), json!("success"));
+    ci_check_fields.insert(event_fields::DURATION_MS.to_string(), json!(21_000));
+    let mut ci_check = LogRecord::new(
+        LogLevel::Info,
+        events::CI_CHECK_COMPLETED,
+        &corr_ci_main,
+        base_ts + Duration::seconds(30),
+        ci_check_fields,
+    );
+    ci_check.event_id = "conf-proj-ci-check".to_string();
+
+    // 5. ci.run.completed with ci_wait_ms fallback, conclusion preferred over outcome, inferred "pr"
+    let corr_ci_pr = CorrelationContext {
+        agent: agent_b.to_string(),
+        repo: repo_b.to_string(),
+        run_id: "run-parity-4".to_string(),
+        stage: Some(Stage::CiFix.into()),
+        pr_number: Some(420),
+        head_sha: Some("4444dddd".to_string()),
+        ..Default::default()
+    };
+    let mut ci_run_fields = Map::new();
+    ci_run_fields.insert(event_fields::WAIT_MS.to_string(), json!(null));
+    ci_run_fields.insert("ci_wait_ms".to_string(), json!(52_000));
+    ci_run_fields.insert(event_fields::DURATION_MS.to_string(), json!(99_000));
+    ci_run_fields.insert("workflow_name".to_string(), json!("CI"));
+    ci_run_fields.insert("runner_label".to_string(), json!("ubuntu-latest"));
+    ci_run_fields.insert("conclusion".to_string(), json!("failure"));
+    ci_run_fields.insert("outcome".to_string(), json!("passed"));
+    let mut ci_run = LogRecord::new(
+        LogLevel::Info,
+        events::CI_RUN_COMPLETED,
+        &corr_ci_pr,
+        base_ts + Duration::seconds(40),
+        ci_run_fields,
+    );
+    ci_run.event_id = "conf-proj-ci-run".to_string();
+
+    vec![cmd_pr, cmd_main, cmd_tv, ci_check, ci_run]
+}
+
 /// Runs the full cross-backend `TelemetryStore` conformance contract against `store`.
-async fn run_conformance_suite<S: TelemetryStore>(store: &S, expected_backend: &str) {
+async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expected_backend: &str) {
     assert_eq!(store.backend_name(), expected_backend);
     assert!(store.schema_version().await.unwrap() >= 1);
 
@@ -812,12 +1208,257 @@ async fn run_conformance_suite<S: TelemetryStore>(store: &S, expected_backend: &
         .unwrap();
     assert_eq!(ci_rows.len(), 1);
     assert_eq!(ci_rows[0].event_id, "conf-base-2");
+
+    // -------------------------------------------------------------------------
+    // 8. execution_baselines projection parity across store, fabrica-core, and
+    //    in-memory TelemetryIngestionService + ADR 0010 test_validity exclusion
+    // -------------------------------------------------------------------------
+    let parity_ts = t5 + Duration::minutes(10);
+    let parity_events = make_baseline_parity_events(repo_a, repo_b, agent_a, agent_b, parity_ts);
+
+    // Backend direct ingest_events projection (SQLite / PostgreSQL in-transaction projector)
+    let parity_ingest = store.ingest_events(&parity_events).await.unwrap();
+    assert_eq!(parity_ingest.response.accepted, 5);
+
+    // In-memory store fed through TelemetryIngestionService (in-memory projector path)
+    let mem_store = Arc::new(InMemoryBaselineStore::default());
+    let mem_ingest = TelemetryIngestionService::new(mem_store.clone());
+    let mem_resp = mem_ingest
+        .ingest_events(IngestEventsRequest {
+            events: parity_events.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(mem_resp.accepted, 5);
+
+    let parity_range = TimeRangeQuery {
+        from: Some(parity_ts),
+        ..Default::default()
+    };
+
+    let mut expected_rows = project_execution_baselines(&parity_events);
+    expected_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(expected_rows.len(), 4);
+    assert!(
+        expected_rows
+            .iter()
+            .all(|r| r.event_id != "conf-proj-cmd-tv" && r.source != TEST_VALIDITY_SOURCE)
+    );
+
+    let mut backend_rows = store
+        .query_execution_baselines(None, &parity_range)
+        .await
+        .unwrap();
+    backend_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(backend_rows, expected_rows);
+
+    let mut mem_rows = mem_store
+        .query_execution_baselines(None, &parity_range)
+        .await
+        .unwrap();
+    mem_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(mem_rows, expected_rows);
+
+    // Verify defensive ADR 0010 exclusion in BaselineProjectorService::query_command_baselines
+    // even if a pre-existing source="test_validity" row was directly persisted in storage.
+    let legacy_tv_row = ExecutionBaselineRecord {
+        event_id: "conf-proj-legacy-tv".to_string(),
+        repo: repo_a.to_string(),
+        source: TEST_VALIDITY_SOURCE.to_string(),
+        category: Some("test".to_string()),
+        command_fingerprint: Some("cmd:parity".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some(compute_host_profile_hash(&sample_host_profile())),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("5555eeee".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 77_000,
+        exit_code: Some(0),
+        conclusion: Some("passed".to_string()),
+        ts: parity_ts + Duration::seconds(50),
+    };
+    assert_eq!(
+        store
+            .insert_execution_baselines(std::slice::from_ref(&legacy_tv_row))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        mem_store
+            .insert_execution_baselines(std::slice::from_ref(&legacy_tv_row))
+            .await
+            .unwrap(),
+        1
+    );
+
+    let backend_service = BaselineProjectorService::new(store.clone());
+    let mem_service = BaselineProjectorService::new(mem_store.clone());
+
+    let backend_cmd_resp = backend_service
+        .query_command_baselines(
+            &parity_range,
+            &CommandBaselineFilter {
+                command_fingerprint: Some("cmd:parity".to_string()),
+                ..Default::default()
+            },
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    let mem_cmd_resp = mem_service
+        .query_command_baselines(
+            &parity_range,
+            &CommandBaselineFilter {
+                command_fingerprint: Some("cmd:parity".to_string()),
+                ..Default::default()
+            },
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend_cmd_resp, mem_cmd_resp);
+    assert_eq!(backend_cmd_resp.groups.len(), 2);
+    assert!(
+        backend_cmd_resp
+            .groups
+            .iter()
+            .all(|g| g.distribution.count == 1)
+    );
+    assert!(
+        backend_cmd_resp
+            .groups
+            .iter()
+            .any(|g| g.branch_context == "pr" && g.distribution.p50_ms == Some(1_500.0))
+    );
+    assert!(
+        backend_cmd_resp
+            .groups
+            .iter()
+            .any(|g| g.branch_context == "main" && g.distribution.p50_ms == Some(3_200.0))
+    );
+
+    let backend_ci_check_resp = backend_service
+        .query_ci_baselines(
+            &parity_range,
+            &CiBaselineFilter::default(),
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    let mem_ci_check_resp = mem_service
+        .query_ci_baselines(
+            &parity_range,
+            &CiBaselineFilter::default(),
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend_ci_check_resp, mem_ci_check_resp);
+    assert_eq!(backend_ci_check_resp.groups.len(), 1);
+    assert_eq!(backend_ci_check_resp.groups[0].check_name, "rust-test");
+    assert_eq!(backend_ci_check_resp.groups[0].branch_context, "main");
+    assert_eq!(
+        backend_ci_check_resp.groups[0].distribution.p50_ms,
+        Some(21_000.0)
+    );
+
+    let backend_ci_run_resp = backend_service
+        .query_ci_baselines(
+            &parity_range,
+            &CiBaselineFilter {
+                source: Some("ci_run".to_string()),
+                ..Default::default()
+            },
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    let mem_ci_run_resp = mem_service
+        .query_ci_baselines(
+            &parity_range,
+            &CiBaselineFilter {
+                source: Some("ci_run".to_string()),
+                ..Default::default()
+            },
+            DEFAULT_MAX_RECENT_SAMPLES,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend_ci_run_resp, mem_ci_run_resp);
+    assert_eq!(backend_ci_run_resp.groups.len(), 1);
+    assert_eq!(backend_ci_run_resp.groups[0].check_name, "CI");
+    assert_eq!(backend_ci_run_resp.groups[0].branch_context, "pr");
+    assert_eq!(
+        backend_ci_run_resp.groups[0].distribution.p50_ms,
+        Some(52_000.0)
+    );
+    assert_eq!(
+        backend_ci_run_resp.groups[0].recent_samples[0]
+            .conclusion
+            .as_deref(),
+        Some("failure")
+    );
+
+    // -------------------------------------------------------------------------
+    // 9. delete_issue_lifecycle scoping and idempotency
+    // -------------------------------------------------------------------------
+    assert!(!store.delete_issue_lifecycle(repo_a, 9999).await.unwrap());
+
+    let purge_a = make_lifecycle(repo_a, 99, IssueLifecycleStatus::Merged, None, t4);
+    let keep_b = make_lifecycle(repo_b, 99, IssueLifecycleStatus::Open, None, t4);
+    store.upsert_issue_lifecycle(&purge_a).await.unwrap();
+    store.upsert_issue_lifecycle(&keep_b).await.unwrap();
+
+    assert!(store.delete_issue_lifecycle(repo_a, 99).await.unwrap());
+    assert!(
+        store
+            .get_issue_lifecycle(repo_a, 99)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Deleting the same row again returns false (idempotent).
+    assert!(!store.delete_issue_lifecycle(repo_a, 99).await.unwrap());
+    // Same issue_number in another repo and other issues in repo_a remain untouched.
+    assert!(
+        store
+            .get_issue_lifecycle(repo_b, 99)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_issue_lifecycle(repo_a, 10)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let remaining_repo_a = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some(repo_a.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert!(remaining_repo_a.issues.iter().all(|i| i.issue_number != 99));
 }
 
 #[tokio::test]
 async fn sqlite_store_conformance() {
-    let store = SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store");
-    run_conformance_suite(&store, "sqlite").await;
+    let store =
+        Arc::new(SqliteTelemetryStore::open_in_memory().expect("open in-memory sqlite store"));
+    run_conformance_suite(store, "sqlite").await;
 }
 
 struct IsolatedPostgresSchema {
@@ -893,7 +1534,7 @@ async fn postgres_store_conformance() {
         return;
     };
 
-    run_conformance_suite(&env.store, "postgres").await;
+    run_conformance_suite(Arc::new(env.store.clone()), "postgres").await;
 
     // PostgreSQL-specific commit-safe seq watermark visibility check:
     // Hold the ingest seq lock in a transaction, spawn a concurrent ingest_events call,

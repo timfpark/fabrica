@@ -36,7 +36,7 @@ export interface ShellContextValue {
   readonly setAgent: FilterController["setAgent"];
   readonly setWindowPreset: FilterController["setWindowPreset"];
   readonly setCustomRange: FilterController["setCustomRange"];
-  readonly timeBounds: TimeBounds;
+  readonly getTimeBounds: () => TimeBounds;
   readonly streamStatus: StreamConnectionStatus;
   readonly onRetryStream: (() => void) | undefined;
   readonly telemetry: ShellTelemetryState;
@@ -190,9 +190,18 @@ export function ShellProvider({
     [],
   );
 
-  const timeBounds = useMemo(
-    () => resolveTimeBounds(filterController.filters),
-    [filterController.filters],
+  const getTimeBounds = useCallback(
+    (): TimeBounds =>
+      resolveTimeBounds({
+        window: filterController.filters.window,
+        from: filterController.filters.from,
+        to: filterController.filters.to,
+      }),
+    [
+      filterController.filters.window,
+      filterController.filters.from,
+      filterController.filters.to,
+    ],
   );
 
   const effectiveStreamStatus = streamStatusOverride ?? liveStreamStatus;
@@ -209,7 +218,7 @@ export function ShellProvider({
       setAgent: filterController.setAgent,
       setWindowPreset: filterController.setWindowPreset,
       setCustomRange: filterController.setCustomRange,
-      timeBounds,
+      getTimeBounds,
       streamStatus: effectiveStreamStatus,
       onRetryStream: effectiveOnRetryStream,
       telemetry,
@@ -218,7 +227,7 @@ export function ShellProvider({
     }),
     [
       filterController,
-      timeBounds,
+      getTimeBounds,
       effectiveStreamStatus,
       effectiveOnRetryStream,
       telemetry,

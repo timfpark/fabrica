@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import {
   act,
   fireEvent,
@@ -6,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { Link, MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
 import {
@@ -278,6 +279,7 @@ describe("AgentDetailPage (/agents/{agent})", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -757,5 +759,748 @@ describe("AgentDetailPage (/agents/{agent})", () => {
     expect(
       screen.queryByRole("button", { name: "Load older events" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("advances rolling bounds on poll refresh while pinning active snapshot bounds for Load older events", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+    let snapshotCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+
+        if (cursor === null) {
+          snapshotCount += 1;
+          if (snapshotCount === 2) {
+            // Simulate a failed poll refresh; pinned bounds from snapshot 1 must stay intact.
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "transient" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          const payload = makeActivityResponse({
+            recent_events: [
+              makeStoredEvent(100 + snapshotCount, {
+                event: `snapshot.${snapshotCount}`,
+              }),
+            ],
+            next_cursor: `cursor-snap-${snapshotCount}`,
+          });
+          return Promise.resolve(
+            new Response(JSON.stringify(payload), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+
+        const page = makeActivityResponse({
+          recent_events: [
+            makeStoredEvent(50 + calls.length, {
+              event: `older.${cursor}`,
+            }),
+          ],
+          next_cursor: null,
+        });
+        return Promise.resolve(
+          new Response(JSON.stringify(page), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: null,
+    });
+
+    // Advance 15s -> fast poll fires and fails (503) using fresh 10:00:15Z bounds.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({
+      from: "2026-12-12T10:00:15.000Z",
+      to: "2026-12-13T10:00:15.000Z",
+      cursor: null,
+    });
+
+    // Advance 5s and click Load older events -> must stay pinned to snapshot 1 (10:00:00Z).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEqual({
+      from: "2026-12-12T10:00:00.000Z",
+      to: "2026-12-13T10:00:00.000Z",
+      cursor: "cursor-snap-1",
+    });
+
+    // Advance remaining 10s -> next poll at 10:00:30Z succeeds and updates pinned bounds.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(calls).toHaveLength(4);
+    expect(calls[3]).toEqual({
+      from: "2026-12-12T10:00:30.000Z",
+      to: "2026-12-13T10:00:30.000Z",
+      cursor: null,
+    });
+
+    // Advance 4s and click Load older events -> pinned to snapshot 3 (10:00:30Z).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(calls).toHaveLength(5);
+    expect(calls[4]).toEqual({
+      from: "2026-12-12T10:00:30.000Z",
+      to: "2026-12-13T10:00:30.000Z",
+      cursor: "cursor-snap-3",
+    });
+  });
+
+  it("keeps explicit custom timeBounds fixed across refresh and cursor pagination", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const calls: Array<{
+      readonly from: string | null;
+      readonly to: string | null;
+      readonly cursor: string | null;
+    }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [makeFleetState()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const cursor = parsed.searchParams.get("cursor");
+        calls.push({
+          from: parsed.searchParams.get("from"),
+          to: parsed.searchParams.get("to"),
+          cursor,
+        });
+        const payload = makeActivityResponse({
+          recent_events: [makeStoredEvent(cursor === null ? 201 : 200)],
+          next_cursor: cursor === null ? "cursor-custom-1" : null,
+        });
+        return Promise.resolve(
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/agents/octo-agent-alejandro%5Bbot%5D?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Load older events" }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(calls).toEqual([
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: null,
+      },
+      {
+        from: "2026-12-10T00:00:00Z",
+        to: "2026-12-12T00:00:00Z",
+        cursor: "cursor-custom-1",
+      },
+    ]);
+  });
+
+  it("derives overallStatus purely from fleet.updated SSE frames under StrictMode", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    const activity = makeActivityResponse({
+      overall_status: "active",
+      fleet_states: [
+        makeFleetState({ repo: "timfpark/fabrica", status: "active" }),
+        makeFleetState({
+          repo: "octo/demo",
+          run_id: "run-demo-2",
+          status: "idle",
+          stage: "idle",
+          stage_started_at: null,
+          issue_number: null,
+          pr_number: null,
+          model: null,
+          active_issue_count: 0,
+        }),
+      ],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: activity.fleet_states }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(activity), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter
+          initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}
+        >
+          <App />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    const heading = await screen.findByRole("heading", {
+      name: "octo-agent-alejandro[bot]",
+    });
+    const titleRow = heading.parentElement!;
+    await waitFor(() => {
+      expect(within(titleRow).getByText("Active")).toBeInTheDocument();
+    });
+
+    await waitFor(() => {
+      expect(
+        StubEventSource.instances.some((instance) => !instance.closed),
+      ).toBe(true);
+    });
+    const activeStream = StubEventSource.instances.find(
+      (instance) => !instance.closed,
+    )!;
+
+    // Transition timfpark/fabrica from active -> idle; rolled-up header status becomes Idle.
+    act(() => {
+      activeStream.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: makeFleetState({
+          repo: "timfpark/fabrica",
+          status: "idle",
+          stage: "idle",
+          stage_started_at: null,
+          issue_number: null,
+          pr_number: null,
+          model: null,
+          active_issue_count: 0,
+        }),
+      });
+    });
+
+    expect(within(titleRow).getByText("Idle")).toBeInTheDocument();
+
+    // Transition octo/demo from idle -> stale; rolled-up header status becomes Stale.
+    act(() => {
+      activeStream.emitNamedEvent(SSE_EVENT_FLEET_UPDATED, {
+        agent: makeFleetState({
+          repo: "octo/demo",
+          run_id: "run-demo-2",
+          status: "stale",
+          stage: "review",
+        }),
+      });
+    });
+
+    expect(within(titleRow).getByText("Stale")).toBeInTheDocument();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("resets previous agent data and displays loading state during agent-to-agent route transitions", async () => {
+    let resolveBeatriz: ((response: Response) => void) | null = null;
+
+    const alejandroActivity = makeActivityResponse({
+      agent: "octo-agent-alejandro[bot]",
+      overall_status: "active",
+      totals: {
+        authored_issues: 5,
+        merged_prs: 4,
+        reviews_submitted: 9,
+        escalations: 1,
+        active_execution_ms: 3_660_000,
+        total_ai_credits: 18.25,
+        total_input_tokens: 1_250_000,
+        total_output_tokens: 45_200,
+      },
+      recent_events: [
+        makeStoredEvent(401, {
+          agent: "octo-agent-alejandro[bot]",
+          event: "alejandro.only.event",
+        }),
+      ],
+      next_cursor: "cursor-alejandro-2",
+    });
+
+    const beatrizActivity = makeActivityResponse({
+      agent: "octo-agent-beatriz[bot]",
+      overall_status: "idle",
+      fleet_states: [
+        makeFleetState({
+          agent: "octo-agent-beatriz[bot]",
+          run_id: "run-beatriz-1",
+          status: "idle",
+          stage: "idle",
+          stage_started_at: null,
+          issue_number: null,
+          pr_number: null,
+          model: null,
+          active_issue_count: 0,
+        }),
+      ],
+      totals: {
+        authored_issues: 2,
+        merged_prs: 2,
+        reviews_submitted: 3,
+        escalations: 0,
+        active_execution_ms: 900_000,
+        total_ai_credits: 4.5,
+        total_input_tokens: 200_000,
+        total_output_tokens: 12_000,
+      },
+      recent_events: [
+        makeStoredEvent(501, {
+          agent: "octo-agent-beatriz[bot]",
+          event: "beatriz.only.event",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ agents: alejandroActivity.fleet_states }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      if (url.includes("/v1/agents/octo-agent-alejandro%5Bbot%5D/activity")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(alejandroActivity), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents/octo-agent-beatriz%5Bbot%5D/activity")) {
+        return new Promise<Response>((resolve) => {
+          resolveBeatriz = resolve;
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <Link to="/agents/octo-agent-beatriz%5Bbot%5D">Switch to Beatriz</Link>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("alejandro.only.event")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeInTheDocument();
+
+    // Navigate directly from Alejandro's detail page to Beatriz's detail page.
+    fireEvent.click(screen.getByRole("link", { name: "Switch to Beatriz" }));
+
+    // While Beatriz's snapshot is still pending, show loading state and hide Alejandro's data.
+    const beatrizHeading = await screen.findByRole("heading", {
+      name: "octo-agent-beatriz[bot]",
+    });
+    expect(screen.getByText("Loading agent activity")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Fetching cross-repository activity for octo-agent-beatriz[bot].",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("alejandro.only.event")).not.toBeInTheDocument();
+    expect(screen.queryByText("18.25")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(beatrizHeading.parentElement!).queryByText("Active"),
+    ).not.toBeInTheDocument();
+
+    // Resolving Beatriz's snapshot renders Beatriz's data cleanly.
+    expect(resolveBeatriz).not.toBeNull();
+    await act(async () => {
+      resolveBeatriz!(
+        new Response(JSON.stringify(beatrizActivity), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("beatriz.only.event")).toBeInTheDocument();
+    expect(screen.getByText("4.50")).toBeInTheDocument();
+    expect(
+      within(beatrizHeading.parentElement!).getByText("Idle"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Loading agent activity"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("alejandro.only.event")).not.toBeInTheDocument();
+  });
+
+  it("clears nextCursor and loadMoreError while repo or time-window scope reloads are in flight", async () => {
+    let resolveFabricaSnapshot: ((response: Response) => void) | null = null;
+    let resolveSevenDaySnapshot: ((response: Response) => void) | null = null;
+
+    const activityCalls: Array<{
+      readonly repo: string | null;
+      readonly cursor: string | null;
+    }> = [];
+
+    const allRepoSnapshot = makeActivityResponse({
+      recent_events: [
+        makeStoredEvent(601, {
+          event: "all.repo.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-all-repo-1",
+    });
+
+    const fabricaSnapshot = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(701, {
+          event: "fabrica.scoped.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-fabrica-1",
+    });
+
+    const fabricaPage2 = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(700, {
+          event: "fabrica.older.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: "cursor-fabrica-2",
+    });
+
+    const sevenDaySnapshot = makeActivityResponse({
+      fleet_states: [makeFleetState({ repo: "timfpark/fabrica" })],
+      recent_events: [
+        makeStoredEvent(801, {
+          event: "seven.day.event",
+          repo: "timfpark/fabrica",
+        }),
+      ],
+      next_cursor: null,
+    });
+
+    let fabricaSnapshotRequests = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ agents: allRepoSnapshot.fleet_states }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
+        );
+      }
+      if (url.includes("/v1/agents/") && url.includes("/activity")) {
+        const parsed = new URL(url);
+        const repo = parsed.searchParams.get("repo");
+        const cursor = parsed.searchParams.get("cursor");
+        activityCalls.push({ repo, cursor });
+
+        if (repo === null && cursor === "cursor-all-repo-1") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "transient" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (repo === "timfpark/fabrica" && cursor === null) {
+          fabricaSnapshotRequests += 1;
+          if (fabricaSnapshotRequests === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveFabricaSnapshot = resolve;
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveSevenDaySnapshot = resolve;
+          });
+        }
+        if (repo === "timfpark/fabrica" && cursor === "cursor-fabrica-1") {
+          return Promise.resolve(
+            new Response(JSON.stringify(fabricaPage2), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(allRepoSnapshot), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents/octo-agent-alejandro%5Bbot%5D"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("all.repo.event")).toBeInTheDocument();
+
+    // Trigger a load-more failure so both nextCursor and loadMoreError are populated.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 503");
+
+    // Switch repo scope via RepoBadge while the new snapshot remains pending.
+    const fabricaStrip = screen.getByRole("article", {
+      name: "Live status for octo-agent-alejandro[bot] on timfpark/fabrica",
+    });
+    fireEvent.click(
+      within(fabricaStrip).getByRole("button", { name: "timfpark/fabrica" }),
+    );
+
+    // While reloading for the new repo scope, old cursor, error, and events are cleared.
+    expect(screen.getByText("Loading agent activity")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("all.repo.event")).not.toBeInTheDocument();
+
+    // Resolve the repo-scoped snapshot and verify pagination uses the new scope's cursor.
+    expect(resolveFabricaSnapshot).not.toBeNull();
+    await act(async () => {
+      resolveFabricaSnapshot!(
+        new Response(JSON.stringify(fabricaSnapshot), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("fabrica.scoped.event")).toBeInTheDocument();
+
+    // Pagination on the resolved repo scope uses cursor-fabrica-1 and advances to cursor-fabrica-2.
+    fireEvent.click(screen.getByRole("button", { name: "Load older events" }));
+    expect(await screen.findByText("fabrica.older.event")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Load older events" }),
+    ).toBeEnabled();
+
+    // Change the time window to 7d while its fetch stays pending -> cursor is cleared again.
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    expect(screen.getByText("Loading agent activity")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Load older events" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("fabrica.scoped.event")).not.toBeInTheDocument();
+
+    expect(resolveSevenDaySnapshot).not.toBeNull();
+    await act(async () => {
+      resolveSevenDaySnapshot!(
+        new Response(JSON.stringify(sevenDaySnapshot), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("seven.day.event")).toBeInTheDocument();
+    expect(
+      activityCalls.some(
+        (call) =>
+          call.repo === "timfpark/fabrica" &&
+          call.cursor === "cursor-all-repo-1",
+      ),
+    ).toBe(false);
   });
 });

@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
@@ -92,6 +98,14 @@ function makeKpisSummary(
       human_wait_ms: makeDist(300_000),
       unattributed_gap_ms: makeDist(60_000),
       rework_ms: makeDist(480_000, { count: 3 }),
+    },
+    active_work: {
+      issue_count: 2,
+      in_progress_count: 0,
+      awaiting_human_merge_count: 1,
+      escalated_count: 1,
+      total_active_agent_execution_ms: 1_800_000,
+      total_human_wait_ms: 39_600_000,
     },
     escalations_by_reason: {
       ci_timeout: 2,
@@ -406,6 +420,8 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
 
 describe("KpisPage (/kpis)", () => {
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -437,13 +453,22 @@ describe("KpisPage (/kpis)", () => {
     );
     expect(screen.getByTestId("kpi-escalations-total")).toHaveTextContent("3");
 
-    // 7-bucket stacked phase-wait SVG bar and orthogonal rework callout.
+    // 7-bucket stacked phase-wait SVG bar, sample scope, rework callout, and active/escalated work callout.
     expect(
       screen.getByRole("img", {
         name: /7-bucket additive mean phase-wait breakdown/,
       }),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
+      /Per-issue means over 4 of 12 merged issues with reconciled phase telemetry \(8 pre-telemetry excluded to prevent zero-dilution\)/,
+    );
     expect(screen.getByTestId("rework-callout")).toHaveTextContent("8m 00s");
+    const activeCallout = screen.getByTestId("active-work-callout");
+    expect(activeCallout).toHaveTextContent("30m 00s");
+    expect(activeCallout).toHaveTextContent("11h 00m");
+    expect(activeCallout).toHaveTextContent(
+      /1 awaiting human merge, 1 escalated/,
+    );
 
     // Escalations & AI Spend panel.
     expect(screen.getByText("ci_timeout")).toBeInTheDocument();
@@ -565,6 +590,37 @@ describe("KpisPage (/kpis)", () => {
     await waitFor(() => {
       expect(spy.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
     });
+  });
+
+  it("clarifies when no active or escalated issues are in flight", async () => {
+    stubKpisFetch({
+      kpis: makeKpisSummary({
+        merged_prs: 4,
+        active_work: {
+          issue_count: 0,
+          in_progress_count: 0,
+          awaiting_human_merge_count: 0,
+          escalated_count: 0,
+          total_active_agent_execution_ms: 0,
+          total_human_wait_ms: 0,
+        },
+      }),
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("active-work-callout")).toHaveTextContent(
+        /No active, awaiting-human-merge, or escalated issues are currently in flight/,
+      );
+    });
+    expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
+      /Per-issue means over 4 merged issues with reconciled phase telemetry\./,
+    );
   });
 
   it("renders Review Effectiveness calibration and Rolling Command & CI Baselines with SVG sparklines", async () => {
@@ -734,5 +790,110 @@ describe("KpisPage (/kpis)", () => {
     expect(container.querySelectorAll("script")).toHaveLength(0);
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("recomputes rolling preset timeBounds across all KPIs and baseline panels on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Slow poll interval on /kpis is 60s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    const endpoints = [
+      "/v1/kpis/summary",
+      "/v1/locks/health",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ];
+    for (const endpoint of endpoints) {
+      const bounds = recordedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([
+        {
+          from: "2026-12-06T10:00:00.000Z",
+          to: "2026-12-13T10:00:00.000Z",
+        },
+        {
+          from: "2026-12-06T10:01:00.000Z",
+          to: "2026-12-13T10:01:00.000Z",
+        },
+      ]);
+    }
+  });
+
+  it("keeps explicit custom timeBounds fixed across all KPIs and baseline panels on poll refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-12-10T00:00:00Z&to=2026-12-12T00:00:00Z",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    const endpoints = [
+      "/v1/kpis/summary",
+      "/v1/locks/health",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/commands",
+      "/v1/baselines/ci",
+    ];
+    for (const endpoint of endpoints) {
+      const bounds = recordedUrls
+        .filter((url) => url.includes(endpoint))
+        .map((url) => {
+          const parsed = new URL(url);
+          return {
+            from: parsed.searchParams.get("from"),
+            to: parsed.searchParams.get("to"),
+          };
+        });
+      expect(bounds).toEqual([
+        {
+          from: "2026-12-10T00:00:00Z",
+          to: "2026-12-12T00:00:00Z",
+        },
+        {
+          from: "2026-12-10T00:00:00Z",
+          to: "2026-12-12T00:00:00Z",
+        },
+      ]);
+    }
   });
 });

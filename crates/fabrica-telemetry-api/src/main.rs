@@ -57,7 +57,8 @@ struct ServeArgs {
     #[arg(
         long,
         env = "FABRICA_TELEMETRY_DATABASE_URL",
-        default_value = DEFAULT_DATABASE_URL
+        default_value = DEFAULT_DATABASE_URL,
+        hide_env_values = true
     )]
     database_url: String,
 
@@ -234,6 +235,7 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
     if let Some(ref secret) = read_secret {
         redactor.register(secret);
     }
+    redactor.register_url_credentials(&args.database_url);
 
     let auth_policy = if args.migrate_only {
         fabrica_telemetry::ResolvedAuthPolicy::default()
@@ -254,13 +256,14 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
     };
 
     let auto_migrate = !args.no_migrate;
-    let store: Arc<dyn TelemetryStore> = match open_store(&args.database_url, auto_migrate).await {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("error: {}", redactor.redact(&err));
-            return ExitCode::FAILURE;
-        }
-    };
+    let store: Arc<dyn TelemetryStore> =
+        match open_store(&args.database_url, auto_migrate, &redactor).await {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("error: {}", redactor.redact(&err));
+                return ExitCode::FAILURE;
+            }
+        };
 
     if args.migrate_only {
         match store.schema_version().await {
@@ -363,22 +366,27 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
 async fn open_store(
     database_url: &str,
     auto_migrate: bool,
+    redactor: &SecretRedactor,
 ) -> Result<Arc<dyn TelemetryStore>, String> {
     let trimmed = database_url.trim();
     if trimmed.is_empty() {
         return Err("FABRICA_TELEMETRY_DATABASE_URL must not be empty".to_string());
     }
 
+    let mut local_redactor = redactor.clone();
+    local_redactor.register_url_credentials(trimmed);
+
     if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
         let config = PostgresStoreConfig::new(trimmed).with_run_migrations(auto_migrate);
         let store = PostgresTelemetryStore::connect(config)
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| local_redactor.redact(&err.to_string()))?;
         return Ok(Arc::new(store));
     }
 
     if trimmed == ":memory:" || trimmed == "sqlite://:memory:" {
-        let store = SqliteTelemetryStore::open_in_memory().map_err(|err| err.to_string())?;
+        let store = SqliteTelemetryStore::open_in_memory()
+            .map_err(|err| local_redactor.redact(&err.to_string()))?;
         return Ok(Arc::new(store));
     }
 
@@ -387,16 +395,27 @@ async fn open_store(
             return Err("invalid sqlite:// URL: path must not be empty".to_string());
         }
         PathBuf::from(rest)
-    } else if trimmed.contains("://") {
-        return Err(format!(
-            "unsupported database URL scheme in '{trimmed}'; expected sqlite://, file path, postgres://, or postgresql://"
-        ));
+    } else if let Some((scheme, _)) = trimmed.split_once("://") {
+        let is_valid_scheme = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_valid_scheme {
+            return Err(format!(
+                "unsupported database URL scheme '{scheme}://'; expected sqlite://, file path, postgres://, or postgresql://"
+            ));
+        }
+        return Err(
+            "unsupported database URL scheme; expected sqlite://, file path, postgres://, or postgresql://"
+                .to_string(),
+        );
     } else {
         PathBuf::from(trimmed)
     };
 
     let config = SqliteStoreConfig::new(sqlite_path).with_auto_migrate(auto_migrate);
-    let store = SqliteTelemetryStore::open_with_config(&config).map_err(|err| err.to_string())?;
+    let store = SqliteTelemetryStore::open_with_config(&config)
+        .map_err(|err| local_redactor.redact(&err.to_string()))?;
     Ok(Arc::new(store))
 }
 
@@ -480,5 +499,53 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
         if shutdown.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_store_unsupported_scheme_omits_raw_url_and_credentials() {
+        let redactor = SecretRedactor::new();
+
+        let err = open_store(
+            "mysql://admin:secret-mysql-unit-pw@db.example.internal:3306/telemetry",
+            false,
+            &redactor,
+        )
+        .await
+        .err()
+        .expect("mysql scheme should be rejected");
+        assert!(!err.contains("secret-mysql-unit-pw"));
+        assert!(!err.contains("db.example.internal"));
+        assert!(err.contains("unsupported database URL scheme 'mysql://'"));
+
+        let malformed_err = open_store(
+            "user:secret-malformed-unit-pw@db.example.internal/db?next=http://other",
+            false,
+            &redactor,
+        )
+        .await
+        .err()
+        .expect("malformed scheme should be rejected");
+        assert!(!malformed_err.contains("secret-malformed-unit-pw"));
+        assert!(!malformed_err.contains("db.example.internal"));
+        assert!(malformed_err.contains("unsupported database URL scheme;"));
+    }
+
+    #[tokio::test]
+    async fn open_store_malformed_postgres_url_redacts_password() {
+        let redactor = SecretRedactor::new();
+        let err = open_store(
+            "postgres://admin:secret-pg-unit-pw@db.example.internal:notaport/telemetry",
+            false,
+            &redactor,
+        )
+        .await
+        .err()
+        .expect("malformed postgres URL should fail");
+        assert!(!err.contains("secret-pg-unit-pw"));
     }
 }

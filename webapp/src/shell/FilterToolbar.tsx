@@ -11,7 +11,7 @@ export function FilterToolbar() {
   const { pathname } = useLocation();
   const {
     filters,
-    timeBounds,
+    getTimeBounds,
     setRepo,
     setAgent,
     setWindowPreset,
@@ -28,17 +28,20 @@ export function FilterToolbar() {
     filters.window === "custom",
   );
   const [fromDraft, setFromDraft] = useState<string>(
-    filters.from ?? timeBounds.from,
+    () => filters.from ?? getTimeBounds().from,
   );
-  const [toDraft, setToDraft] = useState<string>(filters.to ?? timeBounds.to);
+  const [toDraft, setToDraft] = useState<string>(
+    () => filters.to ?? getTimeBounds().to,
+  );
   const [customError, setCustomError] = useState<string | null>(null);
 
   const showAgentFilter = routeSupportsAgentFilter(pathname);
   const isCustomEditorVisible = customOpen || filters.window === "custom";
 
   function handleOpenCustom(): void {
-    setFromDraft(filters.from ?? timeBounds.from);
-    setToDraft(filters.to ?? timeBounds.to);
+    const currentBounds = getTimeBounds();
+    setFromDraft(filters.from ?? currentBounds.from);
+    setToDraft(filters.to ?? currentBounds.to);
     setCustomError(null);
     setCustomOpen(true);
   }

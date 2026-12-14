@@ -1,10 +1,12 @@
 use chrono::{DateTime, Utc};
+use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::events;
 use fabrica_core::telemetry_api::{
-    AgentRoleFilter, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary, IssuesQuery,
-    KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput, compute_duration_distribution,
-    compute_fleet_liveness, decompose_issue_timeline,
+    ActiveWorkSummary, AgentRoleFilter, FleetAgentStatus, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssuesQuery, KpisSummaryResponse, PaginationQuery,
+    PhaseBreakdownSummary, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    TimelineDecompositionInput, compute_duration_distribution, compute_fleet_liveness,
+    decompose_issue_timeline,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,6 +135,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         }
 
         let mut active_conwip: u64 = 0;
+        let mut active_work = ActiveWorkSummary::default();
         let mut lead_times: Vec<u64> = Vec::new();
         let mut cycle_times: Vec<u64> = Vec::new();
         let mut triage_waits: Vec<u64> = Vec::new();
@@ -153,8 +156,33 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 IssueLifecycleStatus::InProgress
                     | IssueLifecycleStatus::AwaitingReview
                     | IssueLifecycleStatus::AwaitingHumanMerge
+                    | IssueLifecycleStatus::Escalated
             ) {
-                active_conwip = active_conwip.saturating_add(1);
+                active_work.issue_count = active_work.issue_count.saturating_add(1);
+                match lc.status {
+                    IssueLifecycleStatus::InProgress | IssueLifecycleStatus::AwaitingReview => {
+                        active_conwip = active_conwip.saturating_add(1);
+                        active_work.in_progress_count =
+                            active_work.in_progress_count.saturating_add(1);
+                    }
+                    IssueLifecycleStatus::AwaitingHumanMerge => {
+                        active_conwip = active_conwip.saturating_add(1);
+                        active_work.awaiting_human_merge_count =
+                            active_work.awaiting_human_merge_count.saturating_add(1);
+                    }
+                    IssueLifecycleStatus::Escalated => {
+                        active_work.escalated_count = active_work.escalated_count.saturating_add(1);
+                    }
+                    _ => {}
+                }
+
+                let phases = self.resolve_lifecycle_phases(&lc, now).await?;
+                active_work.total_active_agent_execution_ms = active_work
+                    .total_active_agent_execution_ms
+                    .saturating_add(phases.active_agent_execution_ms);
+                active_work.total_human_wait_ms = active_work
+                    .total_human_wait_ms
+                    .saturating_add(phases.human_wait_ms);
                 continue;
             }
 
@@ -169,7 +197,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
 
             let key = MergedPrKey::Issue(lc.repo.clone(), lc.issue_number);
             merged_keys.insert(key.clone());
-            if lc.handoff_at.is_some() {
+            if lc.handoff_at.is_some() || is_human_merger(lc.merged_by.as_deref()) {
                 human_merged_keys.insert(key);
             }
 
@@ -185,14 +213,20 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
             if let Some(ct) = phases.cycle_time_ms {
                 cycle_times.push(ct);
             }
-            triage_waits.push(phases.pre_claim_triage_wait_ms);
-            backlog_waits.push(phases.pre_claim_backlog_wait_ms);
-            active_execs.push(phases.active_agent_execution_ms);
-            ci_waits.push(phases.remote_ci_wait_ms);
-            review_waits.push(phases.peer_review_queue_wait_ms);
-            human_waits.push(phases.human_wait_ms);
-            unattributed_gaps.push(phases.unattributed_gap_ms);
-            reworks.push(phases.rework_ms);
+            // Exclude merged issues lacking reconciled post-claim phase telemetry (e.g.
+            // pre-telemetry GitHub-only merges) from the 7-bucket + rework distributions so
+            // they do not inject artificial 0ms samples while preserving the 7-bucket additive
+            // invariant across the sampled cohort.
+            if has_post_claim_phase_telemetry(&phases) {
+                triage_waits.push(phases.pre_claim_triage_wait_ms);
+                backlog_waits.push(phases.pre_claim_backlog_wait_ms);
+                active_execs.push(phases.active_agent_execution_ms);
+                ci_waits.push(phases.remote_ci_wait_ms);
+                review_waits.push(phases.peer_review_queue_wait_ms);
+                human_waits.push(phases.human_wait_ms);
+                unattributed_gaps.push(phases.unattributed_gap_ms);
+                reworks.push(phases.rework_ms);
+            }
         }
 
         // Fall back to live fleet snapshot active_issue_count when no active issue_lifecycles
@@ -240,6 +274,7 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
                 unattributed_gap_ms: compute_duration_distribution(&unattributed_gaps),
                 rework_ms: compute_duration_distribution(&reworks),
             },
+            active_work,
             escalations_by_reason,
             total_ai_credits,
             credits_per_merge,
@@ -361,6 +396,23 @@ async fn collect_all_issue_lifecycles<S: TelemetryStore + ?Sized>(
     }
 
     Ok(all)
+}
+
+fn has_post_claim_phase_telemetry(phases: &ResolvedPhases) -> bool {
+    phases.cycle_time_ms.is_some()
+        || phases.active_agent_execution_ms > 0
+        || phases.remote_ci_wait_ms > 0
+        || phases.peer_review_queue_wait_ms > 0
+        || phases.human_wait_ms > 0
+        || phases.unattributed_gap_ms > 0
+        || phases.rework_ms > 0
+}
+
+fn is_human_merger(merged_by: Option<&str>) -> bool {
+    merged_by
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .is_some_and(|login| !is_bot_login(login))
 }
 
 fn normalize_filter(opt: Option<&str>) -> Option<&str> {
@@ -964,5 +1016,412 @@ mod tests {
             Some(300_000.0)
         );
         assert_eq!(summary.active_conwip, 2);
+    }
+
+    fn make_untracked_merged_lifecycle(
+        repo: &str,
+        issue_number: u64,
+        merged_at: DateTime<Utc>,
+        lead_time_ms: u64,
+        merged_by: Option<&str>,
+    ) -> IssueLifecycleSummary {
+        IssueLifecycleSummary {
+            repo: repo.to_string(),
+            issue_number,
+            issue_trace_id: compute_issue_trace_id(repo, issue_number),
+            status: IssueLifecycleStatus::Merged,
+            owner_agent: None,
+            pr_number: Some(issue_number + 100),
+            issue_created_at: Some(
+                merged_at - chrono::Duration::milliseconds(lead_time_ms.cast_signed()),
+            ),
+            triage_completed_at: None,
+            first_claimed_at: None,
+            pr_opened_at: None,
+            handoff_at: None,
+            merged_at: Some(merged_at),
+            closed_at: Some(merged_at),
+            merged_by: merged_by.map(ToString::to_string),
+            lead_time_ms: Some(lead_time_ms),
+            cycle_time_ms: None,
+            pre_claim_triage_wait_ms: 0,
+            pre_claim_backlog_wait_ms: lead_time_ms,
+            active_agent_execution_ms: 0,
+            remote_ci_wait_ms: 0,
+            peer_review_queue_wait_ms: 0,
+            human_wait_ms: 0,
+            unattributed_gap_ms: 0,
+            rework_ms: 0,
+            rework_rounds: 0,
+            review_rounds: 0,
+            escalation_count: 0,
+            total_ai_credits: 0.0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            updated_at: merged_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn excludes_untracked_pre_telemetry_merges_from_phase_breakdown_without_zero_dilution() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // 4 pre-telemetry merged issues (no runner claim, cycle_time_ms = None, 0 post-claim phases)
+        for issue_num in 1..=4 {
+            let untracked = make_untracked_merged_lifecycle(
+                "octo/alpha",
+                issue_num,
+                dt("2026-12-12T09:00:00Z"),
+                10_000_000,
+                Some("maintainer-tim"),
+            );
+            store.upsert_issue_lifecycle(&untracked).await.unwrap();
+        }
+
+        // 3 tracked merged issues with real post-claim execution and human wait
+        let tracked_specs = [
+            (10, 600_000_u64, 300_000_u64, 60_000_u64),
+            (11, 900_000_u64, 600_000_u64, 0_u64),
+            (12, 1_200_000_u64, 900_000_u64, 120_000_u64),
+        ];
+        for (issue_num, lead_ms, cycle_ms, rework_ms) in tracked_specs {
+            let tracked = make_merged_lifecycle(
+                "octo/alpha",
+                issue_num,
+                "octo-agent-alejandro[bot]",
+                dt("2026-12-12T10:00:00Z"),
+                Some(dt("2026-12-12T09:50:00Z")),
+                lead_ms,
+                cycle_ms,
+                rework_ms,
+            );
+            store.upsert_issue_lifecycle(&tracked).await.unwrap();
+        }
+
+        let service = KpisQueryService::new(store);
+        let summary = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        // Throughput and lead time still reflect all 7 merged issues.
+        assert_eq!(summary.merged_prs, 7);
+        assert_eq!(summary.lead_time_ms.count, 7);
+        assert_eq!(summary.cycle_time_ms.count, 3);
+
+        // Phase breakdown samples ONLY the 3 tracked issues — zero-dilution eliminated.
+        let pb = &summary.phase_breakdown;
+        assert_eq!(pb.pre_claim_triage_wait_ms.count, 3);
+        assert_eq!(pb.pre_claim_backlog_wait_ms.count, 3);
+        assert_eq!(pb.active_agent_execution_ms.count, 3);
+        assert_eq!(pb.remote_ci_wait_ms.count, 3);
+        assert_eq!(pb.peer_review_queue_wait_ms.count, 3);
+        assert_eq!(pb.human_wait_ms.count, 3);
+        assert_eq!(pb.unattributed_gap_ms.count, 3);
+        assert_eq!(pb.rework_ms.count, 3);
+
+        // Active execution for the 3 tracked issues is [150_000, 300_000, 450_000]
+        assert_eq!(pb.active_agent_execution_ms.mean_ms, Some(300_000.0));
+        assert_eq!(pb.active_agent_execution_ms.p50_ms, Some(300_000.0));
+        // Human wait for the 3 tracked issues is [30_000, 60_000, 90_000]
+        assert_eq!(pb.human_wait_ms.mean_ms, Some(60_000.0));
+        assert_eq!(pb.human_wait_ms.p50_ms, Some(60_000.0));
+        // Rework for the 3 tracked issues is [0, 60_000, 120_000]
+        assert_eq!(pb.rework_ms.mean_ms, Some(60_000.0));
+        assert_eq!(pb.rework_ms.p50_ms, Some(60_000.0));
+
+        // 7-bucket additive invariant holds over the sampled 3-issue cohort
+        // (tracked lead times: [600_000, 900_000, 1_200_000] -> cohort mean = 900_000).
+        let seven_bucket_mean_sum = pb.pre_claim_triage_wait_ms.mean_ms.unwrap()
+            + pb.pre_claim_backlog_wait_ms.mean_ms.unwrap()
+            + pb.active_agent_execution_ms.mean_ms.unwrap()
+            + pb.remote_ci_wait_ms.mean_ms.unwrap()
+            + pb.peer_review_queue_wait_ms.mean_ms.unwrap()
+            + pb.human_wait_ms.mean_ms.unwrap()
+            + pb.unattributed_gap_ms.mean_ms.unwrap();
+        assert!((seven_bucket_mean_sum - 900_000.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn returns_empty_phase_breakdown_when_all_merges_lack_post_claim_telemetry() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        for issue_num in 1..=2 {
+            store
+                .upsert_issue_lifecycle(&make_untracked_merged_lifecycle(
+                    "octo/alpha",
+                    issue_num,
+                    dt("2026-12-12T09:00:00Z"),
+                    3_600_000,
+                    Some("maintainer-tim"),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let service = KpisQueryService::new(store);
+        let summary = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.merged_prs, 2);
+        assert_eq!(summary.lead_time_ms.count, 2);
+        assert_eq!(summary.cycle_time_ms.count, 0);
+        assert_eq!(summary.phase_breakdown.pre_claim_backlog_wait_ms.count, 0);
+        assert_eq!(summary.phase_breakdown.active_agent_execution_ms.count, 0);
+        assert!(
+            summary
+                .phase_breakdown
+                .active_agent_execution_ms
+                .mean_ms
+                .is_none()
+        );
+        assert!(
+            summary
+                .phase_breakdown
+                .active_agent_execution_ms
+                .p50_ms
+                .is_none()
+        );
+        assert_eq!(summary.phase_breakdown.rework_ms.count, 0);
+    }
+
+    #[tokio::test]
+    async fn counts_human_merged_prs_from_non_bot_merged_by_and_deduplicates() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // #22: no handoff_at, no PR_MERGED_RECONCILED, but authoritative merged_by is human
+        let mut lc_human_no_handoff = make_merged_lifecycle(
+            "octo/alpha",
+            22,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-12T10:00:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_human_no_handoff.merged_by = Some("maintainer-tim".to_string());
+
+        // #23: both handoff_at + human merged_by + PR_MERGED_RECONCILED -> deduplicated to 1
+        let lc_human_with_handoff = make_merged_lifecycle(
+            "octo/alpha",
+            23,
+            "octo-agent-beatriz[bot]",
+            dt("2026-12-12T10:10:00Z"),
+            Some(dt("2026-12-12T10:05:00Z")),
+            100_000,
+            60_000,
+            0,
+        );
+
+        // #24: autonomous bot merge (lowercase [bot]) -> NOT human-merged
+        let lc_bot_lower = make_merged_lifecycle(
+            "octo/alpha",
+            24,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-12T10:20:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+
+        // #25: autonomous bot merge (uppercase [BOT]) -> NOT human-merged
+        let mut lc_bot_upper = make_merged_lifecycle(
+            "octo/alpha",
+            25,
+            "octo-agent-beatriz[bot]",
+            dt("2026-12-12T10:30:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_bot_upper.merged_by = Some("Octo-Agent-Beatriz[BOT]".to_string());
+
+        // #26: blank merged_by and no handoff_at -> NOT human-merged
+        let mut lc_blank_merger = make_merged_lifecycle(
+            "octo/alpha",
+            26,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-12T10:40:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_blank_merger.merged_by = Some("   ".to_string());
+
+        for lc in [
+            lc_human_no_handoff,
+            lc_human_with_handoff,
+            lc_bot_lower,
+            lc_bot_upper,
+            lc_blank_merger,
+        ] {
+            store.upsert_issue_lifecycle(&lc).await.unwrap();
+        }
+
+        store
+            .ingest_events(&[make_event(
+                "ev-23-rec",
+                "octo/alpha",
+                "fabrica-reconciler",
+                events::PR_MERGED_RECONCILED,
+                Some(23),
+                Some(123),
+                dt("2026-12-12T10:10:00Z"),
+                Map::new(),
+            )])
+            .await
+            .unwrap();
+
+        let service = KpisQueryService::new(store);
+        let all = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(all.merged_prs, 5);
+        assert_eq!(all.human_merged_prs, 2);
+
+        // Per-agent slice for alejandro includes #22 (human-merged via merged_by), #24, #26
+        let alejandro = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    agent: Some("octo-agent-alejandro[bot]".to_string()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alejandro.merged_prs, 3);
+        assert_eq!(alejandro.human_merged_prs, 1);
+    }
+
+    #[tokio::test]
+    async fn surfaces_active_awaiting_human_and_escalated_work_time_separately() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-12T12:00:00Z");
+
+        // #128: Escalated (23m active agent execution, 9.5h human wait)
+        let mut lc_escalated = make_merged_lifecycle(
+            "octo/alpha",
+            128,
+            "octo-agent-alejandro[bot]",
+            now,
+            None,
+            0,
+            0,
+            0,
+        );
+        lc_escalated.status = IssueLifecycleStatus::Escalated;
+        lc_escalated.merged_at = None;
+        lc_escalated.closed_at = None;
+        lc_escalated.merged_by = None;
+        lc_escalated.lead_time_ms = None;
+        lc_escalated.cycle_time_ms = None;
+        lc_escalated.active_agent_execution_ms = 1_380_000;
+        lc_escalated.human_wait_ms = 34_200_000;
+
+        // #21: AwaitingHumanMerge (7m active agent execution, 1.5h human wait)
+        let mut lc_handoff = make_merged_lifecycle(
+            "octo/beta",
+            21,
+            "octo-agent-beatriz[bot]",
+            now,
+            Some(dt("2026-12-12T10:30:00Z")),
+            0,
+            0,
+            0,
+        );
+        lc_handoff.status = IssueLifecycleStatus::AwaitingHumanMerge;
+        lc_handoff.merged_at = None;
+        lc_handoff.closed_at = None;
+        lc_handoff.merged_by = None;
+        lc_handoff.lead_time_ms = None;
+        lc_handoff.cycle_time_ms = None;
+        lc_handoff.active_agent_execution_ms = 420_000;
+        lc_handoff.human_wait_ms = 5_400_000;
+
+        // #30: InProgress (3m active agent execution, 0 human wait)
+        let mut lc_in_progress = make_merged_lifecycle(
+            "octo/alpha",
+            30,
+            "octo-agent-alejandro[bot]",
+            now,
+            None,
+            0,
+            0,
+            0,
+        );
+        lc_in_progress.status = IssueLifecycleStatus::InProgress;
+        lc_in_progress.merged_at = None;
+        lc_in_progress.closed_at = None;
+        lc_in_progress.merged_by = None;
+        lc_in_progress.lead_time_ms = None;
+        lc_in_progress.cycle_time_ms = None;
+        lc_in_progress.active_agent_execution_ms = 180_000;
+        lc_in_progress.human_wait_ms = 0;
+
+        // #31: Open unclaimed (must not appear in active_work or active_conwip)
+        let mut lc_open = make_untracked_merged_lifecycle("octo/alpha", 31, now, 0, None);
+        lc_open.status = IssueLifecycleStatus::Open;
+        lc_open.merged_at = None;
+        lc_open.closed_at = None;
+        lc_open.lead_time_ms = None;
+
+        // #32: Closed without merge (must not appear in active_work or merged_prs)
+        let mut lc_closed = make_untracked_merged_lifecycle("octo/alpha", 32, now, 100_000, None);
+        lc_closed.status = IssueLifecycleStatus::Closed;
+        lc_closed.merged_at = None;
+
+        for lc in [lc_escalated, lc_handoff, lc_in_progress, lc_open, lc_closed] {
+            store.upsert_issue_lifecycle(&lc).await.unwrap();
+        }
+
+        let service = KpisQueryService::new(store);
+        let all = service
+            .get_kpis_summary(&TimeRangeQuery::default(), now)
+            .await
+            .unwrap();
+
+        assert_eq!(all.merged_prs, 0);
+        // active_conwip counts InProgress + AwaitingReview + AwaitingHumanMerge (excludes Escalated)
+        assert_eq!(all.active_conwip, 2);
+        // Merged phase breakdown stays uncontaminated by in-flight / escalated lifecycles
+        assert_eq!(all.phase_breakdown.active_agent_execution_ms.count, 0);
+        assert_eq!(all.phase_breakdown.human_wait_ms.count, 0);
+
+        assert_eq!(all.active_work.issue_count, 3);
+        assert_eq!(all.active_work.in_progress_count, 1);
+        assert_eq!(all.active_work.awaiting_human_merge_count, 1);
+        assert_eq!(all.active_work.escalated_count, 1);
+        assert_eq!(all.active_work.total_active_agent_execution_ms, 1_980_000);
+        assert_eq!(all.active_work.total_human_wait_ms, 39_600_000);
+
+        // Single-repo slice (octo/alpha) sees only #128 (Escalated) and #30 (InProgress)
+        let alpha = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alpha.active_conwip, 1);
+        assert_eq!(alpha.active_work.issue_count, 2);
+        assert_eq!(alpha.active_work.in_progress_count, 1);
+        assert_eq!(alpha.active_work.awaiting_human_merge_count, 0);
+        assert_eq!(alpha.active_work.escalated_count, 1);
+        assert_eq!(alpha.active_work.total_active_agent_execution_ms, 1_560_000);
+        assert_eq!(alpha.active_work.total_human_wait_ms, 34_200_000);
     }
 }

@@ -1,20 +1,11 @@
 use crate::convert::{agent_role_to_str, format_ts, opt_u64_to_i64, u64_to_i64};
-use fabrica_core::telemetry::{
-    HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, event_fields, events, sha256_hex,
+use fabrica_core::telemetry::{HostProfile, LogRecord, RunnerHeartbeatFields, RunnerState, events};
+use fabrica_core::telemetry_api::{
+    ExecutionBaselineRecord, IssueParticipantRecord, TelemetryStoreError,
+    project_execution_baseline as core_project_execution_baseline,
 };
-use fabrica_core::telemetry_api::{IssueParticipantRecord, TelemetryStoreError};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
-
-/// Computes a deterministic 16-hex hash for a [`HostProfile`].
-pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
-    let canonical = format!(
-        "{}:{}:{}:{}",
-        profile.os, profile.arch, profile.cpu_count, profile.containerized
-    );
-    let digest = sha256_hex(canonical.as_bytes());
-    digest[..16].to_string()
-}
 
 /// Projects `runner.heartbeat` and `runner.stopped` events into `agent_fleet_state`.
 pub fn project_fleet_state(
@@ -219,148 +210,14 @@ pub fn upsert_participant_tx(
     Ok(())
 }
 
-/// Projects `command.completed`, `ci.check.completed`, and `ci.run.completed` into `execution_baselines`.
-pub fn project_execution_baseline(
+/// Inserts a single [`ExecutionBaselineRecord`] within an active transaction, returning
+/// `1` if newly inserted or `0` if an entry with the same `event_id` already exists.
+pub fn insert_baseline_tx(
     tx: &Transaction<'_>,
-    record: &LogRecord,
-) -> Result<(), TelemetryStoreError> {
-    let field_str = |key: &str| -> Option<String> {
-        record
-            .fields
-            .get(key)
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-    };
-
-    let (
-        source,
-        category,
-        command_fingerprint,
-        check_name,
-        cache_state,
-        host_profile_hash,
-        runner_label,
-        branch_context,
-        duration_ms,
-        exit_code,
-        conclusion,
-    ) = match record.event.as_str() {
-        events::COMMAND_COMPLETED => {
-            let Some(duration_ms) = record
-                .fields
-                .get(event_fields::DURATION_MS)
-                .and_then(Value::as_u64)
-            else {
-                return Ok(());
-            };
-            let source = field_str(event_fields::SOURCE).unwrap_or_else(|| "command".to_string());
-            let category = field_str("category");
-            let command_fingerprint = field_str("command_fingerprint");
-            let cache_state = field_str("cache_state");
-            let host_profile_hash = field_str("host_profile_hash").or_else(|| {
-                record
-                    .fields
-                    .get("host_profile")
-                    .and_then(|v| serde_json::from_value::<HostProfile>(v.clone()).ok())
-                    .map(|hp| compute_host_profile_hash(&hp))
-            });
-            let branch_context = field_str("branch_context").or_else(|| {
-                if record.merge_commit_sha.is_some() {
-                    Some("main".to_string())
-                } else if record.pr_number.is_some() {
-                    Some("pr".to_string())
-                } else {
-                    None
-                }
-            });
-            let exit_code = record
-                .fields
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok());
-            let conclusion = field_str("conclusion").or_else(|| {
-                record
-                    .fields
-                    .get("passed")
-                    .and_then(Value::as_bool)
-                    .map(|p| if p { "passed" } else { "failed" }.to_string())
-            });
-            (
-                source,
-                category,
-                command_fingerprint,
-                None,
-                cache_state,
-                host_profile_hash,
-                None,
-                branch_context,
-                duration_ms,
-                exit_code,
-                conclusion,
-            )
-        }
-        events::CI_CHECK_COMPLETED => {
-            let Some(duration_ms) = record
-                .fields
-                .get(event_fields::DURATION_MS)
-                .and_then(Value::as_u64)
-            else {
-                return Ok(());
-            };
-            let source = field_str(event_fields::SOURCE).unwrap_or_else(|| "ci_check".to_string());
-            let check_name = field_str("check_name");
-            let runner_label = field_str("runner_label");
-            let branch_context = field_str("branch_context");
-            let conclusion = field_str("conclusion");
-            (
-                source,
-                None,
-                None,
-                check_name,
-                None,
-                None,
-                runner_label,
-                branch_context,
-                duration_ms,
-                None,
-                conclusion,
-            )
-        }
-        events::CI_RUN_COMPLETED => {
-            let Some(duration_ms) = record
-                .fields
-                .get(event_fields::WAIT_MS)
-                .or_else(|| record.fields.get("ci_wait_ms"))
-                .or_else(|| record.fields.get(event_fields::DURATION_MS))
-                .and_then(Value::as_u64)
-            else {
-                return Ok(());
-            };
-            let source = field_str(event_fields::SOURCE).unwrap_or_else(|| "ci_run".to_string());
-            let check_name = field_str("check_name")
-                .or_else(|| field_str("workflow_name"))
-                .or_else(|| Some("ci_run".to_string()));
-            let runner_label = field_str("runner_label");
-            let branch_context = field_str("branch_context");
-            let conclusion = field_str("outcome").or_else(|| field_str("conclusion"));
-            (
-                source,
-                None,
-                None,
-                check_name,
-                None,
-                None,
-                runner_label,
-                branch_context,
-                duration_ms,
-                None,
-                conclusion,
-            )
-        }
-        _ => return Ok(()),
-    };
-
-    let duration_i64 = u64_to_i64(duration_ms, "duration_ms")?;
+    agent: &str,
+    baseline: &ExecutionBaselineRecord,
+) -> Result<usize, TelemetryStoreError> {
+    let duration_i64 = u64_to_i64(baseline.duration_ms, "duration_ms")?;
 
     tx.execute(
         "INSERT INTO execution_baselines (
@@ -374,29 +231,40 @@ pub fn project_execution_baseline(
         )
         ON CONFLICT(event_id) DO NOTHING",
         params![
-            record.event_id,
-            record.repo,
-            record.agent,
-            source,
-            category,
-            command_fingerprint,
-            check_name,
-            cache_state,
-            host_profile_hash,
-            runner_label,
-            branch_context,
-            record.base_sha,
-            record.head_sha,
-            record.merge_commit_sha,
+            baseline.event_id,
+            baseline.repo,
+            agent,
+            baseline.source,
+            baseline.category,
+            baseline.command_fingerprint,
+            baseline.check_name,
+            baseline.cache_state,
+            baseline.host_profile_hash,
+            baseline.runner_label,
+            baseline.branch_context,
+            baseline.base_sha,
+            baseline.head_sha,
+            baseline.merge_commit_sha,
             duration_i64,
-            exit_code,
-            conclusion,
-            format_ts(record.ts),
+            baseline.exit_code,
+            baseline.conclusion,
+            format_ts(baseline.ts),
         ],
     )
     .map_err(|err| {
         TelemetryStoreError::Query(format!("failed inserting execution_baselines row: {err}"))
-    })?;
+    })
+}
+
+/// Projects `command.completed`, `ci.check.completed`, and `ci.run.completed` into
+/// `execution_baselines` via `fabrica-core`'s canonical projector.
+pub fn project_execution_baseline(
+    tx: &Transaction<'_>,
+    record: &LogRecord,
+) -> Result<(), TelemetryStoreError> {
+    if let Some(baseline) = core_project_execution_baseline(record) {
+        insert_baseline_tx(tx, &record.agent, &baseline)?;
+    }
 
     Ok(())
 }
