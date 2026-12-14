@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,11 +14,8 @@ import { App } from "../../App";
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
-type LocksHealthResponse = components["schemas"]["LocksHealthResponse"];
 type ReviewsEffectivenessResponse =
   components["schemas"]["ReviewsEffectivenessResponse"];
-type CommandBaselinesResponse =
-  components["schemas"]["CommandBaselinesResponse"];
 type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 type DurationDistribution = components["schemas"]["DurationDistribution"];
 
@@ -58,6 +56,21 @@ function makeFleet(): FleetAgentsResponse {
         runner_version: "0.1.0",
         status: "active",
         active_issue_count: 1,
+        last_seen_at: new Date().toISOString(),
+        host_profile: {
+          os: "linux",
+          arch: "x86_64",
+          cpu_count: 4,
+          containerized: true,
+        },
+      },
+      {
+        repo: "octo/demo",
+        agent: "octo-agent-beatriz[bot]",
+        run_id: "run-2",
+        runner_version: "0.1.0",
+        status: "idle",
+        active_issue_count: 0,
         last_seen_at: new Date().toISOString(),
         host_profile: {
           os: "linux",
@@ -114,34 +127,8 @@ function makeKpisSummary(
     total_ai_credits: 18.45,
     credits_per_merge: 1.54,
     tokens_per_merge: 42_500,
-    backlog_row_malformed_count: 0,
-    backlog_prerequisite_anomaly_count: 0,
-    ...overrides,
-  };
-}
-
-function makeLocksHealth(
-  overrides: Partial<LocksHealthResponse> = {},
-): LocksHealthResponse {
-  return {
-    acquisitions: 40,
-    contention_events: 5,
-    contention_rate: 0.125,
-    stale_locks_deleted: 1,
-    acquire_exhausted_count: 2,
-    conflict_retries: 3,
-    lock_wait_ms: makeDist(850, {
-      count: 40,
-      p50_ms: 600,
-      p90_ms: 1_500,
-      p95_ms: 2_200,
-    }),
-    lock_hold_ms: makeDist(1_200, {
-      count: 40,
-      p50_ms: 950,
-      p90_ms: 2_400,
-      p95_ms: 3_100,
-    }),
+    backlog_row_malformed_count: 4,
+    backlog_prerequisite_anomaly_count: 2,
     ...overrides,
   };
 }
@@ -168,68 +155,6 @@ function makeReviewsEffectiveness(
           p90_ms: 900_000,
           p95_ms: 1_200_000,
         }),
-      },
-    ],
-    ...overrides,
-  };
-}
-
-function makeCommandBaselines(
-  overrides: Partial<CommandBaselinesResponse> = {},
-): CommandBaselinesResponse {
-  return {
-    groups: [
-      {
-        repo: "timfpark/fabrica",
-        command_fingerprint: "cmd:cargo-test",
-        cache_state: "warm",
-        host_profile_hash: "host:abc123def456",
-        branch_context: "pr",
-        distribution: makeDist(45_000, {
-          count: 10,
-          p50_ms: 42_000,
-          p90_ms: 68_000,
-        }),
-        recent_samples: [
-          {
-            ts: "2026-12-12T12:00:00Z",
-            duration_ms: 44_000,
-            exit_code: 0,
-            head_sha: "aaaa111",
-          },
-          {
-            ts: "2026-12-12T11:00:00Z",
-            duration_ms: 40_000,
-            exit_code: 0,
-            head_sha: "bbbb222",
-          },
-        ],
-      },
-      {
-        repo: "timfpark/fabrica",
-        command_fingerprint: "cmd:cargo-test",
-        cache_state: "warm",
-        host_profile_hash: "host:abc123def456",
-        branch_context: "main",
-        distribution: makeDist(40_000, {
-          count: 6,
-          p50_ms: 38_000,
-          p90_ms: 55_000,
-        }),
-        recent_samples: [
-          {
-            ts: "2026-12-12T12:30:00Z",
-            duration_ms: 38_000,
-            exit_code: 0,
-            merge_commit_sha: "cccc333",
-          },
-          {
-            ts: "2026-12-12T10:30:00Z",
-            duration_ms: 39_500,
-            exit_code: 0,
-            merge_commit_sha: "dddd444",
-          },
-        ],
       },
     ],
     ...overrides,
@@ -292,17 +217,13 @@ function makeCiBaselines(
 
 interface FetchStubOptions {
   readonly kpis?: KpisSummaryResponse | number | Error;
-  readonly locks?: LocksHealthResponse | number | Error;
   readonly reviews?: ReviewsEffectivenessResponse | number | Error;
-  readonly commandBaselines?: CommandBaselinesResponse | number | Error;
   readonly ciBaselines?: CiBaselinesResponse | number | Error;
 }
 
 function stubKpisFetch(options: FetchStubOptions = {}) {
   const kpis = options.kpis ?? makeKpisSummary();
-  const locks = options.locks ?? makeLocksHealth();
   const reviews = options.reviews ?? makeReviewsEffectiveness();
-  const commandBaselines = options.commandBaselines ?? makeCommandBaselines();
   const ciBaselines = options.ciBaselines ?? makeCiBaselines();
   const recordedUrls: string[] = [];
 
@@ -350,21 +271,6 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
         );
       }
 
-      if (url.includes("/v1/locks/health")) {
-        if (locks instanceof Error) {
-          return Promise.reject(locks);
-        }
-        if (typeof locks === "number") {
-          return Promise.resolve(new Response("{}", { status: locks }));
-        }
-        return Promise.resolve(
-          new Response(JSON.stringify(locks), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-        );
-      }
-
       if (url.includes("/v1/reviews/effectiveness")) {
         if (reviews instanceof Error) {
           return Promise.reject(reviews);
@@ -374,23 +280,6 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
         }
         return Promise.resolve(
           new Response(JSON.stringify(reviews), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-        );
-      }
-
-      if (url.includes("/v1/baselines/commands")) {
-        if (commandBaselines instanceof Error) {
-          return Promise.reject(commandBaselines);
-        }
-        if (typeof commandBaselines === "number") {
-          return Promise.resolve(
-            new Response("{}", { status: commandBaselines }),
-          );
-        }
-        return Promise.resolve(
-          new Response(JSON.stringify(commandBaselines), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
@@ -418,6 +307,45 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
   return { spy, recordedUrls };
 }
 
+function stubDynamicKpisFetch(
+  handler: (url: URL) => Response | Promise<Response>,
+) {
+  const recordedUrls: URL[] = [];
+  const spy = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation((input: string | URL | Request) => {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const parsed = new URL(rawUrl, "http://127.0.0.1:5180");
+      recordedUrls.push(parsed);
+
+      if (parsed.pathname === "/v1/health") {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (parsed.pathname === "/v1/fleet/agents") {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFleet()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      return Promise.resolve(handler(parsed));
+    });
+
+  return { spy, recordedUrls };
+}
+
 describe("KpisPage (/kpis)", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -425,7 +353,7 @@ describe("KpisPage (/kpis)", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders all-repository KPIs, 7-bucket stacked bar, escalations, lock health, and AI spend with zero inline styles", async () => {
+  it("renders all-repository KPIs, escalations, AI spend, and omits retired Band 3 panels and endpoints", async () => {
     const { recordedUrls } = stubKpisFetch();
 
     const { container } = render(
@@ -470,64 +398,43 @@ describe("KpisPage (/kpis)", () => {
       /1 awaiting human merge, 1 escalated/,
     );
 
-    // Escalations & AI Spend panel.
+    // Escalations & AI Spend panel is retained.
     expect(screen.getByText("ci_timeout")).toBeInTheDocument();
     expect(screen.getByText("needs-human")).toBeInTheDocument();
     expect(screen.getByText("1.54")).toBeInTheDocument();
 
-    // Lock health metrics.
-    expect(screen.getByText("12.5%")).toBeInTheDocument();
-    expect(screen.getByText("600ms")).toBeInTheDocument();
-    expect(screen.getByText("950ms")).toBeInTheDocument();
+    // Retired Band 3 panels and backlog parser anomaly counters are absent.
+    expect(screen.queryByText("Backlog Lock Health")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Rolling Command Baselines"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("backlog.row_malformed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("backlog.prerequisite_anomaly"),
+    ).not.toBeInTheDocument();
 
-    // All-repo slice omits `repo` and `agent` from both endpoints.
-    const kpisUrl = recordedUrls.find((url) =>
-      url.includes("/v1/kpis/summary"),
+    // Zero requests made to retired endpoints on /kpis.
+    expect(recordedUrls.some((url) => url.includes("/v1/locks/health"))).toBe(
+      false,
     );
-    const locksUrl = recordedUrls.find((url) =>
-      url.includes("/v1/locks/health"),
-    );
-    expect(kpisUrl).toBeDefined();
-    expect(locksUrl).toBeDefined();
-    expect(kpisUrl).not.toContain("repo=");
-    expect(kpisUrl).not.toContain("agent=");
-    expect(locksUrl).not.toContain("repo=");
-    expect(locksUrl).not.toContain("agent=");
+    expect(
+      recordedUrls.some((url) => url.includes("/v1/baselines/commands")),
+    ).toBe(false);
+
+    // All-repo slice omits `repo` and `agent` from retained endpoints.
+    for (const endpoint of [
+      "/v1/kpis/summary",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/ci",
+    ]) {
+      const url = recordedUrls.find((item) => item.includes(endpoint));
+      expect(url).toBeDefined();
+      expect(url).not.toContain("repo=");
+      expect(url).not.toContain("agent=");
+    }
 
     // Strict CSP: zero inline styles anywhere on the page.
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
-  });
-
-  it("slices /v1/kpis/summary by repo and agent while keeping /v1/locks/health strictly repo-scoped", async () => {
-    const { recordedUrls } = stubKpisFetch();
-
-    render(
-      <MemoryRouter
-        initialEntries={[
-          "/kpis?repo=timfpark/fabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d",
-        ]}
-      >
-        <App streamStatus="live" />
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("lock-health-scope-note")).toHaveTextContent(
-        /Lock health is repository-scoped and not sliced by agent \(octo-agent-alejandro\[bot\]\)/,
-      );
-    });
-
-    const kpisUrl = recordedUrls.find((url) =>
-      url.includes("/v1/kpis/summary"),
-    );
-    const locksUrl = recordedUrls.find((url) =>
-      url.includes("/v1/locks/health"),
-    );
-
-    expect(kpisUrl).toContain("repo=timfpark%2Ffabrica");
-    expect(kpisUrl).toContain("agent=octo-agent-alejandro%5Bbot%5D");
-    expect(locksUrl).toContain("repo=timfpark%2Ffabrica");
-    expect(locksUrl).not.toContain("agent=");
   });
 
   it("renders untrusted escalation reason text safely without raw HTML injection", async () => {
@@ -551,27 +458,9 @@ describe("KpisPage (/kpis)", () => {
     expect(container.querySelectorAll("img")).toHaveLength(0);
   });
 
-  it("renders partial error notice when /v1/locks/health fails while keeping KPI summary visible", async () => {
-    stubKpisFetch({ locks: 500 });
-
-    render(
-      <MemoryRouter initialEntries={["/kpis"]}>
-        <App streamStatus="live" />
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
-    });
-
-    expect(screen.getByText("Unable to load lock health")).toBeInTheDocument();
-    expect(screen.getByText(/HTTP 500/)).toBeInTheDocument();
-  });
-
-  it("renders top-level error notice with working Retry when both endpoints fail", async () => {
+  it("renders top-level error notice with working Retry when /v1/kpis/summary fails", async () => {
     const { spy } = stubKpisFetch({
       kpis: new Error("kpis down"),
-      locks: new Error("locks down"),
     });
 
     render(
@@ -623,7 +512,7 @@ describe("KpisPage (/kpis)", () => {
     );
   });
 
-  it("renders Review Effectiveness calibration and Rolling Command & CI Baselines with SVG sparklines", async () => {
+  it("renders Review Effectiveness calibration and dual-branch CI Baselines when post-merge main samples exist", async () => {
     const { recordedUrls } = stubKpisFetch();
 
     const { container } = render(
@@ -643,50 +532,206 @@ describe("KpisPage (/kpis)", () => {
     expect(screen.getByText("0.36")).toBeInTheDocument();
     expect(screen.getByText("6m 00s / 15m 00s")).toBeInTheDocument();
 
-    // Rolling Command Baselines paired pre-merge PR vs post-merge main.
-    expect(screen.getByText("cmd:cargo-test")).toBeInTheDocument();
-    expect(screen.getByText("host:abc123def456")).toBeInTheDocument();
-    expect(screen.getByText("warm")).toBeInTheDocument();
-    expect(screen.getByText("42.0s / 1m 08s")).toBeInTheDocument();
-    expect(screen.getByText("38.0s / 55.0s")).toBeInTheDocument();
-    expect(screen.getByText("-4.0s")).toBeInTheDocument();
+    // Rolling CI Baselines paired pre-merge PR vs post-merge main + legend.
+    const ciTable = screen.getByRole("table", {
+      name: /Rolling CI check baselines/,
+    });
+    expect(
+      within(ciTable).getByRole("columnheader", {
+        name: "Pre-merge PR (p50 / p90)",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", {
+        name: "Post-merge main (p50 / p90)",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "p50 delta" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Branch context legend")).toBeInTheDocument();
 
-    // Rolling CI Baselines paired pre-merge PR vs post-merge main.
     expect(screen.getByText("rust-test")).toBeInTheDocument();
     expect(screen.getByText("ubuntu-latest")).toBeInTheDocument();
     expect(screen.getByText("1m 50s / 3m 00s")).toBeInTheDocument();
     expect(screen.getByText("2m 05s / 3m 10s")).toBeInTheDocument();
     expect(screen.getByText("+15.0s")).toBeInTheDocument();
 
-    // Chronologically ordered SVG sparklines are rendered for PR and main series.
-    expect(
-      screen.getByRole("img", {
-        name: /cmd:cargo-test \(warm, host:abc123def456\) pre-merge PR trend: 2 samples chronologically from 40\.0s to 44\.0s/,
-      }),
-    ).toBeInTheDocument();
     expect(
       screen.getByRole("img", {
         name: /rust-test \(ubuntu-latest\) post-merge main trend: 1 sample at 2m 05s/,
       }),
     ).toBeInTheDocument();
 
-    // All-repo slice omits repo & agent query params on all three new endpoints.
-    for (const endpoint of [
-      "/v1/reviews/effectiveness",
-      "/v1/baselines/commands",
-      "/v1/baselines/ci",
-    ]) {
-      const url = recordedUrls.find((item) => item.includes(endpoint));
-      expect(url).toBeDefined();
-      expect(url).not.toContain("repo=");
-      expect(url).not.toContain("agent=");
-    }
+    expect(
+      recordedUrls.some((url) => url.includes("/v1/baselines/commands")),
+    ).toBe(false);
 
     // Strict CSP invariant: zero inline styles anywhere on the page.
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
-  it("slices Review Effectiveness and Command/CI Baselines by repo and agent", async () => {
+  it("streamlines CiBaselinesPanel when no post-merge main samples exist and preserves non-pr/non-main branch_context rows", async () => {
+    stubKpisFetch({
+      ciBaselines: {
+        groups: [
+          {
+            repo: "timfpark/fabrica",
+            check_name: "rust-test",
+            runner_label: "ubuntu-latest",
+            branch_context: "pr",
+            distribution: makeDist(120_000, {
+              count: 15,
+              p50_ms: 110_000,
+              p90_ms: 180_000,
+            }),
+            recent_samples: [
+              {
+                ts: "2026-12-12T12:15:00Z",
+                duration_ms: 115_000,
+                conclusion: "success",
+              },
+            ],
+          },
+          {
+            repo: "timfpark/fabrica",
+            check_name: "rust-test",
+            runner_label: "ubuntu-latest",
+            branch_context: "unknown",
+            distribution: makeDist(95_000, {
+              count: 4,
+              p50_ms: 90_000,
+              p90_ms: 140_000,
+            }),
+            recent_samples: [
+              {
+                ts: "2026-12-12T11:30:00Z",
+                duration_ms: 90_000,
+                conclusion: "success",
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const ciTable = await screen.findByRole("table", {
+      name: "Rolling CI check baselines",
+    });
+
+    // Streamlined columns only; dual-branch columns and legend omitted.
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "Repository" }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "CI check" }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "Runner" }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", {
+        name: "Duration (p50 / p90)",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "Samples (n)" }),
+    ).toBeInTheDocument();
+    expect(
+      within(ciTable).getByRole("columnheader", { name: "Recent trend" }),
+    ).toBeInTheDocument();
+
+    expect(
+      within(ciTable).queryByRole("columnheader", { name: /Post-merge main/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(ciTable).queryByRole("columnheader", { name: "p50 delta" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Branch context legend"),
+    ).not.toBeInTheDocument();
+
+    // Both the standard PR row and the distinct `unknown` context row render cleanly.
+    const rows = within(ciTable).getAllByRole("row");
+    expect(rows).toHaveLength(3); // 1 header + 2 data rows
+    expect(rows[1]).toHaveTextContent("rust-test");
+    expect(rows[1]).toHaveTextContent("1m 50s / 3m 00s");
+    expect(rows[1]).toHaveTextContent("15");
+
+    expect(rows[2]).toHaveTextContent("rust-test");
+    expect(rows[2]).toHaveTextContent("unknown");
+    expect(rows[2]).toHaveTextContent("1m 30s / 2m 20s");
+    expect(rows[2]).toHaveTextContent("4");
+
+    expect(
+      screen.getByRole("img", {
+        name: /rust-test \(ubuntu-latest\) unknown trend: 1 sample at 1m 30s/,
+      }),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("renders non-pr/non-main branch_context groups as distinct rows alongside paired PR/main rows without skewing p50 delta", async () => {
+    const baseGroups = makeCiBaselines().groups;
+    stubKpisFetch({
+      ciBaselines: {
+        groups: [
+          ...baseGroups,
+          {
+            repo: "timfpark/fabrica",
+            check_name: "rust-test",
+            runner_label: "ubuntu-latest",
+            branch_context: "release",
+            distribution: makeDist(200_000, {
+              count: 3,
+              p50_ms: 195_000,
+              p90_ms: 240_000,
+            }),
+            recent_samples: [
+              {
+                ts: "2026-12-12T13:00:00Z",
+                duration_ms: 195_000,
+                conclusion: "success",
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?repo=timfpark/fabrica"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const ciTable = await screen.findByRole("table", {
+      name: /Rolling CI check baselines comparing pre-merge PR and post-merge main durations/,
+    });
+
+    const rows = within(ciTable).getAllByRole("row");
+    expect(rows).toHaveLength(3); // header + paired PR/main row + distinct release row
+
+    // Paired PR/main row preserves exact +15.0s delta without release contaminating PR.
+    expect(rows[1]).toHaveTextContent("1m 50s / 3m 00s");
+    expect(rows[1]).toHaveTextContent("2m 05s / 3m 10s");
+    expect(rows[1]).toHaveTextContent("+15.0s");
+
+    // Distinct release row shows its actual branch_context badge, duration, and neutral delta.
+    expect(rows[2]).toHaveTextContent("rust-test");
+    expect(rows[2]).toHaveTextContent("release");
+    expect(rows[2]).toHaveTextContent("3m 15s / 4m 00s");
+    expect(rows[2]).toHaveTextContent("n=3");
+    expect(rows[2]).toHaveTextContent("—");
+  });
+
+  it("slices KPI summary, Review Effectiveness, and CI Baselines by repo and agent", async () => {
     const { recordedUrls } = stubKpisFetch();
 
     render(
@@ -700,12 +745,11 @@ describe("KpisPage (/kpis)", () => {
     );
 
     expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
-    expect(await screen.findByText("cmd:cargo-test")).toBeInTheDocument();
     expect(await screen.findByText("rust-test")).toBeInTheDocument();
 
     for (const endpoint of [
+      "/v1/kpis/summary",
       "/v1/reviews/effectiveness",
-      "/v1/baselines/commands",
       "/v1/baselines/ci",
     ]) {
       const url = recordedUrls.find((item) => item.includes(endpoint));
@@ -714,12 +758,10 @@ describe("KpisPage (/kpis)", () => {
     }
   });
 
-  it("isolates Review Effectiveness and Baselines empty/error states from core KPI failures", async () => {
+  it("isolates Review Effectiveness and CI Baselines empty/error states from core KPI failures", async () => {
     stubKpisFetch({
       kpis: 500,
-      locks: 500,
       reviews: makeReviewsEffectiveness(),
-      commandBaselines: 503,
       ciBaselines: { groups: [] },
     });
 
@@ -729,21 +771,17 @@ describe("KpisPage (/kpis)", () => {
       </MemoryRouter>,
     );
 
-    // Core KPI failure does not block Review Effectiveness or Baselines panels.
+    // Core KPI failure does not block Review Effectiveness or CI Baselines panels.
     expect(
       await screen.findByText("Unable to load engineering KPIs"),
     ).toBeInTheDocument();
     expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
     expect(
-      await screen.findByText("Unable to load command baselines"),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/HTTP 503/)).toBeInTheDocument();
-    expect(
       await screen.findByText("No CI baselines recorded"),
     ).toBeInTheDocument();
   });
 
-  it("renders untrusted model, command, host profile, and CI check names safely without raw HTML injection", async () => {
+  it("renders untrusted model, CI check, runner, and branch_context strings safely without raw HTML injection", async () => {
     const xss = '<img src=x onerror="alert(1)"><script>bad()</script>';
     stubKpisFetch({
       reviews: makeReviewsEffectiveness({
@@ -755,21 +793,13 @@ describe("KpisPage (/kpis)", () => {
           },
         ],
       }),
-      commandBaselines: makeCommandBaselines({
-        groups: [
-          {
-            ...makeCommandBaselines().groups[0]!,
-            command_fingerprint: `${xss}-cmd`,
-            host_profile_hash: `${xss}-host`,
-          },
-        ],
-      }),
       ciBaselines: makeCiBaselines({
         groups: [
           {
             ...makeCiBaselines().groups[0]!,
             check_name: `${xss}-ci`,
             runner_label: `${xss}-runner`,
+            branch_context: `${xss}-ctx`,
           },
         ],
       }),
@@ -782,17 +812,423 @@ describe("KpisPage (/kpis)", () => {
     );
 
     expect(await screen.findByText(xss)).toBeInTheDocument();
-    expect(screen.getByText(`${xss}-cmd`)).toBeInTheDocument();
-    expect(screen.getByText(`${xss}-host`)).toBeInTheDocument();
     expect(screen.getByText(`${xss}-ci`)).toBeInTheDocument();
     expect(screen.getByText(`${xss}-runner`)).toBeInTheDocument();
+    expect(screen.getAllByText(`${xss}-ctx`).length).toBeGreaterThanOrEqual(1);
 
     expect(container.querySelectorAll("script")).toHaveLength(0);
     expect(container.querySelectorAll("img")).toHaveLength(0);
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
-  it("recomputes rolling preset timeBounds across all KPIs and baseline panels on poll refresh", async () => {
+  it("clears stale cross-scope data on pending/failed scope changes and discards stale responses across all retained /kpis panels", async () => {
+    let resolveDemoKpis: ((response: Response) => void) | null = null;
+    let resolveDemoReviews: ((response: Response) => void) | null = null;
+    let resolveDemoCi: ((response: Response) => void) | null = null;
+
+    stubDynamicKpisFetch((url) => {
+      const repo = url.searchParams.get("repo");
+      const agent = url.searchParams.get("agent");
+
+      if (repo === "octo/demo") {
+        if (url.pathname === "/v1/kpis/summary") {
+          return new Promise<Response>((resolve) => {
+            resolveDemoKpis = resolve;
+          });
+        }
+        if (url.pathname === "/v1/reviews/effectiveness") {
+          return new Promise<Response>((resolve) => {
+            resolveDemoReviews = resolve;
+          });
+        }
+        if (url.pathname === "/v1/baselines/ci") {
+          return new Promise<Response>((resolve) => {
+            resolveDemoCi = resolve;
+          });
+        }
+      }
+
+      if (agent === "octo-agent-beatriz[bot]") {
+        return new Response(JSON.stringify({ message: "boom" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url.pathname === "/v1/kpis/summary") {
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    // Wait for initial All-repos scope to populate all three panels.
+    expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(await screen.findByText("rust-test")).toBeInTheDocument();
+
+    // 1. Switch repository to octo/demo (pending promises) -> all three panels immediately clear stale data and show loading.
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await waitFor(() => {
+      expect(
+        within(repoSelect).getByRole("option", { name: "octo/demo" }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+
+    expect(screen.getByText("Loading engineering KPIs")).toBeInTheDocument();
+    expect(
+      screen.getByText("Loading review effectiveness"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Loading CI baselines")).toBeInTheDocument();
+    expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
+    expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
+
+    // 2. Reject octo/demo requests with HTTP 500 -> full error notices appear with zero stale data.
+    expect(resolveDemoKpis).not.toBeNull();
+    expect(resolveDemoReviews).not.toBeNull();
+    expect(resolveDemoCi).not.toBeNull();
+
+    await act(async () => {
+      resolveDemoKpis!(new Response("{}", { status: 500 }));
+      resolveDemoReviews!(new Response("{}", { status: 500 }));
+      resolveDemoCi!(new Response("{}", { status: 404 }));
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText("Unable to load engineering KPIs"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load review effectiveness"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load CI baselines"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("KPI summary refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Review effectiveness refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("CI baselines refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
+    expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
+
+    // 3. Switch back to All repositories (succeeds), then switch agent to failing beatriz[bot] -> clears again.
+    fireEvent.change(repoSelect, { target: { value: "" } });
+    expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(await screen.findByText("rust-test")).toBeInTheDocument();
+
+    const agentSelect = screen.getByRole("combobox", { name: "Agent" });
+    await waitFor(() => {
+      expect(
+        within(agentSelect).getByRole("option", {
+          name: "octo-agent-beatriz[bot]",
+        }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(agentSelect, {
+      target: { value: "octo-agent-beatriz[bot]" },
+    });
+
+    expect(
+      await screen.findByText("Unable to load engineering KPIs"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load review effectiveness"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load CI baselines"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
+    expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
+  });
+
+  it("discards late-resolving responses from an abandoned scope across all retained /kpis panels", async () => {
+    let resolveStaleKpis: ((response: Response) => void) | null = null;
+    let resolveStaleReviews: ((response: Response) => void) | null = null;
+    let resolveStaleCi: ((response: Response) => void) | null = null;
+
+    stubDynamicKpisFetch((url) => {
+      const repo = url.searchParams.get("repo");
+      if (repo === "octo/demo") {
+        if (url.pathname === "/v1/kpis/summary") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleKpis = resolve;
+          });
+        }
+        if (url.pathname === "/v1/reviews/effectiveness") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleReviews = resolve;
+          });
+        }
+        if (url.pathname === "/v1/baselines/ci") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleCi = resolve;
+          });
+        }
+      }
+
+      if (url.pathname === "/v1/kpis/summary") {
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              merged_prs: repo === "timfpark/fabrica" ? 7 : 12,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(
+          JSON.stringify(
+            makeReviewsEffectiveness({
+              groups: [
+                {
+                  ...makeReviewsEffectiveness().groups[0]!,
+                  author_model:
+                    repo === "timfpark/fabrica"
+                      ? "active-fabrica-model"
+                      : "claude-sonnet-4.6",
+                },
+              ],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(
+          JSON.stringify(
+            makeCiBaselines({
+              groups: [
+                {
+                  ...makeCiBaselines().groups[0]!,
+                  check_name:
+                    repo === "timfpark/fabrica"
+                      ? "active-fabrica-check"
+                      : "rust-test",
+                },
+              ],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await waitFor(() => {
+      expect(
+        within(repoSelect).getByRole("option", { name: "octo/demo" }),
+      ).toBeInTheDocument();
+    });
+
+    // Switch to octo/demo (leaves requests pending), then immediately switch to timfpark/fabrica.
+    fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+    expect(resolveStaleKpis).not.toBeNull();
+    expect(resolveStaleReviews).not.toBeNull();
+    expect(resolveStaleCi).not.toBeNull();
+
+    fireEvent.change(repoSelect, { target: { value: "timfpark/fabrica" } });
+
+    expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("7");
+    expect(await screen.findByText("active-fabrica-model")).toBeInTheDocument();
+    expect(await screen.findByText("active-fabrica-check")).toBeInTheDocument();
+
+    // Resolving the abandoned octo/demo requests must not overwrite active timfpark/fabrica state.
+    await act(async () => {
+      resolveStaleKpis!(
+        new Response(JSON.stringify(makeKpisSummary({ merged_prs: 999 })), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      resolveStaleReviews!(
+        new Response(
+          JSON.stringify(
+            makeReviewsEffectiveness({
+              groups: [
+                {
+                  ...makeReviewsEffectiveness().groups[0]!,
+                  author_model: "stale-demo-model",
+                },
+              ],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      resolveStaleCi!(
+        new Response(
+          JSON.stringify(
+            makeCiBaselines({
+              groups: [
+                {
+                  ...makeCiBaselines().groups[0]!,
+                  check_name: "stale-demo-check",
+                },
+              ],
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("7");
+    expect(screen.getByText("active-fabrica-model")).toBeInTheDocument();
+    expect(screen.getByText("active-fabrica-check")).toBeInTheDocument();
+    expect(screen.queryByText("stale-demo-model")).not.toBeInTheDocument();
+    expect(screen.queryByText("stale-demo-check")).not.toBeInTheDocument();
+  });
+
+  it("retains last-known same-scope metrics under inline refresh-error notices on poll failure across all retained /kpis panels", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let kpisAttempt = 0;
+    let reviewsAttempt = 0;
+    let ciAttempt = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisAttempt += 1;
+        if (kpisAttempt === 2) {
+          return new Response("{}", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({ merged_prs: kpisAttempt >= 3 ? 15 : 12 }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        reviewsAttempt += 1;
+        if (reviewsAttempt === 2) {
+          return new Response("{}", { status: 503 });
+        }
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        ciAttempt += 1;
+        if (ciAttempt === 2) {
+          return new Response("{}", { status: 503 });
+        }
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(screen.getByText("rust-test")).toBeInTheDocument();
+
+    // Trigger same-scope 60s poll refresh which returns HTTP 503 across all three endpoints.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    // Last-known data remains visible alongside inline refresh-error notices.
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
+    expect(screen.getByText("rust-test")).toBeInTheDocument();
+    expect(screen.getByText("KPI summary refresh failed")).toBeInTheDocument();
+    expect(
+      screen.getByText("Review effectiveness refresh failed"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("CI baselines refresh failed")).toBeInTheDocument();
+
+    // Next same-scope poll recovers cleanly and clears inline error banners.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("15");
+    expect(
+      screen.queryByText("KPI summary refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Review effectiveness refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("CI baselines refresh failed"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("recomputes rolling preset timeBounds across all retained /kpis panels on poll refresh", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
     vi.stubGlobal("EventSource", undefined);
@@ -815,9 +1251,7 @@ describe("KpisPage (/kpis)", () => {
 
     const endpoints = [
       "/v1/kpis/summary",
-      "/v1/locks/health",
       "/v1/reviews/effectiveness",
-      "/v1/baselines/commands",
       "/v1/baselines/ci",
     ];
     for (const endpoint of endpoints) {
@@ -841,9 +1275,16 @@ describe("KpisPage (/kpis)", () => {
         },
       ]);
     }
+    expect(
+      recordedUrls.some(
+        (url) =>
+          url.includes("/v1/locks/health") ||
+          url.includes("/v1/baselines/commands"),
+      ),
+    ).toBe(false);
   });
 
-  it("keeps explicit custom timeBounds fixed across all KPIs and baseline panels on poll refresh", async () => {
+  it("keeps explicit custom timeBounds fixed across all retained /kpis panels on poll refresh", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
     vi.stubGlobal("EventSource", undefined);
@@ -869,9 +1310,7 @@ describe("KpisPage (/kpis)", () => {
 
     const endpoints = [
       "/v1/kpis/summary",
-      "/v1/locks/health",
       "/v1/reviews/effectiveness",
-      "/v1/baselines/commands",
       "/v1/baselines/ci",
     ];
     for (const endpoint of endpoints) {

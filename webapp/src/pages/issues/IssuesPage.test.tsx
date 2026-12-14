@@ -463,6 +463,150 @@ describe("IssuesPage (/issues)", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("supports comma-separated multi-status URLs, In Flight dropdown selection, custom multi-status lists, and invalid-token fallback", async () => {
+    const inFlightPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 501,
+          issue_trace_id: "trace-501",
+          status: "in_progress",
+        }),
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 502,
+          issue_trace_id: "trace-502",
+          status: "awaiting_review",
+        }),
+      ],
+      next_cursor: null,
+    };
+    const mergedPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 500,
+          issue_trace_id: "trace-500",
+          status: "merged",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    const { requestedUrls } = stubIssuesFetch((url) => {
+      const status = url.searchParams.get("status");
+      const payload =
+        status === "in_progress,awaiting_review" ? inFlightPage : mergedPage;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={["/issues?status=awaiting_review,in_progress"]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    const table = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+    expect(
+      within(table).getByRole("link", { name: "#501" }),
+    ).toBeInTheDocument();
+    expect(
+      within(table).getByRole("link", { name: "#502" }),
+    ).toBeInTheDocument();
+
+    const statusSelect = screen.getByLabelText("Lifecycle status");
+    expect(statusSelect).toHaveValue("in_progress,awaiting_review");
+    expect(
+      within(statusSelect).getByRole("option", { name: "In Flight" }),
+    ).toHaveAttribute("value", "in_progress,awaiting_review");
+    expect(requestedUrls[0]?.searchParams.get("status")).toBe(
+      "in_progress,awaiting_review",
+    );
+    expect(
+      screen.getByRole("button", { name: "Clear filters" }),
+    ).toBeInTheDocument();
+
+    // Clear filters resets back to default merged, then selecting In Flight re-applies multi-status.
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("merged");
+      expect(
+        requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+      ).toBe("merged");
+    });
+
+    fireEvent.change(statusSelect, {
+      target: { value: "in_progress,awaiting_review" },
+    });
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("in_progress,awaiting_review");
+      expect(
+        requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+      ).toBe("in_progress,awaiting_review");
+    });
+  });
+
+  it("renders valid custom multi-status URLs and falls back to merged on invalid or empty comma tokens", async () => {
+    const customPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 601,
+          issue_trace_id: "trace-601",
+          status: "escalated",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    const { requestedUrls } = stubIssuesFetch(() => {
+      return new Response(JSON.stringify(customPage), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/issues?status=escalated,open,open"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "#601" }),
+    ).toBeInTheDocument();
+    const statusSelect = screen.getByLabelText("Lifecycle status");
+    expect(statusSelect).toHaveValue("open,escalated");
+    expect(
+      within(statusSelect).getByRole("option", { name: "Open, Escalated" }),
+    ).toBeInTheDocument();
+    expect(requestedUrls[0]?.searchParams.get("status")).toBe("open,escalated");
+
+    unmount();
+
+    // Invalid/empty tokens fall back safely to default `merged`.
+    render(
+      <MemoryRouter initialEntries={["/issues?status=in_progress,bogus"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "#601" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Lifecycle status")).toHaveValue("merged");
+    expect(
+      requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+    ).toBe("merged");
+  });
+
   it("honors explicit ?status=all on initial mount without snapping back to merged", async () => {
     const { requestedUrls } = stubIssuesFetch(() => {
       const payload: IssuesListResponse = {

@@ -38,6 +38,12 @@
   background-color: var(--color-status-active-bg);
 }
 
+.seriesBadgeNeutral {
+  color: var(--color-text-secondary);
+  border-color: var(--color-border);
+  background-color: var(--color-surface-subtle);
+}
+
 .svg {
   display: block;
   width: 9rem;
@@ -67,6 +73,10 @@
   stroke: var(--color-sparkline-main);
 }
 
+.toneNeutral {
+  stroke: var(--color-text-secondary);
+}
+
 .point {
   stroke: var(--color-surface);
   stroke-width: 1;
@@ -79,6 +89,10 @@
 
 .pointMain {
   fill: var(--color-sparkline-main);
+}
+
+.pointNeutral {
+  fill: var(--color-text-secondary);
 }
 
 .pointFail {

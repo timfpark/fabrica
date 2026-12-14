@@ -11,57 +11,21 @@ import {
 import { formatDurationMs } from "../../lib/format";
 import { useShell } from "../../shell/ShellContext";
 import {
+  buildKpisScopeKey,
+  formatBranchContextBadge,
   formatInteger,
   formatP50Delta,
+  hasPostMergeCiBaselines,
   pairCiBaselines,
-  pairCommandBaselines,
   toCiSparklineSamples,
-  toCommandSparklineSamples,
 } from "./kpiHelpers";
-import type {
-  CiBaselinesResponse,
-  CommandBaselinesResponse,
-  DurationDistribution,
-} from "./kpiHelpers";
+import type { CiBaselinesResponse, DurationDistribution } from "./kpiHelpers";
 import styles from "./BaselinesPanels.module.css";
 
-async function fetchCommandBaselines(
-  repo: string | null,
-  agent: string | null,
-  from: string,
-  to: string,
-): Promise<{
-  readonly data: CommandBaselinesResponse | null;
+interface CiBaselinesState {
+  readonly key: string;
+  readonly response: CiBaselinesResponse | null;
   readonly error: string | null;
-}> {
-  const query: { repo?: string; agent?: string; from?: string; to?: string } = {
-    from,
-    to,
-  };
-  if (repo !== null) {
-    query.repo = repo;
-  }
-  if (agent !== null) {
-    query.agent = agent;
-  }
-
-  try {
-    const result = await apiClient.GET("/v1/baselines/commands", {
-      params: { query },
-    });
-    if (result.data !== undefined) {
-      return { data: result.data, error: null };
-    }
-    return {
-      data: null,
-      error: `Unable to load command baselines (HTTP ${result.response.status})`,
-    };
-  } catch {
-    return {
-      data: null,
-      error: "Unable to reach /v1/baselines/commands telemetry endpoint",
-    };
-  }
 }
 
 async function fetchCiBaselines(
@@ -124,21 +88,6 @@ function BaselineLegend() {
   );
 }
 
-function CommandHostCell({
-  commandFingerprint,
-  hostProfileHash,
-}: {
-  readonly commandFingerprint: string;
-  readonly hostProfileHash: string;
-}) {
-  return (
-    <span className={styles["modelCell"]}>
-      <span className={styles["modelPrimary"]}>{commandFingerprint}</span>
-      <span className={styles["modelSecondary"]}>{hostProfileHash}</span>
-    </span>
-  );
-}
-
 function DistributionCell({
   distribution,
 }: {
@@ -176,206 +125,17 @@ function DeltaCell({
   return <span className={className}>{delta.label}</span>;
 }
 
-export function CommandBaselinesPanel() {
-  const { filters, getTimeBounds, subscribeToRefresh } = useShell();
-
-  const [response, setResponse] = useState<CommandBaselinesResponse | null>(
-    null,
-  );
-  const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-
-  const activeRef = useRef<boolean>(true);
-  const requestSeqRef = useRef<number>(0);
-
-  const loadData = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    const { from, to } = getTimeBounds();
-
-    return fetchCommandBaselines(filters.repo, filters.agent, from, to).then(
-      (result) => {
-        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-          return;
-        }
-        if (result.data !== null) {
-          setResponse(result.data);
-        }
-        setError(result.error);
-        setIsLoading(false);
-      },
-    );
-  }, [filters.repo, filters.agent, getTimeBounds]);
-
-  useEffect(() => {
-    activeRef.current = true;
-    void loadData();
-    return () => {
-      activeRef.current = false;
-    };
-  }, [loadData]);
-
-  useEffect(() => {
-    return subscribeToRefresh((reason) => {
-      if (reason === "initial" || reason === "scope_change") {
-        return;
-      }
-      void loadData();
-    });
-  }, [subscribeToRefresh, loadData]);
-
-  const handleRetry = useCallback(() => {
-    setIsLoading(true);
-    void loadData();
-  }, [loadData]);
-
-  const pairedRows = useMemo(
-    () => (response !== null ? pairCommandBaselines(response.groups) : []),
-    [response],
-  );
-
-  const showRepoColumn = filters.repo === null;
-
-  return (
-    <Panel
-      title="Rolling Command Baselines"
-      subtitle="Pre-merge (PR) vs. post-merge (main) command durations grouped by (repo, command_fingerprint, cache_state, host_profile_hash)"
-      actions={<BaselineLegend />}
-      flush
-    >
-      {isLoading && response === null ? (
-        <div className={styles["noticePad"]}>
-          <StateNotice
-            kind="loading"
-            title="Loading command baselines"
-            description="Fetching rolling command execution baselines from /v1/baselines/commands."
-          />
-        </div>
-      ) : error !== null && response === null ? (
-        <div className={styles["noticePad"]}>
-          <StateNotice
-            kind="error"
-            title="Unable to load command baselines"
-            description={error}
-            onRetry={handleRetry}
-          />
-        </div>
-      ) : (
-        <>
-          {error !== null ? (
-            <div className={styles["noticePad"]}>
-              <StateNotice
-                kind="error"
-                title="Command baselines refresh failed"
-                description={error}
-                onRetry={handleRetry}
-              />
-            </div>
-          ) : null}
-
-          {pairedRows.length === 0 ? (
-            <div className={styles["noticePad"]}>
-              <StateNotice
-                kind="empty"
-                title="No command baselines recorded"
-                description="No rolling command duration samples exist for this repository, agent, and time window."
-              />
-            </div>
-          ) : (
-            <DataTable caption="Rolling command execution baselines comparing pre-merge PR and post-merge main durations">
-              <thead>
-                <tr>
-                  {showRepoColumn ? <th scope="col">Repository</th> : null}
-                  <th scope="col">Command / Host profile</th>
-                  <th scope="col">Cache</th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    Pre-merge PR (p50 / p90)
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    Post-merge main (p50 / p90)
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    p50 delta
-                  </th>
-                  <th scope="col">Recent trend</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pairedRows.map((row) => (
-                  <tr key={row.key}>
-                    {showRepoColumn ? (
-                      <td>
-                        <RepoBadge repo={row.repo} />
-                      </td>
-                    ) : null}
-                    <td>
-                      <CommandHostCell
-                        commandFingerprint={row.command_fingerprint}
-                        hostProfileHash={row.host_profile_hash}
-                      />
-                    </td>
-                    <td>
-                      <span className={styles["codeBadge"]}>
-                        {row.cache_state}
-                      </span>
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DistributionCell
-                        distribution={row.preMerge?.distribution ?? null}
-                      />
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DistributionCell
-                        distribution={row.postMerge?.distribution ?? null}
-                      />
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DeltaCell
-                        preP50Ms={row.preMerge?.distribution.p50_ms}
-                        postP50Ms={row.postMerge?.distribution.p50_ms}
-                      />
-                    </td>
-                    <td>
-                      <div className={styles["sparklineStack"]}>
-                        {row.preMerge !== null ? (
-                          <TrendSparkline
-                            samples={toCommandSparklineSamples(
-                              row.preMerge.recent_samples,
-                            )}
-                            label={`${row.command_fingerprint} (${row.cache_state}, ${row.host_profile_hash}) pre-merge PR trend`}
-                            tone="pr"
-                            seriesLabel="PR"
-                          />
-                        ) : null}
-                        {row.postMerge !== null ? (
-                          <TrendSparkline
-                            samples={toCommandSparklineSamples(
-                              row.postMerge.recent_samples,
-                            )}
-                            label={`${row.command_fingerprint} (${row.cache_state}, ${row.host_profile_hash}) post-merge main trend`}
-                            tone="main"
-                            seriesLabel="main"
-                          />
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </DataTable>
-          )}
-        </>
-      )}
-    </Panel>
-  );
-}
-
 export function CiBaselinesPanel() {
   const { filters, getTimeBounds, subscribeToRefresh } = useShell();
 
-  const [response, setResponse] = useState<CiBaselinesResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
+
+  const [panelState, setPanelState] = useState<CiBaselinesState | null>(null);
+
+  const isCurrentScope = panelState?.key === currentScopeKey;
+  const activeResponse = isCurrentScope ? panelState.response : null;
+  const activeError = isCurrentScope ? panelState.error : null;
+  const isLoading = !isCurrentScope;
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
@@ -383,6 +143,7 @@ export function CiBaselinesPanel() {
   const loadData = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     const { from, to } = getTimeBounds();
 
     return fetchCiBaselines(filters.repo, filters.agent, from, to).then(
@@ -390,20 +151,31 @@ export function CiBaselinesPanel() {
         if (!activeRef.current || requestSeqRef.current !== requestSeq) {
           return;
         }
-        if (result.data !== null) {
-          setResponse(result.data);
-        }
-        setError(result.error);
-        setIsLoading(false);
+        setPanelState((prev) => {
+          if (result.data !== null) {
+            return {
+              key: targetKey,
+              response: result.data,
+              error: null,
+            };
+          }
+          const isSameKey = prev !== null && prev.key === targetKey;
+          return {
+            key: targetKey,
+            response: isSameKey ? prev.response : null,
+            error: result.error,
+          };
+        });
       },
     );
-  }, [filters.repo, filters.agent, getTimeBounds]);
+  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
 
   useEffect(() => {
     activeRef.current = true;
     void loadData();
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, [loadData]);
 
@@ -417,13 +189,24 @@ export function CiBaselinesPanel() {
   }, [subscribeToRefresh, loadData]);
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setPanelState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.response !== null
+        ? { ...prev, error: null }
+        : null,
+    );
     void loadData();
-  }, [loadData]);
+  }, [currentScopeKey, loadData]);
+
+  const hasPostMergeData = useMemo(
+    () =>
+      activeResponse !== null && hasPostMergeCiBaselines(activeResponse.groups),
+    [activeResponse],
+  );
 
   const pairedRows = useMemo(
-    () => (response !== null ? pairCiBaselines(response.groups) : []),
-    [response],
+    () =>
+      activeResponse !== null ? pairCiBaselines(activeResponse.groups) : [],
+    [activeResponse],
   );
 
   const showRepoColumn = filters.repo === null;
@@ -431,11 +214,15 @@ export function CiBaselinesPanel() {
   return (
     <Panel
       title="Rolling CI Baselines"
-      subtitle="Pre-merge (PR) vs. post-merge (main) CI check durations grouped by (repo, check_name, runner_label)"
-      actions={<BaselineLegend />}
+      subtitle={
+        hasPostMergeData
+          ? "Pre-merge (PR) vs. post-merge (main) CI check durations grouped by (repo, check_name, runner_label)"
+          : "Rolling CI check durations grouped by (repo, check_name, runner_label)"
+      }
+      {...(hasPostMergeData ? { actions: <BaselineLegend /> } : {})}
       flush
     >
-      {isLoading && response === null ? (
+      {isLoading ? (
         <div className={styles["noticePad"]}>
           <StateNotice
             kind="loading"
@@ -443,23 +230,23 @@ export function CiBaselinesPanel() {
             description="Fetching rolling CI check baselines from /v1/baselines/ci."
           />
         </div>
-      ) : error !== null && response === null ? (
+      ) : activeError !== null && activeResponse === null ? (
         <div className={styles["noticePad"]}>
           <StateNotice
             kind="error"
             title="Unable to load CI baselines"
-            description={error}
+            description={activeError}
             onRetry={handleRetry}
           />
         </div>
       ) : (
         <>
-          {error !== null ? (
+          {activeError !== null ? (
             <div className={styles["noticePad"]}>
               <StateNotice
                 kind="error"
                 title="CI baselines refresh failed"
-                description={error}
+                description={activeError}
                 onRetry={handleRetry}
               />
             </div>
@@ -473,7 +260,7 @@ export function CiBaselinesPanel() {
                 description="No rolling CI check duration samples exist for this repository, agent, and time window."
               />
             </div>
-          ) : (
+          ) : hasPostMergeData ? (
             <DataTable caption="Rolling CI check baselines comparing pre-merge PR and post-merge main durations">
               <thead>
                 <tr>
@@ -493,65 +280,206 @@ export function CiBaselinesPanel() {
                 </tr>
               </thead>
               <tbody>
-                {pairedRows.map((row) => (
-                  <tr key={row.key}>
-                    {showRepoColumn ? (
+                {pairedRows.map((row) => {
+                  const otherContextLabel =
+                    row.otherContext !== null
+                      ? formatBranchContextBadge(
+                          row.otherContext.branch_context,
+                        )
+                      : null;
+
+                  return (
+                    <tr key={row.key}>
+                      {showRepoColumn ? (
+                        <td>
+                          <RepoBadge repo={row.repo} />
+                        </td>
+                      ) : null}
                       <td>
-                        <RepoBadge repo={row.repo} />
+                        <span className={styles["checkCell"]}>
+                          <span className={styles["modelPrimary"]}>
+                            {row.check_name}
+                          </span>
+                          {otherContextLabel !== null ? (
+                            <span className={styles["contextBadge"]}>
+                              {otherContextLabel}
+                            </span>
+                          ) : null}
+                        </span>
                       </td>
-                    ) : null}
-                    <td>
-                      <span className={styles["modelPrimary"]}>
-                        {row.check_name}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={styles["codeBadge"]}>
-                        {row.runner_label}
-                      </span>
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DistributionCell
-                        distribution={row.preMerge?.distribution ?? null}
-                      />
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DistributionCell
-                        distribution={row.postMerge?.distribution ?? null}
-                      />
-                    </td>
-                    <td className={dataTableClasses.numeric}>
-                      <DeltaCell
-                        preP50Ms={row.preMerge?.distribution.p50_ms}
-                        postP50Ms={row.postMerge?.distribution.p50_ms}
-                      />
-                    </td>
-                    <td>
-                      <div className={styles["sparklineStack"]}>
-                        {row.preMerge !== null ? (
-                          <TrendSparkline
-                            samples={toCiSparklineSamples(
-                              row.preMerge.recent_samples,
-                            )}
-                            label={`${row.check_name} (${row.runner_label}) pre-merge PR trend`}
-                            tone="pr"
-                            seriesLabel="PR"
-                          />
-                        ) : null}
-                        {row.postMerge !== null ? (
-                          <TrendSparkline
-                            samples={toCiSparklineSamples(
-                              row.postMerge.recent_samples,
-                            )}
-                            label={`${row.check_name} (${row.runner_label}) post-merge main trend`}
-                            tone="main"
-                            seriesLabel="main"
-                          />
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      <td>
+                        <span className={styles["codeBadge"]}>
+                          {row.runner_label}
+                        </span>
+                      </td>
+                      {row.otherContext !== null ? (
+                        <>
+                          <td colSpan={2} className={dataTableClasses.numeric}>
+                            <DistributionCell
+                              distribution={row.otherContext.distribution}
+                            />
+                          </td>
+                          <td className={dataTableClasses.numeric}>
+                            <span className={styles["deltaNeutral"]}>—</span>
+                          </td>
+                        </>
+                      ) : (
+                        <>
+                          <td className={dataTableClasses.numeric}>
+                            <DistributionCell
+                              distribution={row.preMerge?.distribution ?? null}
+                            />
+                          </td>
+                          <td className={dataTableClasses.numeric}>
+                            <DistributionCell
+                              distribution={row.postMerge?.distribution ?? null}
+                            />
+                          </td>
+                          <td className={dataTableClasses.numeric}>
+                            <DeltaCell
+                              preP50Ms={row.preMerge?.distribution.p50_ms}
+                              postP50Ms={row.postMerge?.distribution.p50_ms}
+                            />
+                          </td>
+                        </>
+                      )}
+                      <td>
+                        <div className={styles["sparklineStack"]}>
+                          {row.otherContext !== null &&
+                          otherContextLabel !== null ? (
+                            <TrendSparkline
+                              samples={toCiSparklineSamples(
+                                row.otherContext.recent_samples,
+                              )}
+                              label={`${row.check_name} (${row.runner_label}) ${otherContextLabel} trend`}
+                              tone="neutral"
+                              seriesLabel={otherContextLabel}
+                            />
+                          ) : (
+                            <>
+                              {row.preMerge !== null ? (
+                                <TrendSparkline
+                                  samples={toCiSparklineSamples(
+                                    row.preMerge.recent_samples,
+                                  )}
+                                  label={`${row.check_name} (${row.runner_label}) pre-merge PR trend`}
+                                  tone="pr"
+                                  seriesLabel="PR"
+                                />
+                              ) : null}
+                              {row.postMerge !== null ? (
+                                <TrendSparkline
+                                  samples={toCiSparklineSamples(
+                                    row.postMerge.recent_samples,
+                                  )}
+                                  label={`${row.check_name} (${row.runner_label}) post-merge main trend`}
+                                  tone="main"
+                                  seriesLabel="main"
+                                />
+                              ) : null}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </DataTable>
+          ) : (
+            <DataTable caption="Rolling CI check baselines">
+              <thead>
+                <tr>
+                  {showRepoColumn ? <th scope="col">Repository</th> : null}
+                  <th scope="col">CI check</th>
+                  <th scope="col">Runner</th>
+                  <th scope="col" className={dataTableClasses.numeric}>
+                    Duration (p50 / p90)
+                  </th>
+                  <th scope="col" className={dataTableClasses.numeric}>
+                    Samples (n)
+                  </th>
+                  <th scope="col">Recent trend</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pairedRows.map((row) => {
+                  const singleGroup = row.otherContext ?? row.preMerge;
+                  const otherContextLabel =
+                    row.otherContext !== null
+                      ? formatBranchContextBadge(
+                          row.otherContext.branch_context,
+                        )
+                      : null;
+
+                  return (
+                    <tr key={row.key}>
+                      {showRepoColumn ? (
+                        <td>
+                          <RepoBadge repo={row.repo} />
+                        </td>
+                      ) : null}
+                      <td>
+                        <span className={styles["checkCell"]}>
+                          <span className={styles["modelPrimary"]}>
+                            {row.check_name}
+                          </span>
+                          {otherContextLabel !== null ? (
+                            <span className={styles["contextBadge"]}>
+                              {otherContextLabel}
+                            </span>
+                          ) : null}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={styles["codeBadge"]}>
+                          {row.runner_label}
+                        </span>
+                      </td>
+                      <td className={dataTableClasses.numeric}>
+                        {singleGroup !== null ? (
+                          <span className={styles["cellPrimary"]}>
+                            {`${formatDurationMs(singleGroup.distribution.p50_ms)} / ${formatDurationMs(singleGroup.distribution.p90_ms)}`}
+                          </span>
+                        ) : (
+                          <span className={styles["deltaNeutral"]}>—</span>
+                        )}
+                      </td>
+                      <td className={dataTableClasses.numeric}>
+                        {singleGroup !== null ? (
+                          <span className={styles["cellPrimary"]}>
+                            {formatInteger(singleGroup.distribution.count)}
+                          </span>
+                        ) : (
+                          <span className={styles["deltaNeutral"]}>—</span>
+                        )}
+                      </td>
+                      <td>
+                        <div className={styles["sparklineStack"]}>
+                          {row.otherContext !== null &&
+                          otherContextLabel !== null ? (
+                            <TrendSparkline
+                              samples={toCiSparklineSamples(
+                                row.otherContext.recent_samples,
+                              )}
+                              label={`${row.check_name} (${row.runner_label}) ${otherContextLabel} trend`}
+                              tone="neutral"
+                              seriesLabel={otherContextLabel}
+                            />
+                          ) : row.preMerge !== null ? (
+                            <TrendSparkline
+                              samples={toCiSparklineSamples(
+                                row.preMerge.recent_samples,
+                              )}
+                              label={`${row.check_name} (${row.runner_label}) pre-merge PR trend`}
+                              tone="pr"
+                            />
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </DataTable>
           )}

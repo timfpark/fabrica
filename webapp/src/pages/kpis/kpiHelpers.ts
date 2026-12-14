@@ -4,7 +4,6 @@ import { formatDurationMs } from "../../lib/format";
 
 export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
 export type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
-export type LocksHealthResponse = components["schemas"]["LocksHealthResponse"];
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
@@ -13,15 +12,27 @@ export type ReviewsEffectivenessResponse =
   components["schemas"]["ReviewsEffectivenessResponse"];
 export type ReviewEffectivenessGroup =
   components["schemas"]["ReviewEffectivenessGroup"];
-export type CommandBaselinesResponse =
-  components["schemas"]["CommandBaselinesResponse"];
-export type CommandBaselineGroup =
-  components["schemas"]["CommandBaselineGroup"];
-export type CommandBaselineSample =
-  components["schemas"]["CommandBaselineSample"];
 export type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 export type CiBaselineGroup = components["schemas"]["CiBaselineGroup"];
 export type CiBaselineSample = components["schemas"]["CiBaselineSample"];
+
+export interface KpisScopeFilters {
+  readonly repo: string | null;
+  readonly agent: string | null;
+  readonly window: string;
+  readonly from: string | null;
+  readonly to: string | null;
+}
+
+export function buildKpisScopeKey(filters: KpisScopeFilters): string {
+  return JSON.stringify([
+    filters.repo,
+    filters.agent,
+    filters.window,
+    filters.from,
+    filters.to,
+  ]);
+}
 
 export interface EscalationEntry {
   readonly reason: string;
@@ -36,16 +47,6 @@ export interface ReviewDispositionMetrics {
   readonly deferredRate: number | null;
 }
 
-export interface PairedCommandBaselineRow {
-  readonly key: string;
-  readonly repo: string;
-  readonly command_fingerprint: string;
-  readonly cache_state: string;
-  readonly host_profile_hash: string;
-  readonly preMerge: CommandBaselineGroup | null;
-  readonly postMerge: CommandBaselineGroup | null;
-}
-
 export interface PairedCiBaselineRow {
   readonly key: string;
   readonly repo: string;
@@ -53,6 +54,7 @@ export interface PairedCiBaselineRow {
   readonly runner_label: string;
   readonly preMerge: CiBaselineGroup | null;
   readonly postMerge: CiBaselineGroup | null;
+  readonly otherContext: CiBaselineGroup | null;
 }
 
 export interface P50DeltaDisplay {
@@ -169,73 +171,21 @@ export function sortReviewEffectivenessGroups(
   });
 }
 
-export function pairCommandBaselines(
-  groups: ReadonlyArray<CommandBaselineGroup>,
-): ReadonlyArray<PairedCommandBaselineRow> {
-  const map = new Map<
-    string,
-    {
-      repo: string;
-      command_fingerprint: string;
-      cache_state: string;
-      host_profile_hash: string;
-      preMerge: CommandBaselineGroup | null;
-      postMerge: CommandBaselineGroup | null;
-    }
-  >();
+export function hasPostMergeCiBaselines(
+  groups: ReadonlyArray<CiBaselineGroup>,
+): boolean {
+  return groups.some((group) => group.branch_context === "main");
+}
 
-  for (const group of groups) {
-    const key = [
-      group.repo,
-      group.command_fingerprint,
-      group.cache_state,
-      group.host_profile_hash,
-    ].join("\0");
-    let entry = map.get(key);
-    if (entry === undefined) {
-      entry = {
-        repo: group.repo,
-        command_fingerprint: group.command_fingerprint,
-        cache_state: group.cache_state,
-        host_profile_hash: group.host_profile_hash,
-        preMerge: null,
-        postMerge: null,
-      };
-      map.set(key, entry);
-    }
-
-    if (group.branch_context === "pr") {
-      entry.preMerge = group;
-    } else if (group.branch_context === "main") {
-      entry.postMerge = group;
-    } else if (entry.preMerge === null) {
-      entry.preMerge = group;
-    }
-  }
-
-  return Array.from(map.entries())
-    .map(([key, entry]) => ({ key, ...entry }))
-    .sort((a, b) => {
-      const repoCmp = a.repo.localeCompare(b.repo);
-      if (repoCmp !== 0) {
-        return repoCmp;
-      }
-      const cmdCmp = a.command_fingerprint.localeCompare(b.command_fingerprint);
-      if (cmdCmp !== 0) {
-        return cmdCmp;
-      }
-      const cacheCmp = a.cache_state.localeCompare(b.cache_state);
-      if (cacheCmp !== 0) {
-        return cacheCmp;
-      }
-      return a.host_profile_hash.localeCompare(b.host_profile_hash);
-    });
+export function formatBranchContextBadge(branchContext: string): string {
+  const trimmed = branchContext.trim();
+  return trimmed.length > 0 ? trimmed : "unknown";
 }
 
 export function pairCiBaselines(
   groups: ReadonlyArray<CiBaselineGroup>,
 ): ReadonlyArray<PairedCiBaselineRow> {
-  const map = new Map<
+  const standardMap = new Map<
     string,
     {
       repo: string;
@@ -245,43 +195,85 @@ export function pairCiBaselines(
       postMerge: CiBaselineGroup | null;
     }
   >();
+  const otherRows = new Map<string, PairedCiBaselineRow>();
 
   for (const group of groups) {
-    const key = [group.repo, group.check_name, group.runner_label].join("\0");
-    let entry = map.get(key);
-    if (entry === undefined) {
-      entry = {
+    if (group.branch_context === "pr" || group.branch_context === "main") {
+      const key = [
+        "standard",
+        group.repo,
+        group.check_name,
+        group.runner_label,
+      ].join("\0");
+      let entry = standardMap.get(key);
+      if (entry === undefined) {
+        entry = {
+          repo: group.repo,
+          check_name: group.check_name,
+          runner_label: group.runner_label,
+          preMerge: null,
+          postMerge: null,
+        };
+        standardMap.set(key, entry);
+      }
+
+      if (group.branch_context === "pr") {
+        entry.preMerge = group;
+      } else {
+        entry.postMerge = group;
+      }
+    } else {
+      const normalizedContext = formatBranchContextBadge(group.branch_context);
+      const key = [
+        "other",
+        group.repo,
+        group.check_name,
+        group.runner_label,
+        normalizedContext,
+      ].join("\0");
+      otherRows.set(key, {
+        key,
         repo: group.repo,
         check_name: group.check_name,
         runner_label: group.runner_label,
         preMerge: null,
         postMerge: null,
-      };
-      map.set(key, entry);
-    }
-
-    if (group.branch_context === "pr") {
-      entry.preMerge = group;
-    } else if (group.branch_context === "main") {
-      entry.postMerge = group;
-    } else if (entry.preMerge === null) {
-      entry.preMerge = group;
+        otherContext: group,
+      });
     }
   }
 
-  return Array.from(map.entries())
-    .map(([key, entry]) => ({ key, ...entry }))
-    .sort((a, b) => {
-      const repoCmp = a.repo.localeCompare(b.repo);
-      if (repoCmp !== 0) {
-        return repoCmp;
-      }
-      const checkCmp = a.check_name.localeCompare(b.check_name);
-      if (checkCmp !== 0) {
-        return checkCmp;
-      }
-      return a.runner_label.localeCompare(b.runner_label);
-    });
+  const rows: PairedCiBaselineRow[] = [
+    ...Array.from(standardMap.entries()).map(([key, entry]) => ({
+      key,
+      ...entry,
+      otherContext: null,
+    })),
+    ...otherRows.values(),
+  ];
+
+  return rows.sort((a, b) => {
+    const repoCmp = a.repo.localeCompare(b.repo);
+    if (repoCmp !== 0) {
+      return repoCmp;
+    }
+    const checkCmp = a.check_name.localeCompare(b.check_name);
+    if (checkCmp !== 0) {
+      return checkCmp;
+    }
+    const runnerCmp = a.runner_label.localeCompare(b.runner_label);
+    if (runnerCmp !== 0) {
+      return runnerCmp;
+    }
+    const aIsOther = a.otherContext !== null ? 1 : 0;
+    const bIsOther = b.otherContext !== null ? 1 : 0;
+    if (aIsOther !== bIsOther) {
+      return aIsOther - bIsOther;
+    }
+    return (a.otherContext?.branch_context ?? "").localeCompare(
+      b.otherContext?.branch_context ?? "",
+    );
+  });
 }
 
 export function formatP50Delta(
@@ -308,23 +300,6 @@ export function formatP50Delta(
     return { label: `+${formatDurationMs(diff)}`, direction: "slower" };
   }
   return { label: `-${formatDurationMs(Math.abs(diff))}`, direction: "faster" };
-}
-
-export function toCommandSparklineSamples(
-  samples: ReadonlyArray<CommandBaselineSample>,
-): ReadonlyArray<SparklineInputSample> {
-  return samples.map((sample) => {
-    const hasExit = sample.exit_code !== null && sample.exit_code !== undefined;
-    const status = !hasExit
-      ? "neutral"
-      : sample.exit_code === 0
-        ? "ok"
-        : "fail";
-    const detail = hasExit ? `exit ${sample.exit_code}` : undefined;
-    return detail !== undefined
-      ? { ts: sample.ts, duration_ms: sample.duration_ms, status, detail }
-      : { ts: sample.ts, duration_ms: sample.duration_ms, status };
-  });
 }
 
 export function toCiSparklineSamples(

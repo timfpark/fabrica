@@ -18,6 +18,11 @@ export const DEFAULT_ISSUES_LIMIT = 50;
 export const MAX_DETAIL_VALUE_LENGTH = 160;
 export const DEFAULT_ISSUE_STATUS_FILTER: IssueLifecycleStatus = "merged";
 export const ALL_ISSUE_STATUSES_PARAM = "all";
+export const IN_FLIGHT_ISSUE_STATUSES: ReadonlyArray<IssueLifecycleStatus> = [
+  "in_progress",
+  "awaiting_review",
+];
+export const IN_FLIGHT_ISSUE_STATUS_PARAM = "in_progress,awaiting_review";
 
 export const ISSUE_STATUS_OPTIONS: ReadonlyArray<{
   readonly value: IssueLifecycleStatus;
@@ -45,6 +50,10 @@ const ISSUE_STATUS_SET = new Set<string>(
   ISSUE_STATUS_OPTIONS.map((option) => option.value),
 );
 
+const ISSUE_STATUS_ORDER = new Map<IssueLifecycleStatus, number>(
+  ISSUE_STATUS_OPTIONS.map((option, index) => [option.value, index]),
+);
+
 const AGENT_ROLE_SET = new Set<string>(
   AGENT_ROLE_OPTIONS.map((option) => option.value),
 );
@@ -65,16 +74,66 @@ export function isIssueLifecycleStatus(
   return value !== null && ISSUE_STATUS_SET.has(value);
 }
 
-export function resolveIssueStatusFilter(
-  rawStatus: string | null,
-): IssueLifecycleStatus | null {
-  if (rawStatus === ALL_ISSUE_STATUSES_PARAM) {
+export function parseIssueStatusList(
+  raw: string | null,
+): ReadonlyArray<IssueLifecycleStatus> | null {
+  if (raw === null) {
     return null;
   }
-  if (isIssueLifecycleStatus(rawStatus)) {
-    return rawStatus;
+  const statuses: IssueLifecycleStatus[] = [];
+  for (const segment of raw.split(",")) {
+    const token = segment.trim();
+    if (token.length === 0 || !isIssueLifecycleStatus(token)) {
+      return null;
+    }
+    if (!statuses.includes(token)) {
+      statuses.push(token);
+    }
+  }
+  if (statuses.length === 0) {
+    return null;
+  }
+  statuses.sort(
+    (a, b) =>
+      (ISSUE_STATUS_ORDER.get(a) ?? 0) - (ISSUE_STATUS_ORDER.get(b) ?? 0),
+  );
+  return statuses;
+}
+
+export function serializeIssueStatusList(
+  statuses: ReadonlyArray<IssueLifecycleStatus>,
+): string {
+  return statuses.join(",");
+}
+
+export function resolveIssueStatusFilter(
+  rawStatus: string | null,
+): string | null {
+  if (rawStatus !== null && rawStatus.trim() === ALL_ISSUE_STATUSES_PARAM) {
+    return null;
+  }
+  const parsed = parseIssueStatusList(rawStatus);
+  if (parsed !== null) {
+    return serializeIssueStatusList(parsed);
   }
   return DEFAULT_ISSUE_STATUS_FILTER;
+}
+
+export function isBuiltInIssueStatusFilter(value: string): boolean {
+  return (
+    value === IN_FLIGHT_ISSUE_STATUS_PARAM || isIssueLifecycleStatus(value)
+  );
+}
+
+export function formatIssueStatusFilterLabel(value: string): string {
+  if (value === IN_FLIGHT_ISSUE_STATUS_PARAM) {
+    return "In Flight";
+  }
+  const parsed = parseIssueStatusList(value);
+  if (parsed === null) {
+    return value;
+  }
+  return parsed.map(formatIssueLifecycleStatus).join(", ");
 }
 
 export interface EffectiveIssueRecency {
