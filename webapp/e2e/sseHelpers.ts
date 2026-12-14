@@ -360,6 +360,80 @@ export function getStreamStatusCluster(page: Page): Locator {
   });
 }
 
+export interface SseLastEventIdCapture {
+  readonly nextLastEventId: () => Promise<string>;
+  readonly dispose: () => Promise<void>;
+}
+
+/**
+ * Observes raw HTTP `Last-Event-ID` headers emitted on the wire by Chromium's
+ * native `EventSource` for `/v1/stream/events` requests via CDP
+ * `Network.requestWillBeSentExtraInfo` (Playwright's Fetch interception layer
+ * does not surface `Last-Event-ID` on `route.request().headers()`).
+ */
+export async function captureSseLastEventIds(
+  page: Page,
+): Promise<SseLastEventIdCapture> {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Network.enable");
+
+  const sseRequestIds = new Set<string>();
+  const pendingLastEventIds = new Map<string, string>();
+  const bufferedIds: Array<string> = [];
+  const waiters: Array<(value: string) => void> = [];
+
+  const emitLastEventId = (value: string): void => {
+    const waiter = waiters.shift();
+    if (waiter !== undefined) {
+      waiter(value);
+    } else {
+      bufferedIds.push(value);
+    }
+  };
+
+  cdp.on("Network.requestWillBeSent", (event) => {
+    if (!event.request.url.includes("/v1/stream/events")) {
+      return;
+    }
+    sseRequestIds.add(event.requestId);
+    const pending = pendingLastEventIds.get(event.requestId);
+    if (pending !== undefined) {
+      pendingLastEventIds.delete(event.requestId);
+      emitLastEventId(pending);
+    }
+  });
+
+  cdp.on("Network.requestWillBeSentExtraInfo", (event) => {
+    const headerEntry = Object.entries(event.headers).find(
+      ([name]) => name.toLowerCase() === "last-event-id",
+    );
+    const value = headerEntry?.[1];
+    if (typeof value !== "string" || value.length === 0) {
+      return;
+    }
+    if (sseRequestIds.has(event.requestId)) {
+      emitLastEventId(value);
+    } else {
+      pendingLastEventIds.set(event.requestId, value);
+    }
+  });
+
+  return {
+    nextLastEventId: (): Promise<string> => {
+      const existing = bufferedIds.shift();
+      if (existing !== undefined) {
+        return Promise.resolve(existing);
+      }
+      return new Promise<string>((resolve) => {
+        waiters.push(resolve);
+      });
+    },
+    dispose: async (): Promise<void> => {
+      await cdp.detach();
+    },
+  };
+}
+
 declare global {
   interface Window {
     fabricaSseReloadMarker?: string;

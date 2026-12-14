@@ -17,6 +17,7 @@ import {
   buildHeartbeatLogRecord,
   buildTelemetryLogRecord,
   captureServerSseFrame,
+  captureSseLastEventIds,
   createDeferred,
   formatSsePayload,
   getStreamStatusCluster,
@@ -129,7 +130,9 @@ test.describe("Real-browser live SSE streaming", () => {
     });
     assertStrictUiCspHeader(response, scopedPath);
 
-    await expect(page.getByLabel("Repository")).toHaveValue(REPO_ALPHA);
+    await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+      REPO_ALPHA,
+    );
     await expect(getStreamStatusCluster(page)).toContainText("Live");
     await markNoPageReloadSentinel(page, reloadSentinel);
 
@@ -235,129 +238,131 @@ test.describe("SSE Last-Event-ID reconnection and replay", () => {
     }
 
     let sseRequestIndex = 0;
-    let capturedReconnectLastEventId: string | undefined;
     const reconnectArrived = createDeferred();
     const releaseReconnect = createDeferred();
+    const lastEventIdCapture = await captureSseLastEventIds(page);
 
-    await page.route("**/v1/stream/events*", async (route) => {
-      sseRequestIndex += 1;
+    try {
+      await page.route("**/v1/stream/events*", async (route) => {
+        sseRequestIndex += 1;
 
-      if (sseRequestIndex === 1) {
-        // Deliver the authentic initial frame, then close (EOF) to simulate a transient drop.
-        await route.fulfill({
-          status: 200,
-          headers: {
-            "content-type": "text/event-stream; charset=utf-8",
-            "cache-control": "no-cache",
-          },
-          body: formatSsePayload(
-            [
-              {
-                id: initialSeq,
-                event: "telemetry.event",
-                data: capturedInitialFrame.data,
-              },
-            ],
-            { retryMs: 150 },
-          ),
-        });
-        return;
-      }
+        if (sseRequestIndex === 1) {
+          // Deliver the authentic initial frame, then close (EOF) to simulate a transient drop.
+          await route.fulfill({
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+            },
+            body: formatSsePayload(
+              [
+                {
+                  id: initialSeq,
+                  event: "telemetry.event",
+                  data: capturedInitialFrame.data,
+                },
+              ],
+              { retryMs: 150 },
+            ),
+          });
+          return;
+        }
 
-      if (sseRequestIndex === 2) {
-        capturedReconnectLastEventId = route.request().headers()[
-          "last-event-id"
-        ];
-        reconnectArrived.resolve();
-        await releaseReconnect.promise;
+        if (sseRequestIndex === 2) {
+          reconnectArrived.resolve();
+          await releaseReconnect.promise;
+          await route.continue();
+          return;
+        }
+
         await route.continue();
-        return;
-      }
+      });
 
-      await route.continue();
-    });
+      const scopedPath = `/?repo=${encodeURIComponent(REPO_ALPHA)}&agent=${encodeURIComponent(agent)}`;
+      const response = await page.goto(scopedPath, {
+        waitUntil: "domcontentloaded",
+      });
+      assertStrictUiCspHeader(response, scopedPath);
+      await markNoPageReloadSentinel(page, reloadSentinel);
 
-    const scopedPath = `/?repo=${encodeURIComponent(REPO_ALPHA)}&agent=${encodeURIComponent(agent)}`;
-    const response = await page.goto(scopedPath, {
-      waitUntil: "domcontentloaded",
-    });
-    assertStrictUiCspHeader(response, scopedPath);
-    await markNoPageReloadSentinel(page, reloadSentinel);
+      const statusCluster = getStreamStatusCluster(page);
+      const liveTailList = page.getByRole("list", {
+        name: "Live telemetry events",
+      });
 
-    const statusCluster = getStreamStatusCluster(page);
-    const liveTailList = page.getByRole("list", {
-      name: "Live telemetry events",
-    });
+      // Event 1 arrived before the simulated transient drop.
+      await expect(liveTailList).toContainText(event1Name);
 
-    // Event 1 arrived before the simulated transient drop.
-    await expect(liveTailList).toContainText(event1Name);
+      // Wait for native EventSource to attempt reconnection.
+      await reconnectArrived.promise;
+      await expect(statusCluster).toContainText("Reconnecting");
 
-    // Wait for native EventSource to attempt reconnection with Last-Event-ID.
-    await reconnectArrived.promise;
-    expect(capturedReconnectLastEventId).toBe(initialSeq);
-    await expect(statusCluster).toContainText("Reconnecting");
+      // Produce missed events and a fleet update while the stream is disconnected.
+      const missedEvent2Name = uniqueToken("stage.completed.missed");
+      const missedEvent3Name = uniqueToken("checks.passed.missed");
+      await ingestEvents(request, [
+        buildTelemetryLogRecord({
+          repo: REPO_ALPHA,
+          agent,
+          runId,
+          event: missedEvent2Name,
+          stage: "implementation",
+        }),
+        buildTelemetryLogRecord({
+          repo: REPO_ALPHA,
+          agent,
+          runId,
+          event: missedEvent3Name,
+          stage: "review",
+        }),
+        buildHeartbeatLogRecord({
+          repo: REPO_ALPHA,
+          agent,
+          runId,
+          stage: "review",
+          model: "gpt-5.3-codex",
+        }),
+      ]);
 
-    // Produce missed events and a fleet update while the stream is disconnected.
-    const missedEvent2Name = uniqueToken("stage.completed.missed");
-    const missedEvent3Name = uniqueToken("checks.passed.missed");
-    await ingestEvents(request, [
-      buildTelemetryLogRecord({
-        repo: REPO_ALPHA,
-        agent,
-        runId,
-        event: missedEvent2Name,
-        stage: "implementation",
-      }),
-      buildTelemetryLogRecord({
-        repo: REPO_ALPHA,
-        agent,
-        runId,
-        event: missedEvent3Name,
-        stage: "review",
-      }),
-      buildHeartbeatLogRecord({
-        repo: REPO_ALPHA,
-        agent,
-        runId,
-        stage: "review",
-        model: "gpt-5.3-codex",
-      }),
-    ]);
+      await expect(liveTailList).not.toContainText(missedEvent2Name);
+      await expect(liveTailList).not.toContainText(missedEvent3Name);
 
-    await expect(liveTailList).not.toContainText(missedEvent2Name);
-    await expect(liveTailList).not.toContainText(missedEvent3Name);
+      // Release the reconnect request so it hits the real fabrica-telemetry-api server
+      // and verify the wire Last-Event-ID header carries the captured initial sequence.
+      releaseReconnect.resolve();
+      expect(await lastEventIdCapture.nextLastEventId()).toBe(initialSeq);
 
-    // Release the reconnect request so it hits the real fabrica-telemetry-api server.
-    releaseReconnect.resolve();
+      await expect(statusCluster).toContainText("Live");
+      await expect(liveTailList).toContainText(missedEvent2Name);
+      await expect(liveTailList).toContainText(missedEvent3Name);
+      await expect(liveTailList.getByText(event1Name)).toHaveCount(1);
 
-    await expect(statusCluster).toContainText("Live");
-    await expect(liveTailList).toContainText(missedEvent2Name);
-    await expect(liveTailList).toContainText(missedEvent3Name);
-    await expect(liveTailList.getByText(event1Name)).toHaveCount(1);
+      const agentCard = page.getByRole("article", {
+        name: `${agent} on ${REPO_ALPHA}`,
+      });
+      await expect(agentCard).toBeVisible();
+      await expect(agentCard).toContainText("Stage 4 · Review");
+      await expect(agentCard).toContainText("gpt-5.3-codex");
 
-    const agentCard = page.getByRole("article", {
-      name: `${agent} on ${REPO_ALPHA}`,
-    });
-    await expect(agentCard).toBeVisible();
-    await expect(agentCard).toContainText("Stage 4 · Review");
-    await expect(agentCard).toContainText("gpt-5.3-codex");
+      // Confirm the reconnected live SSE stream continues delivering new events.
+      const postReconnectEventName = uniqueToken("pr.opened.post-reconnect");
+      await ingestEvents(request, [
+        buildTelemetryLogRecord({
+          repo: REPO_ALPHA,
+          agent,
+          runId,
+          event: postReconnectEventName,
+          stage: "review",
+        }),
+      ]);
+      await expect(liveTailList).toContainText(postReconnectEventName);
 
-    // Confirm the reconnected live SSE stream continues delivering new events.
-    const postReconnectEventName = uniqueToken("pr.opened.post-reconnect");
-    await ingestEvents(request, [
-      buildTelemetryLogRecord({
-        repo: REPO_ALPHA,
-        agent,
-        runId,
-        event: postReconnectEventName,
-        stage: "review",
-      }),
-    ]);
-    await expect(liveTailList).toContainText(postReconnectEventName);
-
-    await assertNoPageReload(page, reloadSentinel);
-    await assertZeroInlineStyleAttributes(page, "Last-Event-ID replay");
-    await guards.assertClean("Last-Event-ID replay");
+      await assertNoPageReload(page, reloadSentinel);
+      await assertZeroInlineStyleAttributes(page, "Last-Event-ID replay");
+      await guards.assertClean("Last-Event-ID replay");
+    } finally {
+      await lastEventIdCapture.dispose();
+    }
   });
 });
 
@@ -386,118 +391,131 @@ test.describe("SSE stream.resync_required snapshot recovery", () => {
     });
 
     let sseRequestIndex = 0;
-    let reconnectLastEventId: string | undefined;
     const reconnectArrived = createDeferred();
     const releaseReconnect = createDeferred();
+    const lastEventIdCapture = await captureSseLastEventIds(page);
 
-    await page.route("**/v1/stream/events*", async (route) => {
-      sseRequestIndex += 1;
+    try {
+      await page.route("**/v1/stream/events*", async (route) => {
+        sseRequestIndex += 1;
 
-      if (sseRequestIndex === 1) {
-        // Seed an invalid non-numeric cursor so the real server responds with
-        // `stream.resync_required` (`invalid_last_event_id`) on reconnect.
-        await route.fulfill({
-          status: 200,
-          headers: {
-            "content-type": "text/event-stream; charset=utf-8",
-            "cache-control": "no-cache",
-          },
-          body: formatSsePayload(
-            [
-              {
-                id: "invalid-cursor-probe",
-                event: "stream.heartbeat",
-                data: JSON.stringify({ server_time: new Date().toISOString() }),
-              },
-            ],
-            { retryMs: 150 },
-          ),
-        });
-        return;
-      }
+        if (sseRequestIndex === 1) {
+          // Seed an invalid non-numeric cursor so the real server responds with
+          // `stream.resync_required` (`invalid_last_event_id`) on reconnect.
+          await route.fulfill({
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-cache",
+            },
+            body: formatSsePayload(
+              [
+                {
+                  id: "invalid-cursor-probe",
+                  event: "stream.heartbeat",
+                  data: JSON.stringify({
+                    server_time: new Date().toISOString(),
+                  }),
+                },
+              ],
+              { retryMs: 150 },
+            ),
+          });
+          return;
+        }
 
-      if (sseRequestIndex === 2) {
-        reconnectLastEventId = route.request().headers()["last-event-id"];
-        reconnectArrived.resolve();
-        await releaseReconnect.promise;
+        if (sseRequestIndex === 2) {
+          reconnectArrived.resolve();
+          await releaseReconnect.promise;
+          await route.continue();
+          return;
+        }
+
         await route.continue();
-        return;
-      }
+      });
 
-      await route.continue();
-    });
+      const scopedPath = `/?repo=${encodeURIComponent(REPO_ALPHA)}`;
+      const response = await page.goto(scopedPath, {
+        waitUntil: "domcontentloaded",
+      });
+      assertStrictUiCspHeader(response, scopedPath);
+      await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+        REPO_ALPHA,
+      );
+      await expect(
+        page.getByRole("article", {
+          name: `${AGENT_ALEJANDRO} on ${REPO_ALPHA}`,
+        }),
+      ).toBeVisible();
+      await expect
+        .poll(() => scopedFleetResponses, { timeout: 10_000 })
+        .toBeGreaterThanOrEqual(1);
+      await markNoPageReloadSentinel(page, reloadSentinel);
 
-    const scopedPath = `/?repo=${encodeURIComponent(REPO_ALPHA)}`;
-    const response = await page.goto(scopedPath, {
-      waitUntil: "domcontentloaded",
-    });
-    assertStrictUiCspHeader(response, scopedPath);
-    await expect(page.getByLabel("Repository")).toHaveValue(REPO_ALPHA);
-    await expect(
-      page.getByRole("article", {
-        name: `${AGENT_ALEJANDRO} on ${REPO_ALPHA}`,
-      }),
-    ).toBeVisible();
-    await expect
-      .poll(() => scopedFleetResponses, { timeout: 10_000 })
-      .toBeGreaterThanOrEqual(1);
-    await markNoPageReloadSentinel(page, reloadSentinel);
+      await reconnectArrived.promise;
 
-    await reconnectArrived.promise;
-    expect(reconnectLastEventId).toBe("invalid-cursor-probe");
+      const statusCluster = getStreamStatusCluster(page);
+      await expect(statusCluster).toContainText("Reconnecting");
 
-    const statusCluster = getStreamStatusCluster(page);
-    await expect(statusCluster).toContainText("Reconnecting");
+      // Ingest new fleet state across both repos while disconnected so recovery
+      // must come from the REST snapshot triggered by `stream.resync_required`.
+      await ingestEvents(request, [
+        buildHeartbeatLogRecord({
+          repo: REPO_ALPHA,
+          agent: resyncAgent,
+          runId,
+          stage: "review",
+          model: "gpt-5.3-codex",
+        }),
+        buildHeartbeatLogRecord({
+          repo: REPO_BETA,
+          agent: resyncAgent,
+          runId,
+          stage: "implementation",
+          model: "claude-sonnet-4",
+        }),
+      ]);
 
-    // Ingest new fleet state across both repos while disconnected so recovery
-    // must come from the REST snapshot triggered by `stream.resync_required`.
-    await ingestEvents(request, [
-      buildHeartbeatLogRecord({
-        repo: REPO_ALPHA,
-        agent: resyncAgent,
-        runId,
-        stage: "review",
-        model: "gpt-5.3-codex",
-      }),
-      buildHeartbeatLogRecord({
-        repo: REPO_BETA,
-        agent: resyncAgent,
-        runId,
-        stage: "implementation",
-        model: "claude-sonnet-4",
-      }),
-    ]);
+      const alphaCard = page.getByRole("article", {
+        name: `${resyncAgent} on ${REPO_ALPHA}`,
+      });
+      const betaCard = page.getByRole("article", {
+        name: `${resyncAgent} on ${REPO_BETA}`,
+      });
+      await expect(alphaCard).toHaveCount(0);
 
-    const alphaCard = page.getByRole("article", {
-      name: `${resyncAgent} on ${REPO_ALPHA}`,
-    });
-    const betaCard = page.getByRole("article", {
-      name: `${resyncAgent} on ${REPO_BETA}`,
-    });
-    await expect(alphaCard).toHaveCount(0);
+      const fleetResponsesBeforeResync = scopedFleetResponses;
+      releaseReconnect.resolve();
+      expect(await lastEventIdCapture.nextLastEventId()).toBe(
+        "invalid-cursor-probe",
+      );
 
-    const fleetResponsesBeforeResync = scopedFleetResponses;
-    releaseReconnect.resolve();
+      await expect
+        .poll(() => scopedFleetResponses, { timeout: 10_000 })
+        .toBeGreaterThan(fleetResponsesBeforeResync);
 
-    await expect
-      .poll(() => scopedFleetResponses, { timeout: 10_000 })
-      .toBeGreaterThan(fleetResponsesBeforeResync);
+      await expect(statusCluster).toContainText("Live");
+      await expect(alphaCard).toBeVisible();
+      await expect(alphaCard).toContainText("Stage 4 · Review");
+      await expect(betaCard).toHaveCount(0);
 
-    await expect(statusCluster).toContainText("Live");
-    await expect(alphaCard).toBeVisible();
-    await expect(alphaCard).toContainText("Stage 4 · Review");
-    await expect(betaCard).toHaveCount(0);
+      // Active ?repo= filter state must remain intact after snapshot recovery.
+      await expect(page).toHaveURL(/[?&]repo=octo(%2F|\/)alpha/);
+      await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+        REPO_ALPHA,
+      );
 
-    // Active ?repo= filter state must remain intact after snapshot recovery.
-    await expect(page).toHaveURL(/[?&]repo=octo(%2F|\/)alpha/);
-    await expect(page.getByLabel("Repository")).toHaveValue(REPO_ALPHA);
-
-    await assertNoPageReload(page, reloadSentinel);
-    await assertZeroInlineStyleAttributes(
-      page,
-      "stream.resync_required server snapshot recovery",
-    );
-    await guards.assertClean("stream.resync_required server snapshot recovery");
+      await assertNoPageReload(page, reloadSentinel);
+      await assertZeroInlineStyleAttributes(
+        page,
+        "stream.resync_required server snapshot recovery",
+      );
+      await guards.assertClean(
+        "stream.resync_required server snapshot recovery",
+      );
+    } finally {
+      await lastEventIdCapture.dispose();
+    }
   });
 
   test("handles replay_window_exceeded stream.resync_required frame on filtered /issues without losing filters", async ({
@@ -578,7 +596,9 @@ test.describe("SSE stream.resync_required snapshot recovery", () => {
     await expect(getStreamStatusCluster(page)).toContainText("Live");
     await expect(page).toHaveURL(/\/issues\?.*repo=octo(%2F|\/)alpha/);
     await expect(page).toHaveURL(/[?&]status=merged/);
-    await expect(page.getByLabel("Repository")).toHaveValue(REPO_ALPHA);
+    await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+      REPO_ALPHA,
+    );
     await expect(
       page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
     ).toBeVisible();

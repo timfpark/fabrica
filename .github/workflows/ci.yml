@@ -196,3 +196,63 @@ jobs:
 
       - name: Test fabrica-telemetry-api with embedded UI
         run: cargo test -p fabrica-telemetry-api --locked
+
+  webapp-e2e:
+    name: Webapp browser E2E
+    needs: [webapp]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download webapp dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist
+          path: webapp/dist
+
+      - name: Setup Node.js 26 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        working-directory: webapp
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "webapp-e2e"
+
+      - name: Build fabrica-telemetry-api with embedded UI
+        run: cargo build -p fabrica-telemetry-api --features embed-ui --locked
+
+      - name: Run Playwright E2E suite
+        working-directory: webapp
+        env:
+          FABRICA_TELEMETRY_API_BIN: ${{ github.workspace }}/target/debug/fabrica-telemetry-api
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-artifacts
+          path: |
+            webapp/test-results
+            webapp/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7
