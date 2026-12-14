@@ -1739,7 +1739,7 @@ mod tests {
 
         fn query_execution_baselines<'a>(
             &'a self,
-            source: Option<&'a str>,
+            source: Option<fabrica_core::telemetry_api::BaselineSourceFilter<'a>>,
             query: &'a TimeRangeQuery,
         ) -> fabrica_core::telemetry_api::BoxFuture<
             'a,

@@ -1891,6 +1891,59 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
 /// projections and rolling command baseline queries per ADR 0010.
 pub const TEST_VALIDITY_SOURCE: &str = "test_validity";
 
+/// Canonical `execution_baselines.source` values matched by
+/// [`BaselineSourceFilter::CommandFamily`].
+///
+/// Excludes [`TEST_VALIDITY_SOURCE`] per ADR 0010.
+pub const COMMAND_BASELINE_SOURCES: &[&str] = &["command", "runner_gate", "copilot_tool"];
+
+/// Canonical `execution_baselines.source` values matched by
+/// [`BaselineSourceFilter::CiFamily`].
+pub const CI_BASELINE_SOURCES: &[&str] = &["ci", "ci_check", "ci_run"];
+
+/// Explicit `source` filter contract for [`TelemetryStore::query_execution_baselines`].
+///
+/// All [`TelemetryStore`] implementations MUST enforce identical matching semantics:
+/// * [`Self::Exact`] matches rows whose `source` equals the literal string verbatim
+///   (never expanding `"command"` or `"ci"` into multi-source groups).
+/// * [`Self::CommandFamily`] matches rows whose `source` is in
+///   [`COMMAND_BASELINE_SOURCES`] (`"command"`, `"runner_gate"`, `"copilot_tool"`),
+///   excluding [`TEST_VALIDITY_SOURCE`] and CI sources.
+/// * [`Self::CiFamily`] matches rows whose `source` is in
+///   [`CI_BASELINE_SOURCES`] (`"ci"`, `"ci_check"`, `"ci_run"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineSourceFilter<'a> {
+    /// Matches rows whose `source` equals the given literal string verbatim.
+    Exact(&'a str),
+    /// Matches all canonical command baseline sources ([`COMMAND_BASELINE_SOURCES`]).
+    CommandFamily,
+    /// Matches all canonical CI baseline sources ([`CI_BASELINE_SOURCES`]).
+    CiFamily,
+}
+
+impl BaselineSourceFilter<'_> {
+    /// Returns `true` when `source` satisfies this filter.
+    #[must_use]
+    pub fn matches(&self, source: &str) -> bool {
+        match self {
+            Self::Exact(expected) => source == *expected,
+            Self::CommandFamily => COMMAND_BASELINE_SOURCES.contains(&source),
+            Self::CiFamily => CI_BASELINE_SOURCES.contains(&source),
+        }
+    }
+
+    /// Returns the canonical slice of source strings for family filters, or `None` for
+    /// [`Self::Exact`].
+    #[must_use]
+    pub const fn family_sources(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Exact(_) => None,
+            Self::CommandFamily => Some(COMMAND_BASELINE_SOURCES),
+            Self::CiFamily => Some(CI_BASELINE_SOURCES),
+        }
+    }
+}
+
 /// Computes a deterministic `host:<16-hex>` comparability key for a [`HostProfile`].
 pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
     let canonical = format!(
@@ -2425,9 +2478,22 @@ pub trait TelemetryStore: Send + Sync {
         &'a self,
         baselines: &'a [ExecutionBaselineRecord],
     ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>>;
+
+    /// Queries persisted [`ExecutionBaselineRecord`] rows filtered by optional
+    /// [`BaselineSourceFilter`] and [`TimeRangeQuery`].
+    ///
+    /// Adapters MUST enforce identical `source` semantics across SQLite, PostgreSQL, and
+    /// in-memory implementations:
+    /// * `None` returns all baseline rows matching `query` regardless of `source`.
+    /// * `Some(BaselineSourceFilter::Exact(s))` matches only rows where `source == s` verbatim
+    ///   (never expanding `"command"` or `"ci"` into multi-source groups).
+    /// * `Some(BaselineSourceFilter::CommandFamily)` matches rows where `source` is in
+    ///   [`COMMAND_BASELINE_SOURCES`].
+    /// * `Some(BaselineSourceFilter::CiFamily)` matches rows where `source` is in
+    ///   [`CI_BASELINE_SOURCES`].
     fn query_execution_baselines<'a>(
         &'a self,
-        source: Option<&'a str>,
+        source: Option<BaselineSourceFilter<'a>>,
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>>;
 }
@@ -4286,6 +4352,39 @@ mod tests {
             project_execution_baselines(&[cmd_ev, tv_ev, check_ev, missing_check_ev, run_ev]);
         let ids: Vec<&str> = projected.iter().map(|r| r.event_id.as_str()).collect();
         assert_eq!(ids, vec!["ev-cmd-1", "ev-check-1", "ev-run-1"]);
+    }
+
+    #[test]
+    fn baseline_source_filter_distinguishes_exact_from_family_matching() {
+        let exact_command = BaselineSourceFilter::Exact("command");
+        assert!(exact_command.matches("command"));
+        assert!(!exact_command.matches("runner_gate"));
+        assert!(!exact_command.matches("copilot_tool"));
+        assert_eq!(exact_command.family_sources(), None);
+
+        let exact_ci = BaselineSourceFilter::Exact("ci");
+        assert!(exact_ci.matches("ci"));
+        assert!(!exact_ci.matches("ci_check"));
+        assert!(!exact_ci.matches("ci_run"));
+        assert_eq!(exact_ci.family_sources(), None);
+
+        let cmd_family = BaselineSourceFilter::CommandFamily;
+        assert!(cmd_family.matches("command"));
+        assert!(cmd_family.matches("runner_gate"));
+        assert!(cmd_family.matches("copilot_tool"));
+        assert!(!cmd_family.matches(TEST_VALIDITY_SOURCE));
+        assert!(!cmd_family.matches("ci_check"));
+        assert!(!cmd_family.matches("ci_run"));
+        assert_eq!(cmd_family.family_sources(), Some(COMMAND_BASELINE_SOURCES));
+
+        let ci_family = BaselineSourceFilter::CiFamily;
+        assert!(ci_family.matches("ci"));
+        assert!(ci_family.matches("ci_check"));
+        assert!(ci_family.matches("ci_run"));
+        assert!(!ci_family.matches("command"));
+        assert!(!ci_family.matches("runner_gate"));
+        assert!(!ci_family.matches(TEST_VALIDITY_SOURCE));
+        assert_eq!(ci_family.family_sources(), Some(CI_BASELINE_SOURCES));
     }
 
     #[test]

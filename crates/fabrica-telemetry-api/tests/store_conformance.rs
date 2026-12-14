@@ -15,14 +15,14 @@ use fabrica_core::telemetry::{
     truncate_error_for_heartbeat,
 };
 use fabrica_core::telemetry_api::{
-    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BoxFuture, EventWorkItemFilter,
-    EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestEventsRequest,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash, project_execution_baselines,
-    project_fleet_states, unknown_host_profile,
+    AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
+    EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
+    IngestEventsRequest, IngestResponse, IssueLifecycleKey, IssueLifecycleMap,
+    IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
+    IssuesQuery, PaginationQuery, RUN_TAKEOVER_GRACE_SECONDS, RepoConwipCapacity,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TEST_VALIDITY_SOURCE, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, UNKNOWN_RUNNER_VERSION, compute_host_profile_hash,
+    project_execution_baselines, project_fleet_states, unknown_host_profile,
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
@@ -446,7 +446,7 @@ impl TelemetryStore for InMemoryBaselineStore {
 
     fn query_execution_baselines<'a>(
         &'a self,
-        source: Option<&'a str>,
+        source: Option<BaselineSourceFilter<'a>>,
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
         Box::pin(async move {
@@ -454,7 +454,7 @@ impl TelemetryStore for InMemoryBaselineStore {
             let list = state
                 .baselines
                 .iter()
-                .filter(|b| source.is_none_or(|s| b.source == s))
+                .filter(|b| source.is_none_or(|f| f.matches(&b.source)))
                 .filter(|b| query.repo.as_deref().is_none_or(|r| b.repo == r))
                 .filter(|b| query.agent.as_deref().is_none_or(|a| b.agent == a))
                 .filter(|b| query.from.is_none_or(|from| b.ts >= from))
@@ -612,6 +612,327 @@ fn make_baseline_parity_events(
     ci_run.event_id = "conf-proj-ci-run".to_string();
 
     vec![cmd_pr, cmd_main, cmd_tv, ci_check, ci_run]
+}
+
+/// Verifies `execution_baselines` idempotent insertion and cross-backend `BaselineSourceFilter`
+/// semantics (exact vs. command/CI family matching).
+#[allow(clippy::too_many_arguments)]
+async fn run_execution_baselines_filter_conformance<S: TelemetryStore>(
+    store: &S,
+    repo_a: &str,
+    repo_b: &str,
+    agent_a: &str,
+    agent_b: &str,
+    t1: DateTime<Utc>,
+    t2: DateTime<Utc>,
+    t3: DateTime<Utc>,
+    t5: DateTime<Utc>,
+) {
+    let b1 = ExecutionBaselineRecord {
+        event_id: "conf-base-1".to_string(),
+        repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
+        source: "runner_gate".to_string(),
+        category: Some("test".to_string()),
+        command_fingerprint: Some("cargo test".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some("host-hash-1".to_string()),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: Some("aaa111".to_string()),
+        head_sha: Some("bbb222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 4_500,
+        exit_code: Some(0),
+        conclusion: None,
+        ts: t2,
+    };
+    let b2 = ExecutionBaselineRecord {
+        event_id: "conf-base-2".to_string(),
+        repo: repo_b.to_string(),
+        agent: agent_b.to_string(),
+        source: "ci_check".to_string(),
+        category: None,
+        command_fingerprint: None,
+        check_name: Some("rust-test".to_string()),
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label: Some("ubuntu-latest".to_string()),
+        branch_context: Some("main".to_string()),
+        base_sha: None,
+        head_sha: Some("ccc333".to_string()),
+        merge_commit_sha: Some("ddd444".to_string()),
+        duration_ms: 12_000,
+        exit_code: None,
+        conclusion: Some("success".to_string()),
+        ts: t5,
+    };
+    let b_cmd = ExecutionBaselineRecord {
+        event_id: "conf-base-cmd".to_string(),
+        repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
+        source: "command".to_string(),
+        category: Some("check".to_string()),
+        command_fingerprint: Some("cargo clippy".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some("host-hash-1".to_string()),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("bbb222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 2_000,
+        exit_code: Some(0),
+        conclusion: Some("passed".to_string()),
+        ts: t2,
+    };
+    let b_tool = ExecutionBaselineRecord {
+        event_id: "conf-base-tool".to_string(),
+        repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
+        source: "copilot_tool".to_string(),
+        category: Some("build".to_string()),
+        command_fingerprint: Some("cargo build".to_string()),
+        check_name: None,
+        cache_state: Some("cold".to_string()),
+        host_profile_hash: Some("host-hash-1".to_string()),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("bbb222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 6_000,
+        exit_code: Some(0),
+        conclusion: Some("passed".to_string()),
+        ts: t2,
+    };
+    let b_ci_run = ExecutionBaselineRecord {
+        event_id: "conf-base-ci-run".to_string(),
+        repo: repo_b.to_string(),
+        agent: agent_b.to_string(),
+        source: "ci_run".to_string(),
+        category: Some("ci".to_string()),
+        command_fingerprint: None,
+        check_name: Some("CI".to_string()),
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label: Some("ubuntu-latest".to_string()),
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("ccc333".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 35_000,
+        exit_code: None,
+        conclusion: Some("success".to_string()),
+        ts: t5,
+    };
+    let b_ci_literal = ExecutionBaselineRecord {
+        event_id: "conf-base-ci-literal".to_string(),
+        repo: repo_b.to_string(),
+        agent: agent_b.to_string(),
+        source: "ci".to_string(),
+        category: Some("ci".to_string()),
+        command_fingerprint: None,
+        check_name: Some("legacy-ci".to_string()),
+        cache_state: None,
+        host_profile_hash: None,
+        runner_label: Some("ubuntu-latest".to_string()),
+        branch_context: Some("main".to_string()),
+        base_sha: None,
+        head_sha: Some("ccc333".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 15_000,
+        exit_code: None,
+        conclusion: Some("success".to_string()),
+        ts: t5,
+    };
+    let b_tv = ExecutionBaselineRecord {
+        event_id: "conf-base-tv".to_string(),
+        repo: repo_a.to_string(),
+        agent: agent_a.to_string(),
+        source: TEST_VALIDITY_SOURCE.to_string(),
+        category: Some("test".to_string()),
+        command_fingerprint: Some("cargo test".to_string()),
+        check_name: None,
+        cache_state: Some("warm".to_string()),
+        host_profile_hash: Some("host-hash-1".to_string()),
+        runner_label: None,
+        branch_context: Some("pr".to_string()),
+        base_sha: None,
+        head_sha: Some("bbb222".to_string()),
+        merge_commit_sha: None,
+        duration_ms: 9_000,
+        exit_code: Some(0),
+        conclusion: Some("passed".to_string()),
+        ts: t2,
+    };
+
+    assert_eq!(
+        store
+            .insert_execution_baselines(&[
+                b1.clone(),
+                b2.clone(),
+                b_cmd.clone(),
+                b_tool.clone(),
+                b_ci_run.clone(),
+                b_ci_literal.clone(),
+                b_tv.clone(),
+            ])
+            .await
+            .unwrap(),
+        7
+    );
+    // Re-inserting existing event_id is idempotent (0 newly inserted).
+    assert_eq!(
+        store
+            .insert_execution_baselines(std::slice::from_ref(&b1))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let cmd_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("runner_gate")),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                agent: Some(agent_a.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_rows, vec![b1.clone()]);
+
+    // Exact("command") MUST match only literal "command" rows (never expanding to runner_gate / copilot_tool).
+    let exact_command_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("command")),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                agent: Some(agent_a.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_command_rows, vec![b_cmd.clone()]);
+
+    let exact_tool_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("copilot_tool")),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                agent: Some(agent_a.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_tool_rows, vec![b_tool.clone()]);
+
+    // CommandFamily matches "command", "runner_gate", and "copilot_tool" while excluding "test_validity" and CI sources.
+    let mut cmd_family_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::CommandFamily),
+            &TimeRangeQuery {
+                from: Some(t1),
+                to: Some(t5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    cmd_family_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    let mut expected_cmd_family = vec![b1.clone(), b_cmd.clone(), b_tool.clone()];
+    expected_cmd_family.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(cmd_family_rows, expected_cmd_family);
+
+    let cmd_rows_wrong_agent = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("runner_gate")),
+            &TimeRangeQuery {
+                repo: Some(repo_a.to_string()),
+                agent: Some(agent_b.to_string()),
+                from: Some(t1),
+                to: Some(t3),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_rows_wrong_agent, Vec::new());
+
+    let ci_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci_check")),
+            &TimeRangeQuery {
+                agent: Some(agent_b.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ci_rows, vec![b2.clone()]);
+
+    let ci_run_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci_run")),
+            &TimeRangeQuery {
+                agent: Some(agent_b.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ci_run_rows, vec![b_ci_run.clone()]);
+
+    // Exact("ci") MUST match only literal "ci" rows (never expanding to ci_check / ci_run).
+    let exact_ci_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci")),
+            &TimeRangeQuery {
+                from: Some(t1),
+                to: Some(t5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_ci_rows, vec![b_ci_literal.clone()]);
+
+    // CiFamily matches "ci", "ci_check", and "ci_run" while excluding command and test_validity rows.
+    let mut ci_family_rows = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::CiFamily),
+            &TimeRangeQuery {
+                from: Some(t1),
+                to: Some(t5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    ci_family_rows.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    let mut expected_ci_family = vec![b2.clone(), b_ci_run.clone(), b_ci_literal.clone()];
+    expected_ci_family.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    assert_eq!(ci_family_rows, expected_ci_family);
+
+    let ci_rows_wrong_agent = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("ci_check")),
+            &TimeRangeQuery {
+                agent: Some(agent_a.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ci_rows_wrong_agent, Vec::new());
 }
 
 /// Runs the full cross-backend `TelemetryStore` conformance contract against `store`.
@@ -1292,114 +1613,18 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
     // -------------------------------------------------------------------------
     // 7. execution_baselines idempotent insertion and filtering
     // -------------------------------------------------------------------------
-    let b1 = ExecutionBaselineRecord {
-        event_id: "conf-base-1".to_string(),
-        repo: repo_a.to_string(),
-        agent: agent_a.to_string(),
-        source: "runner_gate".to_string(),
-        category: Some("test".to_string()),
-        command_fingerprint: Some("cargo test".to_string()),
-        check_name: None,
-        cache_state: Some("warm".to_string()),
-        host_profile_hash: Some("host-hash-1".to_string()),
-        runner_label: None,
-        branch_context: Some("pr".to_string()),
-        base_sha: Some("aaa111".to_string()),
-        head_sha: Some("bbb222".to_string()),
-        merge_commit_sha: None,
-        duration_ms: 4_500,
-        exit_code: Some(0),
-        conclusion: None,
-        ts: t2,
-    };
-    let b2 = ExecutionBaselineRecord {
-        event_id: "conf-base-2".to_string(),
-        repo: repo_b.to_string(),
-        agent: agent_b.to_string(),
-        source: "ci_check".to_string(),
-        category: None,
-        command_fingerprint: None,
-        check_name: Some("rust-test".to_string()),
-        cache_state: None,
-        host_profile_hash: None,
-        runner_label: Some("ubuntu-latest".to_string()),
-        branch_context: Some("main".to_string()),
-        base_sha: None,
-        head_sha: Some("ccc333".to_string()),
-        merge_commit_sha: Some("ddd444".to_string()),
-        duration_ms: 12_000,
-        exit_code: None,
-        conclusion: Some("success".to_string()),
-        ts: t5,
-    };
-
-    assert_eq!(
-        store
-            .insert_execution_baselines(&[b1.clone(), b2.clone()])
-            .await
-            .unwrap(),
-        2
-    );
-    // Re-inserting existing event_id is idempotent (0 newly inserted).
-    assert_eq!(
-        store
-            .insert_execution_baselines(std::slice::from_ref(&b1))
-            .await
-            .unwrap(),
-        0
-    );
-
-    let cmd_rows = store
-        .query_execution_baselines(
-            Some("runner_gate"),
-            &TimeRangeQuery {
-                repo: Some(repo_a.to_string()),
-                agent: Some(agent_a.to_string()),
-                from: Some(t1),
-                to: Some(t3),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cmd_rows, vec![b1.clone()]);
-
-    let cmd_rows_wrong_agent = store
-        .query_execution_baselines(
-            Some("runner_gate"),
-            &TimeRangeQuery {
-                repo: Some(repo_a.to_string()),
-                agent: Some(agent_b.to_string()),
-                from: Some(t1),
-                to: Some(t3),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cmd_rows_wrong_agent, Vec::new());
-
-    let ci_rows = store
-        .query_execution_baselines(
-            Some("ci_check"),
-            &TimeRangeQuery {
-                agent: Some(agent_b.to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(ci_rows, vec![b2.clone()]);
-
-    let ci_rows_wrong_agent = store
-        .query_execution_baselines(
-            Some("ci_check"),
-            &TimeRangeQuery {
-                agent: Some(agent_a.to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(ci_rows_wrong_agent, Vec::new());
+    Box::pin(run_execution_baselines_filter_conformance(
+        store.as_ref(),
+        repo_a,
+        repo_b,
+        agent_a,
+        agent_b,
+        t1,
+        t2,
+        t3,
+        t5,
+    ))
+    .await;
 
     // -------------------------------------------------------------------------
     // 8. execution_baselines projection parity across store, fabrica-core, and
@@ -1487,6 +1712,72 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
             .unwrap(),
         1
     );
+
+    // Cross-backend BaselineSourceFilter parity between persistent store and InMemoryBaselineStore
+    // on projected rows (command, runner_gate, ci_check, ci_run) plus directly inserted test_validity.
+    let source_filter_cases: &[(Option<BaselineSourceFilter<'_>>, &[&str])] = &[
+        (
+            Some(BaselineSourceFilter::Exact("command")),
+            &["conf-proj-cmd-main"],
+        ),
+        (
+            Some(BaselineSourceFilter::Exact("runner_gate")),
+            &["conf-proj-cmd-pr"],
+        ),
+        (
+            Some(BaselineSourceFilter::Exact("ci_check")),
+            &["conf-proj-ci-check"],
+        ),
+        (
+            Some(BaselineSourceFilter::Exact("ci_run")),
+            &["conf-proj-ci-run"],
+        ),
+        (Some(BaselineSourceFilter::Exact("ci")), &[]),
+        (
+            Some(BaselineSourceFilter::CommandFamily),
+            &["conf-proj-cmd-main", "conf-proj-cmd-pr"],
+        ),
+        (
+            Some(BaselineSourceFilter::CiFamily),
+            &["conf-proj-ci-check", "conf-proj-ci-run"],
+        ),
+        (
+            None,
+            &[
+                "conf-proj-ci-check",
+                "conf-proj-ci-run",
+                "conf-proj-cmd-main",
+                "conf-proj-cmd-pr",
+                "conf-proj-legacy-tv",
+            ],
+        ),
+    ];
+    for &(filter, expected_ids) in source_filter_cases {
+        let mut backend_filtered = store
+            .query_execution_baselines(filter, &parity_range)
+            .await
+            .unwrap();
+        backend_filtered.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+
+        let mut mem_filtered = mem_store
+            .query_execution_baselines(filter, &parity_range)
+            .await
+            .unwrap();
+        mem_filtered.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+
+        assert_eq!(
+            backend_filtered, mem_filtered,
+            "backend and in-memory stores diverged for filter {filter:?}"
+        );
+        let actual_ids: Vec<&str> = backend_filtered
+            .iter()
+            .map(|r| r.event_id.as_str())
+            .collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "unexpected baseline ids for filter {filter:?}"
+        );
+    }
 
     let backend_service = BaselineProjectorService::new(store.clone());
     let mem_service = BaselineProjectorService::new(mem_store.clone());

@@ -1,7 +1,7 @@
 use fabrica_core::telemetry_api::{
-    CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord, TEST_VALIDITY_SOURCE,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, compute_ci_baselines,
-    compute_command_baselines,
+    BaselineSourceFilter, CiBaselinesResponse, CommandBaselinesResponse, ExecutionBaselineRecord,
+    TEST_VALIDITY_SOURCE, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    compute_ci_baselines, compute_command_baselines,
 };
 pub use fabrica_core::telemetry_api::{
     compute_host_profile_hash, project_execution_baseline, project_execution_baselines,
@@ -56,7 +56,10 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
             ));
         }
 
-        let raw = self.store.query_execution_baselines(None, range).await?;
+        let raw = self
+            .store
+            .query_execution_baselines(Some(BaselineSourceFilter::CommandFamily), range)
+            .await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
             .filter(|rec| rec.source != TEST_VALIDITY_SOURCE)
@@ -116,7 +119,7 @@ impl<S: TelemetryStore + ?Sized> BaselineProjectorService<S> {
         let source = filter.source.as_deref().unwrap_or("ci_check");
         let raw = self
             .store
-            .query_execution_baselines(Some(source), range)
+            .query_execution_baselines(Some(BaselineSourceFilter::Exact(source)), range)
             .await?;
         let filtered: Vec<ExecutionBaselineRecord> = raw
             .into_iter()
@@ -625,5 +628,353 @@ mod tests {
         assert_eq!(cmd_resp.groups.len(), 1);
         assert_eq!(cmd_resp.groups[0].distribution.count, 1);
         assert_eq!(cmd_resp.groups[0].distribution.p50_ms, Some(2_500.0));
+    }
+
+    #[tokio::test]
+    async fn query_baselines_pushes_source_filter_down_to_store() {
+        use fabrica_core::telemetry_api::{
+            AgentFleetStateRecord, AgentIssueRole, BoxFuture, EventWorkItemFilter,
+            EventsPageResponse, IngestEventsOutcome, IssueLifecycleKey, IssueLifecycleMap,
+            IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+            PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum RecordedFilter {
+            None,
+            Exact(String),
+            CommandFamily,
+            CiFamily,
+        }
+
+        struct RecordingBaselineStore {
+            inner: InMemoryTelemetryStore,
+            filters: Mutex<Vec<RecordedFilter>>,
+        }
+
+        impl TelemetryStore for RecordingBaselineStore {
+            fn backend_name(&self) -> &'static str {
+                self.inner.backend_name()
+            }
+
+            fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+                self.inner.schema_version()
+            }
+
+            fn ingest_events<'a>(
+                &'a self,
+                events: &'a [fabrica_core::telemetry::LogRecord],
+            ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+                self.inner.ingest_events(events)
+            }
+
+            fn ingest_metrics<'a>(
+                &'a self,
+                metrics: &'a [fabrica_core::telemetry::MetricRecord],
+            ) -> BoxFuture<
+                'a,
+                Result<fabrica_core::telemetry_api::IngestResponse, TelemetryStoreError>,
+            > {
+                self.inner.ingest_metrics(metrics)
+            }
+
+            fn get_fleet_state<'a>(
+                &'a self,
+                repo: &'a str,
+                agent: &'a str,
+            ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>>
+            {
+                self.inner.get_fleet_state(repo, agent)
+            }
+
+            fn upsert_fleet_state<'a>(
+                &'a self,
+                record: &'a AgentFleetStateRecord,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                self.inner.upsert_fleet_state(record)
+            }
+
+            fn list_fleet_agents<'a>(
+                &'a self,
+                repo: Option<&'a str>,
+                agent: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>
+            {
+                self.inner.list_fleet_agents(repo, agent)
+            }
+
+            fn list_events_after_seq<'a>(
+                &'a self,
+                repo: Option<&'a str>,
+                agent: Option<&'a str>,
+                after_seq: i64,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                self.inner
+                    .list_events_after_seq(repo, agent, after_seq, limit)
+            }
+
+            fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+                self.inner.latest_event_seq()
+            }
+
+            fn list_agent_events<'a>(
+                &'a self,
+                query: &'a TimeRangeQuery,
+                pagination: &'a PaginationQuery,
+            ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+                self.inner.list_agent_events(query, pagination)
+            }
+
+            fn get_issue_events<'a>(
+                &'a self,
+                repo: &'a str,
+                issue_trace_id: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                self.inner.get_issue_events(repo, issue_trace_id)
+            }
+
+            fn get_issue_github_timeline<'a>(
+                &'a self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>
+            {
+                self.inner.get_issue_github_timeline(repo, issue_number)
+            }
+
+            fn get_issue_lifecycle<'a>(
+                &'a self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>>
+            {
+                self.inner.get_issue_lifecycle(repo, issue_number)
+            }
+
+            fn get_issue_lifecycles_batch<'a>(
+                &'a self,
+                keys: &'a [IssueLifecycleKey],
+            ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+                self.inner.get_issue_lifecycles_batch(keys)
+            }
+
+            fn list_issue_lifecycles<'a>(
+                &'a self,
+                query: &'a IssuesQuery,
+                pagination: &'a PaginationQuery,
+            ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+                self.inner.list_issue_lifecycles(query, pagination)
+            }
+
+            fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+                self.inner.list_known_repos()
+            }
+
+            fn upsert_issue_lifecycle<'a>(
+                &'a self,
+                summary: &'a IssueLifecycleSummary,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                self.inner.upsert_issue_lifecycle(summary)
+            }
+
+            fn delete_issue_lifecycle<'a>(
+                &'a self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+                self.inner.delete_issue_lifecycle(repo, issue_number)
+            }
+
+            fn upsert_issue_participants<'a>(
+                &'a self,
+                participants: &'a [IssueParticipantRecord],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                self.inner.upsert_issue_participants(participants)
+            }
+
+            fn list_issue_participants<'a>(
+                &'a self,
+                query: &'a TimeRangeQuery,
+                role: Option<AgentIssueRole>,
+            ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>
+            {
+                self.inner.list_issue_participants(query, role)
+            }
+
+            fn insert_execution_baselines<'a>(
+                &'a self,
+                baselines: &'a [ExecutionBaselineRecord],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                self.inner.insert_execution_baselines(baselines)
+            }
+
+            fn query_execution_baselines<'a>(
+                &'a self,
+                source: Option<BaselineSourceFilter<'a>>,
+                query: &'a TimeRangeQuery,
+            ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>>
+            {
+                let recorded = match source {
+                    None => RecordedFilter::None,
+                    Some(BaselineSourceFilter::Exact(s)) => RecordedFilter::Exact(s.to_string()),
+                    Some(BaselineSourceFilter::CommandFamily) => RecordedFilter::CommandFamily,
+                    Some(BaselineSourceFilter::CiFamily) => RecordedFilter::CiFamily,
+                };
+                self.filters.lock().unwrap().push(recorded);
+                self.inner.query_execution_baselines(source, query)
+            }
+
+            fn list_events_by_names<'a>(
+                &'a self,
+                event_names: &'a [&'a str],
+                query: &'a TimeRangeQuery,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                self.inner.list_events_by_names(event_names, query)
+            }
+
+            fn list_events_for_work_items<'a>(
+                &'a self,
+                event_names: &'a [&'a str],
+                work_items: &'a [EventWorkItemFilter],
+                to: Option<chrono::DateTime<chrono::Utc>>,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                self.inner
+                    .list_events_for_work_items(event_names, work_items, to)
+            }
+
+            fn upsert_github_timeline_events<'a>(
+                &'a self,
+                events: &'a [StoredGitHubTimelineEvent],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                self.inner.upsert_github_timeline_events(events)
+            }
+        }
+
+        let store = Arc::new(RecordingBaselineStore {
+            inner: InMemoryTelemetryStore::new(),
+            filters: Mutex::new(Vec::new()),
+        });
+        let ingestion = TelemetryIngestionService::new(store.clone());
+        let baselines = BaselineProjectorService::new(store.clone());
+
+        let host = HostProfile {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_count: 4,
+            containerized: true,
+        };
+
+        let mut default_cmd = sample_command_event(
+            "cmd-default",
+            "octo/demo",
+            "cmd:check",
+            "warm",
+            &host,
+            "pr",
+            1_000,
+            0,
+            dt("2026-12-11T10:00:00Z"),
+        );
+        default_cmd.fields.remove(event_fields::SOURCE);
+
+        let gate_cmd = sample_command_event(
+            "cmd-gate",
+            "octo/demo",
+            "cmd:check",
+            "warm",
+            &host,
+            "pr",
+            2_000,
+            0,
+            dt("2026-12-11T10:01:00Z"),
+        );
+
+        let mut tool_cmd = sample_command_event(
+            "cmd-tool",
+            "octo/demo",
+            "cmd:check",
+            "warm",
+            &host,
+            "pr",
+            3_000,
+            0,
+            dt("2026-12-11T10:02:00Z"),
+        );
+        tool_cmd
+            .fields
+            .insert(event_fields::SOURCE.to_string(), json!("copilot_tool"));
+
+        let ci_check = sample_ci_check_event(
+            "ci-check-1",
+            "octo/demo",
+            "rust-test",
+            "ubuntu-latest",
+            "pr",
+            "success",
+            15_000,
+            dt("2026-12-11T10:03:00Z"),
+        );
+        let ci_run = sample_ci_run_event(
+            "ci-run-1",
+            "octo/demo",
+            "pr",
+            "success",
+            30_000,
+            dt("2026-12-11T10:04:00Z"),
+        );
+
+        ingestion
+            .ingest_events(IngestEventsRequest {
+                events: vec![default_cmd, gate_cmd, tool_cmd, ci_check, ci_run],
+            })
+            .await
+            .unwrap();
+
+        let cmd_resp = baselines
+            .query_command_baselines(
+                &TimeRangeQuery::default(),
+                &CommandBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.groups.len(), 1);
+        assert_eq!(cmd_resp.groups[0].distribution.count, 3);
+
+        let ci_default_resp = baselines
+            .query_ci_baselines(
+                &TimeRangeQuery::default(),
+                &CiBaselineFilter::default(),
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci_default_resp.groups.len(), 1);
+        assert_eq!(ci_default_resp.groups[0].check_name, "rust-test");
+
+        let ci_run_resp = baselines
+            .query_ci_baselines(
+                &TimeRangeQuery::default(),
+                &CiBaselineFilter {
+                    source: Some("ci_run".to_string()),
+                    ..Default::default()
+                },
+                DEFAULT_MAX_RECENT_SAMPLES,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci_run_resp.groups.len(), 1);
+        assert_eq!(ci_run_resp.groups[0].check_name, "ci_run");
+
+        assert_eq!(
+            *store.filters.lock().unwrap(),
+            vec![
+                RecordedFilter::CommandFamily,
+                RecordedFilter::Exact("ci_check".to_string()),
+                RecordedFilter::Exact("ci_run".to_string()),
+            ]
+        );
     }
 }
