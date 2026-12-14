@@ -957,6 +957,12 @@ mod tests {
             self.inner.list_fleet_agents(repo, agent)
         }
 
+        fn latest_event_seq(
+            &self,
+        ) -> fabrica_core::telemetry_api::BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+            self.inner.latest_event_seq()
+        }
+
         fn list_events_after_seq<'a>(
             &'a self,
             repo: Option<&'a str>,

@@ -944,9 +944,88 @@ async fn sse_stream_delivers_reconciler_lifecycle_updated_over_sqlite() {
         .expect("lifecycle frame timeout")
         .expect("lifecycle frame");
     assert_eq!(frame.event.as_deref(), Some(SSE_EVENT_LIFECYCLE_UPDATED));
+    assert_eq!(frame.id.as_deref(), Some("0"));
     let parsed: LifecycleUpdatedEvent = serde_json::from_str(&frame.data).unwrap();
     assert_eq!(parsed.lifecycle.repo, "octo/demo");
     assert_eq!(parsed.lifecycle.issue_number, 118);
+
+    // Pre-ingest events into SQLite, open a new initial connection, and verify that both
+    // seq: None reconciler lifecycle frames and idle heartbeats carry the persisted watermark
+    // without replaying pre-connect events on reconnect.
+    let now = Utc::now();
+    let ingested = store
+        .ingest_events(&[
+            sample_heartbeat("sql-wm-1", "octo/demo", "agent-a[bot]", "run-wm", now),
+            sample_heartbeat(
+                "sql-wm-2",
+                "octo/demo",
+                "agent-a[bot]",
+                "run-wm",
+                now + ChronoDuration::seconds(1),
+            ),
+        ])
+        .await
+        .expect("ingest pre-connect events");
+    let latest_seq = ingested.accepted_event_seqs.last().unwrap().1;
+    assert_eq!(store.latest_event_seq().await.unwrap(), latest_seq);
+
+    let seeded_resp = client
+        .get(format!(
+            "http://{addr}/v1/stream/events?topics=lifecycle&repo=octo/demo"
+        ))
+        .send()
+        .await
+        .expect("connect seeded SSE");
+    assert_eq!(seeded_resp.status(), reqwest::StatusCode::OK);
+    let mut seeded_reader = ReqwestSseReader::new(seeded_resp);
+
+    reconciler
+        .reconcile_issue("octo/demo", 119, None, Utc::now())
+        .await
+        .expect("reconcile second issue");
+
+    let seeded_frame = tokio::time::timeout(Duration::from_secs(3), seeded_reader.next_frame())
+        .await
+        .expect("seeded lifecycle frame timeout")
+        .expect("seeded lifecycle frame");
+    assert_eq!(
+        seeded_frame.event.as_deref(),
+        Some(SSE_EVENT_LIFECYCLE_UPDATED)
+    );
+    assert_eq!(
+        seeded_frame.id.as_deref(),
+        Some(latest_seq.to_string().as_str())
+    );
+    drop(seeded_reader);
+
+    // Reconnect with that seeded watermark on combined lifecycle+events: server must emit
+    // projection_topic_reconnect immediately without replaying pre-connect events 1..=2.
+    let reconnect_resp = client
+        .get(format!(
+            "http://{addr}/v1/stream/events?topics=lifecycle,events&repo=octo/demo"
+        ))
+        .header("Last-Event-ID", seeded_frame.id.as_deref().unwrap())
+        .send()
+        .await
+        .expect("reconnect SSE with seeded id");
+    assert_eq!(reconnect_resp.status(), reqwest::StatusCode::OK);
+    let mut reconnect_reader = ReqwestSseReader::new(reconnect_resp);
+
+    let resync_frame = tokio::time::timeout(Duration::from_secs(3), reconnect_reader.next_frame())
+        .await
+        .expect("seeded reconnect resync timeout")
+        .expect("seeded reconnect resync");
+    assert_eq!(
+        resync_frame.event.as_deref(),
+        Some(SSE_EVENT_STREAM_RESYNC_REQUIRED)
+    );
+    assert_eq!(
+        resync_frame.id.as_deref(),
+        Some(latest_seq.to_string().as_str())
+    );
+    let resync: StreamResyncRequiredEvent = serde_json::from_str(&resync_frame.data).unwrap();
+    assert_eq!(resync.reason, RESYNC_REASON_PROJECTION_TOPIC_RECONNECT);
+    assert_eq!(resync.last_event_id, Some(latest_seq));
 
     server_handle.abort();
 }

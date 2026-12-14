@@ -676,6 +676,22 @@ impl TelemetryStore for PostgresTelemetryStore {
         })
     }
 
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+        Box::pin(async move {
+            let row = sqlx_core::query::query(
+                "SELECT COALESCE(MAX(seq), 0)::BIGINT AS latest_seq FROM telemetry_events",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to query latest_event_seq: {e}"))
+            })?;
+            row.try_get::<i64, _>("latest_seq").map_err(|e| {
+                TelemetryStoreError::Query(format!("failed to decode latest_event_seq: {e}"))
+            })
+        })
+    }
+
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,

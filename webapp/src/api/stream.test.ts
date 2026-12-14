@@ -734,4 +734,209 @@ describe("createLiveStreamController", () => {
 
     controller.stop();
   });
+
+  it("hydrates REST snapshot on native EVENT_SOURCE_CONNECTING reconnect when lastEventId is null", async () => {
+    const sources: MockEventSource[] = [];
+    const hydrateReasons: HydrationReason[] = [];
+    const statuses: StreamConnectionStatus[] = [];
+
+    const controller = createLiveStreamController({
+      scope: { repo: "timfpark/fabrica" },
+      pathname: "/",
+      hydrate: (reason) => {
+        hydrateReasons.push(reason);
+      },
+      onStatusChange: (next) => {
+        statuses.push(next);
+      },
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+      documentTarget: new MockVisibilityDocument(),
+    });
+
+    controller.start();
+    await flushMicrotasks();
+
+    const es = sources[0]!;
+    es.emitOpen();
+    expect(controller.getStatus()).toBe("live");
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial"]);
+
+    // Transient disconnect before any id: frame arrives leaves EventSource in CONNECTING.
+    es.emitError(EVENT_SOURCE_CONNECTING);
+    expect(es.closed).toBe(false);
+    expect(controller.getStatus()).toBe("reconnecting");
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial"]);
+
+    // Native EventSource reconnects without Last-Event-ID; open must trigger REST hydration.
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual(["initial", "reconnect"]);
+    expect(statuses).toEqual(["live", "reconnecting", "live"]);
+
+    // Once a seeded watermark id ("0") arrives on heartbeat, a subsequent native reconnect
+    // relies on Last-Event-ID replay/resync_required instead of firing duplicate reconnect hydration.
+    es.emitNamedEvent(
+      SSE_EVENT_STREAM_HEARTBEAT,
+      { server_time: "2026-12-13T00:00:15Z", last_seq: 0 },
+      "0",
+    );
+    expect(controller.getLastEventId()).toBe("0");
+
+    es.emitError(EVENT_SOURCE_CONNECTING);
+    expect(controller.getStatus()).toBe("reconnecting");
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual(["initial", "reconnect"]);
+
+    // Changing scope clears lastEventId; a pre-ID native reconnect on the new stream hydrates again.
+    controller.updateScope({ repo: "timfpark/other" });
+    await flushMicrotasks();
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial", "reconnect", "scope_change"]);
+
+    const nextEs = sources[1]!;
+    nextEs.emitOpen();
+    expect(hydrateReasons).toEqual(["initial", "reconnect", "scope_change"]);
+
+    nextEs.emitError(EVENT_SOURCE_CONNECTING);
+    nextEs.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "reconnect",
+      "scope_change",
+      "reconnect",
+    ]);
+
+    controller.stop();
+  });
+
+  it("hydrates pre-ID native reconnects on a replacement EventSource even when a prior source received an ID", async () => {
+    const sources: MockEventSource[] = [];
+    const hydrateReasons: HydrationReason[] = [];
+
+    const controller = createLiveStreamController({
+      scope: { repo: "timfpark/fabrica" },
+      pathname: "/",
+      hydrate: (reason) => {
+        hydrateReasons.push(reason);
+      },
+      random: () => 1,
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+      documentTarget: new MockVisibilityDocument(),
+    });
+
+    controller.start();
+    await flushMicrotasks();
+
+    // Source 1 receives a wire event ID.
+    sources[0]!.emitOpen();
+    sources[0]!.emitNamedEvent(
+      SSE_EVENT_TELEMETRY_EVENT,
+      { seq: 42, record: { event: "stage.started" } },
+      "42",
+    );
+    expect(controller.getLastEventId()).toBe("42");
+
+    // Watchdog timeout replaces source 1 with source 2; controller still holds "42",
+    // but the new browser EventSource instance starts with an empty Last-Event-ID.
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_WATCHDOG_MS);
+    await flushMicrotasks();
+    expect(sources).toHaveLength(2);
+    expect(controller.getLastEventId()).toBe("42");
+    expect(hydrateReasons).toEqual(["initial", "watchdog_timeout"]);
+
+    // Transient native reconnect on source 2 before any id: frame must hydrate.
+    sources[1]!.emitOpen();
+    sources[1]!.emitError(EVENT_SOURCE_CONNECTING);
+    sources[1]!.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "reconnect",
+    ]);
+
+    // A telemetry.event without a wire SSE id: does not give the browser a native Last-Event-ID.
+    sources[1]!.emitNamedEvent(SSE_EVENT_TELEMETRY_EVENT, {
+      seq: 43,
+      record: { event: "stage.completed" },
+    });
+    expect(controller.getLastEventId()).toBe("43");
+    sources[1]!.emitError(EVENT_SOURCE_CONNECTING);
+    sources[1]!.emitOpen();
+    await flushMicrotasks();
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "reconnect",
+      "reconnect",
+    ]);
+
+    // Backoff reconnect after CLOSED creates source 3; pre-ID native reconnect on source 3 hydrates,
+    // and once source 3 receives a wire id:, subsequent native reconnects skip duplicate hydration.
+    sources[1]!.emitNamedEvent(
+      SSE_EVENT_STREAM_HEARTBEAT,
+      { server_time: "2026-12-13T00:00:50Z", last_seq: 43 },
+      "43",
+    );
+    sources[1]!.emitError(EVENT_SOURCE_CLOSED);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(sources).toHaveLength(3);
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "reconnect",
+      "reconnect",
+      "reconnect",
+    ]);
+
+    sources[2]!.emitOpen();
+    sources[2]!.emitError(EVENT_SOURCE_CONNECTING);
+    sources[2]!.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "reconnect",
+      "reconnect",
+      "reconnect",
+      "reconnect",
+    ]);
+
+    sources[2]!.emitNamedEvent(
+      SSE_EVENT_STREAM_HEARTBEAT,
+      { server_time: "2026-12-13T00:01:00Z", last_seq: 44 },
+      "44",
+    );
+    sources[2]!.emitError(EVENT_SOURCE_CONNECTING);
+    sources[2]!.emitOpen();
+    await flushMicrotasks();
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "watchdog_timeout",
+      "reconnect",
+      "reconnect",
+      "reconnect",
+      "reconnect",
+    ]);
+
+    controller.stop();
+  });
 });
