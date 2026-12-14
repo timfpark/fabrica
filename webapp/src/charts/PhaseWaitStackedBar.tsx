@@ -155,6 +155,7 @@ export function PhaseWaitStackedBar({
                   )}
                   onMouseEnter={() => setHoveredBucket(segment.bucket)}
                   onMouseLeave={() => setHoveredBucket(null)}
+                  onClick={() => handleTogglePin(segment.bucket)}
                 >
                   <title>
                     {`${segment.label}: ${formatDurationMs(segment.meanMs)}/issue (${formatPercent(segment.share)}, total ${formatDurationMs(segment.totalMs)})`}
