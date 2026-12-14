@@ -21,5 +21,5 @@ estimated_reading_time: 1
 
 `fabrica-telemetry-sqlite` implements `fabrica_core::TelemetryStore` backed by embedded SQLite (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`) per ADR 0007 and ADR 0008:
 
-* `migrations`: Forward-only versioned SQL migrations (`migrations/0001_init.sql`) tracked in `schema_migrations`.
+* `migrations`: Forward-only versioned SQL migrations (`migrations/NNNN_*.sql`) tracked in `schema_migrations`.
 * `store`: `SqliteTelemetryStore` with idempotent event/metric/timeline ingestion, fleet state and `issue_participants` projections, single-repo and all-repo analytical queries, cursor-paginated feeds, and monotonic `seq`-ordered SSE replay.

@@ -955,7 +955,7 @@ impl RunnerState {
     }
 }
 
-/// Structured payload for `runner.heartbeat` events (ADR 0007 Section 2).
+/// Structured payload for `runner.heartbeat` events (ADR 0007 Section 2, ADR 0018 Section 3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerHeartbeatFields {
     pub state: RunnerState,
@@ -968,6 +968,8 @@ pub struct RunnerHeartbeatFields {
     pub active_issue_count: u32,
     pub polling_interval_seconds: u64,
     pub heartbeat_interval_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_backlog_items: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -1712,5 +1714,41 @@ mod tests {
 
         let ndjson = dirty.to_redacted_ndjson(&redactor);
         let _: LogRecord = serde_json::from_str(&ndjson).unwrap();
+    }
+
+    #[test]
+    fn runner_heartbeat_fields_round_trips_and_defaults_optional_conwip_cap() {
+        let with_cap = RunnerHeartbeatFields {
+            state: RunnerState::Active,
+            runner_version: "0.3.0".to_string(),
+            host_profile: HostProfile {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_count: 4,
+                containerized: true,
+            },
+            stage_started_at: None,
+            model: None,
+            active_issue_count: 1,
+            polling_interval_seconds: 60,
+            heartbeat_interval_seconds: 30,
+            max_active_backlog_items: Some(5),
+            last_error: None,
+        };
+        let encoded = serde_json::to_value(&with_cap).expect("serialize with cap");
+        assert_eq!(encoded["max_active_backlog_items"], 5);
+        let decoded: RunnerHeartbeatFields =
+            serde_json::from_value(encoded).expect("deserialize with cap");
+        assert_eq!(decoded, with_cap);
+
+        let without_cap = RunnerHeartbeatFields {
+            max_active_backlog_items: None,
+            ..with_cap
+        };
+        let encoded_none = serde_json::to_value(&without_cap).expect("serialize without cap");
+        assert!(encoded_none.get("max_active_backlog_items").is_none());
+        let decoded_legacy: RunnerHeartbeatFields =
+            serde_json::from_value(encoded_none).expect("deserialize legacy heartbeat without cap");
+        assert_eq!(decoded_legacy.max_active_backlog_items, None);
     }
 }

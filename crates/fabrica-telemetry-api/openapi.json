@@ -2057,6 +2057,69 @@
           }
         }
       },
+      "ConwipCapacitySummary": {
+        "type": "object",
+        "description": "Aggregate repository-scoped live CONWIP capacity rollup on `GET /v1/kpis/summary` (ADR 0018 §3.1).",
+        "required": [
+          "active_conwip",
+          "in_flight_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "repos_with_cap",
+          "repos_total",
+          "over_capacity",
+          "repos"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_flight_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "over_capacity": {
+            "type": "boolean"
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoConwipCapacity"
+            }
+          },
+          "repos_total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repos_with_cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "DurationDistribution": {
         "type": "object",
         "required": [
@@ -2164,6 +2227,14 @@
           "last_seen_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           },
           "model": {
             "type": [
@@ -2636,6 +2707,9 @@
             "format": "int64",
             "minimum": 0
           },
+          "conwip_capacity": {
+            "$ref": "#/components/schemas/ConwipCapacitySummary"
+          },
           "credits_per_merge": {
             "type": [
               "number",
@@ -2999,6 +3073,58 @@
           "start_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "RepoConwipCapacity": {
+        "type": "object",
+        "description": "Per-repository live CONWIP capacity rollup reported on `GET /v1/kpis/summary` (ADR 0018 §3.1).",
+        "required": [
+          "repo",
+          "active_conwip",
+          "in_flight_count",
+          "awaiting_human_merge_count",
+          "escalated_count",
+          "cap_conflict",
+          "over_capacity"
+        ],
+        "properties": {
+          "active_conwip": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "awaiting_human_merge_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cap_conflict": {
+            "type": "boolean"
+          },
+          "escalated_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_flight_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_active_backlog_items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "over_capacity": {
+            "type": "boolean"
+          },
+          "repo": {
+            "type": "string"
           }
         }
       },
