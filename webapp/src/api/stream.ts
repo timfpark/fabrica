@@ -444,6 +444,7 @@ export function createLiveStreamController(
   let generation = 0;
   let status: StreamConnectionStatus = "reconnecting";
   let lastEventId: string | null = null;
+  let pendingNativeReconnect = false;
   let consecutiveFailures = 0;
   let backoffAttempt = 0;
   let pollingEnteredAtMs: number | null = null;
@@ -495,6 +496,7 @@ export function createLiveStreamController(
   }
 
   function closeActiveSource(): void {
+    pendingNativeReconnect = false;
     if (activeSource !== null) {
       const source = activeSource;
       activeSource = null;
@@ -668,8 +670,14 @@ export function createLiveStreamController(
       if (stopped || gen !== generation || activeSource !== source) {
         return;
       }
+      const shouldHydrateOnNativeReconnect =
+        pendingNativeReconnect && lastEventId === null;
+      pendingNativeReconnect = false;
       setStatus("live");
       armWatchdog(gen);
+      if (shouldHydrateOnNativeReconnect) {
+        void runHydrate("reconnect");
+      }
     };
 
     const handleNamedEvent = (eventType: NamedSseEventType) => {
@@ -756,7 +764,9 @@ export function createLiveStreamController(
     setStatus("reconnecting");
 
     if (readyState === EVENT_SOURCE_CONNECTING && activeSource !== null) {
-      // Native EventSource is reconnecting automatically and sends Last-Event-ID.
+      // Native EventSource is reconnecting automatically; if lastEventId is still null,
+      // the browser will omit Last-Event-ID and handleOpen will hydrate on recovery.
+      pendingNativeReconnect = true;
       armWatchdog(gen);
       return;
     }

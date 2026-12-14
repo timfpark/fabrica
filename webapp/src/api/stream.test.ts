@@ -734,4 +734,89 @@ describe("createLiveStreamController", () => {
 
     controller.stop();
   });
+
+  it("hydrates REST snapshot on native EVENT_SOURCE_CONNECTING reconnect when lastEventId is null", async () => {
+    const sources: MockEventSource[] = [];
+    const hydrateReasons: HydrationReason[] = [];
+    const statuses: StreamConnectionStatus[] = [];
+
+    const controller = createLiveStreamController({
+      scope: { repo: "timfpark/fabrica" },
+      pathname: "/",
+      hydrate: (reason) => {
+        hydrateReasons.push(reason);
+      },
+      onStatusChange: (next) => {
+        statuses.push(next);
+      },
+      eventSourceFactory: (url) => {
+        const es = new MockEventSource(url);
+        sources.push(es);
+        return es;
+      },
+      documentTarget: new MockVisibilityDocument(),
+    });
+
+    controller.start();
+    await flushMicrotasks();
+
+    const es = sources[0]!;
+    es.emitOpen();
+    expect(controller.getStatus()).toBe("live");
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial"]);
+
+    // Transient disconnect before any id: frame arrives leaves EventSource in CONNECTING.
+    es.emitError(EVENT_SOURCE_CONNECTING);
+    expect(es.closed).toBe(false);
+    expect(controller.getStatus()).toBe("reconnecting");
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial"]);
+
+    // Native EventSource reconnects without Last-Event-ID; open must trigger REST hydration.
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual(["initial", "reconnect"]);
+    expect(statuses).toEqual(["live", "reconnecting", "live"]);
+
+    // Once a seeded watermark id ("0") arrives on heartbeat, a subsequent native reconnect
+    // relies on Last-Event-ID replay/resync_required instead of firing duplicate reconnect hydration.
+    es.emitNamedEvent(
+      SSE_EVENT_STREAM_HEARTBEAT,
+      { server_time: "2026-12-13T00:00:15Z", last_seq: 0 },
+      "0",
+    );
+    expect(controller.getLastEventId()).toBe("0");
+
+    es.emitError(EVENT_SOURCE_CONNECTING);
+    expect(controller.getStatus()).toBe("reconnecting");
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual(["initial", "reconnect"]);
+
+    // Changing scope clears lastEventId; a pre-ID native reconnect on the new stream hydrates again.
+    controller.updateScope({ repo: "timfpark/other" });
+    await flushMicrotasks();
+    expect(controller.getLastEventId()).toBeNull();
+    expect(hydrateReasons).toEqual(["initial", "reconnect", "scope_change"]);
+
+    const nextEs = sources[1]!;
+    nextEs.emitOpen();
+    expect(hydrateReasons).toEqual(["initial", "reconnect", "scope_change"]);
+
+    nextEs.emitError(EVENT_SOURCE_CONNECTING);
+    nextEs.emitOpen();
+    await flushMicrotasks();
+    expect(controller.getStatus()).toBe("live");
+    expect(hydrateReasons).toEqual([
+      "initial",
+      "reconnect",
+      "scope_change",
+      "reconnect",
+    ]);
+
+    controller.stop();
+  });
 });

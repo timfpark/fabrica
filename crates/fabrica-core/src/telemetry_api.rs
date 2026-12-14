@@ -1767,6 +1767,10 @@ pub trait TelemetryStore: Send + Sync {
         agent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>;
 
+    /// Returns the highest persisted `telemetry_events.seq` across the store, or `0` when no
+    /// telemetry events have been persisted yet.
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>>;
+
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,

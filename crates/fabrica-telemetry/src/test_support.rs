@@ -226,6 +226,13 @@ impl TelemetryStore for InMemoryTelemetryStore {
         })
     }
 
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state.events.iter().map(|e| e.seq).max().unwrap_or(0))
+        })
+    }
+
     fn list_events_after_seq<'a>(
         &'a self,
         repo: Option<&'a str>,
