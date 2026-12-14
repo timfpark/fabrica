@@ -1,5 +1,5 @@
 use crate::baselines::project_execution_baseline;
-use crate::fleet::{project_fleet_event, sort_fleet_events};
+use crate::fleet::project_fleet_events;
 use crate::stream::TelemetryEventHub;
 use chrono::Utc;
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
@@ -407,22 +407,14 @@ impl<S: TelemetryStore + ?Sized> TelemetryIngestionService<S> {
         }
 
         for ((repo, agent), mut records) in fleet_batches {
-            sort_fleet_events(&mut records);
             let max_seq = records
                 .iter()
                 .filter_map(|r| seq_by_id.get(r.event_id.as_str()).copied())
                 .max();
             let lock_entry = self.acquire_agent_lock_entry(repo, agent);
             let _guard = lock_entry.lock.lock().await;
-            let mut current = self.store.get_fleet_state(repo, agent).await?;
-            let mut changed = false;
-            for record in records {
-                if let Some(updated) = project_fleet_event(current.as_ref(), record) {
-                    current = Some(updated);
-                    changed = true;
-                }
-            }
-            if changed && let Some(updated) = current {
+            let existing = self.store.get_fleet_state(repo, agent).await?;
+            if let Some(updated) = project_fleet_events(existing.as_ref(), &mut records) {
                 self.store.upsert_fleet_state(&updated).await?;
                 if let Some(ref hub) = self.event_hub {
                     hub.publish_fleet_updated(
