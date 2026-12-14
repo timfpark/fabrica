@@ -920,11 +920,12 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Optional issue lifecycle status filter.",
+            "description": "Optional issue lifecycle status filter: a single `IssueLifecycleStatus` value (for example\n`escalated`) or a comma-separated list of distinct statuses (`open`, `in_progress`,\n`awaiting_review`, `awaiting_human_merge`, `merged`, `closed`, `escalated`; for example\n`in_progress,awaiting_review`). Empty or unknown status tokens return `400 Bad Request`.",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/IssueLifecycleStatus"
-            }
+              "type": "string"
+            },
+            "example": "in_progress,awaiting_review"
           },
           {
             "name": "agent",

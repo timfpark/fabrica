@@ -17,7 +17,7 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
     IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
     StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
-    derive_issue_participant,
+    derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -1277,9 +1277,17 @@ impl TelemetryStore for SqliteTelemetryStore {
                     values.push(SqlValue::Text(r));
                     let _ = write!(sql, " AND l.repo = ?{}", values.len());
                 }
-                if let Some(status) = query.status {
-                    values.push(SqlValue::Text(lifecycle_status_to_str(status).to_string()));
-                    let _ = write!(sql, " AND l.status = ?{}", values.len());
+                let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
+                if !statuses.is_empty() {
+                    sql.push_str(" AND l.status IN (");
+                    for (idx, status) in statuses.into_iter().enumerate() {
+                        if idx > 0 {
+                            sql.push_str(", ");
+                        }
+                        values.push(SqlValue::Text(lifecycle_status_to_str(status).to_string()));
+                        let _ = write!(sql, "?{}", values.len());
+                    }
+                    sql.push(')');
                 }
                 if let Some(from) = query.range.from {
                     values.push(SqlValue::Text(format_ts(from)));

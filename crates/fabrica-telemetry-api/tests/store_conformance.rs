@@ -917,7 +917,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                status: None,
+                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Any),
             },
             &PaginationQuery::default(),
@@ -945,7 +945,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                status: None,
+                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Author),
             },
             &PaginationQuery::default(),
@@ -963,7 +963,7 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
                     agent: Some(agent_b.to_string()),
                     ..Default::default()
                 },
-                status: None,
+                statuses: Vec::new(),
                 role: Some(AgentRoleFilter::Reviewer),
             },
             &PaginationQuery::default(),
@@ -2008,6 +2008,178 @@ async fn run_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>, expec
         .unwrap();
     let windowed_nums: Vec<u64> = windowed.issues.iter().map(|i| i.issue_number).collect();
     assert_eq!(windowed_nums, vec![503, 502]);
+
+    // -------------------------------------------------------------------------
+    // 10b. Multi-status filtering on list_issue_lifecycles (ADR 0018 Section 3.4)
+    // -------------------------------------------------------------------------
+    let status_repo = "octo/status-filter-parity";
+    let status_agent_a = "octo-agent-status-a[bot]";
+    let status_agent_b = "octo-agent-status-b[bot]";
+    let sf_t1 = dt("2026-12-12T10:00:00Z");
+    let sf_t2 = dt("2026-12-12T11:00:00Z");
+    let sf_t3 = dt("2026-12-12T12:00:00Z");
+    let sf_t4 = dt("2026-12-12T13:00:00Z");
+
+    for lc in [
+        make_lifecycle(
+            status_repo,
+            601,
+            IssueLifecycleStatus::InProgress,
+            Some(status_agent_a),
+            sf_t1,
+        ),
+        make_lifecycle(
+            status_repo,
+            602,
+            IssueLifecycleStatus::AwaitingReview,
+            Some(status_agent_a),
+            sf_t2,
+        ),
+        make_lifecycle(
+            status_repo,
+            603,
+            IssueLifecycleStatus::Escalated,
+            Some(status_agent_b),
+            sf_t3,
+        ),
+        make_lifecycle(
+            status_repo,
+            604,
+            IssueLifecycleStatus::Merged,
+            Some(status_agent_b),
+            sf_t4,
+        ),
+    ] {
+        store.upsert_issue_lifecycle(&lc).await.unwrap();
+    }
+    store
+        .upsert_issue_participants(&[
+            IssueParticipantRecord {
+                repo: status_repo.to_string(),
+                issue_number: 601,
+                issue_trace_id: compute_issue_trace_id(status_repo, 601),
+                agent: status_agent_a.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: sf_t1,
+                last_seen_at: sf_t1,
+            },
+            IssueParticipantRecord {
+                repo: status_repo.to_string(),
+                issue_number: 602,
+                issue_trace_id: compute_issue_trace_id(status_repo, 602),
+                agent: status_agent_a.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: sf_t2,
+                last_seen_at: sf_t2,
+            },
+            IssueParticipantRecord {
+                repo: status_repo.to_string(),
+                issue_number: 602,
+                issue_trace_id: compute_issue_trace_id(status_repo, 602),
+                agent: status_agent_b.to_string(),
+                role: AgentIssueRole::Reviewer,
+                first_seen_at: sf_t2,
+                last_seen_at: sf_t2,
+            },
+            IssueParticipantRecord {
+                repo: status_repo.to_string(),
+                issue_number: 603,
+                issue_trace_id: compute_issue_trace_id(status_repo, 603),
+                agent: status_agent_b.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: sf_t3,
+                last_seen_at: sf_t3,
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Single status filter backwards compatibility.
+    let single_escalated = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some(status_repo.to_string()),
+                    ..Default::default()
+                },
+                statuses: vec![IssueLifecycleStatus::Escalated],
+                role: None,
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        single_escalated
+            .issues
+            .iter()
+            .map(|i| i.issue_number)
+            .collect::<Vec<_>>(),
+        vec![603]
+    );
+
+    // Multi-status + duplicate tokens + cursor pagination (limit=1).
+    let in_flight_q = IssuesQuery {
+        range: TimeRangeQuery {
+            repo: Some(status_repo.to_string()),
+            ..Default::default()
+        },
+        statuses: vec![
+            IssueLifecycleStatus::InProgress,
+            IssueLifecycleStatus::AwaitingReview,
+            IssueLifecycleStatus::InProgress,
+        ],
+        role: None,
+    };
+    let mut in_flight_nums = Vec::new();
+    let mut sf_cursor = None;
+    loop {
+        let page = store
+            .list_issue_lifecycles(
+                &in_flight_q,
+                &PaginationQuery {
+                    limit: Some(1),
+                    cursor: sf_cursor,
+                },
+            )
+            .await
+            .unwrap();
+        in_flight_nums.extend(page.issues.iter().map(|i| i.issue_number));
+        sf_cursor = page.next_cursor;
+        if sf_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(in_flight_nums, vec![602, 601]);
+
+    // Multi-status combined with agent + role + time range.
+    let combined = store
+        .list_issue_lifecycles(
+            &IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some(status_repo.to_string()),
+                    agent: Some(status_agent_b.to_string()),
+                    from: Some(sf_t2),
+                    to: Some(sf_t3),
+                },
+                statuses: vec![
+                    IssueLifecycleStatus::AwaitingReview,
+                    IssueLifecycleStatus::Escalated,
+                ],
+                role: Some(AgentRoleFilter::Reviewer),
+            },
+            &PaginationQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        combined
+            .issues
+            .iter()
+            .map(|i| i.issue_number)
+            .collect::<Vec<_>>(),
+        vec![602]
+    );
 
     // -------------------------------------------------------------------------
     // 11. agent_fleet_state projection parity across SQLite/PostgreSQL direct

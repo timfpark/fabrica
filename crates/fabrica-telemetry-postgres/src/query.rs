@@ -7,7 +7,7 @@ use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, EventWorkItemFilter,
     ExecutionBaselineRecord, IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord,
     IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStoreError, TimeRangeQuery,
+    TelemetryStoreError, TimeRangeQuery, normalize_issue_lifecycle_statuses,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -432,7 +432,7 @@ pub fn build_get_issue_lifecycles_batch_query<'a>(
 }
 
 /// Builds the cursor-paginated `list_issue_lifecycles` query with optional `repo`,
-/// `status`, `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
+/// `statuses` (`IN (...)`), `from`/`to`, and `agent`/`role` filtering via `issue_participants`.
 pub fn build_list_issue_lifecycles_query<'a>(
     query: &'a IssuesQuery,
     cursor: Option<&'a IssuesCursor>,
@@ -459,9 +459,14 @@ pub fn build_list_issue_lifecycles_query<'a>(
         qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ")
             .push_bind(to);
     }
-    if let Some(status) = query.status {
-        qb.push(" AND l.status = ")
-            .push_bind(issue_status_as_str(status));
+    let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
+    if !statuses.is_empty() {
+        qb.push(" AND l.status IN (");
+        let mut separated = qb.separated(", ");
+        for status in statuses {
+            separated.push_bind(issue_status_as_str(status));
+        }
+        separated.push_unseparated(")");
     }
     if let Some(agent) = query.range.agent.as_deref() {
         qb.push(
@@ -1034,7 +1039,7 @@ mod tests {
                 from: Some(dt("2026-12-01T00:00:00Z")),
                 to: Some(dt("2026-12-12T00:00:00Z")),
             },
-            status: Some(IssueLifecycleStatus::Merged),
+            statuses: vec![IssueLifecycleStatus::Merged],
             role: Some(AgentRoleFilter::Reviewer),
         };
         let cursor = IssuesCursor {
@@ -1048,7 +1053,7 @@ mod tests {
         assert!(!sql.contains("AND l.repo ="));
         assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= $1"));
         assert!(sql.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= $2"));
-        assert!(sql.contains("AND l.status = $3"));
+        assert!(sql.contains("AND l.status IN ($3)"));
         assert!(sql.contains("EXISTS (SELECT 1 FROM issue_participants p"));
         assert!(sql.contains("AND p.agent = $4"));
         assert!(sql.contains("AND p.role = 'reviewer'"));
@@ -1056,6 +1061,25 @@ mod tests {
         assert!(sql.contains(
             "ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT"
         ));
+    }
+
+    #[test]
+    fn list_issue_lifecycles_query_builds_deduplicated_multi_status_in_clause() {
+        let multi = IssuesQuery {
+            statuses: vec![
+                IssueLifecycleStatus::InProgress,
+                IssueLifecycleStatus::AwaitingReview,
+                IssueLifecycleStatus::InProgress,
+            ],
+            ..Default::default()
+        };
+        let qb = build_list_issue_lifecycles_query(&multi, None, 25);
+        assert!(qb.sql().contains("AND l.status IN ($1, $2)"));
+        assert!(qb.sql().contains("LIMIT $3"));
+
+        let unfiltered = IssuesQuery::default();
+        let qb_unfiltered = build_list_issue_lifecycles_query(&unfiltered, None, 25);
+        assert!(!qb_unfiltered.sql().contains("AND l.status"));
     }
 
     #[test]
