@@ -15,11 +15,17 @@ export const PR_ALPHA_MERGED = 201;
 export const ISSUE_ALPHA_ACTIVE = 102;
 export const PR_ALPHA_ACTIVE = 202;
 
+export const ISSUE_ALPHA_ESCALATED = 103;
+export const PR_ALPHA_ESCALATED = 203;
+
 export const ISSUE_BETA_MERGED = 301;
 export const PR_BETA_MERGED = 401;
 
 export const ISSUE_BETA_HANDOFF = 302;
 export const PR_BETA_HANDOFF = 402;
+
+export const CONWIP_CAP_ALPHA = 4;
+export const CONWIP_CAP_BETA = 3;
 
 export const COMMAND_FINGERPRINT = "./tools/check";
 export const CI_CHECK_NAME = "rust-test";
