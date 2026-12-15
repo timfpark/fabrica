@@ -4303,3 +4303,200 @@ fn startup_errors_never_leak_database_url_credentials() {
         );
     }
 }
+
+#[tokio::test]
+async fn ingest_events_and_metrics_isolate_malformed_items_in_batch() {
+    use fabrica_core::secret::SecretRedactor;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("ingest_partial_batch.sqlite");
+    let store: Arc<dyn TelemetryStore> =
+        Arc::new(SqliteTelemetryStore::open(&db_path).expect("open sqlite store"));
+
+    let router = build_telemetry_router(
+        Arc::clone(&store),
+        Arc::new(NoopRepoSyncStatusProvider),
+        SecretRedactor::new(),
+        TelemetryServerConfig::default(),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now = Utc::now();
+
+    // 1. POST /v1/ingest/events with two valid events and one malformed item -> 200 OK
+    let ev_hb = sample_heartbeat("partial-ev-hb", "octo/alpha", "agent-a[bot]", "run-1", now);
+    let ev_claimed = {
+        let corr = CorrelationContext {
+            agent: "agent-a[bot]".to_string(),
+            repo: "octo/alpha".to_string(),
+            run_id: "run-1".to_string(),
+            stage: Some(StageId::from(Stage::Implementation)),
+            issue_number: Some(46),
+            ..Default::default()
+        };
+        let mut rec = LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            &corr,
+            now,
+            serde_json::Map::new(),
+        );
+        rec.event_id = "partial-ev-claimed".to_string();
+        rec
+    };
+
+    let events_payload = json!({
+        "events": [
+            ev_hb,
+            {
+                "telemetry_schema_version": 1,
+                "event_id": "partial-ev-bad",
+                "ts": "not-an-rfc3339-timestamp",
+                "issue_number": "wrong-type"
+            },
+            ev_claimed
+        ]
+    });
+
+    let events_resp = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&events_payload)
+        .send()
+        .await
+        .expect("post /v1/ingest/events");
+    assert_eq!(events_resp.status(), reqwest::StatusCode::OK);
+    let events_body: IngestResponse = events_resp.json().await.expect("parse events response");
+    assert_eq!(events_body.accepted, 2);
+    assert_eq!(events_body.duplicates, 0);
+    assert_eq!(events_body.rejected, 1);
+
+    // Verify both valid events were persisted in SQLite and projected to fleet state.
+    let stored_events = store
+        .list_events_after_seq(None, None, 0, 10)
+        .await
+        .expect("list stored events");
+    let stored_ids: Vec<&str> = stored_events
+        .iter()
+        .map(|ev| ev.record.event_id.as_str())
+        .collect();
+    assert_eq!(stored_ids, vec!["partial-ev-hb", "partial-ev-claimed"]);
+
+    let fleet: FleetAgentsResponse = client
+        .get(format!("{base_url}/v1/fleet/agents?repo=octo/alpha"))
+        .send()
+        .await
+        .expect("get fleet")
+        .error_for_status()
+        .expect("fleet 200")
+        .json()
+        .await
+        .expect("parse fleet");
+    assert_eq!(fleet.agents.len(), 1);
+    assert_eq!(fleet.agents[0].agent, "agent-a[bot]");
+
+    // 2. POST /v1/ingest/metrics with two valid metrics and one malformed item -> 200 OK
+    let mut labels = BTreeMap::new();
+    labels.insert("repo".to_string(), "octo/alpha".to_string());
+    labels.insert("agent".to_string(), "agent-a[bot]".to_string());
+    let metric_1 = MetricRecord::counter("fabrica.pr.merged.count", 1.0, labels.clone(), now);
+    let metric_2 = MetricRecord::histogram("fabrica.stage.duration_ms", 250.0, labels, now);
+
+    let metrics_payload = json!({
+        "metrics": [
+            metric_1,
+            {
+                "telemetry_schema_version": 1,
+                "event_id": "partial-metric-bad",
+                "name": "fabrica.bad",
+                "kind": "not_a_metric_kind",
+                "value": "NaN"
+            },
+            metric_2
+        ]
+    });
+
+    let metrics_resp = client
+        .post(format!("{base_url}/v1/ingest/metrics"))
+        .json(&metrics_payload)
+        .send()
+        .await
+        .expect("post /v1/ingest/metrics");
+    assert_eq!(metrics_resp.status(), reqwest::StatusCode::OK);
+    let metrics_body: IngestResponse = metrics_resp.json().await.expect("parse metrics response");
+    assert_eq!(metrics_body.accepted, 2);
+    assert_eq!(metrics_body.duplicates, 0);
+    assert_eq!(metrics_body.rejected, 1);
+
+    // Re-submitting the two valid metrics confirms both were persisted in SQLite.
+    let dup_metrics_resp: IngestResponse = client
+        .post(format!("{base_url}/v1/ingest/metrics"))
+        .json(&IngestMetricsRequest {
+            metrics: vec![metric_1, metric_2],
+        })
+        .send()
+        .await
+        .expect("re-post valid metrics")
+        .error_for_status()
+        .expect("re-post 200")
+        .json()
+        .await
+        .expect("parse re-post response");
+    assert_eq!(dup_metrics_resp.accepted, 0);
+    assert_eq!(dup_metrics_resp.duplicates, 2);
+    assert_eq!(dup_metrics_resp.rejected, 0);
+
+    // 3. Invalid top-level JSON and invalid envelopes still return 400 / 422
+    let bad_json_events = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .header("content-type", "application/json")
+        .body("{malformed")
+        .send()
+        .await
+        .expect("post malformed json events");
+    assert_eq!(bad_json_events.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let non_array_events = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .json(&json!({ "events": "not-an-array" }))
+        .send()
+        .await
+        .expect("post non-array events");
+    assert_eq!(
+        non_array_events.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let missing_metrics = client
+        .post(format!("{base_url}/v1/ingest/metrics"))
+        .json(&json!({ "unexpected": [] }))
+        .send()
+        .await
+        .expect("post missing metrics envelope");
+    assert_eq!(
+        missing_metrics.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let non_array_metrics = client
+        .post(format!("{base_url}/v1/ingest/metrics"))
+        .json(&json!({ "metrics": 42 }))
+        .send()
+        .await
+        .expect("post non-array metrics");
+    assert_eq!(
+        non_array_metrics.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    server_handle.abort();
+}
