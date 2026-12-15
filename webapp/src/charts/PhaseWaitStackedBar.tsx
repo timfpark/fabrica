@@ -65,6 +65,34 @@ export function PhaseWaitStackedBar({
       ? mergedPrs - layout.sampledCount
       : 0;
 
+  const scopeBannerText = useMemo(() => {
+    if (layout.attributionStatus === "incomplete") {
+      if (excludedUntrackedCount > 0 && mergedPrs !== undefined) {
+        return `Sampled ${formatCount(layout.sampledCount)} of ${formatCount(mergedPrs)} merged ${mergedPrs === 1 ? "issue" : "issues"} with reconciled phase telemetry (${formatCount(excludedUntrackedCount)} pre-telemetry excluded to prevent zero-dilution).`;
+      }
+      if (layout.sampledCount > 0) {
+        return `Sampled ${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} with reconciled phase telemetry.`;
+      }
+      return null;
+    }
+
+    if (layout.sampledCount <= 0) {
+      return null;
+    }
+
+    if (excludedUntrackedCount > 0 && mergedPrs !== undefined) {
+      return `Per-issue means over ${formatCount(layout.sampledCount)} of ${formatCount(mergedPrs)} merged issues with reconciled phase telemetry (${formatCount(excludedUntrackedCount)} pre-telemetry excluded to prevent zero-dilution). Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`;
+    }
+
+    return `Per-issue means over ${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} with reconciled phase telemetry. Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`;
+  }, [
+    excludedUntrackedCount,
+    layout.attributionStatus,
+    layout.sampledCount,
+    layout.totalCumulativeMs,
+    mergedPrs,
+  ]);
+
   const svgAriaLabel = useMemo(() => {
     if (layout.totalMeanMs <= 0) {
       return "8-bucket phase-wait breakdown chart: no phase durations recorded";
@@ -82,28 +110,22 @@ export function PhaseWaitStackedBar({
 
   return (
     <div className={styles["container"]}>
+      {scopeBannerText !== null ? (
+        <p className={styles["scopeBanner"]} data-testid="phase-wait-scope">
+          {scopeBannerText}
+        </p>
+      ) : null}
+
       {layout.attributionStatus === "incomplete" ? (
         <div data-testid="phase-wait-incomplete-attribution">
           <StateNotice
             kind="empty"
             title="Additive phase-wait attribution unavailable"
-            description={
-              layout.sampledCount > 0
-                ? `${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} in this scope have unresolved rework sub-attribution in historical phase telemetry, so the 8-bucket additive breakdown is hidden to prevent double-counting.`
-                : "Phase telemetry in this scope has unresolved rework sub-attribution, so the 8-bucket additive breakdown is hidden to prevent double-counting."
-            }
+            description="Phase telemetry in this scope includes unresolved or incomplete rework sub-attribution, so the 8-bucket additive breakdown is hidden to prevent double-counting."
           />
         </div>
       ) : (
         <>
-          {layout.sampledCount > 0 ? (
-            <p className={styles["scopeBanner"]} data-testid="phase-wait-scope">
-              {excludedUntrackedCount > 0 && mergedPrs !== undefined
-                ? `Per-issue means over ${formatCount(layout.sampledCount)} of ${formatCount(mergedPrs)} merged issues with reconciled phase telemetry (${formatCount(excludedUntrackedCount)} pre-telemetry excluded to prevent zero-dilution). Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`
-                : `Per-issue means over ${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} with reconciled phase telemetry. Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`}
-            </p>
-          ) : null}
-
           {layout.totalMeanMs <= 0 ? (
             <StateNotice
               kind="empty"

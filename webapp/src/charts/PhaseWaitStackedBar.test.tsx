@@ -411,20 +411,68 @@ describe("PhaseWaitStackedBar component", () => {
       <PhaseWaitStackedBar breakdown={historicalUnresolved} mergedPrs={2} />,
     );
 
-    expect(
-      screen.getByTestId("phase-wait-incomplete-attribution"),
-    ).toBeInTheDocument();
+    const scopeBanner = screen.getByTestId("phase-wait-scope");
+    expect(scopeBanner).toHaveTextContent(
+      "Sampled 2 merged issues with reconciled phase telemetry.",
+    );
+    expect(scopeBanner).not.toHaveTextContent(/Cumulative tracked time/);
+
+    const notice = screen.getByTestId("phase-wait-incomplete-attribution");
+    expect(notice).toBeInTheDocument();
     expect(
       screen.getByText("Additive phase-wait attribution unavailable"),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /2 merged issues in this scope have unresolved rework sub-attribution/,
-      ),
-    ).toBeInTheDocument();
+    expect(notice).toHaveTextContent(
+      /Phase telemetry in this scope includes unresolved or incomplete rework sub-attribution, so the 8-bucket additive breakdown is hidden to prevent double-counting\./,
+    );
+    expect(notice).not.toHaveTextContent(/2 merged issues/);
     expect(container.querySelector("svg")).toBeNull();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("phase-wait-scope")).not.toBeInTheDocument();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("preserves the pre-telemetry exclusion note and cohort-level wording for a mixed cohort of valid, unresolved, and pre-telemetry issues", () => {
+    // 12 merged issues total: 2 pre-telemetry (excluded) + 10 sampled issues
+    // (9 valid Option A issues + 1 historical issue with unresolved rework).
+    const mixedCohortBreakdown: PhaseBreakdownSummary = {
+      pre_claim_triage_wait_ms: dist(60_000, { count: 10 }),
+      pre_claim_backlog_wait_ms: dist(120_000, { count: 10 }),
+      active_agent_execution_ms: dist(300_000, { count: 10 }),
+      remote_ci_wait_ms: dist(180_000, { count: 10 }),
+      peer_review_queue_wait_ms: dist(240_000, { count: 10 }),
+      first_pass_active_agent_execution_ms: dist(210_000, { count: 10 }),
+      first_pass_remote_ci_wait_ms: dist(135_000, { count: 10 }),
+      first_pass_peer_review_queue_wait_ms: dist(195_000, { count: 10 }),
+      rework_ms: dist(200_000, { count: 10 }),
+      rework_active_agent_execution_ms: dist(90_000, { count: 10 }),
+      rework_remote_ci_wait_ms: dist(45_000, { count: 10 }),
+      rework_peer_review_queue_wait_ms: dist(45_000, { count: 10 }),
+      human_wait_ms: dist(90_000, { count: 10 }),
+      unattributed_gap_ms: dist(10_000, { count: 10 }),
+    };
+
+    const { container } = render(
+      <PhaseWaitStackedBar breakdown={mixedCohortBreakdown} mergedPrs={12} />,
+    );
+
+    const scopeBanner = screen.getByTestId("phase-wait-scope");
+    expect(scopeBanner).toHaveTextContent(
+      "Sampled 10 of 12 merged issues with reconciled phase telemetry (2 pre-telemetry excluded to prevent zero-dilution).",
+    );
+    expect(scopeBanner).not.toHaveTextContent(/Cumulative tracked time/);
+
+    const notice = screen.getByTestId("phase-wait-incomplete-attribution");
+    expect(
+      screen.getByText("Additive phase-wait attribution unavailable"),
+    ).toBeInTheDocument();
+    expect(notice).toHaveTextContent(
+      /Phase telemetry in this scope includes unresolved or incomplete rework sub-attribution, so the 8-bucket additive breakdown is hidden to prevent double-counting\./,
+    );
+    // Must not claim all 10 sampled issues (or all 12 merged issues) are unresolved.
+    expect(notice).not.toHaveTextContent(/\b10\b/);
+    expect(notice).not.toHaveTextContent(/\b12\b/);
+    expect(container.querySelector("svg")).toBeNull();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
