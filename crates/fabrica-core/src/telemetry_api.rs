@@ -5,6 +5,15 @@ use crate::telemetry::{
     compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events, sha256_hex,
     truncate_error_for_heartbeat,
 };
+pub use crate::topology::{
+    IssueLoopSummary, IssuesSortMode, SECURITY_REVIEW_WORKFLOW, SpanPassKind,
+    TOPOLOGY_DESCRIPTOR_VERSION, TopologyDescriptor, TopologyDescriptorSource,
+    TopologyEdgeDescriptor, TopologyEdgeKind, TopologyLoopDescriptor, TopologyLoopKind,
+    TopologyNodeDescriptor, TopologyNodeKind, TopologyNodeLane, TopologyUnitKind,
+    UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
+    WorkflowTransitionItem, builtin_topology_descriptor, builtin_topology_descriptors,
+    feature_delivery_topology_descriptor, security_review_topology_descriptor,
+};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1480,6 +1489,12 @@ pub struct PhaseSpan {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<StageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_kind: Option<SpanPassKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_cycle: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1656,7 +1671,7 @@ pub struct TimelineDecompositionInput {
 /// Post-merge Stage 7 (`followup`) execution after `terminal_at` is excluded from the 7
 /// wall-clock buckets and captured orthogonally in `post_merge_agent_execution_ms` (and
 /// `copilot_llm_ms`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimelinePhaseBreakdown {
     pub lead_time_ms: Option<u64>,
     pub cycle_time_ms: Option<u64>,
@@ -1682,6 +1697,26 @@ pub struct TimelinePhaseBreakdown {
     #[serde(default)]
     pub rework_peer_review_queue_wait_ms: u64,
     pub rework_rounds: u32,
+    #[serde(default)]
+    pub pre_claim_human_wait_ms: u64,
+    #[serde(default)]
+    pub first_pass_ms: u64,
+    #[serde(default)]
+    pub backward_loop_ms: u64,
+    #[serde(default)]
+    pub intra_phase_loop_ms: u64,
+    #[serde(default)]
+    pub backward_loop_cycles: u32,
+    #[serde(default)]
+    pub intra_phase_loop_cycles: u32,
+    #[serde(default)]
+    pub loop_breakdown: Vec<IssueLoopSummary>,
+    #[serde(default)]
+    pub stage_executions: Vec<WorkflowStageExecutionRecord>,
+    #[serde(default)]
+    pub transitions: Vec<WorkflowTransitionItem>,
+    #[serde(default)]
+    pub loop_cycles: Vec<WorkflowLoopCycleItem>,
     pub spans: Vec<PhaseSpan>,
 }
 
@@ -1913,6 +1948,9 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             end_at: ms_to_dt(iv.end_ms),
             duration_ms: iv.duration_ms(),
             stage: None,
+            pass_kind: None,
+            loop_id: None,
+            loop_cycle: None,
         });
     }
 
@@ -2177,6 +2215,9 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
             end_at: ms_to_dt(staged.interval.end_ms),
             duration_ms: staged.interval.duration_ms(),
             stage: staged.stage,
+            pass_kind: None,
+            loop_id: None,
+            loop_cycle: None,
         });
     }
     for (bucket, list) in [
@@ -2193,6 +2234,9 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 end_at: ms_to_dt(iv.end_ms),
                 duration_ms: iv.duration_ms(),
                 stage: None,
+                pass_kind: None,
+                loop_id: None,
+                loop_cycle: None,
             });
         }
     }

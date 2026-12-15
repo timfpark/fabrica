@@ -23,9 +23,9 @@ use fabrica_core::telemetry_api::{
     IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
     IssueLifecycleSummary, IssueTimelineResponse, IssuesListResponse, KpisSummaryResponse,
     LocksHealthResponse, PhaseBreakdownSummary, PhaseBucket, PhaseSpan, RepoConwipCapacity,
-    RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse, StageBreakdownItem,
-    StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit, ThroughputSeriesResponse,
-    TimelineEntry, TimelineEntrySource,
+    RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse, SpanPassKind,
+    StageBreakdownItem, StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit,
+    ThroughputSeriesResponse, TimelineEntry, TimelineEntrySource,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -123,6 +123,7 @@ impl Modify for SecurityAddon {
             RepoSyncStatus,
             ReviewEffectivenessGroup,
             ReviewsEffectivenessResponse,
+            SpanPassKind,
             StageBreakdownItem,
             StageId,
             StoredTelemetryEvent,
@@ -227,6 +228,13 @@ mod tests {
             );
         }
         assert!(parsed["components"]["schemas"]["KpisSummaryResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["SpanPassKind"].is_object());
+        for field in ["pass_kind", "loop_id", "loop_cycle"] {
+            assert!(
+                parsed["components"]["schemas"]["PhaseSpan"]["properties"][field].is_object(),
+                "PhaseSpan missing ADR 0017 property {field}"
+            );
+        }
         assert!(parsed["components"]["schemas"]["ThroughputBucketUnit"].is_object());
         assert!(parsed["components"]["schemas"]["ThroughputBucket"].is_object());
         assert!(parsed["components"]["schemas"]["ThroughputSeriesResponse"].is_object());

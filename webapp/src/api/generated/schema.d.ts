@@ -764,6 +764,10 @@ export interface components {
             duration_ms: number;
             /** Format: date-time */
             end_at: string;
+            /** Format: int32 */
+            loop_cycle?: number | null;
+            loop_id?: string | null;
+            pass_kind?: null | components["schemas"]["SpanPassKind"];
             stage?: null | components["schemas"]["StageId"];
             /** Format: date-time */
             start_at: string;
@@ -813,6 +817,12 @@ export interface components {
         ReviewsEffectivenessResponse: {
             groups: components["schemas"]["ReviewEffectivenessGroup"][];
         };
+        /**
+         * @description Orthogonal pass classification partitioning `PhaseSpan` intervals
+         *     without breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.
+         * @enum {string}
+         */
+        SpanPassKind: "pre_claim" | "first_pass" | "backward_loop" | "intra_phase_loop";
         StageBreakdownItem: {
             /** Format: int64 */
             invocations: number;
