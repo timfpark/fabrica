@@ -73,6 +73,15 @@
   --color-throughput-autonomous: #10b981;
   --color-throughput-human: #4f46e5;
 
+  /* Semantic CONWIP capacity gauge tokens */
+  --color-conwip-in-flight: #10b981;
+  --color-conwip-human-merge: #f59e0b;
+  --color-conwip-free: #e2e8f0;
+  --color-conwip-over-cap: #dc2626;
+  --color-conwip-escalated-bg: #fef2f2;
+  --color-conwip-escalated-border: #fecaca;
+  --color-conwip-escalated-text: #b91c1c;
+
   /* Semantic Gantt timeline highlight tokens */
   --color-gantt-human-band: rgba(239, 68, 68, 0.12);
   --color-gantt-handoff: #4f46e5;
@@ -193,6 +202,15 @@
     /* Semantic throughput bar chart tokens (dark mode) */
     --color-throughput-autonomous: #34d399;
     --color-throughput-human: #818cf8;
+
+    /* Semantic CONWIP capacity gauge tokens (dark mode) */
+    --color-conwip-in-flight: #34d399;
+    --color-conwip-human-merge: #fbbf24;
+    --color-conwip-free: #252e42;
+    --color-conwip-over-cap: #f87171;
+    --color-conwip-escalated-bg: rgba(239, 68, 68, 0.12);
+    --color-conwip-escalated-border: rgba(248, 113, 113, 0.35);
+    --color-conwip-escalated-text: #fca5a5;
 
     /* Semantic Gantt timeline highlight tokens (dark mode) */
     --color-gantt-human-band: rgba(248, 113, 113, 0.16);
