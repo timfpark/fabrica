@@ -900,14 +900,28 @@ pub struct WorkflowUnitAttributionInput {
     pub github_events: Vec<StoredGitHubTimelineEvent>,
 }
 
-/// Resolved non-overlapping wall-clock intervals shared between [`decompose_issue_timeline`]
+/// Resolved non-overlapping wait-node intervals shared between [`decompose_issue_timeline`]
 /// and [`attribute_workflow_unit`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolvedWaitIntervals {
-    pub(crate) active: Vec<Interval>,
     pub(crate) human: Vec<Interval>,
     pub(crate) review_queue: Vec<Interval>,
     pub(crate) ci: Vec<Interval>,
+}
+
+/// Window and claim boundaries passed into [`attribute_unit_with_waits`].
+///
+/// Separates the actual optional `claim_floor_ms` (from an observed `work.claimed` event,
+/// used as the lower bound for raw loop timestamps so missing-claim partial traces retain
+/// observed loop durations) from `pre_claim_limit_ms` (which falls back to `window_end_ms`
+/// for unclaimed `feature_delivery` units so pre-claim wait classification stays `PreClaim`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnitAttributionBounds {
+    pub(crate) claim_floor_ms: Option<i64>,
+    pub(crate) pre_claim_limit_ms: Option<i64>,
+    pub(crate) merged_ms: Option<i64>,
+    pub(crate) terminal_ms: Option<i64>,
+    pub(crate) window_end_ms: i64,
 }
 
 /// Complete per-unit stage, transition, and loop attribution details shared between
@@ -1229,6 +1243,7 @@ struct RawLoopCycle {
 struct PreparedEvent<'a> {
     ev: &'a LogRecord,
     local_repair_origin: Option<String>,
+    is_advancing_same_sha_rerun: bool,
 }
 
 /// Correlates pre-push local verification gate repair events (`retry.checked` with
@@ -1472,10 +1487,13 @@ fn prepare_events_for_attribution<'a>(
         }
     }
 
-    // 2. Deduplicate repeated PR `ci.run.completed` observations and chronologically place
-    //    explicit CI intervals at `iv.end_ms` (keeping all non-CI events in exact order).
-    let mut ordered: Vec<(i64, u8, usize, &'a LogRecord)> = Vec::with_capacity(scoped.len());
-    let mut seen_pr_ci: Vec<(Interval, Option<String>)> = Vec::new();
+    // 2. Deduplicate repeated PR `ci.run.completed` replays while preserving advancing
+    //    same-SHA CI snapshots (e.g. Stage 5 transient-flake job reruns where previously
+    //    passing checks retain the earlier `ci_started_at` while `ci_completed_at` advances),
+    //    and chronologically place explicit CI intervals at `iv.end_ms` (keeping all non-CI
+    //    events in exact order).
+    let mut ordered: Vec<(i64, u8, usize, &'a LogRecord, bool)> = Vec::with_capacity(scoped.len());
+    let mut seen_pr_ci: Vec<(Interval, Option<String>, Option<String>)> = Vec::new();
     for (orig_idx, ev) in scoped.into_iter().enumerate() {
         let ev_ms = ev.ts.timestamp_millis();
         if is_feature_delivery
@@ -1489,30 +1507,51 @@ fn prepare_events_for_attribution<'a>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase);
-            let is_dup = seen_pr_ci.iter().any(|(prev_iv, prev_sha)| {
+            let outcome = non_empty_field(ev, "outcome").map(|s| s.to_ascii_lowercase());
+            let is_dup = seen_pr_ci.iter().any(|(prev_iv, prev_sha, prev_outcome)| {
+                let same_outcome =
+                    prev_outcome.is_none() || outcome.is_none() || prev_outcome == &outcome;
                 let exact_interval = *prev_iv == iv
+                    && same_outcome
                     && (prev_sha.is_none() || head_sha.is_none() || prev_sha == &head_sha);
-                let same_sha_overlap = prev_sha.is_some()
+                let same_sha_subsumed = prev_sha.is_some()
                     && prev_sha == &head_sha
+                    && same_outcome
                     && prev_iv.start_ms < iv.end_ms
-                    && iv.start_ms < prev_iv.end_ms;
-                exact_interval || same_sha_overlap
+                    && iv.start_ms < prev_iv.end_ms
+                    && iv.end_ms <= prev_iv.end_ms;
+                exact_interval || same_sha_subsumed
             });
             if is_dup {
                 continue;
             }
-            seen_pr_ci.push((iv, head_sha));
-            ordered.push((iv.end_ms.min(window_end_ms), 0, orig_idx, ev));
+            let is_advancing_same_sha_rerun = seen_pr_ci.iter().any(|(prev_iv, prev_sha, _)| {
+                prev_sha.is_some()
+                    && prev_sha == &head_sha
+                    && prev_iv.start_ms < iv.end_ms
+                    && iv.start_ms < prev_iv.end_ms
+                    && iv.end_ms > prev_iv.end_ms
+            });
+            seen_pr_ci.push((iv, head_sha, outcome));
+            ordered.push((
+                iv.end_ms.min(window_end_ms),
+                0,
+                orig_idx,
+                ev,
+                is_advancing_same_sha_rerun,
+            ));
         } else {
-            ordered.push((ev_ms, 1, orig_idx, ev));
+            ordered.push((ev_ms, 1, orig_idx, ev, false));
         }
     }
-    ordered.sort_by_key(|(eff_ms, prio, idx, _)| (*eff_ms, *prio, *idx));
+    ordered.sort_by_key(|(eff_ms, prio, idx, _, _)| (*eff_ms, *prio, *idx));
 
     // 3. Correlate pre-push local-gate repair transitions/executions back to their
     //    originating write stage across the deduplicated, chronologically ordered stream.
-    let ordered_records: Vec<LogRecord> =
-        ordered.iter().map(|(_, _, _, ev)| (*ev).clone()).collect();
+    let ordered_records: Vec<LogRecord> = ordered
+        .iter()
+        .map(|(_, _, _, ev, _)| (*ev).clone())
+        .collect();
     let repair_origins = if is_feature_delivery {
         correlate_local_gate_repairs(&ordered_records)
     } else {
@@ -1522,10 +1561,13 @@ fn prepare_events_for_attribution<'a>(
     ordered
         .into_iter()
         .zip(repair_origins)
-        .map(|((_, _, _, ev), local_repair_origin)| PreparedEvent {
-            ev,
-            local_repair_origin,
-        })
+        .map(
+            |((_, _, _, ev, is_advancing_same_sha_rerun), local_repair_origin)| PreparedEvent {
+                ev,
+                local_repair_origin,
+                is_advancing_same_sha_rerun,
+            },
+        )
         .collect()
 }
 
@@ -2263,19 +2305,23 @@ fn record_milestone_visit(
 pub(crate) fn attribute_unit_with_waits(
     workflow: &WorkflowId,
     runner_events: &[LogRecord],
-    pre_claim_limit_ms: Option<i64>,
-    merged_ms: Option<i64>,
-    terminal_ms: Option<i64>,
-    window_end_ms: i64,
+    bounds: UnitAttributionBounds,
     waits: &ResolvedWaitIntervals,
 ) -> AttributedUnitDetails {
+    let UnitAttributionBounds {
+        claim_floor_ms,
+        pre_claim_limit_ms,
+        merged_ms,
+        terminal_ms,
+        window_end_ms,
+    } = bounds;
     let descriptor = builtin_topology_descriptor(workflow);
     let is_feature_delivery = workflow.as_str() == DEFAULT_WORKFLOW;
     let is_security_review = workflow.as_str() == SECURITY_REVIEW_WORKFLOW;
 
     // 1. Prepare events (snapshot cutoff with post-merge Stage 7 exception, deduplicated &
     //    chronologically placed explicit PR CI intervals, and local-gate repair correlation)
-    //    and attribute backward + intra-phase loop cycles.
+    //    and attribute backward + intra-phase loop cycles using the actual optional claim floor.
     let prepared_events = prepare_events_for_attribution(
         runner_events,
         is_feature_delivery,
@@ -2287,24 +2333,54 @@ pub(crate) fn attribute_unit_with_waits(
     if is_feature_delivery {
         raw_loops.extend(attribute_feature_delivery_backward_loops(
             &prepared_events,
-            pre_claim_limit_ms,
+            claim_floor_ms,
             terminal_ms,
             window_end_ms,
         ));
         raw_loops.extend(attribute_feature_delivery_intra_phase_loops(
             &prepared_events,
-            pre_claim_limit_ms,
+            claim_floor_ms,
             terminal_ms,
             window_end_ms,
         ));
     }
 
+    let loop_active_floor = claim_floor_ms.unwrap_or(i64::MIN);
+    let loop_active = merge_intervals(
+        prepared_events
+            .iter()
+            .filter_map(|prep| {
+                let ev = prep.ev;
+                let ev_ms = ev.ts.timestamp_millis();
+                if terminal_ms.is_some_and(|t| ev_ms > t) || ev_ms > window_end_ms {
+                    return None;
+                }
+                let is_active = match ev.event.as_str() {
+                    events::COPILOT_COMPLETED => true,
+                    events::COMMAND_COMPLETED => {
+                        let source = ev
+                            .fields
+                            .get(event_fields::SOURCE)
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        is_active_command_source(source)
+                    }
+                    _ => false,
+                };
+                if !is_active {
+                    return None;
+                }
+                Interval::new(event_start_ms(ev), ev_ms)
+                    .and_then(|iv| iv.clamp(loop_active_floor, window_end_ms))
+            })
+            .collect(),
+    );
+
     let mut loop_cycles: Vec<WorkflowLoopCycleItem> = raw_loops
         .into_iter()
         .map(|raw| {
             let ended_ms = raw.ended_ms.max(raw.started_ms);
-            let active_in_loop: Vec<Interval> = waits
-                .active
+            let active_in_loop: Vec<Interval> = loop_active
                 .iter()
                 .copied()
                 .filter_map(|iv| iv.clamp(raw.started_ms, ended_ms))
@@ -3194,9 +3270,12 @@ pub(crate) fn attribute_unit_with_waits(
                 }
                 let ci_iv = extract_ci_interval(ev);
                 // Ignore overlapping/stale CI runs from an earlier commit that began before
-                // the current active visit or finished at or before an already-reached node.
+                // the current active visit or finished at or before an already-reached node,
+                // while preserving advancing same-SHA reruns (e.g. Stage 5 transient-flake
+                // reruns whose `earliest_start` reflects an earlier passing check).
                 if let (Some(cur), Some(iv)) = (&current_visit, ci_iv)
                     && iv.start_ms < cur.started_ms
+                    && !(prep.is_advancing_same_sha_rerun && iv.end_ms > cur.last_event_ms)
                 {
                     continue;
                 }
@@ -3208,15 +3287,27 @@ pub(crate) fn attribute_unit_with_waits(
                 }
                 let ci_start = ci_iv.map_or(ev_ms, |iv| iv.start_ms);
                 let ci_end = ci_iv.map_or(ev_ms, |iv| iv.end_ms);
-                if let Some(prev) = current_visit.take() {
-                    let close_at = ci_start.max(prev.started_ms);
+                let transition_ms = if let Some(prev) = current_visit.take() {
+                    let close_at = if ci_start < prev.started_ms && prep.is_advancing_same_sha_rerun
+                    {
+                        prev.last_event_ms.min(ci_end)
+                    } else {
+                        ci_start.max(prev.started_ms)
+                    };
                     stage_executions.push(finalize_open_visit(
                         prev,
                         close_at,
                         pre_claim_limit_ms,
                         &overlays,
                     ));
-                }
+                    close_at
+                } else if prep.is_advancing_same_sha_rerun {
+                    last_node_ms
+                        .map_or(ci_start, |ms| ci_start.max(ms))
+                        .min(ci_end)
+                } else {
+                    ci_start
+                };
                 if let Some(prev_node) = last_node_id.as_deref()
                     && prev_node != "remote_ci"
                 {
@@ -3225,7 +3316,7 @@ pub(crate) fn attribute_unit_with_waits(
                         &observed_ordinals,
                         prev_node,
                         "remote_ci",
-                        ci_start,
+                        transition_ms,
                         ev_agent,
                         None,
                     );
@@ -3444,6 +3535,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
     let is_feature_delivery = input.workflow.as_str() == DEFAULT_WORKFLOW;
     let is_security_review = input.workflow.as_str() == SECURITY_REVIEW_WORKFLOW;
 
+    let as_of_ms = input.as_of.map(|dt| dt.timestamp_millis());
     let merged_ms = input.merged_at.map(|dt| dt.timestamp_millis());
     let security_terminal_ms = is_security_review
         .then(|| {
@@ -3454,7 +3546,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
                     matches!(
                         e.event.as_str(),
                         SECURITY_REVIEW_COMPLETED | SECURITY_REVIEW_FAILED
-                    )
+                    ) && as_of_ms.is_none_or(|cutoff| e.ts.timestamp_millis() <= cutoff)
                 })
                 .map(|e| e.ts.timestamp_millis())
         })
@@ -3476,10 +3568,7 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
         )
         .max();
 
-    let Some(window_end_ms) = terminal_ms
-        .or_else(|| input.as_of.map(|dt| dt.timestamp_millis()))
-        .or(latest_event_ms)
-    else {
+    let Some(window_end_ms) = terminal_ms.or(as_of_ms).or(latest_event_ms) else {
         return UnitTopologyProjection {
             repo: input.repo.clone(),
             workflow: input.workflow.clone(),
@@ -3501,8 +3590,11 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
         None
     };
 
+    let claim_floor_ms = first_claimed_ms.map(|c| c.min(window_end_ms));
+
     // For `feature_delivery` issues without a `work.claimed` event, treat the entire
-    // tracked window up to `window_end_ms` as `PreClaim` (matching `decompose_issue_timeline`).
+    // tracked window up to `window_end_ms` as `PreClaim` (matching `decompose_issue_timeline`)
+    // while keeping `claim_floor_ms = None` so observed loop timestamps are not erased.
     let pre_claim_limit_ms =
         is_feature_delivery.then(|| first_claimed_ms.unwrap_or(window_end_ms).min(window_end_ms));
 
@@ -3610,7 +3702,6 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
     let ci = subtract_intervals(&merge_intervals(raw_ci), &claimed);
 
     let waits = ResolvedWaitIntervals {
-        active,
         human,
         review_queue,
         ci,
@@ -3619,10 +3710,13 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
     let details = attribute_unit_with_waits(
         &input.workflow,
         &runner_events,
-        pre_claim_limit_ms,
-        merged_ms,
-        terminal_ms,
-        window_end_ms,
+        UnitAttributionBounds {
+            claim_floor_ms,
+            pre_claim_limit_ms,
+            merged_ms,
+            terminal_ms,
+            window_end_ms,
+        },
         &waits,
     );
 
@@ -6208,5 +6302,492 @@ mod tests {
         assert_eq!(unit.transitions[0].from_node, "claim");
         assert_eq!(unit.transitions[0].to_node, "implementation");
         assert_eq!(unit.loop_cycles, Vec::new());
+    }
+
+    #[test]
+    fn same_sha_transient_flake_ci_rerun_with_overlapping_interval_closes_ci_fix_loop() {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let sha_v1 = "a".repeat(40);
+        let mut c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(445),
+            Some(514),
+        );
+        c_impl.head_sha = Some(sha_v1.clone());
+        let mut c_ci_fix = base_corr(author, Some(Stage::CiFix.into()), Some(445), Some(514));
+        c_ci_fix.head_sha = Some(sha_v1.clone());
+        let mut c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(445), Some(514));
+        c_rev.head_sha = Some(sha_v1.clone());
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"from": null, "to": "implementation"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 180_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::PR_OPENED,
+                &c_impl,
+                "2026-12-15T10:08:00Z",
+                json!({}),
+            ),
+            // Initial failing CI observation on `sha_v1`: earliest_start=10:08, latest_completed=10:11.
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_ci_fix,
+                "2026-12-15T10:11:00Z",
+                json!({
+                    "branch_context": "pr",
+                    "ci_started_at": "2026-12-15T10:08:00.000Z",
+                    "ci_completed_at": "2026-12-15T10:11:00.000Z",
+                    "wait_ms": 180_000,
+                    "outcome": "failed",
+                    "failed_count": 1
+                }),
+            ),
+            // Stage 5 enters `ci_fix`, classifies transient flake, and reruns failed jobs without changing HEAD.
+            ev(
+                events::STAGE_TRANSITION,
+                &c_ci_fix,
+                "2026-12-15T10:11:30Z",
+                json!({"from": "remote_ci", "to": "ci_fix"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_ci_fix,
+                "2026-12-15T10:13:00Z",
+                json!({"duration_ms": 90_000, "model": "gemini-4-neon"}),
+            ),
+            // Same-SHA rerun passes at 10:16:00; previously passing check preserves earliest_start=10:08:00.
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_ci_fix,
+                "2026-12-15T10:16:00Z",
+                json!({
+                    "branch_context": "pr",
+                    "ci_started_at": "2026-12-15T10:08:00.000Z",
+                    "ci_completed_at": "2026-12-15T10:16:00.000Z",
+                    "wait_ms": 480_000,
+                    "outcome": "passed",
+                    "failed_count": 0
+                }),
+            ),
+            // Tier 2 peer review approves cleanly on first pass after rerun succeeds.
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:18:00Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_rev,
+                "2026-12-15T10:20:00Z",
+                json!({"duration_ms": 120_000, "model": "gpt-5.3-codex"}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:20:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+            // Stage 5b replays the exact same passing rerun snapshot after approval (must still be deduplicated).
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_ci_fix,
+                "2026-12-15T10:21:00Z",
+                json!({
+                    "branch_context": "pr",
+                    "ci_started_at": "2026-12-15T10:08:00.000Z",
+                    "ci_completed_at": "2026-12-15T10:16:00.000Z",
+                    "wait_ms": 480_000,
+                    "outcome": "passed",
+                    "failed_count": 0
+                }),
+            ),
+            ev(
+                events::PR_MERGED,
+                &c_impl,
+                "2026-12-15T10:22:00Z",
+                json!({}),
+            ),
+        ];
+
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:22:00Z")),
+            closed_at: Some(dt("2026-12-15T10:22:00Z")),
+            as_of: None,
+            runner_events: runner_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_timeline_invariants(&timeline);
+
+        assert_eq!(timeline.backward_loop_cycles, 1);
+        assert_eq!(timeline.intra_phase_loop_cycles, 0);
+        assert_eq!(timeline.loop_cycles.len(), 1);
+        let ci_loop = &timeline.loop_cycles[0];
+        assert_eq!(ci_loop.loop_id, LOOP_CI_FIX);
+        assert_eq!(ci_loop.started_at, dt("2026-12-15T10:11:30Z"));
+        assert_eq!(
+            ci_loop.ended_at,
+            dt("2026-12-15T10:16:00Z"),
+            "ci_fix loop must close at the advancing same-SHA rerun completion"
+        );
+        assert_eq!(ci_loop.wall_clock_ms, 270_000);
+        assert_eq!(ci_loop.active_duration_ms, 90_000);
+
+        // Rework must cover only [10:11:30, 10:16:00] (90s active + 180s rerun CI), not post-rerun review.
+        assert_eq!(timeline.backward_loop_ms, 270_000);
+        assert_eq!(timeline.rework_active_agent_execution_ms, 90_000);
+        assert_eq!(timeline.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(timeline.rework_peer_review_queue_wait_ms, 0);
+        assert_eq!(timeline.rework_ms, 270_000);
+
+        // `ci_fix` visit closes cleanly at 10:13:00 and transitions to `remote_ci` (no spurious replay edge).
+        let ci_fix_visit = timeline
+            .stage_executions
+            .iter()
+            .find(|e| e.node_id == "ci_fix")
+            .expect("ci_fix visit");
+        assert_eq!(ci_fix_visit.started_at, dt("2026-12-15T10:11:30Z"));
+        assert_eq!(ci_fix_visit.ended_at, dt("2026-12-15T10:13:00Z"));
+        assert_eq!(ci_fix_visit.wall_clock_ms, 90_000);
+        assert_eq!(ci_fix_visit.active_duration_ms, 90_000);
+
+        let edges: Vec<(&str, &str)> = timeline
+            .transitions
+            .iter()
+            .map(|t| (t.from_node.as_str(), t.to_node.as_str()))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![
+                ("claim", "implementation"),
+                ("implementation", "remote_ci"),
+                ("remote_ci", "ci_fix"),
+                ("ci_fix", "remote_ci"),
+                ("remote_ci", "review_queue"),
+                ("review_queue", "review"),
+                ("review", "merge"),
+            ]
+        );
+
+        let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-445".to_string(),
+            issue_number: Some(445),
+            merged_at: Some(dt("2026-12-15T10:22:00Z")),
+            closed_at: Some(dt("2026-12-15T10:22:00Z")),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+        assert_eq!(unit.stage_executions, timeline.stage_executions);
+        assert_eq!(unit.transitions, timeline.transitions);
+        assert_eq!(unit.loop_cycles, timeline.loop_cycles);
+    }
+
+    #[test]
+    fn missing_claim_partial_trace_preserves_observed_loop_timestamps_while_untracked_stays_pre_claim()
+     {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_fb = base_corr(author, Some(Stage::Feedback.into()), Some(446), Some(515));
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(446), Some(515));
+
+        // Partial trace without a captured `work.claimed` event, containing both a backward
+        // `review_feedback` cycle [10:05, 10:15] and an intra-phase `local_check_retry` [10:07, 10:11].
+        let runner_events = vec![
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:05:00Z",
+                json!({"verdict": "REQUEST_CHANGES"}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_fb,
+                "2026-12-15T10:07:00Z",
+                json!({"from": null, "to": "feedback"}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:08:00Z",
+                json!({"source": "runner_gate", "passed": false, "exit_code": 1, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:10:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:11:00Z",
+                json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:15:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+        ];
+
+        let snapshot = dt("2026-12-15T10:20:00Z");
+
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(snapshot),
+            runner_events: runner_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_timeline_invariants(&timeline);
+
+        let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-446".to_string(),
+            issue_number: Some(446),
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(snapshot),
+            runner_events,
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(unit.loop_cycles, timeline.loop_cycles);
+        assert_eq!(unit.loop_cycles.len(), 2);
+
+        let rf = unit
+            .loop_cycles
+            .iter()
+            .find(|c| c.loop_id == LOOP_REVIEW_FEEDBACK)
+            .expect("review_feedback cycle");
+        assert_eq!(rf.started_at, dt("2026-12-15T10:05:00Z"));
+        assert_eq!(rf.ended_at, dt("2026-12-15T10:15:00Z"));
+        assert_eq!(rf.wall_clock_ms, 600_000);
+        assert_eq!(rf.active_duration_ms, 240_000);
+
+        let retry = unit
+            .loop_cycles
+            .iter()
+            .find(|c| c.loop_id == LOOP_LOCAL_CHECK_RETRY)
+            .expect("local_check_retry cycle");
+        assert_eq!(retry.started_at, dt("2026-12-15T10:07:00Z"));
+        assert_eq!(retry.ended_at, dt("2026-12-15T10:11:00Z"));
+        assert_eq!(retry.wall_clock_ms, 240_000);
+        assert_eq!(retry.active_duration_ms, 240_000);
+
+        // GitHub-only unclaimed issue must still classify pre-claim human waits as `PreClaim`.
+        let gh_only = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-446-gh-only".to_string(),
+            issue_number: Some(446),
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(snapshot),
+            runner_events: Vec::new(),
+            github_events: vec![
+                gh_label(
+                    "nh-mc1",
+                    446,
+                    "labeled",
+                    "needs-clarification",
+                    "2026-12-15T10:02:00Z",
+                ),
+                gh_label(
+                    "nh-mc2",
+                    446,
+                    "unlabeled",
+                    "needs-clarification",
+                    "2026-12-15T10:12:00Z",
+                ),
+            ],
+        });
+        assert!(!gh_only.has_runner_telemetry);
+        assert_eq!(gh_only.stage_executions.len(), 1);
+        assert_eq!(gh_only.stage_executions[0].node_id, "human_gate");
+        assert_eq!(
+            gh_only.stage_executions[0].pass_kind,
+            SpanPassKind::PreClaim
+        );
+        assert_eq!(gh_only.stage_executions[0].wall_clock_ms, 600_000);
+    }
+
+    #[test]
+    fn security_review_workflow_run_as_of_cutoff_excludes_future_verification_and_completion() {
+        let sr_workflow = WorkflowId::new(SECURITY_REVIEW_WORKFLOW).expect("valid workflow");
+        let agent = "octo-agent-carlos[bot]";
+        let c_base = CorrelationContext {
+            agent: agent.to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "sec-run-cutoff-1".to_string(),
+            workflow: Some(sr_workflow.clone()),
+            ..CorrelationContext::default()
+        };
+        let mut c_scan = c_base.clone();
+        c_scan.stage = Some(StageId::new("security_scan").expect("stage"));
+        let mut c_verify = c_base.clone();
+        c_verify.stage = Some(StageId::new("security_verify").expect("stage"));
+
+        let base_events = vec![
+            ev(
+                SECURITY_REVIEW_STARTED,
+                &c_base,
+                "2026-12-15T10:00:00Z",
+                json!({"scan_model": "gemini-4-neon", "verify_model": "gpt-5.3-codex"}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_scan,
+                "2026-12-15T10:00:00Z",
+                json!({"from": null, "to": "security_scan"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_scan,
+                "2026-12-15T10:03:00Z",
+                json!({"duration_ms": 180_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                SECURITY_REVIEW_SCAN_COMPLETED,
+                &c_scan,
+                "2026-12-15T10:03:00Z",
+                json!({"duration_ms": 180_000}),
+            ),
+            // Events strictly beyond the `as_of` cutoff at 10:04:00Z:
+            ev(
+                events::STAGE_TRANSITION,
+                &c_verify,
+                "2026-12-15T10:06:00Z",
+                json!({"from": "security_scan", "to": "security_verify"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_verify,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 120_000, "model": "gpt-5.3-codex"}),
+            ),
+            ev(
+                SECURITY_REVIEW_VERIFY_COMPLETED,
+                &c_verify,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 120_000}),
+            ),
+            ev(
+                SECURITY_REVIEW_FINDING_FILED,
+                &c_base,
+                "2026-12-15T10:09:00Z",
+                json!({}),
+            ),
+        ];
+
+        let mut completed_events = base_events.clone();
+        completed_events.push(ev(
+            SECURITY_REVIEW_COMPLETED,
+            &c_base,
+            "2026-12-15T10:10:00Z",
+            json!({"filed_count": 1}),
+        ));
+
+        let mut failed_events = base_events;
+        failed_events.push(ev(
+            SECURITY_REVIEW_FAILED,
+            &c_base,
+            "2026-12-15T10:10:00Z",
+            json!({"reason": "verifier_timeout"}),
+        ));
+
+        let cutoff = dt("2026-12-15T10:04:00Z");
+
+        for (label, events_case) in [
+            ("completed", completed_events.clone()),
+            ("failed", failed_events),
+        ] {
+            let snap = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+                repo: "octo/demo".to_string(),
+                workflow: sr_workflow.clone(),
+                unit_key: format!("sec-run-cutoff-{label}"),
+                issue_number: None,
+                merged_at: None,
+                closed_at: None,
+                as_of: Some(cutoff),
+                runner_events: events_case,
+                github_events: Vec::new(),
+            });
+
+            assert_eq!(
+                snap.stage_executions.len(),
+                1,
+                "{label}: snapshot before verification must contain only security_scan: {:?}",
+                snap.stage_executions
+            );
+            assert_eq!(snap.stage_executions[0].node_id, "security_scan");
+            assert_eq!(
+                snap.stage_executions[0].started_at,
+                dt("2026-12-15T10:00:00Z")
+            );
+            assert_eq!(snap.stage_executions[0].ended_at, cutoff);
+            assert_eq!(snap.stage_executions[0].wall_clock_ms, 240_000);
+            assert_eq!(snap.stage_executions[0].active_duration_ms, 180_000);
+            assert!(
+                snap.transitions.is_empty(),
+                "{label}: no future transitions may appear before cutoff: {:?}",
+                snap.transitions
+            );
+        }
+
+        // A snapshot taken after completion still caps at the terminal completion timestamp (10:10:00Z).
+        let post_complete = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: sr_workflow,
+            unit_key: "sec-run-cutoff-after".to_string(),
+            issue_number: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(dt("2026-12-15T10:15:00Z")),
+            runner_events: completed_events,
+            github_events: Vec::new(),
+        });
+        let nodes: Vec<&str> = post_complete
+            .stage_executions
+            .iter()
+            .map(|e| e.node_id.as_str())
+            .collect();
+        assert_eq!(
+            nodes,
+            vec!["security_scan", "security_verify", "finding_filing"]
+        );
+        assert!(
+            post_complete
+                .stage_executions
+                .iter()
+                .all(|e| e.ended_at <= dt("2026-12-15T10:10:00Z"))
+        );
     }
 }

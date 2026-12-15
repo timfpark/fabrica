@@ -17,8 +17,8 @@ pub use crate::topology::{
     feature_delivery_topology_descriptor, security_review_topology_descriptor,
 };
 use crate::topology::{
-    ResolvedWaitIntervals, attribute_unit_with_waits, correlate_local_gate_repairs,
-    is_active_command_source, split_spans_with_pass_kind,
+    ResolvedWaitIntervals, UnitAttributionBounds, attribute_unit_with_waits,
+    correlate_local_gate_repairs, is_active_command_source, split_spans_with_pass_kind,
 };
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -1974,7 +1974,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
 
     let first_claimed_ms = runner_events
         .iter()
-        .find(|e| e.event == events::WORK_CLAIMED)
+        .find(|e| e.event == events::WORK_CLAIMED && window_end_at.is_none_or(|end| e.ts <= end))
         .map(|e| e.ts.timestamp_millis().max(created_ms));
 
     let terminal_ms = terminal_at.map(|dt| dt.timestamp_millis().max(created_ms));
@@ -2199,7 +2199,6 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         .first()
         .map_or_else(WorkflowId::feature_delivery, |e| e.workflow.clone());
     let waits = ResolvedWaitIntervals {
-        active,
         human: human.clone(),
         review_queue: review_queue.clone(),
         ci: ci.clone(),
@@ -2207,13 +2206,17 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let merged_ms = input
         .merged_at
         .map(|dt| dt.timestamp_millis().max(created_ms));
+    let claim_floor_ms = first_claimed_ms.map(|c| c.min(end_ms));
     let details = attribute_unit_with_waits(
         &workflow,
         &runner_events,
-        Some(pre_claim_limit_ms),
-        merged_ms,
-        terminal_ms,
-        end_ms,
+        UnitAttributionBounds {
+            claim_floor_ms,
+            pre_claim_limit_ms: Some(pre_claim_limit_ms),
+            merged_ms,
+            terminal_ms,
+            window_end_ms: end_ms,
+        },
         &waits,
     );
 
