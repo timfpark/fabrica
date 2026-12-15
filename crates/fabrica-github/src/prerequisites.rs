@@ -1,8 +1,9 @@
-use crate::gh::{GhClient, GhError, GhExecutor};
+use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use chrono::Utc;
 use fabrica_core::backlog::{
-    BacklogDocument, CycleAnomaly, IssueStateReason, LiveIssueState, PrerequisiteAnomalyReason,
-    PrerequisiteStateEvaluation, detect_prerequisite_cycles, evaluate_live_prerequisite_state,
+    BacklogDocument, CycleAnomaly, DependencySource, IssueStateReason, LiveIssueState,
+    PrerequisiteAnomalyReason, PrerequisiteRef, PrerequisiteStateEvaluation,
+    detect_prerequisite_cycles, evaluate_live_prerequisite_state,
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::telemetry::{
@@ -15,20 +16,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePrerequisiteAnomaly {
     pub issue_number: u64,
-    pub prerequisite_number: u64,
+    pub prerequisite: PrerequisiteRef,
     pub reason: PrerequisiteAnomalyReason,
+    pub source: PrerequisiteAnomalySource,
 }
 
 /// Evaluation status for a single unclaimed backlog row during Stage 1 Tier 3 scanning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowEligibilityStatus {
     Eligible,
-    BlockedOpen { prerequisite_number: u64 },
+    BlockedOpen { prerequisite: PrerequisiteRef },
     BlockedCycle { anomaly: CycleAnomaly },
     BlockedAnomaly { anomaly: LivePrerequisiteAnomaly },
 }
 
-/// Complete read-only Stage 1 Tier 3 backlog evaluation report (ADR 0004 Sections 2–3).
+/// Complete read-only Stage 1 Tier 3 backlog evaluation report (ADR 0004 Sections 2–3, ADR 0019 Section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacklogEligibilityReport {
     /// Active rows with a parseable non-empty `Owner` (valid or malformed) for CONWIP accounting.
@@ -45,14 +47,17 @@ pub struct BacklogEligibilityReport {
     pub malformed_row_count: usize,
 }
 
-/// Read-only live GitHub prerequisite evaluator memoized per poll cycle (ADR 0004 Section 3).
+/// Read-only live GitHub prerequisite evaluator memoized per poll cycle
+/// (ADR 0004 Section 3 & ADR 0019 Section 3).
 pub struct PrerequisiteResolver<'a, E: GhExecutor> {
     gh: &'a GhClient<E>,
     repo: String,
     backlog_issue_number: u64,
+    dependency_source: DependencySource,
     telemetry: &'a dyn TelemetrySink,
     corr: CorrelationContext,
     cache: HashMap<u64, LiveIssueState>,
+    blocked_by_cache: HashMap<u64, Option<NativeBlockedBySnapshot>>,
 }
 
 impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
@@ -67,10 +72,25 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             gh,
             repo: repo.into(),
             backlog_issue_number,
+            dependency_source: DependencySource::Merged,
             telemetry,
             corr,
             cache: HashMap::new(),
+            blocked_by_cache: HashMap::new(),
         }
+    }
+
+    /// Configures the ADR 0019 prerequisite dependency source (`Merged`, `Table`, or `Native`).
+    #[must_use]
+    pub const fn with_dependency_source(mut self, dependency_source: DependencySource) -> Self {
+        self.dependency_source = dependency_source;
+        self
+    }
+
+    /// Active dependency source used by this resolver.
+    #[must_use]
+    pub const fn dependency_source(&self) -> DependencySource {
+        self.dependency_source
     }
 
     /// Number of distinct prerequisite issues cached during this poll cycle.
@@ -79,34 +99,62 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
     }
 
     /// Pre-populates the per-poll cache for any uncached `issue_numbers` using chunked GraphQL
-    /// batch queries (`GhClient::get_issue_states_batch`).
+    /// batch queries (`GhClient::get_issue_states_batch`), hydrating native `blockedBy` snapshots
+    /// whenever `dependency_source` is `Merged` or `Native`.
     pub async fn prefetch_issue_states(&mut self, issue_numbers: &[u64]) -> Result<(), GhError> {
+        let include_blocked_by = self.dependency_source != DependencySource::Table;
         let uncached: Vec<u64> = issue_numbers
             .iter()
             .copied()
-            .filter(|n| !self.cache.contains_key(n))
+            .filter(|n| {
+                !self.cache.contains_key(n)
+                    || (include_blocked_by && !self.blocked_by_cache.contains_key(n))
+            })
             .collect();
         if uncached.is_empty() {
             return Ok(());
         }
-        let states = self
+        let hydrated = self
             .gh
-            .get_issue_states_batch(&self.repo, &uncached)
+            .get_issue_states_batch(&self.repo, &uncached, include_blocked_by)
             .await?;
-        self.cache.extend(states);
+        for (num, entry) in hydrated {
+            self.cache.insert(num, entry.state);
+            if include_blocked_by {
+                self.blocked_by_cache.insert(num, entry.blocked_by);
+            }
+        }
         Ok(())
     }
 
-    /// Pre-populates the per-poll cache with live GitHub states for all valid backlog rows and
-    /// all prerequisites of unclaimed, non-cyclic valid rows in batched GraphQL requests.
+    /// Pre-populates the per-poll cache with live GitHub states (and native `blockedBy`
+    /// relationships when `dependency_source` is `Merged` or `Native`) for all valid backlog rows
+    /// and applicable table prerequisites in batched GraphQL requests.
     pub async fn prefetch_for_backlog(&mut self, doc: &BacklogDocument) -> Result<(), GhError> {
-        let cycle_anomalies =
-            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
         let mut numbers = BTreeSet::new();
-        for (_, valid) in doc.valid_rows() {
-            numbers.insert(valid.issue_number);
-            if valid.owner.is_none() && !cycle_anomalies.contains_key(&valid.issue_number) {
-                numbers.extend(valid.prerequisites.iter().copied());
+        match self.dependency_source {
+            DependencySource::Table => {
+                let cycle_anomalies =
+                    detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
+                for (_, valid) in doc.valid_rows() {
+                    numbers.insert(valid.issue_number);
+                    if valid.owner.is_none() && !cycle_anomalies.contains_key(&valid.issue_number) {
+                        numbers.extend(valid.prerequisites.iter().copied());
+                    }
+                }
+            }
+            DependencySource::Merged => {
+                for (_, valid) in doc.valid_rows() {
+                    numbers.insert(valid.issue_number);
+                    if valid.owner.is_none() {
+                        numbers.extend(valid.prerequisites.iter().copied());
+                    }
+                }
+            }
+            DependencySource::Native => {
+                for (_, valid) in doc.valid_rows() {
+                    numbers.insert(valid.issue_number);
+                }
             }
         }
         let list: Vec<u64> = numbers.into_iter().collect();
@@ -136,50 +184,275 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         Ok(live_state)
     }
 
-    /// Evaluates every prerequisite in `prerequisites` for `issue_number` (strictly read-only),
-    /// emitting `backlog.prerequisite_anomaly` for cancelled, duplicate, missing, or PR refs.
+    /// Resolves hydrated native GitHub `blockedBy` dependencies for `#issue_number`, memoizing per
+    /// poll cycle.
+    pub async fn resolve_native_blocked_by(
+        &mut self,
+        issue_number: u64,
+    ) -> Result<Option<NativeBlockedBySnapshot>, GhError> {
+        if let Some(cached) = self.blocked_by_cache.get(&issue_number) {
+            return Ok(cached.clone());
+        }
+        self.prefetch_issue_states(&[issue_number]).await?;
+        Ok(self.blocked_by_cache.get(&issue_number).cloned().flatten())
+    }
+
+    /// Evaluates every applicable prerequisite (Markdown table and/or native `blockedBy` per
+    /// `self.dependency_source`) for `issue_number` (strictly read-only), emitting
+    /// `backlog.prerequisite_anomaly` for cancelled, duplicate, missing, PR, or inaccessible
+    /// cross-repo blocker refs.
     pub async fn evaluate_prerequisites_for_issue(
         &mut self,
         issue_number: u64,
         prerequisites: &[u64],
     ) -> Result<RowEligibilityStatus, GhError> {
-        let mut first_blocking: Option<RowEligibilityStatus> = None;
+        let (status, _) = self
+            .evaluate_prerequisites_for_issue_detailed(issue_number, prerequisites)
+            .await?;
+        Ok(status)
+    }
 
-        for &prereq in prerequisites {
-            let live_state = self.resolve_issue_state(prereq).await?;
-            match evaluate_live_prerequisite_state(&live_state) {
-                PrerequisiteStateEvaluation::Satisfied => {}
-                PrerequisiteStateEvaluation::BlockedOpen => {
-                    first_blocking.get_or_insert(RowEligibilityStatus::BlockedOpen {
-                        prerequisite_number: prereq,
-                    });
+    /// Re-evaluates `issue_number` against a freshly fetched `BacklogDocument` during claim
+    /// conflict recovery (ADR 0004 Section 5 & ADR 0019 Section 3): in `Merged`/`Native` mode,
+    /// hydrates same-repository native `blockedBy` edges and runs unified hybrid three-color DFS
+    /// cycle detection before evaluating direct prerequisites.
+    pub async fn evaluate_claim_retry_for_issue(
+        &mut self,
+        doc: &BacklogDocument,
+        issue_number: u64,
+        prerequisites: &[u64],
+    ) -> Result<RowEligibilityStatus, GhError> {
+        if self.dependency_source == DependencySource::Table {
+            if prerequisites.is_empty() {
+                return Ok(RowEligibilityStatus::Eligible);
+            }
+            return self
+                .evaluate_prerequisites_for_issue(issue_number, prerequisites)
+                .await;
+        }
+
+        let table_edges = if self.dependency_source == DependencySource::Native {
+            BTreeMap::new()
+        } else {
+            doc.prerequisite_edges()
+        };
+
+        let mut to_hydrate = BTreeSet::new();
+        to_hydrate.insert(issue_number);
+        for (_, valid) in doc.valid_rows() {
+            to_hydrate.insert(valid.issue_number);
+            if self.dependency_source == DependencySource::Merged {
+                to_hydrate.extend(valid.prerequisites.iter().copied());
+            }
+        }
+        if self.dependency_source == DependencySource::Merged {
+            to_hydrate.extend(prerequisites.iter().copied());
+        }
+        let list: Vec<u64> = to_hydrate.into_iter().collect();
+        self.prefetch_issue_states(&list).await?;
+
+        let native_edges = self.same_repo_native_edges();
+        let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
+        if let Some(cycle) = cycle_anomalies.get(&issue_number) {
+            let source = self.cycle_anomaly_source(cycle, &table_edges);
+            self.emit_prerequisite_anomaly(
+                cycle.issue_number,
+                &cycle.prerequisite_ref,
+                PrerequisiteAnomalyReason::CyclicPrerequisite,
+                Some(&cycle.cycle_path),
+                Some(source),
+            );
+            return Ok(RowEligibilityStatus::BlockedCycle {
+                anomaly: cycle.clone(),
+            });
+        }
+
+        self.evaluate_prerequisites_for_issue(issue_number, prerequisites)
+            .await
+    }
+
+    fn cycle_anomaly_source(
+        &self,
+        anomaly: &CycleAnomaly,
+        table_edges: &BTreeMap<u64, Vec<u64>>,
+    ) -> PrerequisiteAnomalySource {
+        match self.dependency_source {
+            DependencySource::Table => PrerequisiteAnomalySource::Table,
+            DependencySource::Native => PrerequisiteAnomalySource::NativeBlockedBy,
+            DependencySource::Merged => {
+                let trigger_num = anomaly
+                    .prerequisite_ref
+                    .strip_prefix('#')
+                    .and_then(|s| s.parse::<u64>().ok());
+                let in_table = trigger_num.is_some_and(|t| {
+                    table_edges
+                        .get(&anomaly.issue_number)
+                        .is_some_and(|edges| edges.contains(&t))
+                });
+                if in_table {
+                    PrerequisiteAnomalySource::Table
+                } else {
+                    PrerequisiteAnomalySource::NativeBlockedBy
                 }
-                PrerequisiteStateEvaluation::BlockedAnomaly(reason) => {
-                    self.emit_prerequisite_anomaly(
-                        issue_number,
-                        &format!("#{prereq}"),
-                        reason,
-                        None,
-                        Some(PrerequisiteAnomalySource::Table),
-                    );
-                    let anomaly = LivePrerequisiteAnomaly {
-                        issue_number,
-                        prerequisite_number: prereq,
-                        reason,
-                    };
-                    first_blocking.get_or_insert(RowEligibilityStatus::BlockedAnomaly { anomaly });
+            }
+        }
+    }
+
+    async fn evaluate_prerequisites_for_issue_detailed(
+        &mut self,
+        issue_number: u64,
+        prerequisites: &[u64],
+    ) -> Result<(RowEligibilityStatus, Vec<LivePrerequisiteAnomaly>), GhError> {
+        let mut first_blocking: Option<RowEligibilityStatus> = None;
+        let mut anomalies = Vec::new();
+
+        if self.dependency_source != DependencySource::Native {
+            for &prereq in prerequisites {
+                let live_state = self.resolve_issue_state(prereq).await?;
+                let prereq_ref = PrerequisiteRef::LocalIssue(prereq);
+                match evaluate_live_prerequisite_state(&live_state) {
+                    PrerequisiteStateEvaluation::Satisfied => {}
+                    PrerequisiteStateEvaluation::BlockedOpen => {
+                        first_blocking.get_or_insert(RowEligibilityStatus::BlockedOpen {
+                            prerequisite: prereq_ref,
+                        });
+                    }
+                    PrerequisiteStateEvaluation::BlockedAnomaly(reason) => {
+                        self.emit_prerequisite_anomaly(
+                            issue_number,
+                            &prereq_ref.to_string(),
+                            reason,
+                            None,
+                            Some(PrerequisiteAnomalySource::Table),
+                        );
+                        let anomaly = LivePrerequisiteAnomaly {
+                            issue_number,
+                            prerequisite: prereq_ref,
+                            reason,
+                            source: PrerequisiteAnomalySource::Table,
+                        };
+                        anomalies.push(anomaly.clone());
+                        if matches!(
+                            first_blocking,
+                            None | Some(RowEligibilityStatus::BlockedOpen { .. })
+                        ) {
+                            first_blocking = Some(RowEligibilityStatus::BlockedAnomaly { anomaly });
+                        }
+                    }
                 }
             }
         }
 
-        Ok(first_blocking.unwrap_or(RowEligibilityStatus::Eligible))
+        if self.dependency_source != DependencySource::Table
+            && let Some(snapshot) = self.resolve_native_blocked_by(issue_number).await?
+        {
+            for node in &snapshot.nodes {
+                let prereq_ref = match node.repo_name_with_owner.as_deref() {
+                    Some(blocker_repo) if !blocker_repo.eq_ignore_ascii_case(&self.repo) => {
+                        PrerequisiteRef::CrossRepoIssue {
+                            repo: blocker_repo.to_string(),
+                            number: node.number,
+                        }
+                    }
+                    _ => PrerequisiteRef::LocalIssue(node.number),
+                };
+
+                match evaluate_live_prerequisite_state(&node.state) {
+                    PrerequisiteStateEvaluation::Satisfied => {}
+                    PrerequisiteStateEvaluation::BlockedOpen => {
+                        first_blocking.get_or_insert(RowEligibilityStatus::BlockedOpen {
+                            prerequisite: prereq_ref,
+                        });
+                    }
+                    PrerequisiteStateEvaluation::BlockedAnomaly(reason) => {
+                        self.emit_prerequisite_anomaly(
+                            issue_number,
+                            &prereq_ref.to_string(),
+                            reason,
+                            None,
+                            Some(PrerequisiteAnomalySource::NativeBlockedBy),
+                        );
+                        let anomaly = LivePrerequisiteAnomaly {
+                            issue_number,
+                            prerequisite: prereq_ref,
+                            reason,
+                            source: PrerequisiteAnomalySource::NativeBlockedBy,
+                        };
+                        anomalies.push(anomaly.clone());
+                        if matches!(
+                            first_blocking,
+                            None | Some(RowEligibilityStatus::BlockedOpen { .. })
+                        ) {
+                            first_blocking = Some(RowEligibilityStatus::BlockedAnomaly { anomaly });
+                        }
+                    }
+                }
+            }
+
+            let inaccessible_count = snapshot.inaccessible_cross_repo_count();
+            if inaccessible_count > 0 {
+                let prereq_ref = PrerequisiteRef::InaccessibleCrossRepo {
+                    count: inaccessible_count,
+                };
+                self.emit_prerequisite_anomaly(
+                    issue_number,
+                    &prereq_ref.to_string(),
+                    PrerequisiteAnomalyReason::InaccessibleCrossRepoBlocker,
+                    None,
+                    Some(PrerequisiteAnomalySource::NativeBlockedBy),
+                );
+                let anomaly = LivePrerequisiteAnomaly {
+                    issue_number,
+                    prerequisite: prereq_ref,
+                    reason: PrerequisiteAnomalyReason::InaccessibleCrossRepoBlocker,
+                    source: PrerequisiteAnomalySource::NativeBlockedBy,
+                };
+                anomalies.push(anomaly.clone());
+                if matches!(
+                    first_blocking,
+                    None | Some(RowEligibilityStatus::BlockedOpen { .. })
+                ) {
+                    first_blocking = Some(RowEligibilityStatus::BlockedAnomaly { anomaly });
+                }
+            }
+        }
+
+        Ok((
+            first_blocking.unwrap_or(RowEligibilityStatus::Eligible),
+            anomalies,
+        ))
+    }
+
+    fn same_repo_native_edges(&self) -> BTreeMap<u64, Vec<u64>> {
+        let mut edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (&issue_number, snapshot_opt) in &self.blocked_by_cache {
+            let Some(snapshot) = snapshot_opt else {
+                continue;
+            };
+            let mut local_blockers = Vec::new();
+            for node in &snapshot.nodes {
+                let is_same_repo = node
+                    .repo_name_with_owner
+                    .as_deref()
+                    .is_none_or(|r| r.eq_ignore_ascii_case(&self.repo));
+                if is_same_repo && !local_blockers.contains(&node.number) {
+                    local_blockers.push(node.number);
+                }
+            }
+            if !local_blockers.is_empty() {
+                edges.insert(issue_number, local_blockers);
+            }
+        }
+        edges
     }
 
     /// Runs a strictly read-only Stage 1 Tier 3 eligibility scan over a parsed `BacklogDocument`:
     /// - Emits `backlog.row_malformed` for malformed rows (skipping them)
     /// - Counts active owners across ALL data rows for CONWIP
-    /// - Runs three-color DFS cycle detection and emits `backlog.prerequisite_anomaly` (`cyclic_prerequisite`)
-    /// - Resolves live GitHub state for remaining unclaimed rows' prerequisites (memoized per poll cycle).
+    /// - Runs unified three-color DFS cycle detection over `(table_edges, same_repo_native_edges)`
+    ///   and emits `backlog.prerequisite_anomaly` (`cyclic_prerequisite`)
+    /// - Resolves live GitHub state and native `blockedBy` dependencies (per `dependency_source`)
+    ///   for remaining unclaimed rows (memoized per poll cycle).
     pub async fn evaluate_backlog(
         &mut self,
         doc: &BacklogDocument,
@@ -209,15 +482,44 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             ));
         }
 
-        let cycle_anomalies =
-            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
+        let table_edges = if self.dependency_source == DependencySource::Native {
+            BTreeMap::new()
+        } else {
+            doc.prerequisite_edges()
+        };
+
+        let native_edges = if self.dependency_source == DependencySource::Table {
+            BTreeMap::new()
+        } else {
+            let mut to_hydrate = BTreeSet::new();
+            for (_, valid) in doc.valid_rows() {
+                if !self.blocked_by_cache.contains_key(&valid.issue_number) {
+                    to_hydrate.insert(valid.issue_number);
+                }
+                if self.dependency_source == DependencySource::Merged && valid.owner.is_none() {
+                    for &prereq in &valid.prerequisites {
+                        if !self.blocked_by_cache.contains_key(&prereq) {
+                            to_hydrate.insert(prereq);
+                        }
+                    }
+                }
+            }
+            if !to_hydrate.is_empty() {
+                let list: Vec<u64> = to_hydrate.into_iter().collect();
+                self.prefetch_issue_states(&list).await?;
+            }
+            self.same_repo_native_edges()
+        };
+
+        let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
         for anomaly in cycle_anomalies.values() {
+            let source = self.cycle_anomaly_source(anomaly, &table_edges);
             self.emit_prerequisite_anomaly(
                 anomaly.issue_number,
                 &anomaly.prerequisite_ref,
                 PrerequisiteAnomalyReason::CyclicPrerequisite,
                 Some(&anomaly.cycle_path),
-                Some(PrerequisiteAnomalySource::Table),
+                Some(source),
             );
         }
 
@@ -241,24 +543,18 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
                 continue;
             }
 
-            if valid.prerequisites.is_empty() {
+            if self.dependency_source == DependencySource::Table && valid.prerequisites.is_empty() {
                 eligible_issues.push(valid.issue_number);
                 continue;
             }
 
-            match self
-                .evaluate_prerequisites_for_issue(valid.issue_number, &valid.prerequisites)
-                .await?
-            {
+            let (status, row_anomalies) = self
+                .evaluate_prerequisites_for_issue_detailed(valid.issue_number, &valid.prerequisites)
+                .await?;
+            live_anomalies.extend(row_anomalies);
+            match status {
                 RowEligibilityStatus::Eligible => {
                     eligible_issues.push(valid.issue_number);
-                }
-                RowEligibilityStatus::BlockedAnomaly { anomaly } => {
-                    live_anomalies.push(anomaly.clone());
-                    blocked_issues.insert(
-                        valid.issue_number,
-                        RowEligibilityStatus::BlockedAnomaly { anomaly },
-                    );
                 }
                 other => {
                     blocked_issues.insert(valid.issue_number, other);
@@ -471,7 +767,8 @@ mod tests {
             ..Default::default()
         };
 
-        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr);
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+            .with_dependency_source(DependencySource::Table);
         let report = resolver.evaluate_backlog(&doc).await.unwrap();
 
         // Only row #10 is eligible!
@@ -556,14 +853,19 @@ mod tests {
         let repo = "example-org/example-repo";
         let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
 
+        let empty_blocked_by = json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": []
+        });
         let graphql_body = json!({
             "data": {
                 "repository": {
-                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null }
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
                 }
             }
         });
@@ -595,5 +897,311 @@ mod tests {
         // Claimed row #12's prerequisite #999 is not prefetched; 5 distinct issues cached (#10, #11, #12, #100, #101).
         assert_eq!(resolver.cached_issue_count(), 5);
         assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn evaluates_native_blocked_by_strict_satisfaction_cross_repo_and_redacted_fail_closed() {
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Satisfied local + cross-repo | `backlog` | | Ready | None |
+| 11 | #11 Blocked by open local native | `backlog` | | Blocked | None |
+| 12 | #12 Blocked by not_planned native | `backlog` | | Blocked | None |
+| 13 | #13 Blocked by duplicate native | `backlog` | | Blocked | None |
+| 14 | #14 Same-number cross-repo not_planned | `backlog` | | Blocked | None |
+| 15 | #15 Redacted private cross-repo | `backlog` | | Blocked | None |
+| 16 | #16 Visible open cross-repo | `backlog` | | Blocked | None |
+";
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
+
+        let graphql_body = json!({
+            "data": {
+                "repository": {
+                    "i10": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 2,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 100, "state": "CLOSED", "stateReason": "COMPLETED", "repository": { "nameWithOwner": repo } },
+                                { "number": 5, "state": "CLOSED", "stateReason": null, "repository": { "nameWithOwner": "other-org/shared-lib" } }
+                            ]
+                        }
+                    },
+                    "i11": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 101, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i12": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 102, "state": "CLOSED", "stateReason": "NOT_PLANNED", "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i13": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 103, "state": "CLOSED", "stateReason": "DUPLICATE", "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i14": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                // Same issue number (#14) in another repo must NOT trigger a local self-cycle!
+                                { "number": 14, "state": "CLOSED", "stateReason": "NOT_PLANNED", "repository": { "nameWithOwner": "other-org/shared-lib" } }
+                            ]
+                        }
+                    },
+                    "i15": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 2,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 200, "state": "CLOSED", "stateReason": "COMPLETED", "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i16": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 99, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": "other-org/shared-lib" } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let executor = GraphqlOnlyExecutor {
+            response: ok_http(&graphql_body.to_string()),
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let gh = GhClient::with_executor(executor, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: repo.to_string(),
+            run_id: "run-native".to_string(),
+            ..Default::default()
+        };
+
+        let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+            .with_dependency_source(DependencySource::Merged);
+        resolver.prefetch_for_backlog(&doc).await.unwrap();
+        let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+        assert_eq!(report.eligible_issues, vec![10]);
+        assert!(report.cycle_anomalies.is_empty());
+        assert_eq!(
+            report.blocked_issues.get(&11),
+            Some(&RowEligibilityStatus::BlockedOpen {
+                prerequisite: PrerequisiteRef::LocalIssue(101)
+            })
+        );
+        assert_eq!(
+            report.blocked_issues.get(&16),
+            Some(&RowEligibilityStatus::BlockedOpen {
+                prerequisite: PrerequisiteRef::CrossRepoIssue {
+                    repo: "other-org/shared-lib".to_string(),
+                    number: 99,
+                }
+            })
+        );
+
+        let anomaly_events: Vec<_> = sink
+            .records()
+            .into_iter()
+            .filter(|r| r.event == events::BACKLOG_PREREQUISITE_ANOMALY)
+            .collect();
+        // #12 (not_planned), #13 (duplicate), #14 (cross-repo not_planned), #15 (inaccessible_cross_repo_blocker)
+        assert_eq!(anomaly_events.len(), 4);
+        assert!(anomaly_events.iter().any(|r| {
+            r.issue_number == Some(12)
+                && r.fields["reason_code"] == json!("closed_not_planned")
+                && r.fields["source"] == json!("native_blocked_by")
+                && r.fields["prerequisite_ref"] == json!("#102")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.issue_number == Some(13)
+                && r.fields["reason_code"] == json!("closed_duplicate")
+                && r.fields["source"] == json!("native_blocked_by")
+                && r.fields["prerequisite_ref"] == json!("#103")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.issue_number == Some(14)
+                && r.fields["reason_code"] == json!("closed_not_planned")
+                && r.fields["source"] == json!("native_blocked_by")
+                && r.fields["prerequisite_ref"] == json!("other-org/shared-lib#14")
+        }));
+        assert!(anomaly_events.iter().any(|r| {
+            r.issue_number == Some(15)
+                && r.fields["reason_code"] == json!("inaccessible_cross_repo_blocker")
+                && r.fields["source"] == json!("native_blocked_by")
+                && r.fields["prerequisite_ref"] == json!("inaccessible_cross_repo(1)")
+        }));
+        // Normal open blockers (#11, #16) must not emit anomaly events.
+        assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(11)));
+        assert!(!anomaly_events.iter().any(|r| r.issue_number == Some(16)));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn detects_hybrid_table_and_native_cycles_and_respects_dependency_source_modes() {
+        // Hybrid cycle: #10 -> #11 (Markdown table), #11 -> #10 (native blockedBy); #12 -> #10 (table).
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Table edge to 11 | `backlog` | | Blocked | #11 |
+| 11 | #11 Native edge to 10 | `backlog` | | Blocked | None |
+| 12 | #12 Transitive on hybrid cycle | `backlog` | | Blocked | #10 |
+";
+        let repo = "example-org/example-repo";
+        let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
+
+        let graphql_body = json!({
+            "data": {
+                "repository": {
+                    "i10": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    },
+                    "i11": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 10, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i12": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    }
+                }
+            }
+        });
+
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: repo.to_string(),
+            run_id: "run-hybrid".to_string(),
+            ..Default::default()
+        };
+
+        // 1. Merged mode: detects hybrid cycle across #10, #11, and transitive dependent #12.
+        {
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let gh = GhClient::with_executor(
+                GraphqlOnlyExecutor {
+                    response: ok_http(&graphql_body.to_string()),
+                    calls,
+                },
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+            let sink = RecordingSink::new();
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
+                .with_dependency_source(DependencySource::Merged);
+            resolver.prefetch_for_backlog(&doc).await.unwrap();
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert_eq!(report.eligible_issues, Vec::<u64>::new());
+            assert_eq!(report.cycle_anomalies.len(), 3);
+            assert!(report.cycle_anomalies.contains_key(&10));
+            assert!(report.cycle_anomalies.contains_key(&11));
+            assert!(report.cycle_anomalies.contains_key(&12));
+            let anomalies: Vec<_> = sink
+                .records()
+                .into_iter()
+                .filter(|r| r.event == events::BACKLOG_PREREQUISITE_ANOMALY)
+                .collect();
+            assert!(anomalies.iter().any(|r| {
+                r.issue_number == Some(10)
+                    && r.fields["reason_code"] == json!("cyclic_prerequisite")
+                    && r.fields["source"] == json!("table")
+            }));
+            assert!(anomalies.iter().any(|r| {
+                r.issue_number == Some(11)
+                    && r.fields["reason_code"] == json!("cyclic_prerequisite")
+                    && r.fields["source"] == json!("native_blocked_by")
+            }));
+        }
+
+        // 2. Table mode: ignores native blockedBy on #11, so #11 is eligible and no cycle exists.
+        {
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let gh = GhClient::with_executor(
+                GraphqlOnlyExecutor {
+                    response: ok_http(&graphql_body.to_string()),
+                    calls,
+                },
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+            let sink = RecordingSink::new();
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr.clone())
+                .with_dependency_source(DependencySource::Table);
+            resolver.prefetch_for_backlog(&doc).await.unwrap();
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert_eq!(report.eligible_issues, vec![11]);
+            assert!(report.cycle_anomalies.is_empty());
+        }
+
+        // 3. Native mode: ignores Markdown Prerequisite cells on #10 and #12, so #10 and #12 are
+        //    eligible while #11 is blocked only by its open native blocker #10.
+        {
+            let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let gh = GhClient::with_executor(
+                GraphqlOnlyExecutor {
+                    response: ok_http(&graphql_body.to_string()),
+                    calls,
+                },
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+            let sink = RecordingSink::new();
+            let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &sink, corr)
+                .with_dependency_source(DependencySource::Native);
+            resolver.prefetch_for_backlog(&doc).await.unwrap();
+            let report = resolver.evaluate_backlog(&doc).await.unwrap();
+
+            assert_eq!(report.eligible_issues, vec![10, 12]);
+            assert!(report.cycle_anomalies.is_empty());
+            assert_eq!(
+                report.blocked_issues.get(&11),
+                Some(&RowEligibilityStatus::BlockedOpen {
+                    prerequisite: PrerequisiteRef::LocalIssue(10)
+                })
+            );
+        }
     }
 }
