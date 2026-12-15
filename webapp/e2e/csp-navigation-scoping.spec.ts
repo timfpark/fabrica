@@ -49,7 +49,7 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
   }) => {
     const guards = await attachBrowserGuards(page);
 
-    // 1 & 2. /kpis: 7-bucket PhaseWaitStackedBar + Command/CI TrendSparkline charts
+    // 1 & 2. /kpis: ThroughputBarChart, 8-bucket PhaseWaitStackedBar + CI TrendSparkline charts
     const kpisResponse = await page.goto("/kpis", {
       waitUntil: "domcontentloaded",
     });
@@ -61,19 +61,26 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       }),
     ).toBeVisible();
 
-    // Chart 1: 7-bucket stacked phase-wait bar
+    // Chart 0: ThroughputBarChart (strict-CSP geometric SVG stacked bars)
+    const throughputSvg = page.locator(
+      'svg[role="group"][aria-label*="Merged PR throughput stacked bar chart"]',
+    );
+    await expect(throughputSvg).toBeVisible();
+    await expect(throughputSvg.locator("text")).toHaveCount(0);
+
+    // Chart 1: 8-bucket Option A stacked phase-wait bar
     const phaseWaitSvg = page.locator(
-      'svg[role="img"][aria-label*="7-bucket additive mean phase-wait breakdown"]',
+      'svg[role="img"][aria-label*="8-bucket additive mean phase-wait breakdown"]',
     );
     await expect(phaseWaitSvg).toBeVisible();
     expect(await phaseWaitSvg.locator("rect").count()).toBeGreaterThanOrEqual(
-      7,
+      8,
     );
 
     const legendButtons = page.locator(
       'ul[aria-label="Phase-wait legend"] button',
     );
-    await expect(legendButtons).toHaveCount(7);
+    await expect(legendButtons).toHaveCount(8);
     await legendButtons.first().click();
     await expect(page.getByTestId("phase-wait-inspector")).toContainText(
       "Mean",
@@ -407,7 +414,7 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
         if (route.path === "/kpis") {
           await expect(
             page.locator(
-              'svg[role="img"][aria-label*="7-bucket additive mean phase-wait breakdown"]',
+              'svg[role="img"][aria-label*="8-bucket additive mean phase-wait breakdown"]',
             ),
           ).toBeVisible();
           const themeSparklines = page.locator(
