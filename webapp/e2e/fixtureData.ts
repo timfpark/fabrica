@@ -30,7 +30,7 @@ export interface RouteDescriptor {
   readonly expectedHeading: string;
 }
 
-export const ALL_SEVEN_ROUTES: ReadonlyArray<RouteDescriptor> = [
+export const ALL_ACTIVE_ROUTES: ReadonlyArray<RouteDescriptor> = [
   {
     name: "Live Agent Fleet",
     path: "/",
@@ -47,9 +47,9 @@ export const ALL_SEVEN_ROUTES: ReadonlyArray<RouteDescriptor> = [
     expectedHeading: AGENT_ALEJANDRO,
   },
   {
-    name: "Engineering KPIs & Baselines",
+    name: "Factory Metrics",
     path: "/kpis",
-    expectedHeading: "Engineering KPIs & Baselines",
+    expectedHeading: "Factory Metrics",
   },
   {
     name: "Issues Index",
@@ -60,10 +60,5 @@ export const ALL_SEVEN_ROUTES: ReadonlyArray<RouteDescriptor> = [
     name: "Issue Trace Drill-Down",
     path: `/issues/${ISSUE_ALPHA_MERGED}?repo=${encodeURIComponent(REPO_ALPHA)}`,
     expectedHeading: `Issue #${ISSUE_ALPHA_MERGED}`,
-  },
-  {
-    name: "Backlog & CONWIP",
-    path: "/backlog",
-    expectedHeading: "Backlog & CONWIP",
   },
 ];
