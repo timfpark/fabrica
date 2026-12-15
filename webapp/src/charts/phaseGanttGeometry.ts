@@ -59,6 +59,7 @@ export interface PhaseGanttBar {
   readonly x: number;
   readonly width: number;
   readonly compressed: boolean;
+  readonly isMinorGap: boolean;
   readonly isHumanPause: boolean;
   readonly pauseReasons: ReadonlyArray<string>;
   readonly agents: ReadonlyArray<string>;
@@ -79,6 +80,13 @@ export interface PhaseGanttLayoutOptions {
   readonly barHeight?: number;
   readonly minSpanWidth?: number;
   readonly tickCount?: number;
+  readonly hideMinorUnattributedGaps?: boolean;
+}
+
+export interface PhaseSpanVisibilitySummary {
+  readonly totalCount: number;
+  readonly minorGapCount: number;
+  readonly minorGapDurationMs: number;
 }
 
 export interface PhaseGanttLayout {
@@ -90,6 +98,11 @@ export interface PhaseGanttLayout {
   readonly domainEndMs: number | null;
   readonly totalWallClockMs: number;
   readonly totalSpanDurationMs: number;
+  readonly totalSpanCount: number;
+  readonly minorGapCount: number;
+  readonly minorGapDurationMs: number;
+  readonly hiddenMinorGapCount: number;
+  readonly hiddenMinorGapDurationMs: number;
   readonly humanPauseCount: number;
   readonly humanPauseDurationMs: number;
   readonly hasDynamicRangeCompression: boolean;
@@ -110,6 +123,23 @@ export const DEFAULT_GANTT_VIEWBOX_HEIGHT = 64;
 export const DEFAULT_GANTT_BAR_HEIGHT = 30;
 export const DEFAULT_GANTT_MIN_SPAN_WIDTH = 12;
 export const DEFAULT_GANTT_TICK_COUNT = 5;
+
+/**
+ * Presentation threshold below which `unattributed_gap` spans are hidden by
+ * default in `PhaseGanttTimeline` while remaining counted in exact backend and
+ * legend totals.
+ */
+export const MINOR_UNATTRIBUTED_GAP_THRESHOLD_MS = 60_000;
+
+export function isMinorUnattributedGap(
+  bucket: PhaseBucket,
+  durationMs: number,
+): boolean {
+  return (
+    bucket === "unattributed_gap" &&
+    durationMs < MINOR_UNATTRIBUTED_GAP_THRESHOLD_MS
+  );
+}
 
 /**
  * Thresholds governing minimum-width expansion for `unattributed_gap` spans.
@@ -480,10 +510,79 @@ function formatTickLabel(
   return `+${formatDurationMs(offsetMs)}`;
 }
 
+function normalizePhaseSpans(
+  phaseSpans: ReadonlyArray<PhaseSpan>,
+): ReadonlyArray<NormalizedSpan> {
+  const normalizedSpans: NormalizedSpan[] = [];
+  for (let i = 0; i < phaseSpans.length; i += 1) {
+    const span = phaseSpans[i]!;
+    const startMs = Date.parse(span.start_at);
+    const parsedEndMs = Date.parse(span.end_at);
+    if (Number.isNaN(startMs) || Number.isNaN(parsedEndMs)) {
+      continue;
+    }
+    const endMs = Math.max(startMs, parsedEndMs);
+    const durationMs =
+      Number.isFinite(span.duration_ms) && span.duration_ms >= 0
+        ? span.duration_ms
+        : Math.max(0, endMs - startMs);
+
+    const rawStage = span.stage?.trim() ?? "";
+    const stage = rawStage.length > 0 ? rawStage : null;
+
+    normalizedSpans.push({
+      originalIndex: i,
+      bucket: span.bucket,
+      stage,
+      startAt: span.start_at,
+      endAt: span.end_at,
+      startMs,
+      endMs,
+      durationMs,
+    });
+  }
+
+  normalizedSpans.sort((a, b) => {
+    if (a.startMs !== b.startMs) {
+      return a.startMs - b.startMs;
+    }
+    if (a.endMs !== b.endMs) {
+      return a.endMs - b.endMs;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return normalizedSpans;
+}
+
+/**
+ * Summarizes valid phase spans and `< 1m` minor `unattributed_gap` counts using
+ * the same normalization rules as `computePhaseGanttLayout`.
+ */
+export function summarizePhaseSpans(
+  phaseSpans: ReadonlyArray<PhaseSpan>,
+): PhaseSpanVisibilitySummary {
+  const normalizedSpans = normalizePhaseSpans(phaseSpans);
+  let minorGapCount = 0;
+  let minorGapDurationMs = 0;
+  for (const span of normalizedSpans) {
+    if (isMinorUnattributedGap(span.bucket, span.durationMs)) {
+      minorGapCount += 1;
+      minorGapDurationMs += span.durationMs;
+    }
+  }
+  return {
+    totalCount: normalizedSpans.length,
+    minorGapCount,
+    minorGapDurationMs,
+  };
+}
+
 function computeLaidOutSlots(
   spans: ReadonlyArray<NormalizedSpan>,
   viewBoxWidth: number,
   requestedMinSpanWidth: number,
+  hideMinorUnattributedGaps: boolean,
 ): ReadonlyArray<LaidOutSlot> {
   if (spans.length === 0) {
     return [];
@@ -534,33 +633,62 @@ function computeLaidOutSlots(
     0,
   );
 
-  // If all spans are zero-duration at the exact same timestamp, distribute evenly.
+  // If all spans are zero-duration at the exact same timestamp, distribute
+  // evenly across visible spans (or all spans if none are visible).
   if (totalRawDuration <= 0) {
-    const equalWidth = viewBoxWidth / spans.length;
-    return spans.map((span, idx) => ({
-      kind: "span" as const,
-      spanIndex: idx,
-      startMs: span.startMs,
-      endMs: span.endMs,
-      durationMs: span.durationMs,
-      x: idx * equalWidth,
-      width:
-        idx === spans.length - 1
-          ? Math.max(0, viewBoxWidth - idx * equalWidth)
-          : equalWidth,
-      compressed: false,
-    }));
+    const visibleIndices = new Set<number>();
+    for (let i = 0; i < spans.length; i += 1) {
+      const span = spans[i]!;
+      if (
+        !hideMinorUnattributedGaps ||
+        !isMinorUnattributedGap(span.bucket, span.durationMs)
+      ) {
+        visibleIndices.add(i);
+      }
+    }
+    const distributeCount =
+      visibleIndices.size > 0 ? visibleIndices.size : spans.length;
+    const equalWidth = viewBoxWidth / distributeCount;
+    let cursorX = 0;
+    let distributedSoFar = 0;
+
+    return spans.map((span, idx) => {
+      const receivesWidth =
+        visibleIndices.size === 0 || visibleIndices.has(idx);
+      let width = 0;
+      if (receivesWidth) {
+        distributedSoFar += 1;
+        width =
+          distributedSoFar === distributeCount
+            ? Math.max(0, viewBoxWidth - cursorX)
+            : equalWidth;
+      }
+      const x = cursorX;
+      cursorX += width;
+      return {
+        kind: "span" as const,
+        spanIndex: idx,
+        startMs: span.startMs,
+        endMs: span.endMs,
+        durationMs: span.durationMs,
+        x,
+        width,
+        compressed: false,
+      };
+    });
   }
 
   const expandableSlotIndices = new Set<number>();
   for (let i = 0; i < rawSlots.length; i += 1) {
     const slot = rawSlots[i]!;
-    if (
-      slot.kind === "span" &&
-      slot.spanIndex !== null &&
-      isExpandableSpan(spans[slot.spanIndex]!, totalRawDuration)
-    ) {
-      expandableSlotIndices.add(i);
+    if (slot.kind === "span" && slot.spanIndex !== null) {
+      const span = spans[slot.spanIndex]!;
+      const isHiddenMinorGap =
+        hideMinorUnattributedGaps &&
+        isMinorUnattributedGap(span.bucket, span.durationMs);
+      if (!isHiddenMinorGap && isExpandableSpan(span, totalRawDuration)) {
+        expandableSlotIndices.add(i);
+      }
     }
   }
 
@@ -698,45 +826,9 @@ export function computePhaseGanttLayout(
     options.minSpanWidth ?? DEFAULT_GANTT_MIN_SPAN_WIDTH,
   );
   const tickCount = Math.max(2, options.tickCount ?? DEFAULT_GANTT_TICK_COUNT);
+  const hideMinorUnattributedGaps = options.hideMinorUnattributedGaps ?? false;
 
-  const normalizedSpans: NormalizedSpan[] = [];
-  for (let i = 0; i < phaseSpans.length; i += 1) {
-    const span = phaseSpans[i]!;
-    const startMs = Date.parse(span.start_at);
-    const parsedEndMs = Date.parse(span.end_at);
-    if (Number.isNaN(startMs) || Number.isNaN(parsedEndMs)) {
-      continue;
-    }
-    const endMs = Math.max(startMs, parsedEndMs);
-    const durationMs =
-      Number.isFinite(span.duration_ms) && span.duration_ms >= 0
-        ? span.duration_ms
-        : Math.max(0, endMs - startMs);
-
-    const rawStage = span.stage?.trim() ?? "";
-    const stage = rawStage.length > 0 ? rawStage : null;
-
-    normalizedSpans.push({
-      originalIndex: i,
-      bucket: span.bucket,
-      stage,
-      startAt: span.start_at,
-      endAt: span.end_at,
-      startMs,
-      endMs,
-      durationMs,
-    });
-  }
-
-  normalizedSpans.sort((a, b) => {
-    if (a.startMs !== b.startMs) {
-      return a.startMs - b.startMs;
-    }
-    if (a.endMs !== b.endMs) {
-      return a.endMs - b.endMs;
-    }
-    return a.originalIndex - b.originalIndex;
-  });
+  const normalizedSpans = normalizePhaseSpans(phaseSpans);
 
   if (normalizedSpans.length === 0) {
     return {
@@ -748,6 +840,11 @@ export function computePhaseGanttLayout(
       domainEndMs: null,
       totalWallClockMs: 0,
       totalSpanDurationMs: 0,
+      totalSpanCount: 0,
+      minorGapCount: 0,
+      minorGapDurationMs: 0,
+      hiddenMinorGapCount: 0,
+      hiddenMinorGapDurationMs: 0,
       humanPauseCount: 0,
       humanPauseDurationMs: 0,
       hasDynamicRangeCompression: false,
@@ -774,10 +871,11 @@ export function computePhaseGanttLayout(
     normalizedSpans,
     viewBoxWidth,
     requestedMinSpanWidth,
+    hideMinorUnattributedGaps,
   );
 
   // Detect multi-agent handoffs between consecutive runner agents.
-  const handoffs: PhaseGanttHandoff[] = [];
+  const rawHandoffs: PhaseGanttHandoff[] = [];
   let prevRunnerEntry: ParsedEntry | null = null;
   let prevAgent = "";
 
@@ -811,8 +909,8 @@ export function computePhaseGanttLayout(
       );
       const spanIndex = findContainingSpanIndex(parsed.tsMs, normalizedSpans);
 
-      handoffs.push({
-        id: `handoff-${handoffs.length}-${parsed.entry.ts}`,
+      rawHandoffs.push({
+        id: `handoff-${rawHandoffs.length}-${parsed.entry.ts}`,
         ts: parsed.entry.ts,
         tsMs: parsed.tsMs,
         x,
@@ -830,9 +928,9 @@ export function computePhaseGanttLayout(
     prevAgent = currAgent;
   }
 
-  // Group handoffs by span index for fast inspector lookup.
+  // Group handoffs by normalized span index for fast inspector lookup.
   const handoffsBySpan = new Map<number, PhaseGanttHandoff[]>();
-  for (const handoff of handoffs) {
+  for (const handoff of rawHandoffs) {
     if (handoff.spanIndex !== null) {
       const list = handoffsBySpan.get(handoff.spanIndex) ?? [];
       list.push(handoff);
@@ -841,10 +939,13 @@ export function computePhaseGanttLayout(
   }
 
   const bars: PhaseGanttBar[] = [];
+  const visibleIndexByNormalizedIndex = new Map<number, number>();
   const bucketTotals = new Map<
     PhaseBucket,
     { totalDurationMs: number; count: number }
   >();
+  let minorGapCount = 0;
+  let minorGapDurationMs = 0;
   let humanPauseCount = 0;
   let humanPauseDurationMs = 0;
   let hasDynamicRangeCompression = false;
@@ -854,6 +955,26 @@ export function computePhaseGanttLayout(
       continue;
     }
     const span = normalizedSpans[slot.spanIndex]!;
+    const isMinorGap = isMinorUnattributedGap(span.bucket, span.durationMs);
+
+    // Always preserve exact per-bucket and minor-gap totals across all spans.
+    const prevBucket = bucketTotals.get(span.bucket) ?? {
+      totalDurationMs: 0,
+      count: 0,
+    };
+    bucketTotals.set(span.bucket, {
+      totalDurationMs: prevBucket.totalDurationMs + span.durationMs,
+      count: prevBucket.count + 1,
+    });
+
+    if (isMinorGap) {
+      minorGapCount += 1;
+      minorGapDurationMs += span.durationMs;
+      if (hideMinorUnattributedGaps) {
+        continue;
+      }
+    }
+
     const meta = getBucketMeta(span.bucket);
     const isHumanPause =
       span.bucket === "human_wait" || span.bucket === "pre_claim_triage_wait";
@@ -861,7 +982,14 @@ export function computePhaseGanttLayout(
       ? detectPauseReasons(span, sortedEntries)
       : [];
     const agents = collectSpanAgents(span, sortedEntries);
-    const spanHandoffs = handoffsBySpan.get(slot.spanIndex) ?? [];
+    const displayIndex = bars.length;
+    visibleIndexByNormalizedIndex.set(slot.spanIndex, displayIndex);
+    const spanHandoffs = (handoffsBySpan.get(slot.spanIndex) ?? []).map(
+      (handoff) => ({
+        ...handoff,
+        spanIndex: displayIndex,
+      }),
+    );
     const gapContext =
       span.bucket === "unattributed_gap"
         ? buildGapContext(slot.spanIndex, normalizedSpans, sortedEntries)
@@ -875,18 +1003,9 @@ export function computePhaseGanttLayout(
       hasDynamicRangeCompression = true;
     }
 
-    const prevBucket = bucketTotals.get(span.bucket) ?? {
-      totalDurationMs: 0,
-      count: 0,
-    };
-    bucketTotals.set(span.bucket, {
-      totalDurationMs: prevBucket.totalDurationMs + span.durationMs,
-      count: prevBucket.count + 1,
-    });
-
     bars.push({
       id: `span-${slot.spanIndex}-${span.bucket}-${span.startAt}`,
-      index: slot.spanIndex,
+      index: displayIndex,
       bucket: span.bucket,
       stage: span.stage,
       stageLabel: span.stage !== null ? formatStageLabel(span.stage) : null,
@@ -902,6 +1021,7 @@ export function computePhaseGanttLayout(
       x: slot.x,
       width: slot.width,
       compressed: slot.compressed,
+      isMinorGap,
       isHumanPause,
       pauseReasons,
       agents,
@@ -909,6 +1029,19 @@ export function computePhaseGanttLayout(
       gapContext,
     });
   }
+
+  const handoffs: PhaseGanttHandoff[] = rawHandoffs.map((handoff) => ({
+    ...handoff,
+    spanIndex:
+      handoff.spanIndex !== null
+        ? (visibleIndexByNormalizedIndex.get(handoff.spanIndex) ?? null)
+        : null,
+  }));
+
+  const hiddenMinorGapCount = hideMinorUnattributedGaps ? minorGapCount : 0;
+  const hiddenMinorGapDurationMs = hideMinorUnattributedGaps
+    ? minorGapDurationMs
+    : 0;
 
   const presentBuckets = PHASE_SPAN_BUCKETS.filter((spec) =>
     bucketTotals.has(spec.bucket),
@@ -963,6 +1096,11 @@ export function computePhaseGanttLayout(
     domainEndMs,
     totalWallClockMs,
     totalSpanDurationMs,
+    totalSpanCount: normalizedSpans.length,
+    minorGapCount,
+    minorGapDurationMs,
+    hiddenMinorGapCount,
+    hiddenMinorGapDurationMs,
     humanPauseCount,
     humanPauseDurationMs,
     hasDynamicRangeCompression,
