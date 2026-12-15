@@ -17,8 +17,8 @@ pub use crate::topology::{
     feature_delivery_topology_descriptor, security_review_topology_descriptor,
 };
 use crate::topology::{
-    ResolvedWaitIntervals, attribute_unit_with_waits, is_active_command_source,
-    split_spans_with_pass_kind,
+    ResolvedWaitIntervals, attribute_unit_with_waits, correlate_local_gate_repairs,
+    is_active_command_source, split_spans_with_pass_kind,
 };
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -2028,8 +2028,17 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let mut raw_review_queue = Vec::new();
     let mut raw_human = Vec::new();
 
-    for ev in &runner_events {
+    let local_repair_origins = correlate_local_gate_repairs(&runner_events);
+
+    for (idx, ev) in runner_events.iter().enumerate() {
         let ev_ms = ev.ts.timestamp_millis();
+        if terminal_ms.is_none() && ev_ms > end_ms {
+            continue;
+        }
+        let effective_stage = local_repair_origins[idx]
+            .as_deref()
+            .and_then(|s| StageId::new(s).ok())
+            .or_else(|| ev.stage.clone());
         match ev.event.as_str() {
             events::COPILOT_COMPLETED => {
                 if let Some(dur) = ev
@@ -2045,7 +2054,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     {
                         raw_active.push(StagedInterval {
                             interval: iv,
-                            stage: ev.stage.clone(),
+                            stage: effective_stage.clone(),
                         });
                     }
                     if let Some(term_ms) = terminal_ms
@@ -2102,7 +2111,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         {
                             raw_active.push(StagedInterval {
                                 interval: iv,
-                                stage: ev.stage.clone(),
+                                stage: effective_stage.clone(),
                             });
                         }
                         if let Some(term_ms) = terminal_ms
