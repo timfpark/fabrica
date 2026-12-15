@@ -488,7 +488,7 @@ pub enum MarkerFormatError {
     #[error("invalid marker kind '{0}'")]
     InvalidKind(String),
 
-    #[error("invalid marker version {0} (must be >= 1)")]
+    #[error("invalid marker version {0} (expected {CANONICAL_MARKER_VERSION})")]
     InvalidVersion(u32),
 
     #[error("invalid marker key '{0}'")]
@@ -609,8 +609,14 @@ impl MarkerActor {
         is_bot_login(&self.login) || matches!(self.user_type, Some(ActorUserType::Bot))
     }
 
+    /// Returns `true` if `user_type` is explicitly `Some(ActorUserType::User)` and the login does
+    /// not carry a `[bot]` suffix (required for ADR 0016 Tier 1 collaborator fallback).
+    pub fn is_explicit_non_bot_user(&self) -> bool {
+        !is_bot_login(&self.login) && matches!(self.user_type, Some(ActorUserType::User))
+    }
+
     /// Returns `true` if the actor is a non-bot `User` (or `user_type` was omitted by GitHub and
-    /// the login does not carry a `[bot]` suffix).
+    /// the login does not carry a `[bot]` suffix, as permitted for ADR 0016 Tier 2).
     pub fn is_non_bot_user(&self) -> bool {
         !is_bot_login(&self.login) && matches!(self.user_type, None | Some(ActorUserType::User))
     }
@@ -706,11 +712,8 @@ impl TrustedActorPolicy {
     }
 
     fn has_live_write_permission(&self, actor: &MarkerActor) -> bool {
-        if actor
-            .collaborator_permission
-            .is_some_and(CollaboratorPermission::has_write_access)
-        {
-            return true;
+        if let Some(permission) = actor.collaborator_permission {
+            return permission.has_write_access();
         }
         let normalized = normalize_login(&actor.login);
         !normalized.is_empty() && self.write_authorized_logins.contains(&normalized)
@@ -721,8 +724,8 @@ impl TrustedActorPolicy {
     /// Evaluates `true` iff at least one holds:
     /// - `actor.login` matches `self_login` (case-insensitive), OR
     /// - `actor.login` is listed in `trusted_logins` (case-insensitive), OR
-    /// - `actor` is a non-bot `User` (`!is_bot` and `user_type` is `User` or omitted) with
-    ///   verified live repository `write`, `maintain`, or `admin` permission.
+    /// - `actor` is an explicit non-bot `User` (`!is_bot_login` and `user_type == Some(User)`)
+    ///   with verified live repository `write`, `maintain`, or `admin` permission.
     ///
     /// Any unlisted `[bot]` account fails closed even if `author_association` or permissions are
     /// present. `author_association: CONTRIBUTOR` or `NONE` never grants trust on its own.
@@ -741,7 +744,7 @@ impl TrustedActorPolicy {
             return Ok(());
         }
 
-        if actor.is_non_bot_user() && self.has_live_write_permission(actor) {
+        if actor.is_explicit_non_bot_user() && self.has_live_write_permission(actor) {
             return Ok(());
         }
 
@@ -846,7 +849,7 @@ pub fn format_kv_marker(
     if !is_valid_marker_kind(kind) || kind == "output" || kind == "backlog" {
         return Err(MarkerFormatError::InvalidKind(kind.to_string()));
     }
-    if version == 0 {
+    if version != CANONICAL_MARKER_VERSION {
         return Err(MarkerFormatError::InvalidVersion(version));
     }
 
@@ -993,52 +996,338 @@ pub fn extract_markers(body: &str, surface: MarkerSurface) -> MarkerExtractionRe
     result
 }
 
-/// Executes the full ADR 0016 five-step pipeline: Steps 1–4 extraction followed by Step 5
-/// trust-tier authorship verification against `policy`.
+/// Context supplying entity, role, SHA, and timestamp bindings required by ADR 0016 Step 5
+/// per-kind verification in [`extract_verified_markers`].
 ///
-/// Markers failing Step 5 are excluded from `markers` and recorded in `rejections` fail-closed.
+/// Any context field required by a marker kind's ADR 0016 integrity rules is enforced fail-closed
+/// (`ScopeMismatch`) when absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerVerificationContext<'a> {
+    /// Author of the issue, pull request, comment, or review carrying the marker.
+    pub actor: &'a MarkerActor,
+    /// Target repository (`owner/repo`), required for `fabrica:trace` verification.
+    pub repo: Option<&'a str>,
+    /// Issue or pull request number of the entity carrying the marker.
+    pub entity_number: Option<u64>,
+    /// Authoritative central Backlog Issue number (for `fabrica:trace` exclusion and
+    /// `fabrica:backlog` authority binding).
+    pub backlog_issue: Option<u64>,
+    /// Pull request author login (required for `fabrica:attempt` and `fabrica:review-claim`).
+    pub pr_author: Option<&'a str>,
+    /// Pull request head 40-hex commit SHA (required for `fabrica:review-claim`,
+    /// `fabrica:attempt` `type=review_failure`, and `fabrica:test-validity`).
+    pub pr_head_sha: Option<&'a str>,
+    /// Effective base 40-hex commit SHA (required for `fabrica:test-validity`).
+    pub effective_base_sha: Option<&'a str>,
+    /// Whether the pull request originates from a fork (`head_repo != target_repo`),
+    /// required for `fabrica:trace` and `fabrica:test-validity`.
+    pub is_fork: Option<bool>,
+    /// Timestamp when the comment was created (used for `needs-human` reset windowing,
+    /// `fabrica:review-claim` freshness, and Tier 2 human command post-dating).
+    pub comment_created_at: Option<DateTime<Utc>>,
+    /// Current evaluation timestamp (used for `fabrica:review-claim` freshness).
+    pub now: Option<DateTime<Utc>>,
+    /// `polling.review_claim_timeout_seconds` window for active `fabrica:review-claim` markers.
+    pub review_claim_timeout_seconds: Option<u64>,
+    /// Latest authorized `needs-human` label removal timestamp for `fabrica:attempt` reset windowing.
+    pub needs_human_reset_at: Option<DateTime<Utc>>,
+    /// Trusted `fabrica:decomposition` proposal IDs present on the parent issue (used to bind
+    /// `fabrica:decomposition-declined` and Tier 2 `fabrica:human-*` markers).
+    pub trusted_proposal_ids: Option<&'a [String]>,
+    /// Timestamp of the referenced proposal (for Tier 2 `fabrica:human-*` post-dating check).
+    pub proposal_created_at: Option<DateTime<Utc>>,
+    /// Expected target binding (`proposal`, `head`, or `id`) for Tier 2 `fabrica:human-*` markers.
+    pub expected_target_binding: Option<&'a str>,
+    /// Expected `fabrica:idempotency` key when verifying a specific operation's idempotency marker.
+    pub expected_idempotency_key: Option<&'a str>,
+    /// Expected 16-hex finding fingerprint when verifying `fabrica:security-finding`.
+    pub expected_finding_fp: Option<&'a str>,
+}
+
+impl<'a> MarkerVerificationContext<'a> {
+    /// Creates a minimal context with only `actor` populated; callers should attach entity/scope
+    /// bindings via the typed surface constructors or `with_*` builders.
+    #[must_use]
+    pub const fn new(actor: &'a MarkerActor) -> Self {
+        Self {
+            actor,
+            repo: None,
+            entity_number: None,
+            backlog_issue: None,
+            pr_author: None,
+            pr_head_sha: None,
+            effective_base_sha: None,
+            is_fork: None,
+            comment_created_at: None,
+            now: None,
+            review_claim_timeout_seconds: None,
+            needs_human_reset_at: None,
+            trusted_proposal_ids: None,
+            proposal_created_at: None,
+            expected_target_binding: None,
+            expected_idempotency_key: None,
+            expected_finding_fp: None,
+        }
+    }
+
+    /// Context constructor for pull request bodies (`MarkerSurface::PrBody`).
+    #[must_use]
+    pub const fn for_pr_body(actor: &'a MarkerActor, repo: &'a str, is_fork: bool) -> Self {
+        Self::new(actor).with_repo(repo).with_is_fork(is_fork)
+    }
+
+    /// Context constructor for top-level pull request conversation comments
+    /// (`MarkerSurface::PrComment`).
+    #[must_use]
+    pub const fn for_pr_comment(
+        actor: &'a MarkerActor,
+        pr_author: &'a str,
+        pr_head_sha: &'a str,
+    ) -> Self {
+        Self::new(actor)
+            .with_pr_author(pr_author)
+            .with_pr_head_sha(pr_head_sha)
+    }
+
+    /// Context constructor for issue bodies (`MarkerSurface::IssueBody`).
+    #[must_use]
+    pub const fn for_issue_body(actor: &'a MarkerActor, issue_number: u64) -> Self {
+        Self::new(actor).with_entity_number(issue_number)
+    }
+
+    /// Context constructor for top-level issue comments (`MarkerSurface::IssueComment`).
+    #[must_use]
+    pub const fn for_issue_comment(actor: &'a MarkerActor, issue_number: u64) -> Self {
+        Self::new(actor).with_entity_number(issue_number)
+    }
+
+    /// Context constructor for the authoritative central Backlog Issue body
+    /// (`MarkerSurface::BacklogBody`).
+    #[must_use]
+    pub const fn for_backlog_body(actor: &'a MarkerActor, backlog_issue: u64) -> Self {
+        Self::new(actor)
+            .with_entity_number(backlog_issue)
+            .with_backlog_issue(backlog_issue)
+    }
+
+    /// Context constructor for GitHub Repository Security Advisories
+    /// (`MarkerSurface::SecurityAdvisory`).
+    #[must_use]
+    pub const fn for_security_advisory(actor: &'a MarkerActor) -> Self {
+        Self::new(actor)
+    }
+
+    #[must_use]
+    pub const fn with_repo(mut self, repo: &'a str) -> Self {
+        self.repo = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_entity_number(mut self, entity_number: u64) -> Self {
+        self.entity_number = Some(entity_number);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_backlog_issue(mut self, backlog_issue: u64) -> Self {
+        self.backlog_issue = Some(backlog_issue);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pr_author(mut self, pr_author: &'a str) -> Self {
+        self.pr_author = Some(pr_author);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pr_head_sha(mut self, pr_head_sha: &'a str) -> Self {
+        self.pr_head_sha = Some(pr_head_sha);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_effective_base_sha(mut self, effective_base_sha: &'a str) -> Self {
+        self.effective_base_sha = Some(effective_base_sha);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_is_fork(mut self, is_fork: bool) -> Self {
+        self.is_fork = Some(is_fork);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_comment_created_at(mut self, comment_created_at: DateTime<Utc>) -> Self {
+        self.comment_created_at = Some(comment_created_at);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_now(mut self, now: DateTime<Utc>) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_review_claim_timeout_seconds(mut self, timeout_seconds: u64) -> Self {
+        self.review_claim_timeout_seconds = Some(timeout_seconds);
+        self
+    }
+
+    /// Convenience builder setting `comment_created_at`, `now`, and `review_claim_timeout_seconds`
+    /// for `fabrica:review-claim` freshness verification.
+    #[must_use]
+    pub const fn with_review_claim_window(
+        mut self,
+        comment_created_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        timeout_seconds: u64,
+    ) -> Self {
+        self.comment_created_at = Some(comment_created_at);
+        self.now = Some(now);
+        self.review_claim_timeout_seconds = Some(timeout_seconds);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_needs_human_reset_at(mut self, reset_at: DateTime<Utc>) -> Self {
+        self.needs_human_reset_at = Some(reset_at);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_trusted_proposal_ids(mut self, proposal_ids: &'a [String]) -> Self {
+        self.trusted_proposal_ids = Some(proposal_ids);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_proposal_created_at(mut self, proposal_created_at: DateTime<Utc>) -> Self {
+        self.proposal_created_at = Some(proposal_created_at);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_target_binding(mut self, target: &'a str) -> Self {
+        self.expected_target_binding = Some(target);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_idempotency_key(mut self, key: &'a str) -> Self {
+        self.expected_idempotency_key = Some(key);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_finding_fp(mut self, fp: &'a str) -> Self {
+        self.expected_finding_fp = Some(fp);
+        self
+    }
+}
+
+/// Executes the full ADR 0016 five-step pipeline: Steps 1–4 extraction followed by Step 5
+/// per-kind required-field, actor role, and entity/SHA/hash/lineage/delimiter verification
+/// against `ctx` and `policy`.
+///
+/// Markers failing any Step 5 check are excluded from `markers` and recorded in `rejections`
+/// fail-closed.
 pub fn extract_verified_markers(
     body: &str,
     surface: MarkerSurface,
-    actor: &MarkerActor,
+    ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
 ) -> MarkerExtractionResult {
     let extracted = extract_markers(body, surface);
     let mut verified = Vec::with_capacity(extracted.markers.len());
     let mut rejections = extracted.rejections;
 
-    for marker in extracted.markers {
-        let trust_check = match marker.trust_tier {
-            TrustTier::RunnerState => policy.verify_trusted_runner(actor),
-            TrustTier::AuthorizedHuman => policy.verify_authorized_human(actor),
-            // Tier 3 structural delimiters are gated to `MarkerSurface::BacklogBody` in Step 4.
-            TrustTier::Structural => Ok(()),
-        };
+    let mut trace_markers = Vec::new();
+    let mut backlog_markers = Vec::new();
+    let mut idempotency_markers = Vec::new();
 
-        match trust_check {
-            Ok(()) => verified.push(marker),
-            Err(reason_code) => {
-                let details = match reason_code {
-                    MarkerRejectionReason::BotNotAllowed => {
-                        "bot or configured agent login is not permitted for Tier 2 human markers"
-                            .to_string()
-                    }
-                    _ => format!(
-                        "actor failed {} verification for marker '{}'",
-                        marker.trust_tier, marker.kind
-                    ),
-                };
-                rejections.push(MarkerRejection {
-                    marker_kind: marker.kind,
-                    trust_tier: marker.trust_tier,
-                    surface: marker.surface,
-                    reason_code,
-                    details,
-                    span: marker.span,
-                });
+    for marker in extracted.markers {
+        match marker.known_kind {
+            KnownMarkerKind::Trace => trace_markers.push(marker),
+            KnownMarkerKind::Backlog => backlog_markers.push(marker),
+            KnownMarkerKind::Idempotency => idempotency_markers.push(marker),
+            KnownMarkerKind::Attempt => match verify_attempt_marker(&marker, ctx, policy) {
+                Ok(true) => verified.push(marker),
+                Ok(false) => {}
+                Err(rejection) => rejections.push(rejection),
+            },
+            KnownMarkerKind::ReviewClaim => {
+                match verify_review_claim_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::TestValidity => {
+                match verify_test_validity_marker(body, &marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::Decomposition => {
+                match verify_decomposition_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::DecompositionDeclined => {
+                match verify_decomposition_declined_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::Lineage => match verify_lineage_marker(&marker, ctx, policy) {
+                Ok(()) => verified.push(marker),
+                Err(rejection) => rejections.push(rejection),
+            },
+            KnownMarkerKind::SecurityFinding => {
+                match verify_security_finding_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::HumanCommand => {
+                match verify_human_command_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
             }
         }
     }
+
+    if !trace_markers.is_empty() {
+        verify_trace_markers_step5(
+            body,
+            trace_markers,
+            ctx,
+            policy,
+            &mut verified,
+            &mut rejections,
+        );
+    }
+
+    if !backlog_markers.is_empty() {
+        verify_backlog_markers_step5(backlog_markers, ctx, &mut verified, &mut rejections);
+    }
+
+    // Verify `fabrica:idempotency` after companion `fabrica:lineage` / `fabrica:security-finding`
+    // markers in the same body so companion-scope checks evaluate against verified markers only.
+    for marker in idempotency_markers {
+        match verify_idempotency_marker(&marker, &verified, ctx, policy) {
+            Ok(()) => verified.push(marker),
+            Err(rejection) => rejections.push(rejection),
+        }
+    }
+
+    verified.sort_by_key(|m| m.span.start);
+    rejections.sort_by_key(|r| r.span.start);
 
     MarkerExtractionResult {
         markers: verified,
@@ -1092,7 +1381,7 @@ pub fn verify_trace_anchor(
 ) -> TraceVerificationResult {
     let extracted = extract_markers(body, MarkerSurface::PrBody);
     let mut rejections = Vec::new();
-    let mut trace_candidates = Vec::new();
+    let mut trace_markers = Vec::new();
 
     for rejection in extracted.rejections {
         if rejection.marker_kind == "trace" || rejection.marker_kind == "unknown" {
@@ -1101,79 +1390,17 @@ pub fn verify_trace_anchor(
     }
 
     for marker in extracted.markers {
-        if marker.known_kind != KnownMarkerKind::Trace {
-            continue;
-        }
-
-        if ctx.is_fork && !policy.is_trusted_runner(ctx.pr_author) {
-            rejections.push(MarkerRejection {
-                marker_kind: "trace".to_string(),
-                trust_tier: TrustTier::RunnerState,
-                surface: MarkerSurface::PrBody,
-                reason_code: MarkerRejectionReason::UntrustedAuthor,
-                details: "fork PR trace anchor requires a trusted runner author".to_string(),
-                span: marker.span,
-            });
-            continue;
-        }
-
-        match parse_and_verify_trace_fields(&marker, ctx) {
-            Ok(anchor) => trace_candidates.push(anchor),
-            Err(rejection) => rejections.push(rejection),
+        if marker.known_kind == KnownMarkerKind::Trace {
+            trace_markers.push(marker);
         }
     }
 
-    let Some(first) = trace_candidates.first().cloned() else {
-        return TraceVerificationResult {
-            anchor: None,
-            rejections,
-        };
-    };
-
-    let has_conflicting_duplicate = trace_candidates.iter().skip(1).any(|other| {
-        other.issue != first.issue
-            || other.trace_id != first.trace_id
-            || other.claimed_at != first.claimed_at
-    });
-    if has_conflicting_duplicate {
-        rejections.push(MarkerRejection {
-            marker_kind: "trace".to_string(),
-            trust_tier: TrustTier::RunnerState,
-            surface: MarkerSurface::PrBody,
-            reason_code: MarkerRejectionReason::DuplicateMarker,
-            details: "multiple conflicting fabrica:trace markers in PR body".to_string(),
-            span: first.span,
-        });
-        return TraceVerificationResult {
-            anchor: None,
-            rejections,
-        };
-    }
-
-    let closing_issues = extract_local_closing_issues(body, ctx.repo);
-    if closing_issues.len() == 1
-        && let Some(&closing_issue) = closing_issues.first()
-        && closing_issue != first.issue
-    {
-        rejections.push(MarkerRejection {
-            marker_kind: "trace".to_string(),
-            trust_tier: TrustTier::RunnerState,
-            surface: MarkerSurface::PrBody,
-            reason_code: MarkerRejectionReason::ScopeMismatch,
-            details: format!(
-                "fabrica:trace issue #{0} conflicts with closing reference #{closing_issue}",
-                first.issue
-            ),
-            span: first.span,
-        });
-        return TraceVerificationResult {
-            anchor: None,
-            rejections,
-        };
-    }
+    let (verified_pair, trace_rejections) =
+        verify_trace_marker_list(body, trace_markers, ctx, policy);
+    rejections.extend(trace_rejections);
 
     TraceVerificationResult {
-        anchor: Some(first),
+        anchor: verified_pair.map(|(_, anchor)| anchor),
         rejections,
     }
 }
@@ -1183,10 +1410,16 @@ pub fn verify_trace_anchor(
 pub fn verify_backlog_delimiters(
     extraction: &MarkerExtractionResult,
 ) -> Result<Option<(ByteSpan, ByteSpan)>, MarkerRejection> {
+    verify_backlog_delimiter_slice(&extraction.markers)
+}
+
+fn verify_backlog_delimiter_slice(
+    markers: &[ParsedMarker],
+) -> Result<Option<(ByteSpan, ByteSpan)>, MarkerRejection> {
     let mut starts = Vec::new();
     let mut ends = Vec::new();
 
-    for marker in &extraction.markers {
+    for marker in markers {
         if marker.known_kind == KnownMarkerKind::Backlog {
             match marker.delimiter_boundary() {
                 Some(DelimiterBoundary::Start) => starts.push(marker.span),
@@ -1252,6 +1485,1027 @@ pub fn verify_backlog_delimiters(
     }
 }
 
+fn rejection_for(
+    marker: &ParsedMarker,
+    reason_code: MarkerRejectionReason,
+    details: impl Into<String>,
+) -> MarkerRejection {
+    MarkerRejection {
+        marker_kind: marker.kind.clone(),
+        trust_tier: marker.trust_tier,
+        surface: marker.surface,
+        reason_code,
+        details: details.into(),
+        span: marker.span,
+    }
+}
+
+fn verify_tier1_actor(
+    marker: &ParsedMarker,
+    actor: &MarkerActor,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    policy.verify_trusted_runner(actor).map_err(|reason_code| {
+        rejection_for(
+            marker,
+            reason_code,
+            format!(
+                "actor failed {} verification for marker '{}'",
+                marker.trust_tier, marker.kind
+            ),
+        )
+    })
+}
+
+fn verify_attempt_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<bool, MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let attempt_type = marker.field("type").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'type' field",
+        )
+    })?;
+    if !is_valid_snake_slug(attempt_type) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'type' must be a valid snake_case identifier",
+        ));
+    }
+
+    let raw_count = marker.field("count").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'count' field",
+        )
+    })?;
+    if parse_positive_u64(raw_count).is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'count' must be a positive integer >= 1",
+        ));
+    }
+
+    let head = marker.field("head").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'head' field",
+        )
+    })?;
+    if !is_valid_sha40(head) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'head' must be 40 lowercase hex characters",
+        ));
+    }
+
+    if let Some(from) = marker.field("from")
+        && !is_valid_sha40(from)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'from' must be 40 lowercase hex characters",
+        ));
+    }
+    if let Some(at) = marker.field("at")
+        && parse_utc_rfc3339(at).is_none()
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'at' must be a valid UTC RFC 3339 timestamp",
+        ));
+    }
+    if let Some(credits) = marker.field("credits") {
+        let valid_credits = credits
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && v >= 0.0);
+        if !valid_credits {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                "fabrica:attempt 'credits' must be a finite non-negative number",
+            ));
+        }
+    }
+
+    // ADR 0016 Section 1 forward compatibility: ignore unrecognized extensible `type=` slugs.
+    let is_review_failure = match attempt_type {
+        "ci_fix" | "sync" | "feedback" => false,
+        "review_failure" => true,
+        _ => return Ok(false),
+    };
+
+    let pr_author = ctx
+        .pr_author
+        .map(normalize_login)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing PR author context for fabrica:attempt verification",
+            )
+        })?;
+    let actor_login = normalize_login(&ctx.actor.login);
+
+    if is_review_failure {
+        if actor_login == pr_author {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::UntrustedAuthor,
+                "fabrica:attempt type=review_failure must be authored by a peer runner, not pr.author",
+            ));
+        }
+        let Some(pr_head) = ctx.pr_head_sha else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing PR head SHA context for fabrica:attempt type=review_failure",
+            ));
+        };
+        if !head.eq_ignore_ascii_case(pr_head) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "fabrica:attempt type=review_failure 'head' does not match current PR head SHA",
+            ));
+        }
+    } else if actor_login != pr_author {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            format!("fabrica:attempt type={attempt_type} must be authored by pr.author"),
+        ));
+    }
+
+    if let Some(reset_at) = ctx.needs_human_reset_at {
+        let Some(created_at) = ctx.comment_created_at else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing comment timestamp for needs-human reset window verification",
+            ));
+        };
+        if created_at <= reset_at {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "fabrica:attempt predates latest authorized needs-human reset window",
+            ));
+        }
+    }
+
+    Ok(true)
+}
+
+fn verify_review_claim_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let agent = marker.field("agent").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'agent' field",
+        )
+    })?;
+    let sha = marker.field("sha").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'sha' field",
+        )
+    })?;
+    if !is_valid_sha40(sha) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim 'sha' must be 40 lowercase hex characters",
+        ));
+    }
+    let state = marker.field("state").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'state' field",
+        )
+    })?;
+    if !matches!(state, "claimed" | "released") {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim 'state' must be 'claimed' or 'released'",
+        ));
+    }
+
+    let actor_login = normalize_login(&ctx.actor.login);
+    if actor_login != normalize_login(agent) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            "fabrica:review-claim 'agent' does not match comment author",
+        ));
+    }
+
+    let pr_author = ctx
+        .pr_author
+        .map(normalize_login)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing PR author context for fabrica:review-claim verification",
+            )
+        })?;
+    if actor_login == pr_author {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            "fabrica:review-claim author must not equal pr.author",
+        ));
+    }
+
+    let Some(pr_head) = ctx.pr_head_sha else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing PR head SHA context for fabrica:review-claim verification",
+        ));
+    };
+    if !sha.eq_ignore_ascii_case(pr_head) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:review-claim 'sha' does not match current PR head SHA",
+        ));
+    }
+
+    if state == "claimed" {
+        let (Some(created_at), Some(now), Some(timeout_secs)) = (
+            ctx.comment_created_at,
+            ctx.now,
+            ctx.review_claim_timeout_seconds,
+        ) else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing freshness window context for active fabrica:review-claim",
+            ));
+        };
+        let timeout = chrono::Duration::seconds(i64::try_from(timeout_secs).unwrap_or(i64::MAX));
+        if now.signed_duration_since(created_at) >= timeout {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "fabrica:review-claim has expired beyond review_claim_timeout_seconds",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_test_validity_marker(
+    body: &str,
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    let Some(is_fork) = ctx.is_fork else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing fork provenance context for fabrica:test-validity verification",
+        ));
+    };
+    if is_fork {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            "fabrica:test-validity is not trusted on fork PRs",
+        ));
+    }
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let base = marker.field("base").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:test-validity missing required 'base' field",
+        )
+    })?;
+    if !is_valid_sha40(base) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:test-validity 'base' must be 40 lowercase hex characters",
+        ));
+    }
+
+    let head = marker.field("head").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:test-validity missing required 'head' field",
+        )
+    })?;
+    if !is_valid_sha40(head) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:test-validity 'head' must be 40 lowercase hex characters",
+        ));
+    }
+
+    for field in ["class", "mode", "verdict"] {
+        let val = marker.field(field).ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:test-validity missing required '{field}' field"),
+            )
+        })?;
+        if !is_valid_snake_slug(val) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:test-validity '{field}' must be a valid snake_case identifier"),
+            ));
+        }
+    }
+
+    if !is_in_validation_section(body, marker.span) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:test-validity must appear inside the PR body '## Validation' section",
+        ));
+    }
+
+    let Some(expected_head) = ctx.pr_head_sha else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing PR head SHA context for fabrica:test-validity verification",
+        ));
+    };
+    let Some(expected_base) = ctx.effective_base_sha else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing effective base SHA context for fabrica:test-validity verification",
+        ));
+    };
+    if !head.eq_ignore_ascii_case(expected_head) || !base.eq_ignore_ascii_case(expected_base) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:test-validity base/head SHAs do not match current PR commit bindings",
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_decomposition_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let id = marker.field("id").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition missing required 'id' field",
+        )
+    })?;
+    let hash = marker.field("hash").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition missing required 'hash' field",
+        )
+    })?;
+    if !is_valid_lower_hex(hash, 12) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition 'hash' must be 12 lowercase hex characters",
+        ));
+    }
+    for field in ["trigger", "state"] {
+        let val = marker.field(field).ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:decomposition missing required '{field}' field"),
+            )
+        })?;
+        if !is_valid_snake_slug(val) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:decomposition '{field}' must be a valid snake_case identifier"),
+            ));
+        }
+    }
+    let raw_depth = marker.field("depth").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition missing required 'depth' field",
+        )
+    })?;
+    if parse_positive_u64(raw_depth).is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition 'depth' must be a positive integer >= 1",
+        ));
+    }
+
+    let Some(parent) = ctx.entity_number else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing parent issue number for fabrica:decomposition verification",
+        ));
+    };
+    let expected_prefix = format!("dec-{parent}-");
+    let suffix = id.strip_prefix(&expected_prefix).unwrap_or_default();
+    if suffix.is_empty() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            format!("fabrica:decomposition 'id' must carry prefix '{expected_prefix}'"),
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_decomposition_declined_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let proposal = marker.field("proposal").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition-declined missing required 'proposal' field",
+        )
+    })?;
+    for hash_field in ["issue_hash", "adr_hash"] {
+        let val = marker.field(hash_field).ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:decomposition-declined missing required '{hash_field}' field"),
+            )
+        })?;
+        if !is_valid_lower_hex(val, 12) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!(
+                    "fabrica:decomposition-declined '{hash_field}' must be 12 lowercase hex characters"
+                ),
+            ));
+        }
+    }
+    if marker.field("by").is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition-declined missing required 'by' field",
+        ));
+    }
+    let raw_at = marker.field("at").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition-declined missing required 'at' field",
+        )
+    })?;
+    if parse_utc_rfc3339(raw_at).is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:decomposition-declined 'at' must be a valid UTC RFC 3339 timestamp",
+        ));
+    }
+
+    let Some(parent) = ctx.entity_number else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing parent issue number for fabrica:decomposition-declined verification",
+        ));
+    };
+    let expected_prefix = format!("dec-{parent}-");
+    let suffix = proposal.strip_prefix(&expected_prefix).unwrap_or_default();
+    if suffix.is_empty() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            format!(
+                "fabrica:decomposition-declined 'proposal' must carry prefix '{expected_prefix}'"
+            ),
+        ));
+    }
+    if let Some(trusted_ids) = ctx.trusted_proposal_ids
+        && !trusted_ids.iter().any(|known| known == proposal)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:decomposition-declined 'proposal' does not match a trusted proposal on this issue",
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_lineage_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let raw_parent = marker.field("parent").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage missing required 'parent' field",
+        )
+    })?;
+    let parent_num = parse_local_issue_ref(raw_parent).ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage 'parent' must be a positive local issue reference (#<n>)",
+        )
+    })?;
+
+    let raw_root = marker.field("root").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage missing required 'root' field",
+        )
+    })?;
+    if parse_local_issue_ref(raw_root).is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage 'root' must be a positive local issue reference (#<n>)",
+        ));
+    }
+
+    let raw_depth = marker.field("depth").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage missing required 'depth' field",
+        )
+    })?;
+    if parse_positive_u64(raw_depth).is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:lineage 'depth' must be a positive integer >= 1",
+        ));
+    }
+
+    let Some(issue_num) = ctx.entity_number else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing issue number context for fabrica:lineage self-loop check",
+        ));
+    };
+    if parent_num == issue_num {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:lineage 'parent' must not reference the child issue itself",
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_security_finding_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    // On SecurityAdvisory, GitHub enforces maintainer / repository_advisories:write ACL server-side.
+    if marker.surface != MarkerSurface::SecurityAdvisory
+        && !policy.is_trusted_runner(ctx.actor)
+        && !policy.is_authorized_human(ctx.actor)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            "fabrica:security-finding on an issue requires a trusted runner or authorized human",
+        ));
+    }
+
+    let fp = marker.field("fp").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:security-finding missing required 'fp' field",
+        )
+    })?;
+    if !is_valid_lower_hex(fp, 16) {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:security-finding 'fp' must be 16 lowercase hex characters",
+        ));
+    }
+
+    for field in ["category", "workflow"] {
+        let val = marker.field(field).ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:security-finding missing required '{field}' field"),
+            )
+        })?;
+        if !is_valid_snake_slug(val) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:security-finding '{field}' must be a valid snake_case identifier"),
+            ));
+        }
+    }
+
+    let severity = marker.field("severity").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:security-finding missing required 'severity' field",
+        )
+    })?;
+    if !matches!(severity, "critical" | "high" | "medium" | "low") {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:security-finding 'severity' must be critical, high, medium, or low",
+        ));
+    }
+
+    if let Some(expected_fp) = ctx.expected_finding_fp
+        && !fp.eq_ignore_ascii_case(expected_fp)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:security-finding 'fp' does not match expected finding fingerprint",
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_human_command_marker(
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    if let Err(reason_code) = policy.verify_authorized_human(ctx.actor) {
+        let details = match reason_code {
+            MarkerRejectionReason::BotNotAllowed => {
+                "bot or configured agent login is not permitted for Tier 2 human markers"
+                    .to_string()
+            }
+            _ => format!(
+                "actor failed {} verification for marker '{}'",
+                marker.trust_tier, marker.kind
+            ),
+        };
+        return Err(rejection_for(marker, reason_code, details));
+    }
+
+    let proposal = marker.field("proposal");
+    let head = marker.field("head");
+    let id = marker.field("id");
+    if proposal.is_none() && head.is_none() && id.is_none() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "Tier 2 human marker requires a target binding ('proposal', 'head', or 'id')",
+        ));
+    }
+    if let Some(sha) = head
+        && !is_valid_sha40(sha)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "Tier 2 human marker 'head' must be 40 lowercase hex characters",
+        ));
+    }
+
+    if let Some(expected) = ctx.expected_target_binding {
+        let matches_target = proposal.is_some_and(|p| p == expected)
+            || id.is_some_and(|v| v == expected)
+            || head.is_some_and(|h| h.eq_ignore_ascii_case(expected));
+        if !matches_target {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker target binding does not match active target",
+            ));
+        }
+    }
+
+    if let (Some(prop), Some(trusted_ids)) = (proposal, ctx.trusted_proposal_ids)
+        && !trusted_ids.iter().any(|known| known == prop)
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "Tier 2 human marker 'proposal' does not match an active proposal on this entity",
+        ));
+    }
+
+    if let Some(proposal_at) = ctx.proposal_created_at {
+        let Some(comment_at) = ctx.comment_created_at else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing comment timestamp to verify Tier 2 human marker post-dates proposal",
+            ));
+        };
+        if comment_at < proposal_at {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker predates the referenced proposal",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_idempotency_marker(
+    marker: &ParsedMarker,
+    verified_companions: &[ParsedMarker],
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    verify_tier1_actor(marker, ctx.actor, policy)?;
+
+    let key = marker.field("key").ok_or_else(|| {
+        rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:idempotency missing required 'key' field",
+        )
+    })?;
+    let Some((namespace, tokens)) = key.split_once(':') else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:idempotency 'key' must use '<namespace>:<tokens>' format",
+        ));
+    };
+    if namespace.is_empty() || tokens.is_empty() {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:idempotency 'key' namespace and tokens must be non-empty",
+        ));
+    }
+
+    if let Some(expected_key) = ctx.expected_idempotency_key
+        && key != expected_key
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "fabrica:idempotency 'key' does not match expected operation key",
+        ));
+    }
+
+    // ADR 0016 Section 3 companion-scope checks for decomposition and security-finding keys.
+    if namespace == "decompose" {
+        let parts: Vec<&str> = tokens.split(':').collect();
+        let Some(parent_num) = (parts.len() == 3 && parts.iter().all(|p| !p.is_empty()))
+            .then(|| parse_positive_u64(parts[0]))
+            .flatten()
+        else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                "decompose idempotency key must have format 'decompose:<parent>:<proposal>:<local_id>'",
+            ));
+        };
+        if marker.surface == MarkerSurface::IssueBody {
+            let expected_parent = format!("#{parent_num}");
+            let has_companion = verified_companions.iter().any(|m| {
+                m.known_kind == KnownMarkerKind::Lineage
+                    && m.field("parent") == Some(expected_parent.as_str())
+            });
+            if !has_companion {
+                return Err(rejection_for(
+                    marker,
+                    MarkerRejectionReason::ScopeMismatch,
+                    "decompose idempotency marker requires companion verified fabrica:lineage with matching parent",
+                ));
+            }
+        }
+    } else if namespace == "security-finding" {
+        if !is_valid_lower_hex(tokens, 16) {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                "security-finding idempotency key must carry a 16-hex lowercase fingerprint",
+            ));
+        }
+        if matches!(
+            marker.surface,
+            MarkerSurface::IssueBody | MarkerSurface::SecurityAdvisory
+        ) {
+            let has_companion = verified_companions.iter().any(|m| {
+                m.known_kind == KnownMarkerKind::SecurityFinding && m.field("fp") == Some(tokens)
+            });
+            if !has_companion {
+                return Err(rejection_for(
+                    marker,
+                    MarkerRejectionReason::ScopeMismatch,
+                    "security-finding idempotency marker requires companion verified fabrica:security-finding with matching fp",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_trace_markers_step5(
+    body: &str,
+    trace_markers: Vec<ParsedMarker>,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+    verified: &mut Vec<ParsedMarker>,
+    rejections: &mut Vec<MarkerRejection>,
+) {
+    let (Some(repo), Some(is_fork)) = (ctx.repo, ctx.is_fork) else {
+        for marker in trace_markers {
+            rejections.push(rejection_for(
+                &marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing repo or fork provenance context for fabrica:trace verification",
+            ));
+        }
+        return;
+    };
+
+    let trace_ctx = TraceVerificationContext {
+        repo,
+        backlog_issue: ctx.backlog_issue,
+        is_fork,
+        pr_author: ctx.actor,
+    };
+    let (verified_pair, trace_rejections) =
+        verify_trace_marker_list(body, trace_markers, &trace_ctx, policy);
+    rejections.extend(trace_rejections);
+    if let Some((marker, _)) = verified_pair {
+        verified.push(marker);
+    }
+}
+
+fn verify_trace_marker_list(
+    body: &str,
+    trace_markers: Vec<ParsedMarker>,
+    ctx: &TraceVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> (
+    Option<(ParsedMarker, VerifiedTraceAnchor)>,
+    Vec<MarkerRejection>,
+) {
+    let mut rejections = Vec::new();
+    let mut trace_candidates = Vec::new();
+
+    for marker in trace_markers {
+        if ctx.is_fork && !policy.is_trusted_runner(ctx.pr_author) {
+            rejections.push(MarkerRejection {
+                marker_kind: "trace".to_string(),
+                trust_tier: TrustTier::RunnerState,
+                surface: MarkerSurface::PrBody,
+                reason_code: MarkerRejectionReason::UntrustedAuthor,
+                details: "fork PR trace anchor requires a trusted runner author".to_string(),
+                span: marker.span,
+            });
+            continue;
+        }
+
+        match parse_and_verify_trace_fields(&marker, ctx) {
+            Ok(anchor) => trace_candidates.push((marker, anchor)),
+            Err(rejection) => rejections.push(rejection),
+        }
+    }
+
+    let Some((first_marker, first_anchor)) = trace_candidates.first().cloned() else {
+        return (None, rejections);
+    };
+
+    let has_conflicting_duplicate = trace_candidates.iter().skip(1).any(|(_, other)| {
+        other.issue != first_anchor.issue
+            || other.trace_id != first_anchor.trace_id
+            || other.claimed_at != first_anchor.claimed_at
+    });
+    if has_conflicting_duplicate {
+        rejections.push(MarkerRejection {
+            marker_kind: "trace".to_string(),
+            trust_tier: TrustTier::RunnerState,
+            surface: MarkerSurface::PrBody,
+            reason_code: MarkerRejectionReason::DuplicateMarker,
+            details: "multiple conflicting fabrica:trace markers in PR body".to_string(),
+            span: first_anchor.span,
+        });
+        return (None, rejections);
+    }
+
+    let closing_issues = extract_local_closing_issues(body, ctx.repo);
+    if closing_issues.len() == 1
+        && let Some(&closing_issue) = closing_issues.first()
+        && closing_issue != first_anchor.issue
+    {
+        rejections.push(MarkerRejection {
+            marker_kind: "trace".to_string(),
+            trust_tier: TrustTier::RunnerState,
+            surface: MarkerSurface::PrBody,
+            reason_code: MarkerRejectionReason::ScopeMismatch,
+            details: format!(
+                "fabrica:trace issue #{0} conflicts with closing reference #{closing_issue}",
+                first_anchor.issue
+            ),
+            span: first_anchor.span,
+        });
+        return (None, rejections);
+    }
+
+    (Some((first_marker, first_anchor)), rejections)
+}
+
+fn verify_backlog_markers_step5(
+    backlog_markers: Vec<ParsedMarker>,
+    ctx: &MarkerVerificationContext<'_>,
+    verified: &mut Vec<ParsedMarker>,
+    rejections: &mut Vec<MarkerRejection>,
+) {
+    if let Some(expected_backlog) = ctx.backlog_issue
+        && ctx.entity_number != Some(expected_backlog)
+    {
+        for marker in backlog_markers {
+            rejections.push(rejection_for(
+                &marker,
+                MarkerRejectionReason::ScopeMismatch,
+                format!(
+                    "fabrica:backlog delimiter is only valid on authoritative backlog issue #{expected_backlog}"
+                ),
+            ));
+        }
+        return;
+    }
+
+    match verify_backlog_delimiter_slice(&backlog_markers) {
+        Ok(Some(_)) => verified.extend(backlog_markers),
+        Ok(None) => {}
+        Err(rejection) => rejections.push(rejection),
+    }
+}
+
 fn parse_and_verify_trace_fields(
     marker: &ParsedMarker,
     ctx: &TraceVerificationContext<'_>,
@@ -1273,16 +2527,12 @@ fn parse_and_verify_trace_fields(
             "fabrica:trace missing required 'issue' field".to_string(),
         )
     })?;
-    let issue = raw_issue
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| {
-            make_err(
-                MarkerRejectionReason::MissingRequiredField,
-                "fabrica:trace 'issue' must be a positive integer >= 1".to_string(),
-            )
-        })?;
+    let issue = parse_positive_u64(raw_issue).ok_or_else(|| {
+        make_err(
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:trace 'issue' must be a positive integer >= 1".to_string(),
+        )
+    })?;
     if ctx.backlog_issue == Some(issue) {
         return Err(make_err(
             MarkerRejectionReason::ScopeMismatch,
@@ -1316,24 +2566,19 @@ fn parse_and_verify_trace_fields(
             "fabrica:trace missing required 'claimed_at' field".to_string(),
         )
     })?;
-    let parsed_dt = DateTime::parse_from_rfc3339(raw_claimed_at).map_err(|_| {
+    let parsed_dt = parse_utc_rfc3339(raw_claimed_at).ok_or_else(|| {
         make_err(
             MarkerRejectionReason::MissingRequiredField,
-            "fabrica:trace 'claimed_at' must be a valid UTC RFC 3339 timestamp".to_string(),
+            "fabrica:trace 'claimed_at' must be a valid UTC RFC 3339 timestamp (Z or +00:00)"
+                .to_string(),
         )
     })?;
-    if parsed_dt.offset().local_minus_utc() != 0 {
-        return Err(make_err(
-            MarkerRejectionReason::MissingRequiredField,
-            "fabrica:trace 'claimed_at' must use UTC offset (Z or +00:00)".to_string(),
-        ));
-    }
 
     Ok(VerifiedTraceAnchor {
         version,
         issue,
         trace_id: trace_id.to_string(),
-        claimed_at: parsed_dt.with_timezone(&Utc),
+        claimed_at: parsed_dt,
         span: marker.span,
     })
 }
@@ -1343,7 +2588,12 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
     let mut issues = BTreeSet::new();
 
     for line in strip_non_executable_markdown(body) {
-        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(line.text) {
+        // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab).
+        let Some(after_indent) = strip_up_to_three_spaces(line.text) else {
+            continue;
+        };
+        let sanitized = strip_inline_code_and_html_comments(after_indent);
+        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(&sanitized) {
             let repo_matches = caps
                 .get(1)
                 .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
@@ -1356,11 +2606,152 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
     issues
 }
 
-fn is_valid_trace_id_hex(s: &str) -> bool {
-    s.len() == 32
+/// Strips `CommonMark` §6.1 backtick inline code spans and single-line HTML comments
+/// (`<!-- ... -->`) from an executable line so documentation examples never pollute closing-issue
+/// linkage extraction.
+fn strip_inline_code_and_html_comments(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut run_len = 1;
+            while i + run_len < bytes.len() && bytes[i + run_len] == b'`' {
+                run_len += 1;
+            }
+            if let Some(close_end) = find_closing_backtick_run(bytes, i + run_len, run_len) {
+                // Insert a non-whitespace, non-word separator so adjacent tokens cannot fuse.
+                out.push_str(" | ");
+                i = close_end;
+            } else {
+                out.push_str(&line[i..i + run_len]);
+                i += run_len;
+            }
+        } else if line[i..].starts_with("<!--") {
+            if let Some(rel_close) = line[i + 4..].find("-->") {
+                out.push_str(" | ");
+                i = i + 4 + rel_close + 3;
+            } else {
+                break;
+            }
+        } else if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn find_closing_backtick_run(bytes: &[u8], start: usize, target_len: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut run_len = 1;
+            while i + run_len < bytes.len() && bytes[i + run_len] == b'`' {
+                run_len += 1;
+            }
+            if run_len == target_len {
+                return Some(i + run_len);
+            }
+            i += run_len;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_in_validation_section(body: &str, target: ByteSpan) -> bool {
+    let mut in_validation = false;
+
+    for line in strip_non_executable_markdown(body) {
+        if line.span == target {
+            return in_validation;
+        }
+        let Some(after_indent) = strip_up_to_three_spaces(line.text) else {
+            continue;
+        };
+        if let Some(after_hashes) = after_indent.strip_prefix("##") {
+            if after_hashes.starts_with('#') {
+                // Level 3+ subheadings stay inside the enclosing level-2 section.
+                continue;
+            }
+            if after_hashes.is_empty()
+                || after_hashes.starts_with(' ')
+                || after_hashes.starts_with('\t')
+            {
+                let title = strip_atx_closing_hashes(after_hashes.trim());
+                in_validation = title.eq_ignore_ascii_case("Validation");
+            }
+        } else if let Some(after_hash) = after_indent.strip_prefix('#')
+            && (after_hash.is_empty()
+                || after_hash.starts_with(' ')
+                || after_hash.starts_with('\t'))
+        {
+            in_validation = false;
+        }
+    }
+
+    false
+}
+
+fn strip_atx_closing_hashes(trimmed: &str) -> &str {
+    let without_trailing_hashes = trimmed.trim_end_matches('#');
+    if without_trailing_hashes.len() < trimmed.len()
+        && (without_trailing_hashes.is_empty()
+            || without_trailing_hashes.ends_with(' ')
+            || without_trailing_hashes.ends_with('\t'))
+    {
+        without_trailing_hashes.trim_end_matches([' ', '\t'])
+    } else {
+        trimmed
+    }
+}
+
+fn is_valid_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && s.bytes().any(|b| b != b'0')
+}
+
+fn is_valid_sha40(s: &str) -> bool {
+    is_valid_lower_hex(s, 40)
+}
+
+fn is_valid_snake_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_positive_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u64>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_local_issue_ref(s: &str) -> Option<u64> {
+    s.strip_prefix('#').and_then(parse_positive_u64)
+}
+
+fn parse_utc_rfc3339(s: &str) -> Option<DateTime<Utc>> {
+    let parsed = DateTime::parse_from_rfc3339(s).ok()?;
+    (parsed.offset().local_minus_utc() == 0).then(|| parsed.with_timezone(&Utc))
+}
+
+fn is_valid_trace_id_hex(s: &str) -> bool {
+    is_valid_lower_hex(s, 32) && s.bytes().any(|b| b != b'0')
 }
 
 fn iter_line_spans(raw: &str) -> Vec<ByteSpan> {
@@ -2337,9 +3728,78 @@ mod tests {
     }
 
     #[test]
+    fn tier1_requires_explicit_user_type_for_collaborator_fallback_and_respects_live_downgrades() {
+        let policy = TrustedActorPolicy::new(
+            "octo-agent-alejandro[bot]",
+            ["octo-agent-beatriz[bot]", "machine-user-carlos"],
+        )
+        .with_write_authorized_logins(["cached-user", "missing-type-cached"]);
+
+        // Explicit self/pool actors remain trusted even when user_type is absent.
+        assert!(is_trusted_runner(
+            &MarkerActor::new("octo-agent-alejandro[bot]"),
+            &policy
+        ));
+        assert!(is_trusted_runner(
+            &MarkerActor::new("octo-agent-beatriz[bot]"),
+            &policy
+        ));
+
+        // Unlisted actor with missing user_type fails closed on Tier 1 even with live Write/Admin
+        // permission or a positive cache entry (ADR 0016 Section 3 requires user_type == User).
+        let missing_type_live = MarkerActor::new("unlisted-user")
+            .with_collaborator_permission(CollaboratorPermission::Admin);
+        assert_eq!(
+            policy.verify_trusted_runner(&missing_type_live),
+            Err(MarkerRejectionReason::UntrustedAuthor)
+        );
+        let missing_type_cached = MarkerActor::new("missing-type-cached");
+        assert_eq!(
+            policy.verify_trusted_runner(&missing_type_cached),
+            Err(MarkerRejectionReason::UntrustedAuthor)
+        );
+
+        // Tier 2 retains the omitted-user_type allowance when live write permission is present.
+        assert!(is_authorized_human(&missing_type_live, &policy));
+        assert!(is_authorized_human(&missing_type_cached, &policy));
+
+        // Explicit negative collaborator permission overrides a positive login cache for BOTH
+        // Tier 1 and Tier 2.
+        for downgraded in [
+            CollaboratorPermission::Read,
+            CollaboratorPermission::Triage,
+            CollaboratorPermission::None,
+        ] {
+            let downgraded_actor = MarkerActor::new("cached-user")
+                .with_user_type(ActorUserType::User)
+                .with_collaborator_permission(downgraded);
+            assert_eq!(
+                policy.verify_trusted_runner(&downgraded_actor),
+                Err(MarkerRejectionReason::UntrustedAuthor)
+            );
+            assert_eq!(
+                policy.verify_authorized_human(&downgraded_actor),
+                Err(MarkerRejectionReason::UntrustedAuthor)
+            );
+        }
+
+        // Without an explicit live permission on the actor, the positive cache entry applies.
+        let cached_user = MarkerActor::new("cached-user").with_user_type(ActorUserType::User);
+        assert!(is_trusted_runner(&cached_user, &policy));
+        assert!(is_authorized_human(&cached_user, &policy));
+    }
+
+    #[test]
     fn extract_verified_markers_applies_step5_trust_checks() {
         let policy =
             TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"]);
+        let t0 = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = DateTime::parse_from_rfc3339("2026-12-13T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
         let untrusted_commenter = MarkerActor::new("external-user")
             .with_user_type(ActorUserType::User)
             .with_author_association(AuthorAssociation::Contributor)
@@ -2348,12 +3808,14 @@ mod tests {
         let claim = format!(
             "<!-- fabrica:review-claim v=1 agent=external-user sha={SHA_A} state=claimed -->"
         );
-        let rejected = extract_verified_markers(
-            &claim,
-            MarkerSurface::PrComment,
+        let untrusted_ctx = MarkerVerificationContext::for_pr_comment(
             &untrusted_commenter,
-            &policy,
-        );
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        )
+        .with_review_claim_window(t0, t1, 900);
+        let rejected =
+            extract_verified_markers(&claim, MarkerSurface::PrComment, &untrusted_ctx, &policy);
         assert_eq!(rejected.markers, []);
         assert_eq!(rejected.rejections.len(), 1);
         assert_eq!(
@@ -2365,8 +3827,9 @@ mod tests {
         let human_cmd = "<!-- fabrica:human-approve v=1 proposal=dec-42-abcdef012345 -->";
         let peer_bot =
             MarkerActor::new("octo-agent-beatriz[bot]").with_user_type(ActorUserType::Bot);
+        let bot_ctx = MarkerVerificationContext::for_issue_comment(&peer_bot, 42);
         let bot_cmd_res =
-            extract_verified_markers(human_cmd, MarkerSurface::IssueComment, &peer_bot, &policy);
+            extract_verified_markers(human_cmd, MarkerSurface::IssueComment, &bot_ctx, &policy);
         assert_eq!(bot_cmd_res.markers, []);
         assert_eq!(
             bot_cmd_res.rejections[0].reason_code,
@@ -2377,14 +3840,333 @@ mod tests {
         let maintainer = MarkerActor::new("timfpark")
             .with_user_type(ActorUserType::User)
             .with_collaborator_permission(CollaboratorPermission::Admin);
+        let human_ctx = MarkerVerificationContext::for_issue_comment(&maintainer, 42)
+            .with_expected_target_binding("dec-42-abcdef012345")
+            .with_proposal_created_at(t0)
+            .with_comment_created_at(t1);
         let human_cmd_res =
-            extract_verified_markers(human_cmd, MarkerSurface::IssueComment, &maintainer, &policy);
+            extract_verified_markers(human_cmd, MarkerSurface::IssueComment, &human_ctx, &policy);
         assert_eq!(human_cmd_res.markers.len(), 1);
         assert_eq!(
             human_cmd_res.markers[0].trust_tier,
             TrustTier::AuthorizedHuman
         );
         assert_eq!(human_cmd_res.rejections, []);
+
+        // Tier 2 human-* marker missing target binding fails with MissingRequiredField.
+        let missing_binding = "<!-- fabrica:human-approve v=1 decision=yes -->";
+        let missing_res = extract_verified_markers(
+            missing_binding,
+            MarkerSurface::IssueComment,
+            &human_ctx,
+            &policy,
+        );
+        assert_eq!(missing_res.markers, []);
+        assert_eq!(
+            missing_res.rejections[0].reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+    }
+
+    #[test]
+    fn extract_verified_markers_enforces_per_kind_fields_roles_and_scope_for_trusted_actors() {
+        let repo = "timfpark/fabrica";
+        let trace_42 = compute_issue_trace_id(repo, 42);
+        let trace_43 = compute_issue_trace_id(repo, 43);
+        let policy =
+            TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"]);
+        let author_bot =
+            MarkerActor::new("octo-agent-alejandro[bot]").with_user_type(ActorUserType::Bot);
+        let peer_bot =
+            MarkerActor::new("octo-agent-beatriz[bot]").with_user_type(ActorUserType::Bot);
+        let t0 = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_fresh = DateTime::parse_from_rfc3339("2026-12-13T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_expired = DateTime::parse_from_rfc3339("2026-12-13T10:20:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. review-claim: mismatched agent, missing/malformed sha, stale sha, self-claim, expired.
+        let peer_pr_ctx = MarkerVerificationContext::for_pr_comment(
+            &peer_bot,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        )
+        .with_review_claim_window(t0, t_fresh, 900);
+
+        let wrong_agent = format!(
+            "<!-- fabrica:review-claim v=1 agent=octo-agent-alejandro[bot] sha={SHA_A} state=claimed -->"
+        );
+        let res = extract_verified_markers(
+            &wrong_agent,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::UntrustedAuthor
+        );
+
+        let missing_sha =
+            "<!-- fabrica:review-claim v=1 agent=octo-agent-beatriz[bot] state=claimed -->";
+        let res =
+            extract_verified_markers(missing_sha, MarkerSurface::PrComment, &peer_pr_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+
+        let malformed_sha = "<!-- fabrica:review-claim v=1 agent=octo-agent-beatriz[bot] sha=not-a-sha state=claimed -->";
+        let res = extract_verified_markers(
+            malformed_sha,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+
+        let stale_sha = format!(
+            "<!-- fabrica:review-claim v=1 agent=octo-agent-beatriz[bot] sha={SHA_B} state=claimed -->"
+        );
+        let res =
+            extract_verified_markers(&stale_sha, MarkerSurface::PrComment, &peer_pr_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let expired_ctx = MarkerVerificationContext::for_pr_comment(
+            &peer_bot,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        )
+        .with_review_claim_window(t0, t_expired, 900);
+        let valid_claim = format!(
+            "<!-- fabrica:review-claim v=1 agent=octo-agent-beatriz[bot] sha={SHA_A} state=claimed -->"
+        );
+        let res = extract_verified_markers(
+            &valid_claim,
+            MarkerSurface::PrComment,
+            &expired_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let ok_claim = extract_verified_markers(
+            &valid_claim,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(ok_claim.markers.len(), 1);
+        assert_eq!(ok_claim.rejections, []);
+
+        // 2. trace: minimal `v=1` trace is rejected; invalid hash & duplicates rejected; valid passes.
+        let pr_body_ctx =
+            MarkerVerificationContext::for_pr_body(&author_bot, repo, false).with_backlog_issue(1);
+        let bare_trace = "<!-- fabrica:trace v=1 -->";
+        let res =
+            extract_verified_markers(bare_trace, MarkerSurface::PrBody, &pr_body_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+
+        let dup_trace = format!(
+            "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->\n\
+             <!-- fabrica:trace v=1 issue=43 trace_id={trace_43} claimed_at=2026-12-13T10:00:00Z -->\n"
+        );
+        let res =
+            extract_verified_markers(&dup_trace, MarkerSurface::PrBody, &pr_body_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::DuplicateMarker
+        );
+
+        let valid_trace = format!(
+            "Closes #42\n<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->\n"
+        );
+        let res =
+            extract_verified_markers(&valid_trace, MarkerSurface::PrBody, &pr_body_ctx, &policy);
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // 3. backlog delimiters: unpaired/inverted/duplicated rejected inside extract_verified_markers.
+        let backlog_ctx = MarkerVerificationContext::for_backlog_body(&author_bot, 1);
+        let unmatched_backlog = "<!-- fabrica:backlog:start -->\n| # |\n";
+        let res = extract_verified_markers(
+            unmatched_backlog,
+            MarkerSurface::BacklogBody,
+            &backlog_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::MalformedSyntax
+        );
+
+        let paired_backlog =
+            "<!-- fabrica:backlog:start -->\n| # |\n<!-- fabrica:backlog:end -->\n";
+        let res = extract_verified_markers(
+            paired_backlog,
+            MarkerSurface::BacklogBody,
+            &backlog_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 2);
+        assert_eq!(res.rejections, []);
+
+        // 4. attempt: role enforcement (ci_fix by peer rejected; review_failure by PR author rejected;
+        // stale review_failure head rejected; valid review_failure passes).
+        let peer_ci_fix = format!("<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_A} -->");
+        let res = extract_verified_markers(
+            &peer_ci_fix,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::UntrustedAuthor
+        );
+
+        let author_pr_ctx = MarkerVerificationContext::for_pr_comment(
+            &author_bot,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        );
+        let author_review_failure =
+            format!("<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} -->");
+        let res = extract_verified_markers(
+            &author_review_failure,
+            MarkerSurface::PrComment,
+            &author_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::UntrustedAuthor
+        );
+
+        let stale_review_failure =
+            format!("<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_B} -->");
+        let res = extract_verified_markers(
+            &stale_review_failure,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let valid_review_failure =
+            format!("<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} -->");
+        let res = extract_verified_markers(
+            &valid_review_failure,
+            MarkerSurface::PrComment,
+            &peer_pr_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // 5. test-validity: must be in `## Validation` with matching base & head SHAs.
+        let tv_ctx = MarkerVerificationContext::for_pr_body(&author_bot, repo, false)
+            .with_pr_head_sha(SHA_B)
+            .with_effective_base_sha(SHA_A);
+        let tv_outside = format!(
+            "## Summary\n<!-- fabrica:test-validity v=1 base={SHA_A} head={SHA_B} class=bug_fix mode=enforce verdict=passed -->\n"
+        );
+        let res = extract_verified_markers(&tv_outside, MarkerSurface::PrBody, &tv_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let tv_inside = format!(
+            "## Validation\n### Test Validity & Suite Integrity\n<!-- fabrica:test-validity v=1 base={SHA_A} head={SHA_B} class=bug_fix mode=enforce verdict=passed -->\n"
+        );
+        let res = extract_verified_markers(&tv_inside, MarkerSurface::PrBody, &tv_ctx, &policy);
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // 6. lineage self-loop & decompose idempotency companion lineage check.
+        let child_ctx = MarkerVerificationContext::for_issue_body(&author_bot, 50);
+        let self_loop = "<!-- fabrica:lineage v=1 parent=#50 root=#10 depth=2 -->";
+        let res =
+            extract_verified_markers(self_loop, MarkerSurface::IssueBody, &child_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let orphan_idemp = "<!-- fabrica:idempotency v=1 key=decompose:42:dec-42-1a2b3c4d:c1 -->";
+        let res =
+            extract_verified_markers(orphan_idemp, MarkerSurface::IssueBody, &child_ctx, &policy);
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let valid_child_body = "<!-- fabrica:idempotency v=1 key=decompose:42:dec-42-1a2b3c4d:c1 -->\n\
+                                <!-- fabrica:lineage v=1 parent=#42 root=#42 depth=1 -->\n";
+        let res = extract_verified_markers(
+            valid_child_body,
+            MarkerSurface::IssueBody,
+            &child_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 2);
+        assert_eq!(res.rejections, []);
+
+        // 7. decomposition parent prefix binding & security-finding companion check.
+        let parent_comment_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 42);
+        let wrong_parent_dec = "<!-- fabrica:decomposition v=1 id=dec-99-1a2b3c4d hash=9f8e7d6c5b4a trigger=stage2_too_complex state=proposed depth=1 -->";
+        let res = extract_verified_markers(
+            wrong_parent_dec,
+            MarkerSurface::IssueComment,
+            &parent_comment_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let sec_body = "<!-- fabrica:security-finding v=1 fp=3a7f9c12e4b081d2 category=injection severity=high workflow=security_review -->\n\
+                        <!-- fabrica:idempotency v=1 key=security-finding:3a7f9c12e4b081d2 -->\n";
+        let adv_ctx = MarkerVerificationContext::for_security_advisory(&author_bot);
+        let res =
+            extract_verified_markers(sec_body, MarkerSurface::SecurityAdvisory, &adv_ctx, &policy);
+        assert_eq!(res.markers.len(), 2);
+        assert_eq!(res.rejections, []);
     }
 
     #[test]
@@ -2474,6 +4256,58 @@ mod tests {
     }
 
     #[test]
+    fn verify_trace_anchor_ignores_non_executable_closing_reference_examples() {
+        let repo = "timfpark/fabrica";
+        let trace_42 = compute_issue_trace_id(repo, 42);
+        let policy = TrustedActorPolicy::new("octo-agent-alejandro[bot]", Vec::<&str>::new());
+        let trusted_author =
+            MarkerActor::new("octo-agent-alejandro[bot]").with_user_type(ActorUserType::Bot);
+        let ctx = TraceVerificationContext {
+            repo,
+            backlog_issue: Some(1),
+            is_fork: false,
+            pr_author: &trusted_author,
+        };
+
+        // Authoritative `Closes #99` alongside inline code, indented code, and HTML comment
+        // examples of `Closes #42` MUST still detect the single real conflict and reject trace #42.
+        let real_conflict_with_examples = [
+            "## Summary",
+            "Documented examples: `Closes #42`, ``Fixes #42``",
+            "    Closes #42",
+            "\tResolves #42",
+            "<!-- Closes #42 -->",
+            "Closes #99",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->"
+            ),
+        ]
+        .join("\n");
+        let conflict = verify_trace_anchor(&real_conflict_with_examples, &ctx, &policy);
+        assert!(conflict.anchor.is_none());
+        assert_eq!(
+            conflict.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Non-executable examples of `Closes #99` alone MUST NOT falsely reject a valid trace #42.
+        let examples_only = [
+            "## Summary",
+            "Example usage: `Closes #99` and ``Fixes #99`` and Closes`example`#99",
+            "    Closes #99",
+            "\tFixes #99",
+            "<!-- Closes #99 -->",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->"
+            ),
+        ]
+        .join("\n");
+        let ok = verify_trace_anchor(&examples_only, &ctx, &policy);
+        assert_eq!(ok.rejections, []);
+        assert_eq!(ok.anchor.as_ref().map(|a| a.issue), Some(42));
+    }
+
+    #[test]
     fn verify_backlog_delimiters_enforces_strict_zero_or_one_pairing() {
         let valid = extract_markers(
             "<!-- fabrica:backlog:start -->\n| # |\n<!-- fabrica:backlog:end -->\n",
@@ -2527,6 +4361,14 @@ mod tests {
             Some("octo-agent-beatriz[bot]")
         );
 
+        assert!(matches!(
+            format_kv_marker("attempt", 0, &[("head", SHA_A)]),
+            Err(MarkerFormatError::InvalidVersion(0))
+        ));
+        assert!(matches!(
+            format_kv_marker("attempt", 2, &[("head", SHA_A)]),
+            Err(MarkerFormatError::InvalidVersion(2))
+        ));
         assert!(matches!(
             format_kv_marker("attempt", 1, &[("agent", "bad--value")]),
             Err(MarkerFormatError::InvalidValue { .. })
