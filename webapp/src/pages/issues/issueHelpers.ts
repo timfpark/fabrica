@@ -142,6 +142,46 @@ export interface EffectiveIssueRecency {
   readonly tooltip: string;
 }
 
+export type IssueRecencyColumnHeader = "Merged" | "Closed" | "Last Activity";
+
+export function getIssueRecencyColumnHeader(
+  statusFilter: string | null,
+): IssueRecencyColumnHeader {
+  if (statusFilter === "merged") {
+    return "Merged";
+  }
+  if (statusFilter === "closed") {
+    return "Closed";
+  }
+  return "Last Activity";
+}
+
+export function formatIssuesEmptyDescription(params: {
+  readonly statusFilter: string | null;
+  readonly roleFilter: AgentRoleFilter;
+  readonly repo: string | null;
+  readonly agent: string | null;
+}): string {
+  const hasOtherFilters =
+    params.roleFilter !== "any" ||
+    params.repo !== null ||
+    params.agent !== null;
+
+  if (params.statusFilter !== null) {
+    const statusLabel = formatIssueStatusFilterLabel(params.statusFilter);
+    if (hasOtherFilters) {
+      return `No ${statusLabel} issues were found in the selected scope and time window (Status filter: ${statusLabel}). Switch Status to All statuses or broaden the role, repository, agent, or time window filters.`;
+    }
+    return `No ${statusLabel} issues were found in the selected time window (Status filter: ${statusLabel}). Switch Status to All statuses to view all tracked issues, or widen the time window.`;
+  }
+
+  if (hasOtherFilters) {
+    return "Try broadening the role, repository, agent, or time window filters.";
+  }
+
+  return "No tracked issue lifecycles have been recorded in the selected time window.";
+}
+
 export function getEffectiveIssueRecency(
   issue: Pick<IssueLifecycleSummary, "merged_at" | "closed_at" | "updated_at">,
 ): EffectiveIssueRecency {

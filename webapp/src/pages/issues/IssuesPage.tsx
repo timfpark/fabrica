@@ -31,8 +31,10 @@ import {
   DEFAULT_ISSUE_STATUS_FILTER,
   DEFAULT_ISSUES_LIMIT,
   formatIssueLifecycleStatus,
+  formatIssuesEmptyDescription,
   formatIssueStatusFilterLabel,
   getEffectiveIssueRecency,
+  getIssueRecencyColumnHeader,
   IN_FLIGHT_ISSUE_STATUS_PARAM,
   isAgentRoleFilter,
   isBuiltInIssueStatusFilter,
@@ -379,6 +381,10 @@ export function IssuesPage() {
     );
   }, [setSearchParams]);
 
+  const handleShowAllStatuses = useCallback((): void => {
+    handleStatusChange(ALL_ISSUE_STATUSES_PARAM);
+  }, [handleStatusChange]);
+
   const handleLoadMore = useCallback((): void => {
     if (
       !isCurrentLoaded ||
@@ -476,6 +482,7 @@ export function IssuesPage() {
     statusFilter !== DEFAULT_ISSUE_STATUS_FILTER || roleFilter !== "any";
   const isCustomMultiStatus =
     statusFilter !== null && !isBuiltInIssueStatusFilter(statusFilter);
+  const recencyColumnHeader = getIssueRecencyColumnHeader(statusFilter);
 
   return (
     <div className={styles["page"]}>
@@ -567,11 +574,18 @@ export function IssuesPage() {
         <StateNotice
           kind="empty"
           title="No issues match this scope"
-          description={
-            hasLocalFilters || filters.repo !== null || filters.agent !== null
-              ? "Try broadening the status, role, repository, agent, or time window filters."
-              : "No tracked issue lifecycles have been recorded in the selected time window."
-          }
+          description={formatIssuesEmptyDescription({
+            statusFilter,
+            roleFilter,
+            repo: filters.repo,
+            agent: filters.agent,
+          })}
+          {...(statusFilter !== null
+            ? {
+                onRetry: handleShowAllStatuses,
+                retryLabel: "Show all statuses",
+              }
+            : {})}
         />
       ) : (
         <Panel
@@ -615,7 +629,7 @@ export function IssuesPage() {
                 <th scope="col" className={dataTableClasses.numeric}>
                   AI Credits
                 </th>
-                <th scope="col">Updated</th>
+                <th scope="col">{recencyColumnHeader}</th>
               </tr>
             </thead>
             <tbody>
@@ -719,13 +733,20 @@ export function IssuesPage() {
                       {formatAiCredits(issue.total_ai_credits)}
                     </td>
                     <td>
-                      <time
-                        dateTime={recency.timestamp}
-                        title={recency.tooltip}
-                        className={styles["updatedTime"]}
-                      >
-                        {formatRelativeTime(recency.timestamp)}
-                      </time>
+                      <span className={styles["recencyCell"]}>
+                        {recency.label !== recencyColumnHeader ? (
+                          <span className={styles["recencyLabel"]}>
+                            {recency.label}
+                          </span>
+                        ) : null}
+                        <time
+                          dateTime={recency.timestamp}
+                          title={recency.tooltip}
+                          className={styles["updatedTime"]}
+                        >
+                          {formatRelativeTime(recency.timestamp)}
+                        </time>
+                      </span>
                     </td>
                   </tr>
                 );
