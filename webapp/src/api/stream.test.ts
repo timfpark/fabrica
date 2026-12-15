@@ -172,7 +172,6 @@ describe("stream URL, backoff, polling interval, and frame helpers", () => {
     expect(resolvePollingIntervalMs("/agents")).toBe(SLOW_POLL_INTERVAL_MS);
     expect(resolvePollingIntervalMs("/kpis")).toBe(SLOW_POLL_INTERVAL_MS);
     expect(resolvePollingIntervalMs("/issues")).toBe(SLOW_POLL_INTERVAL_MS);
-    expect(resolvePollingIntervalMs("/backlog")).toBe(SLOW_POLL_INTERVAL_MS);
   });
 
   it("decodes typed SSE frames and rejects malformed payloads safely", () => {

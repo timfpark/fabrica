@@ -223,7 +223,7 @@ export function computeReconnectBackoffMs(
 /**
  * Resolves the bounded REST polling interval per ADR 0008 Section 3:
  * - 15s on `/`, `/agents/:agent`, and active `/issues/:n`
- * - 60s on `/agents`, `/kpis`, `/issues`, `/backlog`, and inactive issue views
+ * - 60s on `/agents`, `/kpis`, `/issues`, and inactive issue views
  */
 export function resolvePollingIntervalMs(
   pathname: string,
