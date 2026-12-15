@@ -7,7 +7,11 @@ import {
   AGENT_CARLOS,
   ALL_ACTIVE_ROUTES,
   CI_CHECK_NAME,
+  COMMAND_FINGERPRINT,
+  CONWIP_CAP_ALPHA,
+  CONWIP_CAP_BETA,
   ISSUE_ALPHA_ACTIVE,
+  ISSUE_ALPHA_ESCALATED,
   ISSUE_ALPHA_MERGED,
   ISSUE_BETA_HANDOFF,
   ISSUE_BETA_MERGED,
@@ -17,6 +21,7 @@ import {
 import {
   assertStrictUiCspHeader,
   assertZeroInlineStyleAttributes,
+  assertZeroSvgTextElements,
   attachBrowserGuards,
 } from "./harness.ts";
 
@@ -40,6 +45,7 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       await expect(page.getByText(/^Loading /)).toHaveCount(0);
 
       await assertZeroInlineStyleAttributes(page, route.name);
+      await assertZeroSvgTextElements(page, route.name);
       await guards.assertClean(route.name);
     }
   });
@@ -84,17 +90,22 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       "aria-pressed",
       "true",
     );
+    await expect(page.getByTestId("band1-agent-scope-note")).toContainText(
+      AGENT_BEATRIZ,
+    );
 
     await assertZeroInlineStyleAttributes(page, "/backlog redirect");
+    await assertZeroSvgTextElements(page, "/backlog redirect");
     await guards.assertClean("/backlog redirect");
   });
 
-  test("renders and interactively inspects all three declarative SVG charts under style-src 'self'", async ({
+  test("renders and interactively inspects all Factory Metrics bands and declarative SVG charts under style-src 'self'", async ({
     page,
   }) => {
     const guards = await attachBrowserGuards(page);
+    const totalCap = CONWIP_CAP_ALPHA + CONWIP_CAP_BETA;
 
-    // 1 & 2. /kpis: ThroughputBarChart, 8-bucket PhaseWaitStackedBar + CI TrendSparkline charts
+    // 1. /kpis: Band 1 CONWIP gauge, Band 2 ThroughputBarChart & 8-bucket PhaseWaitStackedBar, Band 3 CI TrendSparkline
     const kpisResponse = await page.goto("/kpis", {
       waitUntil: "domcontentloaded",
     });
@@ -105,15 +116,122 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
         name: "Factory Metrics",
       }),
     ).toBeVisible();
+    await expect(page.getByText(/^Loading /)).toHaveCount(0);
 
-    // Chart 0: ThroughputBarChart (strict-CSP geometric SVG stacked bars)
+    // Band 1: Live Floor Capacity CONWIP gauge
+    const band1 = page.getByTestId("kpis-band-1");
+    await expect(band1).toBeVisible();
+    await expect(page.getByTestId("band1-live-badge")).toContainText(
+      "Live · right now",
+    );
+
+    const conwipBar = page.getByTestId("conwip-capacity-bar");
+    await expect(conwipBar).toBeVisible();
+    await expect(conwipBar.getByTestId("conwip-cap-unreported")).toHaveCount(0);
+
+    const aggregateRow = conwipBar.getByTestId("conwip-aggregate");
+    await expect(aggregateRow).toBeVisible();
+    await expect(aggregateRow.getByTestId("conwip-readout")).toHaveText(
+      `2 / ${totalCap}`,
+    );
+    await expect(aggregateRow).toContainText("29%");
+    await expect(
+      aggregateRow.getByRole("link", { name: /In Flight/ }),
+    ).toHaveAttribute("href", "/issues?status=in_progress,awaiting_review");
+    await expect(
+      aggregateRow.getByRole("link", { name: /Held by Human Merge/ }),
+    ).toHaveAttribute("href", "/issues?status=awaiting_human_merge");
+    await expect(
+      aggregateRow.getByTestId("conwip-escalated-link"),
+    ).toHaveAttribute("href", "/issues?status=escalated");
+    await expect(
+      aggregateRow.getByTestId("conwip-escalated-link"),
+    ).toContainText("Outside CONWIP");
+
+    const alphaConwipRow = conwipBar.getByTestId(`conwip-repo-${REPO_ALPHA}`);
+    await expect(alphaConwipRow.getByTestId("conwip-readout")).toHaveText(
+      `1 / ${CONWIP_CAP_ALPHA}`,
+    );
+    await expect(alphaConwipRow).toContainText("25%");
+
+    const betaConwipRow = conwipBar.getByTestId(`conwip-repo-${REPO_BETA}`);
+    await expect(betaConwipRow.getByTestId("conwip-readout")).toHaveText(
+      `1 / ${CONWIP_CAP_BETA}`,
+    );
+    await expect(betaConwipRow).toContainText("33%");
+
+    const conwipSvg = aggregateRow.locator('svg[role="img"]');
+    await expect(conwipSvg).toBeVisible();
+    expect(await conwipSvg.locator("rect").count()).toBeGreaterThanOrEqual(4);
+
+    // Band 2, Chart 1: ThroughputBarChart (Hour/Day/Week toggle + inspector)
+    await expect(page.getByTestId("throughput-total-merged")).toContainText(
+      "2 merged PRs",
+    );
+    await expect(page.getByTestId("throughput-autonomous-pill")).toContainText(
+      "1 autonomous",
+    );
+    await expect(page.getByTestId("throughput-human-pill")).toContainText(
+      "1 human-merged",
+    );
+
     const throughputSvg = page.locator(
       'svg[role="group"][aria-label*="Merged PR throughput stacked bar chart"]',
     );
     await expect(throughputSvg).toBeVisible();
-    await expect(throughputSvg.locator("text")).toHaveCount(0);
 
-    // Chart 1: 8-bucket Option A stacked phase-wait bar
+    const unitSelector = page.getByRole("group", {
+      name: "Throughput time unit",
+    });
+    const hourButton = unitSelector.getByRole("button", {
+      name: "Hour",
+      exact: true,
+    });
+    const dayButton = unitSelector.getByRole("button", {
+      name: "Day",
+      exact: true,
+    });
+    const weekButton = unitSelector.getByRole("button", {
+      name: "Week",
+      exact: true,
+    });
+
+    await expect(hourButton).toHaveAttribute("aria-pressed", "true");
+    await expect(page).not.toHaveURL(/[?&]bucket=/);
+
+    await dayButton.click();
+    await expect(page).toHaveURL(/[?&]bucket=day/);
+    await expect(dayButton).toHaveAttribute("aria-pressed", "true");
+    await expect(throughputSvg).toBeVisible();
+    await expect(page.getByTestId("throughput-autonomous-pill")).toContainText(
+      "1 autonomous",
+    );
+    await expect(page.getByTestId("throughput-human-pill")).toContainText(
+      "1 human-merged",
+    );
+
+    await weekButton.click();
+    await expect(page).toHaveURL(/[?&]bucket=week/);
+    await expect(weekButton).toHaveAttribute("aria-pressed", "true");
+    await expect(throughputSvg).toBeVisible();
+
+    await hourButton.click();
+    await expect(page).not.toHaveURL(/[?&]bucket=/);
+    await expect(hourButton).toHaveAttribute("aria-pressed", "true");
+    await expect(throughputSvg).toBeVisible();
+
+    const mergedBucketTarget = throughputSvg.locator(
+      '[data-testid^="throughput-bucket-"][aria-label*="2 merged (1 autonomous, 1 human-merged)"]',
+    );
+    await expect(mergedBucketTarget).toHaveCount(1);
+    await mergedBucketTarget.click();
+    await expect(mergedBucketTarget).toHaveAttribute("aria-pressed", "true");
+    const throughputInspector = page.getByTestId("throughput-inspector");
+    await expect(throughputInspector).toContainText("Total 2");
+    await expect(throughputInspector).toContainText("Autonomous 1");
+    await expect(throughputInspector).toContainText("Human-merged 1");
+
+    // Band 2, Chart 2: 8-bucket Option A stacked phase-wait bar + Rework sub-attribution
     const phaseWaitSvg = page.locator(
       'svg[role="img"][aria-label*="8-bucket additive mean phase-wait breakdown"]',
     );
@@ -122,16 +240,39 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
       8,
     );
 
-    const legendButtons = page.locator(
-      'ul[aria-label="Phase-wait legend"] button',
-    );
+    const phaseWaitLegend = page.locator('ul[aria-label="Phase-wait legend"]');
+    const legendButtons = phaseWaitLegend.locator("button");
     await expect(legendButtons).toHaveCount(8);
-    await legendButtons.first().click();
+
+    const reworkLegendButton = phaseWaitLegend.getByRole("button", {
+      name: /^Rework/,
+    });
+    await reworkLegendButton.click();
+    await expect(page.getByTestId("phase-wait-inspector")).toContainText(
+      "Rework",
+    );
     await expect(page.getByTestId("phase-wait-inspector")).toContainText(
       "Mean",
     );
+    const reworkSubAttribution = page.getByTestId(
+      "phase-wait-rework-subattribution",
+    );
+    await expect(reworkSubAttribution).toBeVisible();
+    await expect(reworkSubAttribution).toContainText("Execution");
+    await expect(reworkSubAttribution).toContainText("CI");
+    await expect(reworkSubAttribution).toContainText("Review queue");
 
-    // Chart 2: Rolling CI baseline TrendSparkline charts (PR + main)
+    // Band 3: Rolling CI Baselines (and confirm retired Command Baselines & Backlog Lock Health are absent)
+    await expect(
+      page.getByRole("heading", { name: "Rolling CI Baselines" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Rolling Command Baselines" }),
+    ).toHaveCount(0);
+    await expect(page.getByText(COMMAND_FINGERPRINT)).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Backlog Lock Health" }),
+    ).toHaveCount(0);
     await expect(page.getByText(CI_CHECK_NAME).first()).toBeVisible();
 
     const sparklineSvgs = page.locator(
@@ -152,9 +293,21 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await expect(inspectSparklineBtn).toContainText("/");
 
     await assertZeroInlineStyleAttributes(page, "/kpis charts");
+    await assertZeroSvgTextElements(page, "/kpis charts");
     await guards.assertClean("/kpis charts");
 
-    // Chart 3: /issues/101?repo=octo%2Falpha: horizontal PhaseGanttTimeline
+    // Band 1 click-through: Escalated badge navigates to /issues?status=escalated
+    await aggregateRow.getByTestId("conwip-escalated-link").click();
+    await expect(page).toHaveURL(/\/issues\?status=escalated$/);
+    await expect(page.getByLabel("Lifecycle status")).toHaveValue("escalated");
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_ESCALATED}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
+    ).toHaveCount(0);
+
+    // Chart 4: /issues/101?repo=octo%2Falpha: horizontal PhaseGanttTimeline
     const issuePath = `/issues/${ISSUE_ALPHA_MERGED}?repo=${encodeURIComponent(REPO_ALPHA)}`;
     const issueResponse = await page.goto(issuePath, {
       waitUntil: "domcontentloaded",
@@ -193,6 +346,7 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     );
 
     await assertZeroInlineStyleAttributes(page, "/issues/101 Gantt chart");
+    await assertZeroSvgTextElements(page, "/issues/101 Gantt chart");
     await guards.assertClean("/issues/101 Gantt chart");
   });
 
@@ -402,7 +556,8 @@ test.describe("All repositories vs. ?repo= scoping transitions", () => {
       page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
     ).toHaveCount(0);
 
-    // 5. Carry ?repo=octo/beta to /kpis (Factory Metrics) and confirm Backlog tab is retired
+    // 5. Carry ?repo=octo/beta to /kpis (Factory Metrics) and verify Band 1-3 repo scoping
+    //    (including ADR 0018 simplified CI Baselines when only PR samples exist)
     await expect(primaryNav.getByRole("link", { name: "Backlog" })).toHaveCount(
       0,
     );
@@ -412,12 +567,53 @@ test.describe("All repositories vs. ?repo= scoping transitions", () => {
       page.getByRole("heading", { level: 1, name: "Factory Metrics" }),
     ).toBeVisible();
     await expect(page.getByTestId("kpi-merged-prs")).toContainText("1");
+    await expect(
+      page
+        .getByTestId(`conwip-repo-${REPO_BETA}`)
+        .getByTestId("conwip-readout"),
+    ).toHaveText(`1 / ${CONWIP_CAP_BETA}`);
+    await expect(page.getByTestId("conwip-aggregate")).toHaveCount(0);
+    await expect(page.getByTestId("throughput-autonomous-pill")).toContainText(
+      "1 autonomous",
+    );
+    await expect(page.getByTestId("throughput-human-pill")).toContainText(
+      "0 human-merged",
+    );
+    await expect(
+      page.getByRole("columnheader", { name: "Duration (p50 / p90)" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Samples (n)" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Post-merge main (p50 / p90)" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("columnheader", { name: "p50 delta" }),
+    ).toHaveCount(0);
 
     // 6. Reset to All repositories and confirm cross-repo aggregate returns
     await repoSelect.selectOption("");
     await expect(page).not.toHaveURL(/[?&]repo=/);
     await expect(page.getByTestId("kpi-merged-prs")).toContainText("2");
+    await expect(
+      page.getByTestId("conwip-aggregate").getByTestId("conwip-readout"),
+    ).toHaveText(`2 / ${CONWIP_CAP_ALPHA + CONWIP_CAP_BETA}`);
+    await expect(page.getByTestId("throughput-autonomous-pill")).toContainText(
+      "1 autonomous",
+    );
+    await expect(page.getByTestId("throughput-human-pill")).toContainText(
+      "1 human-merged",
+    );
+    await expect(
+      page.getByRole("columnheader", { name: "Post-merge main (p50 / p90)" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "p50 delta" }),
+    ).toBeVisible();
 
+    await assertZeroInlineStyleAttributes(page, "repository scoping /kpis");
+    await assertZeroSvgTextElements(page, "repository scoping /kpis");
     await guards.assertClean("repository scoping transitions");
   });
 });
@@ -457,6 +653,17 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
 
         if (route.path === "/kpis") {
           await expect(
+            page
+              .getByTestId("conwip-capacity-bar")
+              .locator('svg[role="img"]')
+              .first(),
+          ).toBeVisible();
+          await expect(
+            page.locator(
+              'svg[role="group"][aria-label*="Merged PR throughput stacked bar chart"]',
+            ),
+          ).toBeVisible();
+          await expect(
             page.locator(
               'svg[role="img"][aria-label*="8-bucket additive mean phase-wait breakdown"]',
             ),
@@ -466,6 +673,12 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
           );
           await expect(themeSparklines.first()).toBeVisible();
           expect(await themeSparklines.count()).toBeGreaterThanOrEqual(2);
+          await expect(
+            page.getByRole("heading", { name: "Rolling Command Baselines" }),
+          ).toHaveCount(0);
+          await expect(
+            page.getByRole("heading", { name: "Backlog Lock Health" }),
+          ).toHaveCount(0);
         }
 
         if (route.path.startsWith("/issues/")) {
@@ -476,6 +689,7 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
           page,
           `${colorScheme} ${route.name}`,
         );
+        await assertZeroSvgTextElements(page, `${colorScheme} ${route.name}`);
         await guards.assertClean(`${colorScheme} ${route.name}`);
       }
     }
