@@ -13,7 +13,7 @@ use fabrica_core::agent::{
     pr_links_issue, resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::attempt::{AttemptMarker, compute_pr_attempt_counts};
-use fabrica_core::backlog::BacklogMutation;
+use fabrica_core::backlog::{BacklogMutation, DependencySource, WorkGraphCapabilities};
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
     CheckRunInfo, CiCheckStatus, CiChecksSummary, PeerReviewRoutingDecision, ReviewClaimMarker,
@@ -34,15 +34,15 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CacheState, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
-    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
-    METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
-    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log, compute_issue_trace_id,
-    event_fields, events,
+    BacklogCapability, BacklogCapabilityUnavailableFields, CacheState, CommandSource,
+    CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort, HostProfile, LogRecord,
+    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord,
+    MetricsSinkPort, NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink,
+    bound_command_for_log, compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use serde_json::{Map, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -207,6 +207,8 @@ pub struct IssueAgentRunner {
     heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
+    work_graph_capabilities: Option<WorkGraphCapabilities>,
+    emitted_unavailable_capabilities: HashSet<BacklogCapability>,
 }
 
 impl IssueAgentRunner {
@@ -218,12 +220,23 @@ impl IssueAgentRunner {
             heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
             startup_reap_done: false,
+            work_graph_capabilities: None,
+            emitted_unavailable_capabilities: HashSet::new(),
         }
     }
 
     #[must_use]
     pub fn with_heartbeat(mut self, heartbeat: Arc<dyn HeartbeatStatePort>) -> Self {
         self.heartbeat = heartbeat;
+        self
+    }
+
+    #[must_use]
+    pub fn with_work_graph_capabilities(
+        mut self,
+        capabilities: Option<WorkGraphCapabilities>,
+    ) -> Self {
+        self.work_graph_capabilities = capabilities;
         self
     }
 
@@ -325,6 +338,7 @@ impl IssueAgentRunner {
     /// Executes a single Stage 1 poll cycle across Tier 1 (owned work), Tier 2 (peer PR review),
     /// and Tier 3 (new Backlog issue) per ADR 0002.
     pub async fn run_once(&mut self) -> Result<CycleOutcome, AgentError> {
+        self.enforce_work_graph_capabilities()?;
         self.ensure_startup_worktree_reap();
         let result = self.run_once_inner().await;
         match &result {
@@ -336,6 +350,51 @@ impl IssueAgentRunner {
             }
         }
         result
+    }
+
+    /// Enforces startup-probed ADR 0019 host capabilities against the active configuration:
+    /// fails fast when `backlog.dependency_source: native` is requested on an unsupported host,
+    /// and emits once-per-run `backlog.capability_unavailable` while falling back to `table`
+    /// under `merged` mode.
+    fn enforce_work_graph_capabilities(&mut self) -> Result<(), AgentError> {
+        let Some(caps) = self.work_graph_capabilities.as_ref() else {
+            return Ok(());
+        };
+        if caps.blocked_by {
+            return Ok(());
+        }
+
+        let reason = self.redact(caps.blocked_by_reason_or_default());
+        match self.config.backlog.dependency_source {
+            DependencySource::Native => Err(AgentError::FatalConfig(format!(
+                "backlog.dependency_source 'native' requires GitHub Issue.blockedBy support, which is unavailable on '{}' (owner_type={}): {reason}",
+                self.ctx.repo,
+                caps.repo_owner_type.as_str()
+            ))),
+            DependencySource::Merged => {
+                if self
+                    .emitted_unavailable_capabilities
+                    .insert(BacklogCapability::BlockedBy)
+                {
+                    let payload = BacklogCapabilityUnavailableFields {
+                        capability: BacklogCapability::BlockedBy,
+                        repo_owner_type: caps.repo_owner_type,
+                        fallback: DependencySource::Table.as_str().to_string(),
+                        details: reason,
+                    };
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Warn,
+                        events::BACKLOG_CAPABILITY_UNAVAILABLE,
+                        &self.base_corr(),
+                        self.ports.runtime.now_utc(),
+                        payload.into_fields_map(),
+                    ));
+                }
+                self.config.backlog.dependency_source = DependencySource::Table;
+                Ok(())
+            }
+            DependencySource::Table => Ok(()),
+        }
     }
 
     fn ensure_startup_worktree_reap(&mut self) {
@@ -1746,6 +1805,7 @@ impl IssueAgentRunner {
                 != refreshed.limits.max_active_backlog_items
                 || self.config.polling.interval_seconds != refreshed.polling.interval_seconds;
             self.config = refreshed;
+            self.enforce_work_graph_capabilities()?;
             if runtime_config_changed {
                 self.heartbeat
                     .update_runtime_config(HeartbeatRuntimeConfig {
@@ -4289,6 +4349,7 @@ mod tests {
         fallback_scan: Mutex<BacklogScanResult>,
         mutation_statuses: Mutex<VecDeque<BacklogMutationStatus>>,
         recorded_mutations: Mutex<Vec<BacklogMutation>>,
+        recorded_dependency_sources: Mutex<Vec<DependencySource>>,
     }
 
     impl FakeBacklog {
@@ -4298,6 +4359,7 @@ mod tests {
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(scan)),
                 mutation_statuses: Mutex::new(statuses.into()),
                 recorded_mutations: Mutex::new(Vec::new()),
+                recorded_dependency_sources: Mutex::new(Vec::new()),
             })
         }
 
@@ -4311,6 +4373,7 @@ mod tests {
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(fallback)),
                 mutation_statuses: Mutex::new(statuses.into()),
                 recorded_mutations: Mutex::new(Vec::new()),
+                recorded_dependency_sources: Mutex::new(Vec::new()),
             })
         }
     }
@@ -4320,10 +4383,14 @@ mod tests {
             &'a self,
             _repo: &'a str,
             _target: &'a BacklogTarget,
-            _dependency_source: fabrica_core::backlog::DependencySource,
+            dependency_source: fabrica_core::backlog::DependencySource,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
+                self.recorded_dependency_sources
+                    .lock()
+                    .unwrap()
+                    .push(dependency_source);
                 if let Some(next) = self.scan_results.lock().unwrap().pop_front() {
                     Ok(next)
                 } else {
@@ -18589,6 +18656,7 @@ mod tests {
                 fallback_scan: Mutex::new(BacklogScanResult::Ready(BacklogScanSnapshot::default())),
                 mutation_statuses: Mutex::new(VecDeque::new()),
                 recorded_mutations: Mutex::new(Vec::new()),
+                recorded_dependency_sources: Mutex::new(Vec::new()),
             });
             let mut runner = IssueAgentRunner::new(
                 FabricaConfig::default(),
@@ -22005,6 +22073,123 @@ mod tests {
         assert!(
             !prompt.contains("origin/main"),
             "pre-push local-gate Stage::CiFix prompt must not fall back to origin/main"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_blocked_by_emits_once_and_falls_back_to_table_under_merged_and_fails_under_native()
+     {
+        use fabrica_core::telemetry::RepoOwnerType;
+
+        let unsupported_caps = WorkGraphCapabilities {
+            repo_owner_type: RepoOwnerType::Organization,
+            blocked_by: false,
+            blocked_by_unavailable_reason: Some(
+                "Field 'blockedBy' doesn't exist on type 'Issue'".to_string(),
+            ),
+        };
+
+        // 1. Merged mode: emits `backlog.capability_unavailable` once across repeated cycles
+        //    and config reloads, while consistently passing `DependencySource::Table`.
+        let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nbacklog:\n  dependency_source: merged\n".to_string());
+        let telemetry = RecordingTelemetry::new();
+
+        let mut merged_cfg = FabricaConfig::default();
+        merged_cfg.backlog.dependency_source = DependencySource::Merged;
+        let mut runner = make_runner(
+            merged_cfg,
+            FakeGitHub::new(FakeGitHubState::default()),
+            backlog.clone(),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        )
+        .with_work_graph_capabilities(Some(unsupported_caps.clone()));
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            runner.config().backlog.dependency_source,
+            DependencySource::Table
+        );
+        assert_eq!(
+            *backlog.recorded_dependency_sources.lock().unwrap(),
+            vec![DependencySource::Table, DependencySource::Table]
+        );
+        let cap_events: Vec<_> = telemetry
+            .events()
+            .into_iter()
+            .filter(|e| e.event == events::BACKLOG_CAPABILITY_UNAVAILABLE)
+            .collect();
+        assert_eq!(
+            cap_events.len(),
+            1,
+            "backlog.capability_unavailable must be emitted at most once per run"
+        );
+        assert_eq!(cap_events[0].fields["capability"], json!("blocked_by"));
+        assert_eq!(
+            cap_events[0].fields["repo_owner_type"],
+            json!("Organization")
+        );
+        assert_eq!(cap_events[0].fields["fallback"], json!("table"));
+
+        // Switching reloaded config to `native` on an unsupported host fails fast with FatalConfig.
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nbacklog:\n  dependency_source: native\n".to_string());
+        let reload_err = runner.run_once().await.unwrap_err();
+        assert!(matches!(reload_err, AgentError::FatalConfig(_)));
+
+        // 2. Startup with `native` fails fast before scanning backlog.
+        let native_backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+        let mut native_cfg = FabricaConfig::default();
+        native_cfg.backlog.dependency_source = DependencySource::Native;
+        let mut native_runner = make_runner(
+            native_cfg,
+            FakeGitHub::new(FakeGitHubState::default()),
+            native_backlog.clone(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_work_graph_capabilities(Some(unsupported_caps.clone()));
+        let err = native_runner.run_once().await.unwrap_err();
+        assert!(matches!(err, AgentError::FatalConfig(_)));
+        assert!(
+            native_backlog
+                .recorded_dependency_sources
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Explicit `table` emits zero capability warnings.
+        let table_telemetry = RecordingTelemetry::new();
+        let mut table_cfg = FabricaConfig::default();
+        table_cfg.backlog.dependency_source = DependencySource::Table;
+        let mut table_runner = make_runner(
+            table_cfg,
+            FakeGitHub::new(FakeGitHubState::default()),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            table_telemetry.clone(),
+        )
+        .with_work_graph_capabilities(Some(unsupported_caps));
+        assert_eq!(table_runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert!(
+            table_telemetry
+                .events()
+                .iter()
+                .all(|e| e.event != events::BACKLOG_CAPABILITY_UNAVAILABLE)
         );
     }
 }

@@ -32,6 +32,9 @@ pub enum Command {
     /// Manage per-agent GitHub App identity pools and the shared read-only context App (ADR 0006).
     Pool(PoolArgs),
 
+    /// Backlog inspection and ADR 0019 work-graph migration helpers.
+    Backlog(BacklogArgs),
+
     /// Print `SemVer`, commit SHA, target triple, and supported schema versions.
     Version(VersionArgs),
 }
@@ -379,9 +382,83 @@ pub struct PoolEnvArgs {
     pub no_telemetry: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct BacklogArgs {
+    #[command(subcommand)]
+    pub command: BacklogCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BacklogCommand {
+    /// Idempotently backfill native GitHub `blocked_by` links from valid Markdown `Prerequisite` cells (dry-run by default).
+    SyncDependencies(BacklogSyncDependenciesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BacklogSyncDependenciesArgs {
+    /// Target GitHub repository in `<owner>/<name>` form (overrides `FABRICA_REPO`, `.fabrica/config.yml`, and git `origin`).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Path to an explicit `.fabrica/config.yml` file (bypasses `origin/<default>` lookup).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Explicit central Backlog Issue number (overrides `backlog.issue` and label discovery).
+    #[arg(long)]
+    pub backlog_issue: Option<u64>,
+
+    /// Apply changes to GitHub by creating missing native `blocked_by` links (defaults to dry-run).
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_backlog_sync_dependencies_defaults_to_dry_run_and_supports_apply() {
+        let dry = Cli::try_parse_from(["fabrica", "backlog", "sync-dependencies"])
+            .expect("backlog sync-dependencies parses");
+        let Command::Backlog(BacklogArgs {
+            command: BacklogCommand::SyncDependencies(args),
+        }) = dry.command
+        else {
+            panic!("expected Backlog SyncDependencies command");
+        };
+        assert!(!args.apply);
+        assert!(!args.json);
+        assert!(args.repo.is_none());
+        assert!(args.backlog_issue.is_none());
+
+        let apply = Cli::try_parse_from([
+            "fabrica",
+            "backlog",
+            "sync-dependencies",
+            "--apply",
+            "--json",
+            "--repo",
+            "acme/demo",
+            "--backlog-issue",
+            "7",
+        ])
+        .expect("backlog sync-dependencies --apply parses");
+        let Command::Backlog(BacklogArgs {
+            command: BacklogCommand::SyncDependencies(args),
+        }) = apply.command
+        else {
+            panic!("expected Backlog SyncDependencies command");
+        };
+        assert!(args.apply);
+        assert!(args.json);
+        assert_eq!(args.repo.as_deref(), Some("acme/demo"));
+        assert_eq!(args.backlog_issue, Some(7));
+    }
 
     #[test]
     fn parses_context_tier_shared_override_across_subcommands() {

@@ -92,7 +92,7 @@ fabrica init --repo <owner>/<repo>
 
 ### `fabrica doctor`
 
-Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, and central Backlog Issue discovery.
+Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, central Backlog Issue discovery, and native GitHub `blocked_by` work-graph capability probing per [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) (exiting with code `78` when `backlog.dependency_source: native` is requested on an unsupported host, or emitting `backlog.capability_unavailable` once and falling back to `table` under `merged`).
 
 ```bash
 fabrica doctor --log-format pretty
@@ -166,6 +166,31 @@ FABRICA_TELEMETRY_API_URL=http://127.0.0.1:8080 \
   fabrica pool env --name alejandro
 ```
 
+### `fabrica backlog`
+
+Backlog inspection and [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) native GitHub work-graph migration helpers.
+
+#### `fabrica backlog sync-dependencies`
+
+Idempotently backfills native GitHub `blocked_by` dependency links from every valid Markdown `Prerequisite` entry in the central Backlog Issue without modifying the Backlog Issue Markdown table. Defaults to dry-run; pass `--apply` to create missing links on GitHub. Exits with code `78` if the target GitHub host does not support native `blocked_by`.
+
+```bash
+# Preview missing native blocked_by links (dry-run by default)
+fabrica backlog sync-dependencies
+fabrica backlog sync-dependencies --json
+
+# Create missing native blocked_by links idempotently without editing the Backlog Issue
+fabrica backlog sync-dependencies --apply
+```
+
+| Flag                    | Description                                                                                             |
+|-------------------------|---------------------------------------------------------------------------------------------------------|
+| `--repo <owner>/<name>` | Target GitHub repository (overrides `FABRICA_REPO`, `.fabrica/config.yml`, and git `origin`)            |
+| `--config <path>`       | Explicit `.fabrica/config.yml` path (bypasses `origin/<default>` lookup)                                |
+| `--backlog-issue <n>`   | Explicit central Backlog Issue number (overrides `backlog.issue` and `fabrica:backlog` label discovery) |
+| `--apply`               | Create missing native `blocked_by` edges on GitHub (defaults to dry-run when omitted)                   |
+| `--json`                | Emit machine-readable JSON output                                                                       |
+
 ### `fabrica version`
 
 Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/telemetry schema versions.
@@ -203,9 +228,9 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 
 ## Exit codes
 
-| Code | Meaning                                                                                                                 |
-|------|-------------------------------------------------------------------------------------------------------------------------|
-| `0`  | Command succeeded or `fabrica run` shut down cleanly on `SIGTERM`/`SIGINT`                                              |
-| `1`  | Preflight failure, invalid arguments/configuration, or unrecoverable runtime error                                      |
-| `75` | `--exit-on-main-update`: `origin/main` advanced ahead of the runner's baseline commit (consumed by `./tools/run-agent`) |
-| `78` | Same-host `(repo, agent)` duplicate runner instance lock conflict; another live `fabrica run` holds the advisory lock   |
+| Code | Meaning                                                                                                                                                                                                                 |
+|------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0`  | Command succeeded or `fabrica run` shut down cleanly on `SIGTERM`/`SIGINT`                                                                                                                                              |
+| `1`  | Preflight failure, invalid arguments/configuration, or unrecoverable runtime error                                                                                                                                      |
+| `75` | `--exit-on-main-update`: `origin/main` advanced ahead of the runner's baseline commit (consumed by `./tools/run-agent`)                                                                                                 |
+| `78` | Permanent configuration/host-capability error (`CONFIG_ERROR`, such as `backlog.dependency_source: native` on a host lacking `blocked_by` support) or same-host `(repo, agent)` duplicate runner instance lock conflict |

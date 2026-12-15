@@ -94,48 +94,375 @@ fn doctor_rejects_disabled_heartbeat_when_telemetry_api_url_configured_and_redac
     }));
 }
 
-#[test]
-fn doctor_and_run_reject_native_dependency_source_on_issue_backend() {
-    let dir = tempdir().unwrap();
-    let cfg_path = dir.path().join("native-deps.yml");
+#[cfg(unix)]
+fn install_fake_cli_tools(
+    bin_dir: &std::path::Path,
+    blocked_by_supported: bool,
+    log_path: &std::path::Path,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_copilot = bin_dir.join("copilot");
     std::fs::write(
-        &cfg_path,
+        &fake_copilot,
+        "#!/usr/bin/env bash\n\
+if [[ \"${1:-}\" == \"--version\" ]]; then\n\
+  echo \"1.0.100\"\n\
+  exit 0\n\
+fi\n\
+cat <<'EOF'\n\
+  --add-dir <directory>\n\
+  --allow-tool [<tools>...]\n\
+  --deny-tool [<tools>...]\n\
+  --disable-builtin-mcps\n\
+  --no-custom-instructions\n\
+  --output-format <format>\n\
+  --sandbox\n\
+  --secret-env-vars [<vars>...]\n\
+  --sync-session[=<on|off>]\n\
+  --usage-output-file <file>\n\
+EOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_copilot, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let graphql_probe_resp = if blocked_by_supported {
+        r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":{"totalCount":0}}]}}}}"#
+    } else {
+        r#"{"errors":[{"type":"undefinedField","path":["query","repository","issues","nodes","blockedBy"],"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#
+    };
+
+    let backlog_body = r"| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|-----------|------------|-------|---------|--------------|\n| 10 | #10 Base | `backlog` | | Ready for implementation | None |\n| 11 | #11 Child | `backlog` | | Blocked on prerequisites | #10 |\n";
+    let empty_bb =
+        r#"{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}"#;
+    let batch_states_resp = format!(
+        r#"{{"data":{{"repository":{{"i10":{{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{empty_bb}}},"i11":{{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{empty_bb}}}}}}}}}"#
+    );
+
+    let gh_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "gh version 2.65.0 (2026-01-01)"
+  exit 0
+fi
+BODY_DATA=""
+PREV=""
+for arg in "$@"; do
+  if [[ "$PREV" == "--input" ]]; then
+    if [[ "$arg" == "-" ]]; then
+      BODY_DATA="$(cat || true)"
+    elif [[ -f "$arg" ]]; then
+      BODY_DATA="$(cat "$arg" || true)"
+    fi
+  fi
+  PREV="$arg"
+done
+echo "$* || $BODY_DATA" >> "{log_file}"
+ARGS="$*"
+hdr() {{
+  printf 'HTTP/2.0 %s\r\nDate: Tue, 15 Dec 2026 11:00:00 GMT\r\n\r\n' "$1"
+}}
+if [[ "$ARGS" == *"/user"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+{{"login":"agent-alpha","type":"User"}}
+JSON
+elif [[ "$ARGS" == *"/graphql"* ]]; then
+  hdr "200 OK"
+  if [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
+    cat <<'JSON'
+{batch_states_resp}
+JSON
+  else
+    cat <<'JSON'
+{graphql_probe_resp}
+JSON
+  fi
+elif [[ "$ARGS" == *"/dependencies/blocked_by"* ]]; then
+  hdr "201 Created"
+  printf '{{}}'
+elif [[ "$ARGS" == *"/repos/acme/demo/issues/10"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+{{"id":90010,"number":10,"title":"Base","state":"open","labels":[],"assignees":[]}}
+JSON
+elif [[ "$ARGS" == *"/repos/acme/demo/issues/7"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+{{"id":90007,"number":7,"title":"Backlog","body":"{backlog_body}","state":"open","labels":[],"assignees":[]}}
+JSON
+elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+[{{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}}]
+JSON
+elif [[ "$ARGS" == *"/repos/acme/demo"* ]]; then
+  hdr "200 OK"
+  cat <<'JSON'
+{{"default_branch":"main","owner":{{"type":"Organization"}}}}
+JSON
+else
+  hdr "200 OK"
+  printf '{{}}'
+fi
+"#,
+        log_file = log_path.display(),
+        batch_states_resp = batch_states_resp,
+        graphql_probe_resp = graphql_probe_resp,
+        backlog_body = backlog_body,
+    );
+
+    let fake_gh = bin_dir.join("gh");
+    std::fs::write(&fake_gh, gh_script).unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_merged() {
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let log_path = dir.path().join("gh-calls.log");
+    install_fake_cli_tools(&bin_dir, false, &log_path);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+
+    let native_cfg = dir.path().join("native-deps.yml");
+    std::fs::write(
+        &native_cfg,
         "version: 1\nrepo: acme/demo\nbacklog:\n  backend: issue\n  dependency_source: native\n",
     )
     .unwrap();
 
-    let doctor_out = fabrica_bin()
+    // 1. `fabrica doctor` fails fast with exit code 78 on unsupported `native`.
+    let doctor_native = fabrica_bin()
         .args([
             "doctor",
             "--config",
-            &cfg_path.display().to_string(),
+            &native_cfg.display().to_string(),
             "--json",
         ])
+        .env("PATH", &test_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env("COPILOT_GITHUB_TOKEN", "github_pat_synthetic_copilot_22222")
+        .env_remove("FABRICA_REPO")
+        .env_remove("COPILOT_HOME")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_APP_ID")
+        .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_TOKEN")
         .output()
         .expect("run fabrica doctor");
 
-    assert!(!doctor_out.status.success());
-    let stdout = String::from_utf8_lossy(&doctor_out.stdout);
-    let parsed: Value = serde_json::from_str(&stdout).expect("valid doctor JSON");
+    assert_eq!(
+        doctor_native.status.code(),
+        Some(78),
+        "expected CONFIG_ERROR exit 78, stdout={}, stderr={}",
+        String::from_utf8_lossy(&doctor_native.stdout),
+        String::from_utf8_lossy(&doctor_native.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&doctor_native.stdout).expect("valid doctor JSON");
     assert_eq!(parsed["ok"], false);
     assert!(parsed["checks"].as_array().unwrap().iter().any(|c| {
         c["name"] == "backlog_dependency_source"
             && c["status"] == "fail"
             && c["detail"]
                 .as_str()
-                .is_some_and(|d| d.contains("native") && d.contains("blocked_by"))
+                .is_some_and(|d| d.contains("native") && d.contains("blockedBy"))
     }));
 
-    let run_out = fabrica_bin()
-        .args(["run", "--config", &cfg_path.display().to_string(), "--once"])
+    // 2. `fabrica run --once` startup preflight fails fast with exit code 78 on unsupported `native`.
+    let run_native = fabrica_bin()
+        .args([
+            "run",
+            "--config",
+            &native_cfg.display().to_string(),
+            "--once",
+        ])
+        .env("PATH", &test_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env("COPILOT_GITHUB_TOKEN", "github_pat_synthetic_copilot_22222")
+        .env_remove("FABRICA_REPO")
+        .env_remove("COPILOT_HOME")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_APP_ID")
+        .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_TOKEN")
         .output()
         .expect("run fabrica run");
-    assert!(!run_out.status.success());
-    let stderr = String::from_utf8_lossy(&run_out.stderr);
-    assert!(
-        stderr.contains("backlog_dependency_source") && stderr.contains("native"),
-        "expected startup preflight to report backlog_dependency_source failure, stderr={stderr}"
+    assert_eq!(
+        run_native.status.code(),
+        Some(78),
+        "expected startup preflight CONFIG_ERROR exit 78, stderr={}",
+        String::from_utf8_lossy(&run_native.stderr)
     );
+    let run_stderr = String::from_utf8_lossy(&run_native.stderr);
+    assert!(
+        run_stderr.contains("backlog_dependency_source") && run_stderr.contains("native"),
+        "expected startup preflight to report backlog_dependency_source failure, stderr={run_stderr}"
+    );
+
+    // 3. `fabrica doctor` under `merged` warns, passes (`ok: true`, exit 0), and emits
+    //    `backlog.capability_unavailable` (`capability: "blocked_by"`, `fallback: "table"`) once.
+    let merged_cfg = dir.path().join("merged-deps.yml");
+    std::fs::write(
+        &merged_cfg,
+        "version: 1\nrepo: acme/demo\nbacklog:\n  backend: issue\n  dependency_source: merged\n",
+    )
+    .unwrap();
+    let doctor_merged = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &merged_cfg.display().to_string(),
+            "--json",
+        ])
+        .env("PATH", &test_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env("COPILOT_GITHUB_TOKEN", "github_pat_synthetic_copilot_22222")
+        .env_remove("FABRICA_REPO")
+        .env_remove("COPILOT_HOME")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_APP_ID")
+        .env_remove("FABRICA_GITHUB_READ_APP_KEY_FILE")
+        .env_remove("FABRICA_GITHUB_READ_TOKEN")
+        .output()
+        .expect("run fabrica doctor merged");
+    assert!(
+        doctor_merged.status.success(),
+        "merged fallback doctor should exit 0, stdout={}, stderr={}",
+        String::from_utf8_lossy(&doctor_merged.stdout),
+        String::from_utf8_lossy(&doctor_merged.stderr)
+    );
+    let merged_json: Value =
+        serde_json::from_slice(&doctor_merged.stdout).expect("valid merged doctor JSON");
+    assert_eq!(merged_json["ok"], true);
+    assert!(merged_json["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "backlog_dependency_source"
+            && c["status"] == "warn"
+            && c["detail"].as_str().is_some_and(|d| d.contains("table"))
+    }));
+    let merged_stderr = String::from_utf8_lossy(&doctor_merged.stderr);
+    let cap_lines: Vec<Value> = merged_stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["event"] == "backlog.capability_unavailable")
+        .collect();
+    assert_eq!(
+        cap_lines.len(),
+        1,
+        "expected exactly one backlog.capability_unavailable event, stderr={merged_stderr}"
+    );
+    assert_eq!(cap_lines[0]["capability"], "blocked_by");
+    assert_eq!(cap_lines[0]["fallback"], "table");
+}
+
+#[cfg(unix)]
+#[test]
+fn backlog_sync_dependencies_defaults_to_dry_run_and_applies_without_mutating_backlog() {
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let log_path = dir.path().join("gh-calls.log");
+    install_fake_cli_tools(&bin_dir, true, &log_path);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    let cfg_path = dir.path().join("config.yml");
+    std::fs::write(&cfg_path, "version: 1\nrepo: acme/demo\n").unwrap();
+
+    // 1. Default dry-run reports `would_create` and makes zero write calls.
+    let dry_out = fabrica_bin()
+        .args([
+            "backlog",
+            "sync-dependencies",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ])
+        .env("PATH", &test_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env_remove("FABRICA_REPO")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .output()
+        .expect("run fabrica backlog sync-dependencies");
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["backlog_issue"], 7);
+    assert_eq!(dry_json["summary"]["would_create"], 1);
+    assert_eq!(dry_json["summary"]["created"], 0);
+    let dry_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!dry_log.contains("/dependencies/blocked_by"));
+    assert!(!dry_log.contains("PATCH"));
+
+    // 2. `--apply` creates the missing edge without mutating Backlog Issue Markdown.
+    std::fs::write(&log_path, "").unwrap();
+    let apply_out = fabrica_bin()
+        .args([
+            "backlog",
+            "sync-dependencies",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--apply",
+            "--json",
+        ])
+        .env("PATH", &test_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env_remove("FABRICA_REPO")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .output()
+        .expect("run fabrica backlog sync-dependencies --apply");
+    assert!(
+        apply_out.status.success(),
+        "apply failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: Value = serde_json::from_slice(&apply_out.stdout).expect("valid apply JSON");
+    assert_eq!(apply_json["ok"], true);
+    assert_eq!(apply_json["dry_run"], false);
+    assert_eq!(apply_json["summary"]["created"], 1);
+    let apply_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(apply_log.contains("/repos/acme/demo/issues/11/dependencies/blocked_by"));
+    assert!(apply_log.contains("90010"));
+    assert!(!apply_log.contains("PATCH"));
+
+    // 3. Unsupported host exits with CONFIG_ERROR (78).
+    let unsupported_bin = dir.path().join("bin-unsupported");
+    std::fs::create_dir_all(&unsupported_bin).unwrap();
+    install_fake_cli_tools(&unsupported_bin, false, &log_path);
+    let unsupported_path = format!("{}:{orig_path}", unsupported_bin.display());
+    let unsupported_out = fabrica_bin()
+        .args([
+            "backlog",
+            "sync-dependencies",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ])
+        .env("PATH", &unsupported_path)
+        .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+        .env_remove("FABRICA_REPO")
+        .env_remove("FABRICA_AGENT_APP_ID")
+        .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+        .output()
+        .expect("run fabrica backlog sync-dependencies on unsupported host");
+    assert_eq!(unsupported_out.status.code(), Some(78));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use crate::config_loader::{LoadedConfig, load_config};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
+use fabrica_core::backlog::WorkGraphCapabilities;
 use fabrica_core::config::{
     BacklogBackend, CliOverrides, DependencySource, FabricaConfig, LogFormat, ModelDiversityWarning,
 };
@@ -20,8 +21,13 @@ use fabrica_github::gh::{GhClient, GhExecutor, SystemGhExecutor};
 use semver::Version;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
+
+/// Dedicated non-zero exit code for permanent configuration / unsupported-host-capability errors
+/// (`EX_CONFIG` = 78 per ADR 0013 & ADR 0019 Section 6).
+pub const CONFIG_ERROR_EXIT_CODE: u8 = 78;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAppEnvConfig {
@@ -84,6 +90,8 @@ pub struct DoctorReport {
     pub backlog_issue: Option<u64>,
     pub actor_login: Option<String>,
     pub model_diversity_warning: Option<ModelDiversityWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_graph_capabilities: Option<WorkGraphCapabilities>,
     pub checks: Vec<CheckResult>,
 }
 
@@ -146,7 +154,21 @@ pub struct DoctorOptions {
 pub struct DoctorOutcome {
     pub report: DoctorReport,
     pub config: Option<FabricaConfig>,
+    pub work_graph_capabilities: Option<WorkGraphCapabilities>,
+    pub config_error_exit: bool,
     pub redactor: SecretRedactor,
+}
+
+impl DoctorOutcome {
+    pub fn exit_code(&self) -> ExitCode {
+        if self.report.ok {
+            ExitCode::SUCCESS
+        } else if self.config_error_exit {
+            ExitCode::from(CONFIG_ERROR_EXIT_CODE)
+        } else {
+            ExitCode::FAILURE
+        }
+    }
 }
 
 pub async fn run_doctor(opts: &DoctorOptions) -> DoctorOutcome {
@@ -494,8 +516,10 @@ where
         resolved_default_branch = Some(gh_branch);
     }
 
-    // 7. Central Backlog target discovery (fatal on 0 or >1 open matches when backlog.issue unset)
+    // 7. Central Backlog target discovery and ADR 0019 work-graph capability preflight
     let mut backlog_issue: Option<u64> = None;
+    let mut work_graph_capabilities: Option<WorkGraphCapabilities> = None;
+    let mut config_error_exit = false;
     if let Some(cfg) = loaded_config.as_ref() {
         if cfg.backlog.backend == BacklogBackend::ProjectV2 {
             checks.push(CheckResult {
@@ -503,55 +527,120 @@ where
                 status: CheckStatus::Fail,
                 detail: "backlog.backend 'project_v2' is configured, but GitHub Projects v2 runtime adapter is not yet enabled; use backlog.backend 'issue'".to_string(),
             });
-        } else {
-            if cfg.backlog.dependency_source == DependencySource::Native {
-                checks.push(CheckResult {
-                    name: "backlog_dependency_source".to_string(),
-                    status: CheckStatus::Fail,
-                    detail: "backlog.dependency_source 'native' is configured, but native GitHub blocked_by hydration is not yet enabled; use backlog.dependency_source 'merged' or 'table' until native dependency hydration is implemented (ADR 0019)".to_string(),
-                });
-            }
-            if let Some(repo) = resolved_repo.as_deref() {
-                if actor_login.is_some() {
-                    match gh_client
-                        .discover_backlog_issue(repo, cfg.backlog.issue, &cfg.backlog.label)
-                        .await
-                    {
-                        Ok(num) => {
-                            backlog_issue = Some(num);
-                            checks.push(CheckResult {
-                                name: "backlog_issue".to_string(),
-                                status: CheckStatus::Pass,
-                                detail: format!(
-                                    "resolved central Backlog Issue #{num} (label '{}')",
-                                    cfg.backlog.label
-                                ),
-                            });
-                        }
-                        Err(e) => {
-                            checks.push(CheckResult {
-                                name: "backlog_issue".to_string(),
-                                status: CheckStatus::Fail,
-                                detail: redactor.redact(&e.to_string()),
-                            });
+        } else if let Some(repo) = resolved_repo.as_deref() {
+            if actor_login.is_some() {
+                match gh_client
+                    .discover_backlog_issue(repo, cfg.backlog.issue, &cfg.backlog.label)
+                    .await
+                {
+                    Ok(num) => {
+                        backlog_issue = Some(num);
+                        checks.push(CheckResult {
+                            name: "backlog_issue".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!(
+                                "resolved central Backlog Issue #{num} (label '{}')",
+                                cfg.backlog.label
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        checks.push(CheckResult {
+                            name: "backlog_issue".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: redactor.redact(&e.to_string()),
+                        });
+                    }
+                }
+
+                match cfg.backlog.dependency_source {
+                    DependencySource::Table => {
+                        checks.push(CheckResult {
+                            name: "backlog_dependency_source".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: "using Markdown table prerequisites (dependency_source=table)"
+                                .to_string(),
+                        });
+                    }
+                    DependencySource::Merged | DependencySource::Native => {
+                        match gh_client.probe_work_graph_capabilities(repo).await {
+                            Ok(caps) if caps.blocked_by => {
+                                checks.push(CheckResult {
+                                    name: "backlog_dependency_source".to_string(),
+                                    status: CheckStatus::Pass,
+                                    detail: format!(
+                                        "GitHub host supports native blocked_by (owner_type={}, dependency_source={})",
+                                        caps.repo_owner_type.as_str(),
+                                        cfg.backlog.dependency_source,
+                                    ),
+                                });
+                                work_graph_capabilities = Some(caps);
+                            }
+                            Ok(caps) => {
+                                let reason = redactor.redact(caps.blocked_by_reason_or_default());
+                                if cfg.backlog.dependency_source == DependencySource::Native {
+                                    config_error_exit = true;
+                                    checks.push(CheckResult {
+                                        name: "backlog_dependency_source".to_string(),
+                                        status: CheckStatus::Fail,
+                                        detail: format!(
+                                            "backlog.dependency_source 'native' requires GitHub Issue.blockedBy support, which is unavailable on '{repo}' (owner_type={}): {reason}",
+                                            caps.repo_owner_type.as_str(),
+                                        ),
+                                    });
+                                } else {
+                                    checks.push(CheckResult {
+                                        name: "backlog_dependency_source".to_string(),
+                                        status: CheckStatus::Warn,
+                                        detail: format!(
+                                            "native GitHub blocked_by is unavailable on '{repo}' (owner_type={}); falling back from 'merged' to 'table': {reason}",
+                                            caps.repo_owner_type.as_str(),
+                                        ),
+                                    });
+                                }
+                                work_graph_capabilities = Some(caps);
+                            }
+                            Err(e) => {
+                                checks.push(CheckResult {
+                                    name: "backlog_dependency_source".to_string(),
+                                    status: CheckStatus::Fail,
+                                    detail: redactor.redact(&format!(
+                                        "failed to probe GitHub blocked_by capability on '{repo}': {e}"
+                                    )),
+                                });
+                            }
                         }
                     }
-                } else {
-                    checks.push(CheckResult {
-                        name: "backlog_issue".to_string(),
-                        status: CheckStatus::Fail,
-                        detail:
-                            "skipped Backlog Issue discovery because GH_TOKEN identity check failed"
-                                .to_string(),
-                    });
                 }
             } else {
                 checks.push(CheckResult {
                     name: "backlog_issue".to_string(),
                     status: CheckStatus::Fail,
                     detail:
-                        "cannot discover Backlog Issue without valid config and target repository"
+                        "skipped Backlog Issue discovery because GH_TOKEN identity check failed"
                             .to_string(),
+                });
+                if cfg.backlog.dependency_source == DependencySource::Native {
+                    checks.push(CheckResult {
+                        name: "backlog_dependency_source".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: "skipped GitHub blocked_by capability probe because GitHub identity check failed".to_string(),
+                    });
+                }
+            }
+        } else {
+            checks.push(CheckResult {
+                name: "backlog_issue".to_string(),
+                status: CheckStatus::Fail,
+                detail: "cannot discover Backlog Issue without valid config and target repository"
+                    .to_string(),
+            });
+            if cfg.backlog.dependency_source == DependencySource::Native {
+                checks.push(CheckResult {
+                    name: "backlog_dependency_source".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: "cannot probe GitHub blocked_by capability without target repository"
+                        .to_string(),
                 });
             }
         }
@@ -574,6 +663,7 @@ where
         backlog_issue,
         actor_login,
         model_diversity_warning: diversity_warning,
+        work_graph_capabilities: work_graph_capabilities.clone(),
         checks,
     };
 
@@ -584,6 +674,8 @@ where
     DoctorOutcome {
         report,
         config: loaded_config,
+        work_graph_capabilities,
+        config_error_exit,
         redactor: final_redactor,
     }
 }
@@ -1015,7 +1107,7 @@ async fn resolve_target_repo<E: GhExecutor>(
         .map_err(|e| format!("unable to resolve target repository: {e}"))
 }
 
-async fn parse_origin_remote_repo(repo_dir: &Path) -> Option<String> {
+pub(crate) async fn parse_origin_remote_repo(repo_dir: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -1226,7 +1318,23 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct StubGhExecutor;
+    struct StubGhExecutor {
+        blocked_by_supported: bool,
+    }
+
+    impl StubGhExecutor {
+        const fn supported() -> Self {
+            Self {
+                blocked_by_supported: true,
+            }
+        }
+
+        const fn unsupported_blocked_by() -> Self {
+            Self {
+                blocked_by_supported: false,
+            }
+        }
+    }
 
     impl GhExecutor for StubGhExecutor {
         fn exec(
@@ -1241,10 +1349,16 @@ mod tests {
             let joined = args.join(" ");
             let body = if joined.contains("/user") {
                 r#"{"login":"agent-alpha","type":"User"}"#
+            } else if joined.contains("/graphql") {
+                if self.blocked_by_supported {
+                    r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":{"totalCount":0}}]}}}}"#
+                } else {
+                    r#"{"errors":[{"type":"undefinedField","path":["query","repository","issues","nodes","blockedBy"],"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#
+                }
             } else if joined.contains("/repos/acme/demo/issues") {
                 r#"[{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}]"#
             } else if joined.contains("/repos/acme/demo") {
-                r#"{"default_branch":"master"}"#
+                r#"{"default_branch":"master","owner":{"type":"Organization"}}"#
             } else {
                 r"{}"
             };
@@ -1319,7 +1433,7 @@ mod tests {
             refresh_remote: false,
         };
 
-        let outcome = run_doctor_with(&opts, StubGhExecutor, |key| match key {
+        let outcome = run_doctor_with(&opts, StubGhExecutor::supported(), |key| match key {
             "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
             "FABRICA_RELOADED_SECRET" => Some(reloaded_secret.to_string()),
             _ => None,
@@ -1396,7 +1510,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preflight_rejects_native_dependency_source_until_hydration_is_enabled() {
+    async fn preflight_probes_blocked_by_capabilities_for_native_merged_and_table_modes() {
         let tmp = tempfile::tempdir().unwrap();
         let native_cfg = tmp.path().join("native.yml");
         std::fs::write(
@@ -1405,7 +1519,45 @@ mod tests {
         )
         .unwrap();
 
-        let native_outcome = run_doctor_with(
+        // 1. Native mode on unsupported host fails fast with CONFIG_ERROR (exit 78).
+        let native_unsupported = run_doctor_with(
+            &DoctorOptions {
+                repo_dir: tmp.path().to_path_buf(),
+                explicit_config: Some(native_cfg.clone()),
+                cli_overrides: CliOverrides {
+                    repo: Some("acme/demo".to_string()),
+                    ..Default::default()
+                },
+                prefer_origin_main: false,
+                refresh_remote: false,
+            },
+            StubGhExecutor::unsupported_blocked_by(),
+            |key| match key {
+                "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
+                _ => None,
+            },
+        )
+        .await;
+
+        assert!(!native_unsupported.report.ok);
+        assert!(native_unsupported.config_error_exit);
+        assert_eq!(
+            native_unsupported.exit_code(),
+            ExitCode::from(CONFIG_ERROR_EXIT_CODE)
+        );
+        let dep_check = native_unsupported
+            .report
+            .checks
+            .iter()
+            .find(|c| c.name == "backlog_dependency_source")
+            .expect("expected backlog_dependency_source check");
+        assert_eq!(dep_check.status, CheckStatus::Fail);
+        assert!(dep_check.detail.contains("native"));
+        assert!(dep_check.detail.contains("blockedBy"));
+        assert_eq!(native_unsupported.report.backlog_issue, Some(7));
+
+        // 2. Native mode on supported host passes backlog_dependency_source.
+        let native_supported = run_doctor_with(
             &DoctorOptions {
                 repo_dir: tmp.path().to_path_buf(),
                 explicit_config: Some(native_cfg),
@@ -1416,40 +1568,38 @@ mod tests {
                 prefer_origin_main: false,
                 refresh_remote: false,
             },
-            StubGhExecutor,
+            StubGhExecutor::supported(),
             |key| match key {
                 "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
                 _ => None,
             },
         )
         .await;
-
-        assert!(!native_outcome.report.ok);
-        let dep_check = native_outcome
-            .report
-            .checks
-            .iter()
-            .find(|c| c.name == "backlog_dependency_source")
-            .expect("expected backlog_dependency_source check");
-        assert_eq!(dep_check.status, CheckStatus::Fail);
-        assert!(dep_check.detail.contains("native"));
-        assert!(dep_check.detail.contains("blocked_by"));
-        assert!(dep_check.detail.contains("merged"));
-        assert!(dep_check.detail.contains("table"));
-        assert_eq!(
-            native_outcome.report.backlog_issue,
-            Some(7),
+        assert!(!native_supported.config_error_exit);
+        assert!(
+            native_supported
+                .report
+                .checks
+                .iter()
+                .any(|c| c.name == "backlog_dependency_source" && c.status == CheckStatus::Pass),
             "checks={:?}",
-            native_outcome.report.checks
+            native_supported.report.checks
+        );
+        assert!(
+            native_supported
+                .work_graph_capabilities
+                .as_ref()
+                .is_some_and(|c| c.blocked_by)
         );
 
+        // 3. Merged mode on unsupported host warns and records fallback capability (no config error).
         let merged_cfg = tmp.path().join("merged.yml");
         std::fs::write(
             &merged_cfg,
             "version: 1\nrepo: acme/demo\nbacklog:\n  backend: issue\n  dependency_source: merged\n",
         )
         .unwrap();
-        let merged_outcome = run_doctor_with(
+        let merged_unsupported = run_doctor_with(
             &DoctorOptions {
                 repo_dir: tmp.path().to_path_buf(),
                 explicit_config: Some(merged_cfg),
@@ -1460,7 +1610,49 @@ mod tests {
                 prefer_origin_main: false,
                 refresh_remote: false,
             },
-            StubGhExecutor,
+            StubGhExecutor::unsupported_blocked_by(),
+            |key| match key {
+                "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
+                _ => None,
+            },
+        )
+        .await;
+        assert!(!merged_unsupported.config_error_exit);
+        let merged_check = merged_unsupported
+            .report
+            .checks
+            .iter()
+            .find(|c| c.name == "backlog_dependency_source")
+            .expect("expected backlog_dependency_source check");
+        assert_eq!(merged_check.status, CheckStatus::Warn);
+        assert!(merged_check.detail.contains("falling back"));
+        assert!(merged_check.detail.contains("table"));
+        assert!(
+            merged_unsupported
+                .work_graph_capabilities
+                .as_ref()
+                .is_some_and(|c| !c.blocked_by)
+        );
+
+        // 4. Table mode passes without needing blocked_by support.
+        let table_cfg = tmp.path().join("table.yml");
+        std::fs::write(
+            &table_cfg,
+            "version: 1\nrepo: acme/demo\nbacklog:\n  backend: issue\n  dependency_source: table\n",
+        )
+        .unwrap();
+        let table_outcome = run_doctor_with(
+            &DoctorOptions {
+                repo_dir: tmp.path().to_path_buf(),
+                explicit_config: Some(table_cfg),
+                cli_overrides: CliOverrides {
+                    repo: Some("acme/demo".to_string()),
+                    ..Default::default()
+                },
+                prefer_origin_main: false,
+                refresh_remote: false,
+            },
+            StubGhExecutor::unsupported_blocked_by(),
             |key| match key {
                 "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
                 _ => None,
@@ -1468,23 +1660,15 @@ mod tests {
         )
         .await;
         assert!(
-            merged_outcome
+            table_outcome
                 .report
                 .checks
                 .iter()
-                .all(|c| c.name != "backlog_dependency_source"),
-            "merged dependency_source should not fail backlog_dependency_source"
+                .any(|c| c.name == "backlog_dependency_source" && c.status == CheckStatus::Pass)
         );
-        assert!(
-            merged_outcome
-                .report
-                .checks
-                .iter()
-                .any(|c| c.name == "backlog_issue" && c.status == CheckStatus::Pass),
-            "checks={:?}",
-            merged_outcome.report.checks
-        );
+        assert!(table_outcome.work_graph_capabilities.is_none());
 
+        // 5. project_v2 fails only with the backend diagnostic.
         let project_cfg = tmp.path().join("project.yml");
         std::fs::write(
             &project_cfg,
@@ -1502,7 +1686,7 @@ mod tests {
                 prefer_origin_main: false,
                 refresh_remote: false,
             },
-            StubGhExecutor,
+            StubGhExecutor::supported(),
             |key| match key {
                 "GH_TOKEN" => Some("ghp_synthetic_agent_token_12345".to_string()),
                 _ => None,
@@ -1521,7 +1705,7 @@ mod tests {
                 .checks
                 .iter()
                 .all(|c| c.name != "backlog_dependency_source"),
-            "project_v2 should fail only with the backend diagnostic, not suggest merged/table"
+            "project_v2 should fail only with the backend diagnostic, not probe issue dependency_source"
         );
     }
 }
