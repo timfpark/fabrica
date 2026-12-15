@@ -1312,6 +1312,12 @@ pub trait GitHubAgentPort: Send + Sync {
         run_id: u64,
     ) -> BoxFuture<'a, Result<String, AgentPortError>>;
 
+    fn get_workflow_run_attempt<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<u32, AgentPortError>>;
+
     fn rerun_failed_workflow<'a>(
         &'a self,
         repo: &'a str,
