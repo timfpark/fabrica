@@ -423,6 +423,18 @@ pub fn pr_links_issue(pr: &AgentPullRequest, issue_number: u64) -> bool {
     extract_pr_linked_issues(pr).contains(&issue_number)
 }
 
+/// Returns the first open pull request in `open_prs` linking to `issue_number` via
+/// [`pr_links_issue`], regardless of PR author, draft status, or labels.
+#[must_use]
+pub fn find_open_linked_pr(
+    open_prs: &[AgentPullRequest],
+    issue_number: u64,
+) -> Option<&AgentPullRequest> {
+    open_prs
+        .iter()
+        .find(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue_number))
+}
+
 /// Returns `true` when `body` contains an authoritative closing-issue linkage for
 /// `(repo, issue_number)`: either a GitHub closing keyword (`Closes`/`Fixes`/`Resolves`
 /// followed by `#<n>` or `<repo>#<n>`) or a canonical `<!-- fabrica:trace ... issue=<n> ... -->`
@@ -475,9 +487,7 @@ pub fn is_issue_resumable_in_tier1(
         return false;
     }
 
-    !open_prs
-        .iter()
-        .any(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue.number))
+    find_open_linked_pr(open_prs, issue.number).is_none()
 }
 
 /// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
@@ -1947,6 +1957,49 @@ mod tests {
         let mut closed = make_issue(45, &[], &["agent-alpha"]);
         closed.state = "closed".to_string();
         assert!(check_issue_eligible_for_in_lock_claim(&closed, "agent-alpha").is_err());
+    }
+
+    #[test]
+    fn find_open_linked_pr_matches_open_prs_across_link_forms_and_ignores_closed() {
+        let mut closed_pr = make_pr(400, "issue/328-old-attempt", "Closes #328");
+        closed_pr.state = "closed".to_string();
+
+        let mut merged_pr = make_pr(401, "feat/merged", "Fixes #328");
+        merged_pr.state = "merged".to_string();
+
+        let mut branch_pr = make_pr(402, "issue/328-fix-bug", "Summary without footer");
+        branch_pr.author = Some("timfpark-agent-alejandro[bot]".to_string());
+        branch_pr.labels = vec!["needs-human".to_string()];
+
+        let mut keyword_pr = make_pr(403, "feat/human-fix", "Resolves #329");
+        keyword_pr.author = Some("human-contributor".to_string());
+        keyword_pr.labels = vec![];
+
+        let mut trace_pr = make_pr(
+            404,
+            "feat/traced-fix",
+            "<!-- fabrica:trace v=1 issue=330 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->",
+        );
+        trace_pr.author = None;
+        trace_pr.state = "OPEN".to_string();
+
+        let prs = vec![closed_pr, merged_pr, branch_pr, keyword_pr, trace_pr];
+
+        // Skips closed and merged PRs, returning the open branch-linked PR even with `needs-human`.
+        let matched_328 = find_open_linked_pr(&prs, 328).expect("open PR #402 links #328");
+        assert_eq!(matched_328.number, 402);
+
+        // Matches human-authored PR via closing keyword.
+        let matched_329 = find_open_linked_pr(&prs, 329).expect("open PR #403 links #329");
+        assert_eq!(matched_329.number, 403);
+
+        // Matches case-insensitive OPEN state via `fabrica:trace` anchor even without author.
+        let matched_330 = find_open_linked_pr(&prs, 330).expect("open PR #404 links #330");
+        assert_eq!(matched_330.number, 404);
+
+        // Unlinked issue or issue with only closed/merged PRs returns None.
+        assert!(find_open_linked_pr(&prs, 331).is_none());
+        assert!(find_open_linked_pr(&prs[..2], 328).is_none());
     }
 
     #[test]
