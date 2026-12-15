@@ -1,5 +1,6 @@
 use fabrica_core::config::{
-    CliOverrides, ConfigError, EnvOverrides, FabricaConfig, ModelDiversityWarning,
+    CliOverrides, ConfigError, ConfigTrustSource, EnvOverrides, FabricaConfig,
+    ModelDiversityWarning,
 };
 use fabrica_git::worktree::{
     GitTokenProvider, read_file_from_origin_branch, refresh_origin_branch_with_token,
@@ -44,6 +45,10 @@ pub struct LoadedConfig {
 
 /// Loads `.fabrica/config.yml` from `--config`, `origin/<default_branch>` (when `prefer_origin_main` is true),
 /// local repository file, or built-in defaults, applying strict override precedence.
+///
+/// Per ADR 0016 branch isolation, implicit local-file fallback (`ConfigSource::LocalFile`) never
+/// supplies `agents.trusted_logins`; only `origin/<default_branch>`, an explicit `--config` path,
+/// `FABRICA_TRUSTED_AGENT_LOGINS`, or `--trusted-agent-login` may populate trusted peers.
 pub fn load_config(
     repo_root: Option<&Path>,
     explicit_path: Option<&Path>,
@@ -53,7 +58,35 @@ pub fn load_config(
     cli: &CliOverrides,
     git_token_provider: Option<&GitTokenProvider>,
 ) -> Result<LoadedConfig, ConfigLoadError> {
-    let env = EnvOverrides::from_lookup(|key| std::env::var(key).ok())?;
+    load_config_with_env(
+        repo_root,
+        explicit_path,
+        default_branch,
+        prefer_origin_main,
+        refresh_remote,
+        cli,
+        git_token_provider,
+        |key| std::env::var(key).ok(),
+    )
+}
+
+/// Same as [`load_config`] but reads environment overrides through `env_lookup` for deterministic
+/// testing and injected environments.
+#[allow(clippy::too_many_arguments)]
+pub fn load_config_with_env<F>(
+    repo_root: Option<&Path>,
+    explicit_path: Option<&Path>,
+    default_branch: Option<&str>,
+    prefer_origin_main: bool,
+    refresh_remote: bool,
+    cli: &CliOverrides,
+    git_token_provider: Option<&GitTokenProvider>,
+    env_lookup: F,
+) -> Result<LoadedConfig, ConfigLoadError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env = EnvOverrides::from_lookup(env_lookup)?;
 
     let (yaml_opt, source) = if let Some(path) = explicit_path {
         let content = std::fs::read_to_string(path).map_err(|e| ConfigLoadError::ReadFile {
@@ -88,7 +121,18 @@ pub fn load_config(
         (None, ConfigSource::BuiltInDefaults)
     };
 
-    let config = FabricaConfig::load_from_yaml_str(yaml_opt.as_deref(), &env, cli)?;
+    let trust_source = match source {
+        ConfigSource::LocalFile(_) => ConfigTrustSource::UntrustedLocalFallback,
+        ConfigSource::ExplicitFile(_)
+        | ConfigSource::OriginBranch(_)
+        | ConfigSource::BuiltInDefaults => ConfigTrustSource::TrustedYaml,
+    };
+    let config = FabricaConfig::load_from_yaml_str_with_trust_source(
+        yaml_opt.as_deref(),
+        trust_source,
+        &env,
+        cli,
+    )?;
     let diversity_warning = config.check_model_diversity();
 
     Ok(LoadedConfig {
@@ -174,7 +218,7 @@ mod tests {
         );
 
         // 1. Auto-detects origin/master via origin/HEAD when default_branch is None.
-        let loaded = load_config(
+        let loaded = load_config_with_env(
             Some(&clone),
             None,
             None,
@@ -182,6 +226,7 @@ mod tests {
             false,
             &CliOverrides::default(),
             None,
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -196,7 +241,7 @@ mod tests {
 
         // 2. When origin/HEAD is absent, explicit default_branch ("master") still loads origin/master.
         git(&clone, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
-        let loaded_explicit = load_config(
+        let loaded_explicit = load_config_with_env(
             Some(&clone),
             None,
             Some("master"),
@@ -204,6 +249,7 @@ mod tests {
             false,
             &CliOverrides::default(),
             None,
+            |_| None,
         )
         .unwrap();
         assert_eq!(
@@ -252,20 +298,265 @@ mod tests {
         });
 
         let cli = CliOverrides::default();
-        let loaded_no_refresh =
-            load_config(Some(&clone), None, None, true, false, &cli, Some(&provider)).unwrap();
+        let loaded_no_refresh = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &cli,
+            Some(&provider),
+            |_| None,
+        )
+        .unwrap();
         assert_eq!(
             loaded_no_refresh.source,
             ConfigSource::OriginBranch("main".to_string())
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let loaded_refresh =
-            load_config(Some(&clone), None, None, true, true, &cli, Some(&provider)).unwrap();
+        let loaded_refresh = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            true,
+            &cli,
+            Some(&provider),
+            |_| None,
+        )
+        .unwrap();
         assert_eq!(
             loaded_refresh.source,
             ConfigSource::OriginBranch("main".to_string())
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn loads_agents_trusted_logins_strictly_from_origin_branch_and_honors_env_and_cli_overrides() {
+        let tmp = tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(
+            seed.join(".fabrica/config.yml"),
+            "version: 1\nagents:\n  trusted_logins:\n    - Octo-Agent-Alejandro[BOT]\n    - octo-agent-beatriz[bot]\n",
+        )
+        .unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: seed trusted logins"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "main"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+
+        // Tamper with local worktree .fabrica/config.yml; origin/main must remain authoritative.
+        std::fs::write(
+            clone.join(".fabrica/config.yml"),
+            "version: 1\nagents:\n  trusted_logins:\n    - attacker-bot[bot]\n",
+        )
+        .unwrap();
+
+        // Isolated from ambient process FABRICA_TRUSTED_AGENT_LOGINS.
+        let loaded = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
+        assert_eq!(
+            loaded.config.agents.trusted_logins,
+            vec!["octo-agent-alejandro[bot]", "octo-agent-beatriz[bot]"]
+        );
+
+        // Env override takes precedence over origin/main YAML.
+        let loaded_env = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+            |k| {
+                (k == "FABRICA_TRUSTED_AGENT_LOGINS")
+                    .then(|| "Octo-Agent-Daniela[BOT],octo-agent-eduardo[bot]".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_env.config.agents.trusted_logins,
+            vec!["octo-agent-daniela[bot]", "octo-agent-eduardo[bot]"]
+        );
+
+        // CLI override takes highest precedence over both env and origin/main YAML.
+        let cli = CliOverrides {
+            trusted_agent_logins: Some(vec!["Octo-Agent-Carlos[bot]".to_string()]),
+            ..Default::default()
+        };
+        let loaded_cli =
+            load_config_with_env(Some(&clone), None, None, true, false, &cli, None, |k| {
+                (k == "FABRICA_TRUSTED_AGENT_LOGINS").then(|| "Octo-Agent-Daniela[BOT]".to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            loaded_cli.config.agents.trusted_logins,
+            vec!["octo-agent-carlos[bot]"]
+        );
+    }
+
+    #[test]
+    fn local_fallback_ignores_worktree_trusted_logins_when_origin_config_absent_but_honors_env_and_cli()
+     {
+        let tmp = tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        std::fs::write(seed.join("README.md"), "# demo\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(
+            &seed,
+            &["commit", "-m", "chore: seed repo without fabrica config"],
+        );
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "main"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+
+        // Worktree-only .fabrica/config.yml supplies a peer allowlist while origin/main has none.
+        std::fs::create_dir_all(clone.join(".fabrica")).unwrap();
+        std::fs::write(
+            clone.join(".fabrica/config.yml"),
+            "version: 1\nlimits:\n  max_review_rounds: 6\nagents:\n  trusted_logins:\n    - attacker-bot[bot]\n",
+        )
+        .unwrap();
+
+        // Implicit local fallback must NOT accept worktree agents.trusted_logins.
+        let loaded = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.source,
+            ConfigSource::LocalFile(clone.join(".fabrica/config.yml"))
+        );
+        assert_eq!(loaded.config.limits.max_review_rounds, 6);
+        assert_eq!(
+            loaded.config.agents.trusted_logins,
+            Vec::<String>::new(),
+            "implicit local fallback must ignore worktree agents.trusted_logins"
+        );
+
+        // Environment override remains honored when falling back to local config.
+        let loaded_env = load_config_with_env(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+            |k| {
+                (k == "FABRICA_TRUSTED_AGENT_LOGINS")
+                    .then(|| "Octo-Agent-Alejandro[BOT],octo-agent-beatriz[bot]".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_env.source,
+            ConfigSource::LocalFile(clone.join(".fabrica/config.yml"))
+        );
+        assert_eq!(
+            loaded_env.config.agents.trusted_logins,
+            vec!["octo-agent-alejandro[bot]", "octo-agent-beatriz[bot]"]
+        );
+
+        // CLI override remains honored over env when falling back to local config.
+        let cli = CliOverrides {
+            trusted_agent_logins: Some(vec!["Octo-Agent-Carlos[bot]".to_string()]),
+            ..Default::default()
+        };
+        let loaded_cli =
+            load_config_with_env(Some(&clone), None, None, true, false, &cli, None, |k| {
+                (k == "FABRICA_TRUSTED_AGENT_LOGINS")
+                    .then(|| "Octo-Agent-Alejandro[BOT]".to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            loaded_cli.config.agents.trusted_logins,
+            vec!["octo-agent-carlos[bot]"]
+        );
+
+        // Explicit operator `--config` file still honors agents.trusted_logins.
+        let explicit_path = clone.join(".fabrica/config.yml");
+        let loaded_explicit = load_config_with_env(
+            Some(&clone),
+            Some(&explicit_path),
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_explicit.source,
+            ConfigSource::ExplicitFile(explicit_path)
+        );
+        assert_eq!(
+            loaded_explicit.config.agents.trusted_logins,
+            vec!["attacker-bot[bot]"]
+        );
     }
 }

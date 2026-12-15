@@ -1,5 +1,5 @@
 ---
-title: "ADR 0020: Native Pull Request Ergonomics (Draft PR Lifecycle, Human Review Requests, and Suggestion Blocks)"
+title: "ADR 0021: Native Pull Request Ergonomics (Draft PR Lifecycle, Human Review Requests, and Suggestion Blocks)"
 description: Defines adoption of native GitHub Draft Pull Request lifecycle transitions, best-effort human requested_reviewers on Stage 6 handoffs and PR escalations, and Stage 4/5a GitHub suggestion code blocks while keeping needs-review authoritative for peer discovery
 author: Tim Park
 ms.date: 2026-12-15
