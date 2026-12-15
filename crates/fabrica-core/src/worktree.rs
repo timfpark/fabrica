@@ -135,6 +135,8 @@ pub struct WorktreeOwnerMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_number: Option<u64>,
     pub created_at: DateTime<Utc>,
 }
@@ -336,6 +338,7 @@ mod tests {
                 "/tmp/fabrica-worktrees/timfpark-agent-beatriz-bot/issue-90-1234abcd",
             ),
             branch: Some("issue/90-reap-cattle".to_string()),
+            local_branch: Some("issue/90-reap-cattle--fabrica-1234abcd".to_string()),
             issue_number: Some(90),
             created_at: DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
                 .unwrap()
@@ -352,6 +355,20 @@ mod tests {
                 pid: 98765,
             }
         );
+
+        // Pre-existing metadata without `local_branch` deserializes cleanly.
+        let legacy_json = r#"{
+            "agent": "timfpark-agent-beatriz[bot]",
+            "pid": 98765,
+            "run_id": "run-legacy",
+            "worktree_path": "/tmp/fabrica-worktrees/timfpark-agent-beatriz-bot/issue-90-legacy",
+            "branch": "issue/90-reap-cattle",
+            "issue_number": 90,
+            "created_at": "2026-12-12T12:00:00Z"
+        }"#;
+        let legacy = WorktreeOwnerMetadata::from_json(legacy_json).unwrap();
+        assert_eq!(legacy.branch.as_deref(), Some("issue/90-reap-cattle"));
+        assert_eq!(legacy.local_branch, None);
     }
 
     #[test]

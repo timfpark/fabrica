@@ -3,6 +3,7 @@ use crate::attempt::{
     parse_trace_anchor,
 };
 use crate::backlog::{BacklogMutation, BacklogSchemaError, IssueStateReason, RowMalformedReason};
+pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
     AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
@@ -203,7 +204,11 @@ pub struct BacklogScanSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BacklogScanResult {
     Ready(BacklogScanSnapshot),
-    SchemaError(BacklogSchemaError),
+    MarkdownSchemaError(BacklogSchemaError),
+    BackendError {
+        reason_code: String,
+        details: String,
+    },
 }
 
 /// Pure representation of an ADR 0004 locked Backlog Issue mutation outcome.
@@ -1328,46 +1333,46 @@ pub trait GitHubAgentPort: Send + Sync {
     }
 }
 
-/// Outbound port for ADR 0004 backlog scanning and locked mutations (implemented by `fabrica-github`).
+/// Outbound port for ADR 0004 & ADR 0019 backlog scanning and locked mutations (implemented by `fabrica-github`).
 pub trait BacklogPort: Send + Sync {
     fn scan_backlog<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>>;
 
     fn apply_mutation<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>>;
 
     /// Applies a Stage 1 Tier 3 `BacklogMutation::Claim` with the Stage 1 scan's count of
-    /// open `issue/<n>-...` PRs whose issue is not owned in the backlog table so the coordinator
+    /// open `issue/<n>-...` PRs whose issue is not owned in the backlog so the coordinator
     /// enforces `limits.max_active_backlog_items` atomically inside `refs/fabrica/locks/backlog`.
     fn apply_claim_mutation<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
         extra_pr_only_count: usize,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
         let _ = extra_pr_only_count;
-        self.apply_mutation(repo, backlog_issue_number, config, mutation, corr)
+        self.apply_mutation(repo, target, config, mutation, corr)
     }
 
-    /// Lists open backlog rows currently owned by `owner_login` (used by `[bot]` agents
+    /// Lists open backlog items currently owned by `owner_login` (used by `[bot]` agents
     /// in Stage 1 Tier 1 since GitHub rejects assigning regular GitHub App bots to issues).
     fn list_owned_backlog_issues<'a>(
         &'a self,
         _repo: &'a str,
-        _backlog_issue_number: u64,
+        _target: &'a BacklogTarget,
         _owner_login: &'a str,
     ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
         Box::pin(async { Ok(Vec::new()) })

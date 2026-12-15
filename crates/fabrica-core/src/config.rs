@@ -1,4 +1,5 @@
 use crate::SUPPORTED_CONFIG_VERSION;
+pub use crate::backlog::DependencySource;
 use crate::stage::Stage;
 use globset::Glob;
 use regex::Regex;
@@ -205,17 +206,204 @@ pub struct RunnerConfig {
     pub min_version: Option<Version>,
 }
 
+pub const DEFAULT_PROJECT_V2_MAX_ITEMS: u32 = 250;
+pub const MAX_PROJECT_V2_MAX_ITEMS: u32 = 1000;
+
+/// Configured human-visible backlog backend (`backlog.backend`, ADR 0019 Section 5 & Section 6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogBackend {
+    #[default]
+    Issue,
+    ProjectV2,
+}
+
+impl BacklogBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::ProjectV2 => "project_v2",
+        }
+    }
+}
+
+impl fmt::Display for BacklogBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BacklogBackend {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "issue" => Ok(Self::Issue),
+            "project_v2" => Ok(Self::ProjectV2),
+            other => Err(ConfigError::InvalidValue {
+                field: "backlog.backend".to_string(),
+                message: format!(
+                    "unsupported backlog backend '{other}' (expected one of: issue, project_v2)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Completion action applied to a GitHub Projects v2 item in Stage 6 (`backlog.project_v2.on_complete`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectV2CompleteAction {
+    #[default]
+    Archive,
+    Remove,
+    SetStatus,
+}
+
+impl ProjectV2CompleteAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Remove => "remove",
+            Self::SetStatus => "set_status",
+        }
+    }
+}
+
+impl fmt::Display for ProjectV2CompleteAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProjectV2CompleteAction {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "archive" => Ok(Self::Archive),
+            "remove" => Ok(Self::Remove),
+            "set_status" => Ok(Self::SetStatus),
+            other => Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.on_complete".to_string(),
+                message: format!(
+                    "unsupported on_complete action '{other}' (expected one of: archive, remove, set_status)"
+                ),
+            }),
+        }
+    }
+}
+
+fn default_project_v2_owner_field() -> String {
+    "Owner".to_string()
+}
+
+fn default_project_v2_outcome_field() -> String {
+    "Outcome".to_string()
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn default_project_v2_subsystems_field() -> Option<String> {
+    Some("Subsystems".to_string())
+}
+
+const fn default_project_v2_max_items() -> u32 {
+    DEFAULT_PROJECT_V2_MAX_ITEMS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Optional GitHub Projects v2 backlog configuration (`backlog.project_v2`, ADR 0019 Section 5 & Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectV2BacklogConfig {
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default = "default_project_v2_owner_field")]
+    pub owner_field: String,
+    #[serde(default = "default_project_v2_outcome_field")]
+    pub outcome_field: String,
+    #[serde(default = "default_project_v2_subsystems_field")]
+    pub subsystems_field: Option<String>,
+    #[serde(default)]
+    pub status_field: Option<String>,
+    #[serde(default)]
+    pub eligible_statuses: Vec<String>,
+    #[serde(default)]
+    pub in_progress_status: Option<String>,
+    #[serde(default)]
+    pub done_status: Option<String>,
+    #[serde(default)]
+    pub on_complete: ProjectV2CompleteAction,
+    #[serde(default = "default_project_v2_max_items")]
+    pub max_items: u32,
+}
+
+impl Default for ProjectV2BacklogConfig {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            number: None,
+            owner_field: default_project_v2_owner_field(),
+            outcome_field: default_project_v2_outcome_field(),
+            subsystems_field: default_project_v2_subsystems_field(),
+            status_field: None,
+            eligible_statuses: Vec::new(),
+            in_progress_status: None,
+            done_status: None,
+            on_complete: ProjectV2CompleteAction::Archive,
+            max_items: DEFAULT_PROJECT_V2_MAX_ITEMS,
+        }
+    }
+}
+
+/// Optional organization GitHub Issue Types write mapping (`backlog.issue_types`, ADR 0019 Section 4 & Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueTypesConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub inherit_on_decompose: bool,
+    #[serde(default)]
+    pub followup_map: BTreeMap<String, String>,
+}
+
+impl Default for IssueTypesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inherit_on_decompose: true,
+            followup_map: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogConfig {
+    #[serde(default)]
+    pub backend: BacklogBackend,
+    #[serde(default)]
+    pub dependency_source: DependencySource,
     pub label: String,
     pub issue: Option<u64>,
+    #[serde(default)]
+    pub project_v2: ProjectV2BacklogConfig,
+    #[serde(default)]
+    pub issue_types: IssueTypesConfig,
 }
 
 impl Default for BacklogConfig {
     fn default() -> Self {
         Self {
+            backend: BacklogBackend::Issue,
+            dependency_source: DependencySource::Merged,
             label: "fabrica:backlog".to_string(),
             issue: None,
+            project_v2: ProjectV2BacklogConfig::default(),
+            issue_types: IssueTypesConfig::default(),
         }
     }
 }
@@ -715,9 +903,41 @@ struct RawRunnerConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawBacklogConfig {
+    backend: Option<BacklogBackend>,
+    dependency_source: Option<DependencySource>,
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     issue: Nullable<u64>,
+    project_v2: Option<RawProjectV2BacklogConfig>,
+    issue_types: Option<RawIssueTypesConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProjectV2BacklogConfig {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    owner: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    number: Nullable<u64>,
+    owner_field: Option<String>,
+    outcome_field: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    subsystems_field: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    status_field: Nullable<String>,
+    eligible_statuses: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    in_progress_status: Nullable<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    done_status: Nullable<String>,
+    on_complete: Option<ProjectV2CompleteAction>,
+    max_items: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawIssueTypesConfig {
+    enabled: Option<bool>,
+    inherit_on_decompose: Option<bool>,
+    followup_map: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1093,10 +1313,64 @@ impl FabricaConfig {
         }
 
         if let Some(backlog) = raw.backlog {
+            if let Some(backend) = backlog.backend {
+                self.backlog.backend = backend;
+            }
+            if let Some(dependency_source) = backlog.dependency_source {
+                self.backlog.dependency_source = dependency_source;
+            } else if self.backlog.backend == BacklogBackend::ProjectV2 {
+                self.backlog.dependency_source = DependencySource::Native;
+            }
             if let Some(label) = backlog.label {
                 self.backlog.label = label;
             }
             backlog.issue.apply_to(&mut self.backlog.issue);
+            if let Some(project_v2) = backlog.project_v2 {
+                project_v2
+                    .owner
+                    .apply_to(&mut self.backlog.project_v2.owner);
+                project_v2
+                    .number
+                    .apply_to(&mut self.backlog.project_v2.number);
+                if let Some(v) = project_v2.owner_field {
+                    self.backlog.project_v2.owner_field = v;
+                }
+                if let Some(v) = project_v2.outcome_field {
+                    self.backlog.project_v2.outcome_field = v;
+                }
+                project_v2
+                    .subsystems_field
+                    .apply_to(&mut self.backlog.project_v2.subsystems_field);
+                project_v2
+                    .status_field
+                    .apply_to(&mut self.backlog.project_v2.status_field);
+                if let Some(v) = project_v2.eligible_statuses {
+                    self.backlog.project_v2.eligible_statuses = v;
+                }
+                project_v2
+                    .in_progress_status
+                    .apply_to(&mut self.backlog.project_v2.in_progress_status);
+                project_v2
+                    .done_status
+                    .apply_to(&mut self.backlog.project_v2.done_status);
+                if let Some(v) = project_v2.on_complete {
+                    self.backlog.project_v2.on_complete = v;
+                }
+                if let Some(v) = project_v2.max_items {
+                    self.backlog.project_v2.max_items = v;
+                }
+            }
+            if let Some(issue_types) = backlog.issue_types {
+                if let Some(v) = issue_types.enabled {
+                    self.backlog.issue_types.enabled = v;
+                }
+                if let Some(v) = issue_types.inherit_on_decompose {
+                    self.backlog.issue_types.inherit_on_decompose = v;
+                }
+                if let Some(v) = issue_types.followup_map {
+                    self.backlog.issue_types.followup_map = v;
+                }
+            }
         }
 
         if let Some(models) = raw.models {
@@ -1473,6 +1747,103 @@ impl FabricaConfig {
                 field: "backlog.issue".to_string(),
                 message: "issue number must be >= 1".to_string(),
             });
+        }
+        if !(1..=MAX_PROJECT_V2_MAX_ITEMS).contains(&self.backlog.project_v2.max_items) {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.max_items".to_string(),
+                message: format!("must be between 1 and {MAX_PROJECT_V2_MAX_ITEMS}"),
+            });
+        }
+        if self.backlog.project_v2.number == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.number".to_string(),
+                message: "project number must be >= 1".to_string(),
+            });
+        }
+        if self.backlog.project_v2.owner_field.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.owner_field".to_string(),
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.backlog.project_v2.outcome_field.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.outcome_field".to_string(),
+                message: "must not be empty".to_string(),
+            });
+        }
+        if let Some(owner) = &self.backlog.project_v2.owner
+            && owner.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.owner".to_string(),
+                message: "must not be empty when specified".to_string(),
+            });
+        }
+        if let Some(subsystems_field) = &self.backlog.project_v2.subsystems_field
+            && subsystems_field.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "backlog.project_v2.subsystems_field".to_string(),
+                message: "must not be empty when specified".to_string(),
+            });
+        }
+        if self.backlog.project_v2.on_complete == ProjectV2CompleteAction::SetStatus {
+            if self
+                .backlog
+                .project_v2
+                .status_field
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "backlog.project_v2.status_field".to_string(),
+                    message:
+                        "must be non-empty when backlog.project_v2.on_complete is 'set_status'"
+                            .to_string(),
+                });
+            }
+            if self
+                .backlog
+                .project_v2
+                .done_status
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "backlog.project_v2.done_status".to_string(),
+                    message:
+                        "must be non-empty when backlog.project_v2.on_complete is 'set_status'"
+                            .to_string(),
+                });
+            }
+        }
+        if self.backlog.backend == BacklogBackend::ProjectV2 {
+            if self.backlog.project_v2.number.is_none_or(|n| n == 0) {
+                return Err(ConfigError::InvalidValue {
+                    field: "backlog.project_v2.number".to_string(),
+                    message: "required and must be >= 1 when backlog.backend is 'project_v2'"
+                        .to_string(),
+                });
+            }
+            if self.backlog.dependency_source != DependencySource::Native {
+                return Err(ConfigError::InvalidValue {
+                    field: "backlog.dependency_source".to_string(),
+                    message: format!(
+                        "'{}' is not supported with backlog.backend 'project_v2' (must be 'native')",
+                        self.backlog.dependency_source
+                    ),
+                });
+            }
+        }
+        for (kind, issue_type) in &self.backlog.issue_types.followup_map {
+            if kind.trim().is_empty() || issue_type.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "backlog.issue_types.followup_map".to_string(),
+                    message: "follow-up kind keys and Issue Type names must not be empty"
+                        .to_string(),
+                });
+            }
         }
 
         if self.models.default.trim().is_empty() {
@@ -2289,5 +2660,150 @@ observability:
         assert_eq!(valid.observability.telemetry_flush_interval_ms, 1500);
         assert_eq!(valid.observability.telemetry_buffer_capacity, 500);
         assert_eq!(valid.observability.heartbeat_interval_seconds, 5);
+    }
+
+    #[test]
+    fn backlog_config_preserves_legacy_v1_yaml_and_defaults() {
+        let legacy_yaml = "
+version: 1
+backlog:
+  label: custom:backlog
+  issue: 42
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(legacy_yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.backlog.backend, BacklogBackend::Issue);
+        assert_eq!(cfg.backlog.dependency_source, DependencySource::Merged);
+        assert_eq!(cfg.backlog.label, "custom:backlog");
+        assert_eq!(cfg.backlog.issue, Some(42));
+        assert_eq!(cfg.backlog.project_v2.number, None);
+        assert_eq!(cfg.backlog.project_v2.owner_field, "Owner");
+        assert_eq!(cfg.backlog.project_v2.outcome_field, "Outcome");
+        assert_eq!(
+            cfg.backlog.project_v2.subsystems_field.as_deref(),
+            Some("Subsystems")
+        );
+        assert_eq!(
+            cfg.backlog.project_v2.on_complete,
+            ProjectV2CompleteAction::Archive
+        );
+        assert_eq!(
+            cfg.backlog.project_v2.max_items,
+            DEFAULT_PROJECT_V2_MAX_ITEMS
+        );
+        assert!(!cfg.backlog.issue_types.enabled);
+        assert!(cfg.backlog.issue_types.inherit_on_decompose);
+        assert!(cfg.backlog.issue_types.followup_map.is_empty());
+
+        // Direct serde deserialization of legacy BacklogConfig JSON still defaults new fields.
+        let legacy_json = r#"{"label":"fabrica:backlog","issue":1}"#;
+        let decoded: BacklogConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.backend, BacklogBackend::Issue);
+        assert_eq!(decoded.dependency_source, DependencySource::Merged);
+        assert_eq!(decoded.issue, Some(1));
+    }
+
+    #[test]
+    fn backlog_config_validates_project_v2_dependency_source_on_complete_and_max_items() {
+        // Omitting dependency_source on project_v2 defaults it to native.
+        let valid_project_yaml = "
+version: 1
+backlog:
+  backend: project_v2
+  project_v2:
+    owner: example-org
+    number: 7
+    status_field: Status
+    eligible_statuses: [Ready]
+    in_progress_status: In Progress
+    done_status: Done
+    on_complete: set_status
+    max_items: 1000
+  issue_types:
+    enabled: true
+    inherit_on_decompose: false
+    followup_map:
+      bug: Bug
+      enhancement: Feature
+";
+        let cfg = FabricaConfig::load_from_yaml_str(
+            Some(valid_project_yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.backlog.backend, BacklogBackend::ProjectV2);
+        assert_eq!(cfg.backlog.dependency_source, DependencySource::Native);
+        assert_eq!(cfg.backlog.project_v2.owner.as_deref(), Some("example-org"));
+        assert_eq!(cfg.backlog.project_v2.number, Some(7));
+        assert_eq!(
+            cfg.backlog.project_v2.on_complete,
+            ProjectV2CompleteAction::SetStatus
+        );
+        assert_eq!(cfg.backlog.project_v2.max_items, 1000);
+        assert!(cfg.backlog.issue_types.enabled);
+        assert!(!cfg.backlog.issue_types.inherit_on_decompose);
+        assert_eq!(
+            cfg.backlog
+                .issue_types
+                .followup_map
+                .get("bug")
+                .map(String::as_str),
+            Some("Bug")
+        );
+
+        let load_err = |yaml: &str| {
+            FabricaConfig::load_from_yaml_str(
+                Some(yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap_err()
+        };
+
+        // Missing or zero project_v2.number when backend is project_v2.
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  backend: project_v2\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.number"
+        ));
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  backend: project_v2\n  project_v2:\n    number: 0\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.number"
+        ));
+
+        // Explicit table or merged dependency_source rejected on project_v2.
+        for bad_dep in ["table", "merged"] {
+            let yaml = format!(
+                "version: 1\nbacklog:\n  backend: project_v2\n  dependency_source: {bad_dep}\n  project_v2:\n    number: 3\n"
+            );
+            assert!(matches!(
+                load_err(&yaml),
+                ConfigError::InvalidValue { ref field, .. } if field == "backlog.dependency_source"
+            ));
+        }
+
+        // on_complete: set_status requires non-empty status_field and done_status.
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  project_v2:\n    on_complete: set_status\n    done_status: Done\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.status_field"
+        ));
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  project_v2:\n    on_complete: set_status\n    status_field: Status\n    done_status: \"  \"\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.done_status"
+        ));
+
+        // max_items outside 1..=1000 rejected.
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  project_v2:\n    max_items: 0\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.max_items"
+        ));
+        assert!(matches!(
+            load_err("version: 1\nbacklog:\n  project_v2:\n    max_items: 1001\n"),
+            ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.max_items"
+        ));
     }
 }

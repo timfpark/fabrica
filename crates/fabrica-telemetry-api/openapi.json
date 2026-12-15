@@ -1227,6 +1227,125 @@
         ]
       }
     },
+    "/v1/kpis/throughput": {
+      "get": {
+        "tags": [
+          "kpis"
+        ],
+        "summary": "Returns UTC time-bucketed merge throughput (`hour`, `day`, or `week`) split into\nautonomous vs. human-merged PRs, with contiguous zero-filling, `is_partial` boundary\nflags, and exact elapsed-window rates across one or all repositories (ADR 0018 §3.2).",
+        "operationId": "get_kpis_throughput_handler",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "Optional `owner/name` repository filter. Omit to aggregate across all repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo/demo"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "description": "Optional author agent login filter (for example `octo-agent-alejandro[bot]`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "octo-agent-alejandro[bot]"
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "description": "Optional workflow identifier filter (for example `feature_delivery`). Omit to include all workflows.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/WorkflowId"
+            },
+            "example": "feature_delivery"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 lower bound timestamp (defaults to `to - 30d`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-01T00:00:00Z"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional inclusive RFC 3339 upper bound timestamp (defaults to current UTC time).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "example": "2026-12-31T23:59:59Z"
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "Optional UTC time bucket granularity (`hour`, `day`, or `week`). Defaults automatically from `[from, to]` span.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ThroughputBucketUnit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "UTC time-bucketed merge throughput series",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThroughputSeriesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameters, `from > to`, or bucket count exceeds 366",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/locks/health": {
       "get": {
         "tags": [
@@ -3391,6 +3510,117 @@
           "seq": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ThroughputBucket": {
+        "type": "object",
+        "description": "Single UTC-aligned half-open time bucket `[bucket_start, bucket_end)` in\n`GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "required": [
+          "bucket_start",
+          "bucket_end",
+          "merged_prs",
+          "autonomous_merged_prs",
+          "human_merged_prs",
+          "is_partial"
+        ],
+        "properties": {
+          "autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bucket_end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bucket_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "is_partial": {
+            "type": "boolean"
+          },
+          "merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ThroughputBucketUnit": {
+        "type": "string",
+        "description": "Time bucket granularity for `GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "enum": [
+          "hour",
+          "day",
+          "week"
+        ]
+      },
+      "ThroughputSeriesResponse": {
+        "type": "object",
+        "description": "Server-side UTC time-bucketed merge throughput series returned by\n`GET /v1/kpis/throughput` (ADR 0018 §3.2).",
+        "required": [
+          "bucket",
+          "from",
+          "to",
+          "total_merged_prs",
+          "total_autonomous_merged_prs",
+          "total_human_merged_prs",
+          "rate_per_bucket",
+          "autonomous_rate_per_bucket",
+          "human_rate_per_bucket",
+          "buckets"
+        ],
+        "properties": {
+          "autonomous_rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/ThroughputBucketUnit"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThroughputBucket"
+            }
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "human_rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "rate_per_bucket": {
+            "type": "number",
+            "format": "double"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "total_autonomous_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_human_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_merged_prs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

@@ -4,7 +4,7 @@ use fabrica_agent::runner::{CycleOutcome, IssueAgentRunner, RunnerContext, Runne
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
-use fabrica_core::agent::LABEL_NEEDS_REVIEW;
+use fabrica_core::agent::{BacklogTarget, LABEL_NEEDS_REVIEW};
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogFormat, LogLevel};
 use fabrica_core::copilot::NoReadOnlyCredentialProvider;
 use fabrica_core::secret::SecretRedactor;
@@ -611,7 +611,7 @@ exit 1
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
         default_branch: "main".to_string(),
-        backlog_issue_number: 1,
+        backlog_target: BacklogTarget::Issue { issue_number: 1 },
         agent_login: "agent-alpha".to_string(),
         run_id: "e2e-run-1".to_string(),
         host_profile: detect_host_profile(),
@@ -805,7 +805,7 @@ async fn graceful_shutdown_tears_down_active_copilot_process_group_and_cleans_wo
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
         default_branch: "main".to_string(),
-        backlog_issue_number: 1,
+        backlog_target: BacklogTarget::Issue { issue_number: 1 },
         agent_login: "agent-alpha".to_string(),
         run_id: "e2e-shutdown".to_string(),
         host_profile: detect_host_profile(),
@@ -918,7 +918,7 @@ exit 1
         .create_feature_worktree(45, "Implement read-only GitHub timeline reconciler")
         .unwrap();
     let beatriz_path = beatriz_wt.path().to_path_buf();
-    let beatriz_branch = beatriz_wt.branch().unwrap().to_string();
+    let beatriz_local_branch = beatriz_wt.local_branch().unwrap().to_string();
     let beatriz_wip = beatriz_path.join("reconciler.rs");
     std::fs::write(&beatriz_wip, "// beatriz live implementation\n").unwrap();
 
@@ -989,7 +989,7 @@ exit 1
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
         default_branch: "main".to_string(),
-        backlog_issue_number: 1,
+        backlog_target: BacklogTarget::Issue { issue_number: 1 },
         agent_login: "agent-alejandro[bot]".to_string(),
         run_id: "alejandro-run-45".to_string(),
         host_profile: detect_host_profile(),
@@ -1067,7 +1067,7 @@ exit 1
         "// beatriz live implementation\n"
     );
     assert!(
-        !run_git(&clone, &["branch", "--list", &beatriz_branch]).is_empty(),
+        !run_git(&clone, &["branch", "--list", &beatriz_local_branch]).is_empty(),
         "Beatriz's local branch must survive"
     );
 
@@ -1219,7 +1219,7 @@ exit 1
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
         default_branch: "main".to_string(),
-        backlog_issue_number: 1,
+        backlog_target: BacklogTarget::Issue { issue_number: 1 },
         agent_login: "agent-alejandro[bot]".to_string(),
         run_id: "alejandro-run-90".to_string(),
         host_profile: detect_host_profile(),

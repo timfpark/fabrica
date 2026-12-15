@@ -10,15 +10,17 @@ use crate::projections::{
     insert_baseline_tx, project_execution_baseline, project_fleet_batch, upsert_participant_tx,
 };
 use chrono::{DateTime, Utc};
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricRecord, events};
+use fabrica_core::telemetry::{
+    DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricRecord, WorkflowId, events,
+};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, EventsPageResponse,
     ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse, IssueLifecycleKey,
     IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse,
-    IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
-    TelemetryStoreError, TimeRangeQuery, derive_issue_participant,
-    normalize_issue_lifecycle_statuses,
+    IssuesQuery, MergedIssueThroughputRecord, PaginationQuery, StoredGitHubTimelineEvent,
+    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    derive_issue_participant, normalize_issue_lifecycle_statuses,
 };
 use rusqlite::types::{FromSql, Value as SqlValue};
 use rusqlite::{Connection, Row, params, params_from_iter};
@@ -823,6 +825,124 @@ fn build_list_issue_lifecycles_sql(
     (sql, values)
 }
 
+/// Builds the indexed merged-issue throughput SQL query and parameter vector for
+/// `list_merged_issue_throughput_records` (ADR 0018 §3.2).
+///
+/// Extracted so unit tests can inspect the exact production query via `EXPLAIN QUERY PLAN`.
+fn build_list_merged_issue_throughput_records_sql(
+    repo: Option<&str>,
+    agent: Option<&str>,
+    workflow: Option<&WorkflowId>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> (String, Vec<SqlValue>) {
+    let mut sql = String::from(
+        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.pr_number,
+                l.owner_agent, l.handoff_at, l.merged_by,
+                COALESCE(l.merged_at, l.closed_at, l.updated_at) AS effective_merged_at
+         FROM issue_lifecycles l
+         WHERE l.status = 'merged'",
+    );
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    if let Some(r) = repo {
+        values.push(SqlValue::Text(r.to_owned()));
+        let _ = write!(sql, " AND l.repo = ?{}", values.len());
+    }
+
+    values.push(SqlValue::Text(format_ts(from)));
+    let _ = write!(
+        sql,
+        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ?{}",
+        values.len()
+    );
+    values.push(SqlValue::Text(format_ts(to)));
+    let _ = write!(
+        sql,
+        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ?{}",
+        values.len()
+    );
+
+    if let Some(a) = agent {
+        values.push(SqlValue::Text(a.to_owned()));
+        let idx = values.len();
+        let _ = write!(
+            sql,
+            " AND (
+                l.owner_agent = ?{idx}
+                OR EXISTS (
+                    SELECT 1 FROM issue_participants p
+                    WHERE p.repo = l.repo
+                      AND p.issue_number = l.issue_number
+                      AND p.agent = ?{idx}
+                      AND p.role = 'author'
+                )
+            )"
+        );
+    }
+
+    if let Some(wf) = workflow {
+        values.push(SqlValue::Text(wf.as_str().to_owned()));
+        let wf_idx = values.len();
+        if wf.as_str() == DEFAULT_WORKFLOW {
+            let _ = write!(
+                sql,
+                " AND (
+                    (l.issue_trace_id <> '' AND EXISTS (
+                        SELECT 1 FROM telemetry_events e
+                        WHERE e.repo = l.repo
+                          AND e.issue_trace_id = l.issue_trace_id
+                          AND e.workflow = ?{wf_idx}
+                    ))
+                    OR l.issue_trace_id = ''
+                    OR NOT EXISTS (
+                        SELECT 1 FROM telemetry_events e
+                        WHERE e.repo = l.repo
+                          AND e.issue_trace_id = l.issue_trace_id
+                    )
+                )"
+            );
+        } else {
+            let _ = write!(
+                sql,
+                " AND l.issue_trace_id <> ''
+                  AND EXISTS (
+                      SELECT 1 FROM telemetry_events e
+                      WHERE e.repo = l.repo
+                        AND e.issue_trace_id = l.issue_trace_id
+                        AND e.workflow = ?{wf_idx}
+                  )"
+            );
+        }
+    }
+
+    sql.push_str(
+        " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC",
+    );
+
+    (sql, values)
+}
+
+fn decode_merged_issue_throughput_row(
+    row: &Row<'_>,
+) -> Result<MergedIssueThroughputRecord, TelemetryStoreError> {
+    let issue_raw: i64 = get_col(row, "issue_number")?;
+    let pr_raw: Option<i64> = get_col(row, "pr_number")?;
+    let handoff_raw: Option<String> = get_col(row, "handoff_at")?;
+    let effective_raw: String = get_col(row, "effective_merged_at")?;
+
+    Ok(MergedIssueThroughputRecord {
+        repo: get_col(row, "repo")?,
+        issue_number: i64_to_u64(issue_raw, "issue_number")?,
+        issue_trace_id: get_col(row, "issue_trace_id")?,
+        pr_number: opt_i64_to_u64(pr_raw, "pr_number")?,
+        owner_agent: get_col(row, "owner_agent")?,
+        handoff_at: parse_opt_ts(handoff_raw, "handoff_at")?,
+        merged_by: get_col(row, "merged_by")?,
+        effective_merged_at: parse_ts(&effective_raw, "effective_merged_at")?,
+    })
+}
+
 impl TelemetryStore for SqliteTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
@@ -1451,6 +1571,56 @@ impl TelemetryStore for SqliteTelemetryStore {
                     issues,
                     next_cursor,
                 })
+            })
+            .await
+        })
+    }
+
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        workflow: Option<&'a WorkflowId>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergedIssueThroughputRecord>, TelemetryStoreError>> {
+        let repo = repo.map(ToOwned::to_owned);
+        let agent = agent.map(ToOwned::to_owned);
+        let workflow = workflow.cloned();
+        Box::pin(async move {
+            if from > to {
+                return Err(TelemetryStoreError::Validation(
+                    "`from` must not be later than `to`".to_string(),
+                ));
+            }
+            self.with_conn(move |conn| {
+                let (sql, values) = build_list_merged_issue_throughput_records_sql(
+                    repo.as_deref(),
+                    agent.as_deref(),
+                    workflow.as_ref(),
+                    from,
+                    to,
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed preparing list_merged_issue_throughput_records: {err}"
+                    ))
+                })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying list_merged_issue_throughput_records: {err}"
+                    ))
+                })?;
+
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed iterating list_merged_issue_throughput_records: {err}"
+                    ))
+                })? {
+                    out.push(decode_merged_issue_throughput_row(row)?);
+                }
+                Ok(out)
             })
             .await
         })
@@ -2690,49 +2860,48 @@ mod tests {
             }
         }
 
-        // ADR 0018 §3.2 GET /v1/kpis/throughput access patterns (all-repo and repo-scoped)
-        let throughput_all_sql = "SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
-             FROM issue_lifecycles \
-             WHERE status = 'merged' \
-               AND COALESCE(merged_at, closed_at, updated_at) >= ?1 \
-               AND COALESCE(merged_at, closed_at, updated_at) <= ?2";
-        let throughput_all_plan = explain_plan(
-            &conn,
-            throughput_all_sql,
-            &[
-                SqlValue::Text(format_ts(from)),
-                SqlValue::Text(format_ts(to)),
-            ],
+        // ADR 0018 §3.2 GET /v1/kpis/throughput production SQL access patterns (all-repo and repo-scoped)
+        let (throughput_all_sql, throughput_all_values) =
+            build_list_merged_issue_throughput_records_sql(None, None, None, from, to);
+        assert!(
+            !throughput_all_sql.contains("telemetry_events"),
+            "workflow=None throughput query must not join telemetry_events: {throughput_all_sql}"
         );
+        let throughput_all_plan = explain_plan(&conn, &throughput_all_sql, &throughput_all_values);
         let throughput_all_joined = throughput_all_plan.join(" | ");
         assert!(
-            throughput_all_joined.contains(
-                "SEARCH issue_lifecycles USING INDEX idx_issue_lifecycles_status_recency"
-            ),
+            throughput_all_joined
+                .contains("SEARCH l USING INDEX idx_issue_lifecycles_status_recency"),
             "all-repo throughput query should range-seek idx_issue_lifecycles_status_recency, got: {throughput_all_joined}"
         );
-
-        let throughput_repo_sql = "SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
-             FROM issue_lifecycles \
-             WHERE repo = ?1 \
-               AND status = 'merged' \
-               AND COALESCE(merged_at, closed_at, updated_at) >= ?2 \
-               AND COALESCE(merged_at, closed_at, updated_at) <= ?3";
-        let throughput_repo_plan = explain_plan(
-            &conn,
-            throughput_repo_sql,
-            &[
-                SqlValue::Text("octo/alpha".to_string()),
-                SqlValue::Text(format_ts(from)),
-                SqlValue::Text(format_ts(to)),
-            ],
+        assert!(
+            !throughput_all_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "all-repo throughput query unexpectedly sorted with temp B-tree: {throughput_all_joined}"
         );
+
+        let (throughput_repo_sql, throughput_repo_values) =
+            build_list_merged_issue_throughput_records_sql(
+                Some("octo/alpha"),
+                None,
+                None,
+                from,
+                to,
+            );
+        assert!(
+            !throughput_repo_sql.contains("telemetry_events"),
+            "workflow=None repo throughput query must not join telemetry_events: {throughput_repo_sql}"
+        );
+        let throughput_repo_plan =
+            explain_plan(&conn, &throughput_repo_sql, &throughput_repo_values);
         let throughput_repo_joined = throughput_repo_plan.join(" | ");
         assert!(
-            throughput_repo_joined.contains(
-                "SEARCH issue_lifecycles USING INDEX idx_issue_lifecycles_repo_status_recency"
-            ),
+            throughput_repo_joined
+                .contains("SEARCH l USING INDEX idx_issue_lifecycles_repo_status_recency"),
             "repo-scoped throughput query should range-seek idx_issue_lifecycles_repo_status_recency, got: {throughput_repo_joined}"
+        );
+        assert!(
+            !throughput_repo_joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "repo-scoped throughput query unexpectedly sorted with temp B-tree: {throughput_repo_joined}"
         );
     }
 }
