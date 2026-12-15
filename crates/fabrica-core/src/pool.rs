@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -1343,6 +1343,35 @@ fn env_var_segment(slug_key: &str) -> String {
     out
 }
 
+/// Returns the deterministic, normalized, deduplicated write-agent GitHub logins recorded in
+/// `pool.json` for `FABRICA_TRUSTED_AGENT_LOGINS` (ADR 0016). Excludes `read_only_app`.
+pub fn pool_trusted_agent_logins(pool: &PoolFile) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(pool.agents.len());
+    for record in pool.agents.values() {
+        let raw = record.bot_login.trim();
+        let fallback;
+        let candidate = if raw.is_empty() {
+            let slug = record.app_slug.trim();
+            if slug.is_empty() {
+                continue;
+            }
+            fallback = format!("{slug}[bot]");
+            fallback.as_str()
+        } else {
+            raw
+        };
+        let normalized = candidate
+            .strip_prefix('@')
+            .unwrap_or(candidate)
+            .to_ascii_lowercase();
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
 /// Formats `fabrica pool env` output in `shell` or `dotenv` format for one agent or the full pool.
 pub fn format_pool_env(
     pool: &PoolFile,
@@ -1358,6 +1387,9 @@ pub fn format_pool_env(
     } else {
         None
     };
+
+    let trusted_logins = pool_trusted_agent_logins(pool);
+    let trusted_logins_csv = (!trusted_logins.is_empty()).then(|| trusted_logins.join(","));
 
     let telemetry_api_url = telemetry
         .and_then(|t| t.api_url.as_deref())
@@ -1396,6 +1428,9 @@ pub fn format_pool_env(
                         ro_record.key_file
                     );
                 }
+                if let Some(logins) = &trusted_logins_csv {
+                    let _ = writeln!(out, "FABRICA_TRUSTED_AGENT_LOGINS={logins}");
+                }
                 if let Some(url) = &telemetry_api_url {
                     let _ = writeln!(out, "FABRICA_TELEMETRY_API_URL={url}");
                 }
@@ -1427,6 +1462,13 @@ pub fn format_pool_env(
                         shell_quote(&ro_record.key_file)
                     );
                 }
+                if let Some(logins) = &trusted_logins_csv {
+                    let _ = writeln!(
+                        out,
+                        "export FABRICA_TRUSTED_AGENT_LOGINS={}",
+                        shell_quote(logins)
+                    );
+                }
                 if let Some(url) = &telemetry_api_url {
                     let _ = writeln!(out, "export FABRICA_TELEMETRY_API_URL={}", shell_quote(url));
                 }
@@ -1454,6 +1496,9 @@ pub fn format_pool_env(
                 let _ = writeln!(out, "FABRICA_GITHUB_READ_APP_ID={}", ro_record.app_id);
                 let _ = writeln!(out, "FABRICA_RO_APP_KEY_PATH={}", ro_record.key_file);
             }
+            if let Some(logins) = &trusted_logins_csv {
+                let _ = writeln!(out, "FABRICA_TRUSTED_AGENT_LOGINS={logins}");
+            }
             if let Some(url) = &telemetry_api_url {
                 let _ = writeln!(out, "FABRICA_TELEMETRY_API_URL={url}");
             }
@@ -1474,6 +1519,13 @@ pub fn format_pool_env(
                     "FABRICA_GITHUB_READ_APP_ID={} FABRICA_GITHUB_READ_APP_KEY_FILE={} ",
                     shell_quote(&ro_record.app_id),
                     shell_quote(&ro_record.key_file)
+                );
+            }
+            if let Some(logins) = &trusted_logins_csv {
+                let _ = write!(
+                    prefix,
+                    "FABRICA_TRUSTED_AGENT_LOGINS={} ",
+                    shell_quote(logins)
                 );
             }
             if let Some(url) = &telemetry_api_url {
@@ -1739,6 +1791,10 @@ mod tests {
         assert!(
             single_shell.contains("export FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'\n")
         );
+        assert!(
+            single_shell
+                .contains("export FABRICA_TRUSTED_AGENT_LOGINS='acme-agent-alejandro[bot]'\n")
+        );
         assert!(!single_shell.contains("FABRICA_TELEMETRY_"));
         assert!(single_shell.ends_with("unset GH_TOKEN\n"));
 
@@ -1753,7 +1809,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             single_dotenv,
-            "FABRICA_REPO=acme/demo\nFABRICA_AGENT_APP_ID=20001\nFABRICA_AGENT_APP_KEY_FILE=/keys/alejandro.pem\n"
+            "FABRICA_REPO=acme/demo\nFABRICA_AGENT_APP_ID=20001\nFABRICA_AGENT_APP_KEY_FILE=/keys/alejandro.pem\nFABRICA_TRUSTED_AGENT_LOGINS=acme-agent-alejandro[bot]\n"
         );
 
         let full_dotenv =
@@ -1761,6 +1817,7 @@ mod tests {
         assert!(full_dotenv.contains("FABRICA_REPO=acme/demo\n"));
         assert!(full_dotenv.contains("FABRICA_GITHUB_READ_APP_ID=10001\n"));
         assert!(full_dotenv.contains("FABRICA_RO_APP_KEY_PATH=/keys/readonly.pem\n"));
+        assert!(full_dotenv.contains("FABRICA_TRUSTED_AGENT_LOGINS=acme-agent-alejandro[bot]\n"));
         assert!(!full_dotenv.contains("FABRICA_TELEMETRY_"));
         assert!(full_dotenv.contains("FABRICA_ALEJANDRO_APP_ID=20001\n"));
         assert!(full_dotenv.contains("FABRICA_ALEJANDRO_APP_KEY_PATH=/keys/alejandro.pem\n"));
@@ -1769,10 +1826,128 @@ mod tests {
             format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Shell, true, None).unwrap();
         assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_ID='10001'"));
         assert!(full_shell.contains("FABRICA_GITHUB_READ_APP_KEY_FILE='/keys/readonly.pem'"));
+        assert!(full_shell.contains("FABRICA_TRUSTED_AGENT_LOGINS='acme-agent-alejandro[bot]'"));
         assert!(!full_shell.contains("FABRICA_TELEMETRY_"));
         assert!(full_shell.contains("FABRICA_AGENT_APP_ID='20001'"));
         assert!(full_shell.contains("FABRICA_AGENT_APP_KEY_FILE='/keys/alejandro.pem'"));
         assert!(full_shell.contains("fabrica doctor\n"));
+    }
+
+    #[test]
+    fn pool_env_emits_all_write_agent_logins_normalized_and_excludes_readonly_app() {
+        let mut pool = PoolFile::empty("acme/demo");
+        pool.read_only_app = Some(PoolAppRecord {
+            letter: None,
+            display_name: "Read-only".to_string(),
+            slug_key: "readonly".to_string(),
+            gender: None,
+            app_id: "10001".to_string(),
+            app_slug: "acme-agent-readonly".to_string(),
+            app_name: "acme-agent-readonly".to_string(),
+            bot_login: "acme-agent-readonly[bot]".to_string(),
+            key_file: "/keys/readonly.pem".to_string(),
+            html_url: String::new(),
+            created_at: String::new(),
+        });
+        pool.agents.insert(
+            "carlos".to_string(),
+            PoolAppRecord {
+                letter: Some("C".to_string()),
+                display_name: "Carlos".to_string(),
+                slug_key: "carlos".to_string(),
+                gender: Some("M".to_string()),
+                app_id: "20003".to_string(),
+                app_slug: "acme-agent-carlos".to_string(),
+                app_name: "acme-agent-carlos".to_string(),
+                bot_login: String::new(), // Falls back to `<app_slug>[bot]`
+                key_file: "/keys/carlos.pem".to_string(),
+                html_url: String::new(),
+                created_at: String::new(),
+            },
+        );
+        pool.agents.insert(
+            "alejandro".to_string(),
+            PoolAppRecord {
+                letter: Some("A".to_string()),
+                display_name: "Alejandro".to_string(),
+                slug_key: "alejandro".to_string(),
+                gender: Some("M".to_string()),
+                app_id: "20001".to_string(),
+                app_slug: "acme-agent-alejandro".to_string(),
+                app_name: "acme-agent-alejandro".to_string(),
+                bot_login: "Acme-Agent-Alejandro[BOT]".to_string(),
+                key_file: "/keys/alejandro.pem".to_string(),
+                html_url: String::new(),
+                created_at: String::new(),
+            },
+        );
+        pool.agents.insert(
+            "beatriz".to_string(),
+            PoolAppRecord {
+                letter: Some("B".to_string()),
+                display_name: "Beatriz".to_string(),
+                slug_key: "beatriz".to_string(),
+                gender: Some("F".to_string()),
+                app_id: "20002".to_string(),
+                app_slug: "acme-agent-beatriz".to_string(),
+                app_name: "acme-agent-beatriz".to_string(),
+                bot_login: "acme-agent-beatriz[bot]".to_string(),
+                key_file: "/keys/beatriz.pem".to_string(),
+                html_url: String::new(),
+                created_at: String::new(),
+            },
+        );
+
+        let expected = "acme-agent-alejandro[bot],acme-agent-beatriz[bot],acme-agent-carlos[bot]";
+        assert_eq!(
+            pool_trusted_agent_logins(&pool),
+            vec![
+                "acme-agent-alejandro[bot]",
+                "acme-agent-beatriz[bot]",
+                "acme-agent-carlos[bot]",
+            ]
+        );
+
+        let single_shell = format_pool_env(
+            &pool,
+            "acme/demo",
+            Some("alejandro"),
+            PoolEnvFormat::Shell,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(single_shell.contains(&format!(
+            "export FABRICA_TRUSTED_AGENT_LOGINS='{expected}'\n"
+        )));
+        assert!(!single_shell.contains("acme-agent-readonly[bot]"));
+
+        let single_dotenv = format_pool_env(
+            &pool,
+            "acme/demo",
+            Some("beatriz"),
+            PoolEnvFormat::Dotenv,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(single_dotenv.contains(&format!("FABRICA_TRUSTED_AGENT_LOGINS={expected}\n")));
+        assert!(!single_dotenv.contains("acme-agent-readonly[bot]"));
+
+        let full_dotenv =
+            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Dotenv, true, None).unwrap();
+        assert!(full_dotenv.contains(&format!("FABRICA_TRUSTED_AGENT_LOGINS={expected}\n")));
+        assert!(!full_dotenv.contains("acme-agent-readonly[bot]"));
+
+        let full_shell =
+            format_pool_env(&pool, "acme/demo", None, PoolEnvFormat::Shell, true, None).unwrap();
+        for line in full_shell.lines() {
+            assert!(
+                line.contains(&format!("FABRICA_TRUSTED_AGENT_LOGINS='{expected}' ")),
+                "missing trusted logins on line: {line}"
+            );
+            assert!(!line.contains("acme-agent-readonly[bot]"));
+        }
     }
 
     #[test]
