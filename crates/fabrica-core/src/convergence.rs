@@ -1193,14 +1193,9 @@ pub fn find_timed_out_pr_assignees(
     Some(current_assignees.to_vec())
 }
 
-/// Determines whether a PR branch needs a `main` sync based on GitHub mergeability and Git ancestry.
-pub fn is_pr_behind_or_conflicted(
-    detail: &AgentPullRequestDetail,
-    origin_main_is_ancestor: bool,
-) -> bool {
-    if !origin_main_is_ancestor {
-        return true;
-    }
+/// Returns `true` when GitHub itself reports the PR as conflicted or behind its base branch
+/// (`mergeable == Some(false)` or `mergeable_state` in `dirty | behind | conflicting`).
+pub fn is_pr_github_behind_or_conflicted(detail: &AgentPullRequestDetail) -> bool {
     if detail.mergeable == Some(false) {
         return true;
     }
@@ -1210,6 +1205,50 @@ pub fn is_pr_behind_or_conflicted(
             "dirty" | "behind" | "conflicting"
         )
     })
+}
+
+/// Determines whether a PR branch needs a `main` sync based on GitHub mergeability and Git ancestry.
+pub fn is_pr_behind_or_conflicted(
+    detail: &AgentPullRequestDetail,
+    origin_main_is_ancestor: bool,
+) -> bool {
+    !origin_main_is_ancestor || is_pr_github_behind_or_conflicted(detail)
+}
+
+/// Returns `true` when Stage 5c would only sync due to Git ancestry (`!origin_main_is_ancestor`)
+/// while GitHub reports the PR cleanly mergeable and Stage 6b has not already rejected this head
+/// SHA with a base-conflict or out-of-date error.
+pub fn is_ancestry_only_stage5c_sync(
+    detail: &AgentPullRequestDetail,
+    origin_main_is_ancestor: bool,
+    stage6_base_sync_required: bool,
+) -> bool {
+    !origin_main_is_ancestor
+        && !is_pr_github_behind_or_conflicted(detail)
+        && !stage6_base_sync_required
+}
+
+/// Determines whether Stage 5c must sync with `origin/<default_branch>` before attempting Stage 6.
+///
+/// Normally any PR where `origin/<default_branch>` is not an ancestor or where GitHub reports
+/// `dirty`/`behind`/`conflicting` (`mergeable == Some(false)`) syncs first. When the sync is
+/// ancestry-only (GitHub reports the PR cleanly mergeable), the PR already carries a valid
+/// SHA-pinned Stage 6 human merge approval, and Stage 6b has not yet rejected this head SHA for a
+/// base conflict or out-of-date branch, Stage 5c skips the eager merge commit so Stage 6b can merge
+/// directly without invalidating the human's SHA-pinned approval.
+pub fn needs_stage5c_sync(
+    detail: &AgentPullRequestDetail,
+    origin_main_is_ancestor: bool,
+    has_sha_pinned_human_merge_approval: bool,
+    stage6_base_sync_required: bool,
+) -> bool {
+    if is_pr_github_behind_or_conflicted(detail) {
+        return true;
+    }
+    if origin_main_is_ancestor {
+        return false;
+    }
+    stage6_base_sync_required || !has_sha_pinned_human_merge_approval
 }
 
 // ---------- Stage 4 Unified Diff Line Map & Inline/Folded Review Builder ----------
@@ -3126,5 +3165,77 @@ index 1111111..2222222 100644
         assert!(!entries[3].resolved);
         assert!(entries[4].body.contains("`review:501`"));
         assert!(entries[5].body.contains("`review:503`"));
+    }
+
+    fn detail_with_mergeability(
+        mergeable: Option<bool>,
+        mergeable_state: Option<&str>,
+    ) -> AgentPullRequestDetail {
+        AgentPullRequestDetail {
+            pr: AgentPullRequest {
+                number: 411,
+                title: "chore(config): update config".to_string(),
+                body: "Closes #408".to_string(),
+                state: "open".to_string(),
+                head_ref: "issue/408-config".to_string(),
+                head_sha: SHA_1.to_string(),
+                base_ref: "main".to_string(),
+                author: Some("agent-alpha".to_string()),
+                labels: vec![],
+                assignees: vec![],
+            },
+            mergeable,
+            mergeable_state: mergeable_state.map(ToString::to_string),
+            review_decision: Some("APPROVED".to_string()),
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn needs_stage5c_sync_skips_ancestry_only_sync_for_clean_human_approved_pr() {
+        let clean = detail_with_mergeability(Some(true), Some("clean"));
+
+        assert!(!is_pr_github_behind_or_conflicted(&clean));
+        assert!(is_ancestry_only_stage5c_sync(&clean, false, false));
+        // Clean PR behind origin/main by ancestry only skips sync when human merge approval is pinned.
+        assert!(!needs_stage5c_sync(&clean, false, true, false));
+        // Without a pinned human merge approval, eager ancestry sync still runs.
+        assert!(needs_stage5c_sync(&clean, false, false, false));
+        // After a Stage 6b BaseConflictOrOutOfDate rejection, sync is forced even with human approval.
+        assert!(!is_ancestry_only_stage5c_sync(&clean, false, true));
+        assert!(needs_stage5c_sync(&clean, false, true, true));
+        // When origin/main is already an ancestor and GitHub is clean, no sync is needed.
+        assert!(!needs_stage5c_sync(&clean, true, false, false));
+        assert!(!needs_stage5c_sync(&clean, true, true, true));
+    }
+
+    #[test]
+    fn needs_stage5c_sync_always_syncs_when_github_reports_behind_dirty_or_conflicting() {
+        for (mergeable, state) in [
+            (Some(true), Some("behind")),
+            (Some(true), Some("BEHIND")),
+            (Some(true), Some("dirty")),
+            (Some(true), Some("conflicting")),
+            (Some(false), Some("clean")),
+            (Some(false), None),
+        ] {
+            let detail = detail_with_mergeability(mergeable, state);
+            assert!(
+                is_pr_github_behind_or_conflicted(&detail),
+                "expected GitHub behind/conflicted for mergeable={mergeable:?}, state={state:?}"
+            );
+            assert!(
+                !is_ancestry_only_stage5c_sync(&detail, false, false),
+                "GitHub behind/conflicted must not be treated as ancestry-only"
+            );
+            assert!(
+                needs_stage5c_sync(&detail, false, true, false),
+                "human approval must not bypass GitHub behind/conflicted sync"
+            );
+            assert!(
+                needs_stage5c_sync(&detail, true, true, false),
+                "GitHub behind/conflicted must sync even when local ancestry claims up-to-date"
+            );
+        }
     }
 }
