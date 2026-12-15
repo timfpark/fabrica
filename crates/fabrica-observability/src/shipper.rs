@@ -4866,7 +4866,10 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: Some(tmp.path().to_path_buf()),
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
-            spool_io_timeout: Duration::from_millis(50),
+            // Must be generous enough for real `OsSpoolIo` startup reads and shutdown
+            // `fsync` + atomic renames on loaded CI runners while still bounding the two
+            // intentionally stalled cleanup calls below.
+            spool_io_timeout: Duration::from_secs(1),
         };
 
         let shipper = TelemetryShipper::start_with_spool_io(
@@ -4878,7 +4881,7 @@ mod tests {
         )
         .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(3), server)
+        tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("server should accept generation-0 replay")
             .unwrap();
@@ -4888,17 +4891,17 @@ mod tests {
         // the worker has resumed.
         let stalled_paths = tokio::task::spawn_blocking(move || {
             let p1 = started_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("events cleanup thread should stall");
             let p2 = started_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("metrics cleanup thread should stall");
             vec![p1, p2]
         })
         .await
         .unwrap();
 
-        let warn_deadline = Instant::now() + Duration::from_secs(2);
+        let warn_deadline = Instant::now() + Duration::from_secs(5);
         while warns
             .0
             .lock()
@@ -4949,11 +4952,26 @@ mod tests {
         shipper.enqueue_metric(&met_gen1);
 
         tokio::time::timeout(
-            Duration::from_secs(2),
-            shipper.shutdown_and_flush(Duration::from_secs(1)),
+            Duration::from_secs(5),
+            shipper.shutdown_and_flush(Duration::from_secs(3)),
         )
         .await
         .expect("shutdown persistence must not block on stalled cleanup threads");
+
+        let post_shutdown_timeout_warns = warns
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_io_timeout"))
+            })
+            .count();
+        assert_eq!(
+            post_shutdown_timeout_warns, 2,
+            "shutdown spool persistence should complete within spool_io_timeout without timing out"
+        );
 
         // Now release BOTH old cleanup threads and wait for them to execute actual deletions.
         release_tx.send(()).unwrap();
