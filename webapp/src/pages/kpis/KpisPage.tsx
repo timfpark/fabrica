@@ -119,90 +119,159 @@ export function KpisPage() {
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
   const conwipRequestSeqRef = useRef<number>(0);
+  const conwipInFlightRef = useRef<{
+    readonly key: string;
+    readonly seq: number;
+  } | null>(null);
+  const conwipPendingRefreshRef = useRef<boolean>(false);
   const conwipDebounceTimerRef = useRef<number | null>(null);
   const conwipMaxWaitTimerRef = useRef<number | null>(null);
 
-  const loadKpis = useCallback((): Promise<void> => {
+  const clearConwipTimers = useCallback((): void => {
+    if (conwipDebounceTimerRef.current !== null) {
+      window.clearTimeout(conwipDebounceTimerRef.current);
+      conwipDebounceTimerRef.current = null;
+    }
+    if (conwipMaxWaitTimerRef.current !== null) {
+      window.clearTimeout(conwipMaxWaitTimerRef.current);
+      conwipMaxWaitTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshLiveConwip = useCallback(async (): Promise<void> => {
+    const targetKey = currentScopeKey;
+    if (
+      conwipInFlightRef.current !== null &&
+      conwipInFlightRef.current.key === targetKey
+    ) {
+      conwipPendingRefreshRef.current = true;
+      return;
+    }
+
+    let shouldFetch = true;
+    while (shouldFetch) {
+      shouldFetch = false;
+      clearConwipTimers();
+      conwipPendingRefreshRef.current = false;
+      const conwipSeq = conwipRequestSeqRef.current + 1;
+      conwipRequestSeqRef.current = conwipSeq;
+      conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
+      const { from, to } = getTimeBounds();
+
+      let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
+      try {
+        result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
+      } finally {
+        if (conwipInFlightRef.current?.seq === conwipSeq) {
+          conwipInFlightRef.current = null;
+        }
+      }
+
+      if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
+        return;
+      }
+
+      setConwipState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            capacity: result.data.conwip_capacity ?? null,
+            error: null,
+          };
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          capacity: retainPrevious ? prev.capacity : null,
+          error: result.error,
+        };
+      });
+
+      if (conwipPendingRefreshRef.current) {
+        conwipPendingRefreshRef.current = false;
+        shouldFetch = true;
+      }
+    }
+  }, [
+    clearConwipTimers,
+    currentScopeKey,
+    filters.repo,
+    filters.agent,
+    getTimeBounds,
+  ]);
+
+  const loadKpis = useCallback(async (): Promise<void> => {
+    clearConwipTimers();
+    conwipPendingRefreshRef.current = false;
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
     const conwipSeq = conwipRequestSeqRef.current + 1;
     conwipRequestSeqRef.current = conwipSeq;
     const targetKey = currentScopeKey;
+    conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
     const { from, to } = getTimeBounds();
-    return fetchKpisSummary(filters.repo, filters.agent, from, to).then(
-      (result) => {
-        if (!activeRef.current) {
-          return;
-        }
-        if (requestSeqRef.current === requestSeq) {
-          setSummaryState((prev) => {
-            if (result.data !== null) {
-              return {
-                key: targetKey,
-                summary: result.data,
-                error: null,
-              };
-            }
-            const retainPrevious =
-              !result.notFound && prev !== null && prev.key === targetKey;
-            return {
-              key: targetKey,
-              summary: retainPrevious ? prev.summary : null,
-              error: result.error,
-            };
-          });
-        }
-        if (conwipRequestSeqRef.current === conwipSeq) {
-          setConwipState((prev) => {
-            if (result.data !== null) {
-              return {
-                key: targetKey,
-                capacity: result.data.conwip_capacity ?? null,
-                error: null,
-              };
-            }
-            const retainPrevious =
-              !result.notFound && prev !== null && prev.key === targetKey;
-            return {
-              key: targetKey,
-              capacity: retainPrevious ? prev.capacity : null,
-              error: result.error,
-            };
-          });
-        }
-      },
-    );
-  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
 
-  const refreshLiveConwip = useCallback((): Promise<void> => {
-    const conwipSeq = conwipRequestSeqRef.current + 1;
-    conwipRequestSeqRef.current = conwipSeq;
-    const targetKey = currentScopeKey;
-    const { from, to } = getTimeBounds();
-    return fetchKpisSummary(filters.repo, filters.agent, from, to).then(
-      (result) => {
-        if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
-          return;
-        }
-        setConwipState((prev) => {
-          if (result.data !== null) {
-            return {
-              key: targetKey,
-              capacity: result.data.conwip_capacity ?? null,
-              error: null,
-            };
-          }
-          const retainPrevious =
-            !result.notFound && prev !== null && prev.key === targetKey;
+    let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
+    try {
+      result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
+    } finally {
+      if (conwipInFlightRef.current?.seq === conwipSeq) {
+        conwipInFlightRef.current = null;
+      }
+    }
+
+    if (!activeRef.current) {
+      return;
+    }
+    if (requestSeqRef.current === requestSeq) {
+      setSummaryState((prev) => {
+        if (result.data !== null) {
           return {
             key: targetKey,
-            capacity: retainPrevious ? prev.capacity : null,
-            error: result.error,
+            summary: result.data,
+            error: null,
           };
-        });
-      },
-    );
-  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          summary: retainPrevious ? prev.summary : null,
+          error: result.error,
+        };
+      });
+    }
+    if (conwipRequestSeqRef.current === conwipSeq) {
+      setConwipState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            capacity: result.data.conwip_capacity ?? null,
+            error: null,
+          };
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          capacity: retainPrevious ? prev.capacity : null,
+          error: result.error,
+        };
+      });
+      if (conwipPendingRefreshRef.current) {
+        conwipPendingRefreshRef.current = false;
+        void refreshLiveConwip();
+      }
+    }
+  }, [
+    clearConwipTimers,
+    currentScopeKey,
+    filters.repo,
+    filters.agent,
+    getTimeBounds,
+    refreshLiveConwip,
+  ]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -211,8 +280,11 @@ export function KpisPage() {
       activeRef.current = false;
       requestSeqRef.current += 1;
       conwipRequestSeqRef.current += 1;
+      conwipInFlightRef.current = null;
+      conwipPendingRefreshRef.current = false;
+      clearConwipTimers();
     };
-  }, [loadKpis]);
+  }, [loadKpis, clearConwipTimers]);
 
   useEffect(() => {
     return subscribeToRefresh((reason) => {
@@ -224,17 +296,6 @@ export function KpisPage() {
   }, [subscribeToRefresh, loadKpis]);
 
   useEffect(() => {
-    const clearConwipTimers = (): void => {
-      if (conwipDebounceTimerRef.current !== null) {
-        window.clearTimeout(conwipDebounceTimerRef.current);
-        conwipDebounceTimerRef.current = null;
-      }
-      if (conwipMaxWaitTimerRef.current !== null) {
-        window.clearTimeout(conwipMaxWaitTimerRef.current);
-        conwipMaxWaitTimerRef.current = null;
-      }
-    };
-
     const flushConwipRefresh = (): void => {
       clearConwipTimers();
       void refreshLiveConwip();
@@ -279,7 +340,7 @@ export function KpisPage() {
       unsubscribe();
       clearConwipTimers();
     };
-  }, [subscribeToStream, filters.repo, refreshLiveConwip]);
+  }, [subscribeToStream, filters.repo, refreshLiveConwip, clearConwipTimers]);
 
   const handleRetry = useCallback(() => {
     setSummaryState((prev) =>

@@ -2885,4 +2885,294 @@ describe("KpisPage (/kpis)", () => {
       screen.queryByText("Unable to load engineering KPIs"),
     ).not.toBeInTheDocument();
   });
+
+  it("coalesces overlapping Band 1 refreshes during sustained SSE traffic and slow summary responses so capacity updates before traffic stops", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        const callNumber = kpisSummaryCalls;
+        const activeByCall: Record<number, number> = {
+          1: 2,
+          2: 5,
+          3: 6,
+          4: 7,
+        };
+        const active = activeByCall[callNumber] ?? 7;
+        const buildResponse = () =>
+          new Response(
+            JSON.stringify(
+              makeKpisSummary({
+                merged_prs: callNumber === 1 ? 12 : 99,
+                conwip_capacity: makeConwipCapacity({
+                  active_conwip: active,
+                  in_flight_count: active,
+                  awaiting_human_merge_count: 0,
+                  max_active_backlog_items: 8,
+                }),
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+
+        if (callNumber === 1) {
+          return buildResponse();
+        }
+        // Delay Band 1 summary responses by 7s (> 5s max-wait bound).
+        return new Promise<Response>((resolve) => {
+          window.setTimeout(() => {
+            resolve(buildResponse());
+          }, 7_000);
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(kpisSummaryCalls).toBe(1);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    const stream = StubEventSource.instances[0]!;
+    const emitHeartbeat = async (seq: number) => {
+      await act(async () => {
+        stream.emitNamedEvent(
+          SSE_EVENT_FLEET_UPDATED,
+          { agent: makeFleet().agents[seq % 2]! },
+          String(100 + seq),
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    };
+
+    // t=0..5s: continuous 1s heartbeats trigger the first Band 1 refresh at the 5s max-wait bound.
+    for (let sec = 0; sec < 5; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(kpisSummaryCalls).toBe(2);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+
+    // t=5..10s: next 5s max-wait fires while call #2 (7s response) is still in flight.
+    // Must coalesce as pending without starting an overlapping call #3 that would invalidate call #2.
+    for (let sec = 5; sec < 10; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(kpisSummaryCalls).toBe(2);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+
+    // t=10..12s: heartbeats continue without pause; at t=12s call #2 resolves,
+    // updating Band 1 capacity BEFORE traffic stops and dispatching the coalesced call #3.
+    await emitHeartbeat(10);
+    await emitHeartbeat(11);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("5 / 8");
+    expect(kpisSummaryCalls).toBe(3);
+    // Band 2-3 windowed metrics remain untouched by Band 1 refreshes.
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // t=12..19s: traffic remains continuous; call #3 is never invalidated by the t=17s max-wait,
+    // resolves at t=19s to 6 / 8, and kicks off coalesced call #4.
+    for (let sec = 12; sec < 19; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("6 / 8");
+    expect(kpisSummaryCalls).toBe(4);
+
+    // Stop traffic at t=19s; call #4 resolves at t=26s with no further fetches afterward.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_000);
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("7 / 8");
+    expect(kpisSummaryCalls).toBe(4);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(kpisSummaryCalls).toBe(4);
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+  });
+
+  it("discards an in-flight slow Band 1 refresh and cancels its coalesced follow-up when scope changes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let allReposSummaryCalls = 0;
+    let demoSummaryCalls = 0;
+    let resolveStaleAllReposConwip: ((response: Response) => void) | null =
+      null;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        const repo = url.searchParams.get("repo");
+        if (repo === "octo/demo") {
+          demoSummaryCalls += 1;
+          return new Response(
+            JSON.stringify(
+              makeKpisSummary({
+                conwip_capacity: makeConwipCapacity({
+                  active_conwip: 1,
+                  in_flight_count: 1,
+                  awaiting_human_merge_count: 0,
+                  escalated_count: 0,
+                  max_active_backlog_items: 3,
+                  repos_with_cap: 1,
+                  repos_total: 1,
+                  repos: [
+                    {
+                      repo: "octo/demo",
+                      active_conwip: 1,
+                      in_flight_count: 1,
+                      awaiting_human_merge_count: 0,
+                      escalated_count: 0,
+                      max_active_backlog_items: 3,
+                      cap_conflict: false,
+                      over_capacity: false,
+                    },
+                  ],
+                }),
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        allReposSummaryCalls += 1;
+        if (allReposSummaryCalls === 1) {
+          return new Response(JSON.stringify(makeKpisSummary()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStaleAllReposConwip = resolve;
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+
+    const stream = StubEventSource.instances[0]!;
+
+    // Trigger an in-flight Band 1 refresh for All repositories, then queue a pending coalesced refresh.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "200",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(allReposSummaryCalls).toBe(2);
+    expect(resolveStaleAllReposConwip).not.toBeNull();
+
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[1]! },
+        "201",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    // Coalesced while request #2 is still in flight.
+    expect(allReposSummaryCalls).toBe(2);
+
+    // Switch scope to octo/demo before the All-repos refresh resolves.
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await act(async () => {
+      fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(demoSummaryCalls).toBe(1);
+    expect(screen.getByTestId("conwip-repo-octo/demo")).toHaveTextContent(
+      "1 / 3",
+    );
+
+    // Late resolution of the superseded All-repos refresh must be discarded and must not launch a follow-up.
+    await act(async () => {
+      resolveStaleAllReposConwip!(
+        new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: 7,
+                in_flight_count: 7,
+                awaiting_human_merge_count: 0,
+                max_active_backlog_items: 8,
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(screen.getByTestId("conwip-repo-octo/demo")).toHaveTextContent(
+      "1 / 3",
+    );
+    expect(screen.queryByTestId("conwip-aggregate")).not.toBeInTheDocument();
+    expect(allReposSummaryCalls).toBe(2);
+    expect(demoSummaryCalls).toBe(1);
+  });
 });
