@@ -11,6 +11,9 @@ use fabrica_core::agent::{
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
 use fabrica_core::backlog::BacklogMutation;
+use fabrica_core::completion::{
+    PrMergeFailureKind, evaluate_human_merge_gate, human_merge_approval_candidates,
+};
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
@@ -20,9 +23,10 @@ use fabrica_core::convergence::{
     count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
-    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
-    is_post_rerun_snapshot_stale, is_pr_behind_or_conflicted, latest_check_runs_by_name,
-    select_aggregate_ci_failure_class, summarize_check_runs,
+    has_non_infra_ci_failures, has_pending_main_baseline_for_failures,
+    is_ancestry_only_stage5c_sync, is_check_completed, is_post_rerun_snapshot_stale,
+    latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -155,6 +159,7 @@ impl IssueAgentRunner {
         let mut seen_completed_checks: HashSet<(String, u64, u32)> = HashSet::new();
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
+        let mut base_sync_required_heads: HashSet<String> = HashSet::new();
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut prev_stage: Option<Stage> = None;
 
@@ -1539,7 +1544,50 @@ impl IssueAgentRunner {
 
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
-            if !is_pr_behind_or_conflicted(&merge_detail, origin_main_is_ancestor) {
+            let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
+            let mut preverified_human_merge_approver: Option<String> = None;
+
+            if is_ancestry_only_stage5c_sync(
+                &merge_detail,
+                origin_main_is_ancestor,
+                stage6_base_sync_required,
+            ) && !human_merge_approval_candidates(&pr_author, &current_head_sha, &reviews)
+                .is_empty()
+            {
+                let live_issue = self
+                    .ports
+                    .github
+                    .get_issue_uncached(&self.ctx.repo, issue.number)
+                    .await
+                    .unwrap_or_else(|_| issue.clone());
+                let diff_snapshot = self.ports.git.compute_pr_diff(
+                    worktree.path(),
+                    &merge_detail.pr.base_ref,
+                    &current_head_sha,
+                )?;
+                let gate_decision = evaluate_human_merge_gate(
+                    &diff_snapshot.changed_files,
+                    &self.config.merge.require_human_paths,
+                    &merge_detail.pr.labels,
+                    &live_issue.labels,
+                );
+                if gate_decision.requires_human_merge {
+                    preverified_human_merge_approver = self
+                        .resolve_authorized_human_merge_approver(
+                            &pr_author,
+                            &current_head_sha,
+                            &reviews,
+                        )
+                        .await?;
+                }
+            }
+
+            if !needs_stage5c_sync(
+                &merge_detail,
+                origin_main_is_ancestor,
+                preverified_human_merge_approver.is_some(),
+                stage6_base_sync_required,
+            ) {
                 let merge_race_retries = merge_race_retries_by_head
                     .get(&current_head_sha)
                     .copied()
@@ -1558,6 +1606,7 @@ impl IssueAgentRunner {
                         sync_attempts: counts.sync_attempts,
                         merge_race_retries,
                         max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
+                        preverified_human_merge_approver,
                         issue_budget,
                         prev_stage,
                     })
@@ -1565,8 +1614,13 @@ impl IssueAgentRunner {
                 {
                     Stage6Outcome::Completed(outcome) => return Ok(outcome),
                     Stage6Outcome::RetryConvergence(retry) => {
-                        merge_race_retries_by_head
-                            .insert(current_head_sha, merge_race_retries.saturating_add(1));
+                        merge_race_retries_by_head.insert(
+                            current_head_sha.clone(),
+                            merge_race_retries.saturating_add(1),
+                        );
+                        if retry.failure_kind == PrMergeFailureKind::BaseConflictOrOutOfDate {
+                            base_sync_required_heads.insert(current_head_sha);
+                        }
                         issue = retry.issue;
                         issue_comment_entries = retry.issue_comment_entries;
                         issue_budget = retry.issue_budget;

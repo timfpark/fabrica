@@ -43,6 +43,7 @@ pub(crate) struct Stage6Context {
     pub sync_attempts: u32,
     pub merge_race_retries: u32,
     pub max_merge_race_retries: u32,
+    pub preverified_human_merge_approver: Option<String>,
     pub issue_budget: IssueCreditBudget,
     pub prev_stage: Option<Stage>,
 }
@@ -50,6 +51,7 @@ pub(crate) struct Stage6Context {
 pub(crate) struct Stage6RetryState {
     pub issue: AgentIssue,
     pub feature_worktree: Option<Box<dyn WorktreeLease>>,
+    pub failure_kind: PrMergeFailureKind,
     pub issue_comment_entries: Vec<CommentEntry>,
     pub issue_budget: IssueCreditBudget,
     pub prev_stage: Option<Stage>,
@@ -61,6 +63,48 @@ pub(crate) enum Stage6Outcome {
 }
 
 impl IssueAgentRunner {
+    /// Resolves the first non-author, non-bot reviewer with repository write permission whose
+    /// latest decisive PR review is `APPROVED` pinned to `head_sha`.
+    pub(crate) async fn resolve_authorized_human_merge_approver(
+        &self,
+        pr_author: &str,
+        head_sha: &str,
+        reviews: &[PrReview],
+    ) -> Result<Option<String>, AgentError> {
+        let candidates = human_merge_approval_candidates(pr_author, head_sha, reviews);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let mut perm_cache: HashMap<String, bool> = HashMap::new();
+        let mut write_authorized: BTreeSet<String> = BTreeSet::new();
+        for candidate in &candidates {
+            let key = candidate.to_ascii_lowercase();
+            let has_write = if let Some(&cached) = perm_cache.get(&key) {
+                cached
+            } else {
+                let allowed = self
+                    .ports
+                    .github
+                    .user_has_write_permission(&self.ctx.repo, candidate)
+                    .await?;
+                perm_cache.insert(key, allowed);
+                allowed
+            };
+            if has_write {
+                write_authorized.insert(candidate.clone());
+                break;
+            }
+        }
+
+        Ok(find_authorized_human_merge_approver(
+            pr_author,
+            head_sha,
+            reviews,
+            &write_authorized,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handoff_for_human_merge(
         &self,
@@ -278,34 +322,13 @@ impl IssueAgentRunner {
 
         let mut human_merge_approver: Option<String> = None;
         if gate_decision.requires_human_merge {
-            let candidates = human_merge_approval_candidates(&pr_author, &head_sha, &s6.reviews);
-            let mut perm_cache: HashMap<String, bool> = HashMap::new();
-            let mut write_authorized: BTreeSet<String> = BTreeSet::new();
-            for candidate in &candidates {
-                let key = candidate.to_ascii_lowercase();
-                let has_write = if let Some(&cached) = perm_cache.get(&key) {
-                    cached
-                } else {
-                    let allowed = self
-                        .ports
-                        .github
-                        .user_has_write_permission(&self.ctx.repo, candidate)
-                        .await?;
-                    perm_cache.insert(key, allowed);
-                    allowed
-                };
-                if has_write {
-                    write_authorized.insert(candidate.clone());
-                    break;
+            human_merge_approver = match s6.preverified_human_merge_approver {
+                Some(approver) => Some(approver),
+                None => {
+                    self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
+                        .await?
                 }
-            }
-
-            human_merge_approver = find_authorized_human_merge_approver(
-                &pr_author,
-                &head_sha,
-                &s6.reviews,
-                &write_authorized,
-            );
+            };
 
             if human_merge_approver.is_none() {
                 return self
@@ -415,6 +438,7 @@ impl IssueAgentRunner {
                             Stage6RetryState {
                                 issue: live_issue,
                                 feature_worktree,
+                                failure_kind,
                                 issue_comment_entries: s6.issue_comment_entries,
                                 issue_budget: s6.issue_budget,
                                 prev_stage: s6.prev_stage,
