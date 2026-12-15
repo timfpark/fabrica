@@ -3041,9 +3041,6 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
             ]
             .iter()
             .any(|needle| msg_lower.contains(needle))
-                || (mentions_blocked_by
-                    && msg_lower.contains("not available")
-                    && !msg_lower.contains("temporarily"))
         })
 }
 
@@ -5163,6 +5160,10 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"SERVICE_UNAVAILABLE","path":["repository","issues","nodes",0,"blockedBy"],"message":"blockedBy backend is not available"}]}"#,
         );
+        let field_untyped_service_unavailable = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"blockedBy backend is not available"}]}"#,
+        );
 
         let client = GhClient::with_executor(
             MockGhExecutor::new(vec![
@@ -5172,6 +5173,7 @@ X-RateLimit-Remaining: 4990\r\n\
                 field_rate_limited,
                 field_untyped_operational,
                 field_service_unavailable,
+                field_untyped_service_unavailable,
             ]),
             None,
             SecretRedactor::new(),
@@ -5207,6 +5209,7 @@ X-RateLimit-Remaining: 4990\r\n\
             "acme/rate-limited",
             "acme/untyped-operational",
             "acme/service-unavailable",
+            "acme/untyped-service-unavailable",
         ] {
             let err = client
                 .probe_work_graph_capabilities(repo)
