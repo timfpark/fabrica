@@ -2,29 +2,27 @@ import { useMemo, useState } from "react";
 import { DataTable, dataTableClasses, StateNotice } from "../components";
 import { cx } from "../lib/cx";
 import { formatDurationMs, formatPercent } from "../lib/format";
-import {
-  computeDistributionTotalMs,
-  computePhaseWaitBarLayout,
-} from "./phaseWaitGeometry";
+import { computePhaseWaitBarLayout } from "./phaseWaitGeometry";
 import type {
-  ActiveWorkSummary,
   PhaseBreakdownSummary,
-  PhaseBucket,
+  PhaseWaitBucketId,
 } from "./phaseWaitGeometry";
 import styles from "./PhaseWaitStackedBar.module.css";
 
 export interface PhaseWaitStackedBarProps {
   readonly breakdown: PhaseBreakdownSummary;
   readonly mergedPrs?: number | undefined;
-  readonly activeWork?: ActiveWorkSummary | undefined;
 }
 
-const BUCKET_CLASS_MAP: Readonly<Record<PhaseBucket, string | undefined>> = {
+const BUCKET_CLASS_MAP: Readonly<
+  Record<PhaseWaitBucketId, string | undefined>
+> = {
   pre_claim_triage_wait: styles["phaseTriage"],
   pre_claim_backlog_wait: styles["phaseBacklog"],
-  active_agent_execution: styles["phaseExecution"],
-  remote_ci_wait: styles["phaseCi"],
-  peer_review_queue_wait: styles["phaseReview"],
+  first_pass_active_agent_execution: styles["phaseExecution"],
+  first_pass_remote_ci_wait: styles["phaseCi"],
+  first_pass_peer_review_queue_wait: styles["phaseReview"],
+  rework: styles["phaseRework"],
   human_wait: styles["phaseHuman"],
   unattributed_gap: styles["phaseGap"],
 };
@@ -40,43 +38,27 @@ function formatCount(value: number): string {
   return COUNT_FORMATTER.format(value);
 }
 
-function formatActiveWorkStatusParts(activeWork: ActiveWorkSummary): string {
-  const parts: string[] = [];
-  if (activeWork.in_progress_count > 0) {
-    parts.push(`${formatCount(activeWork.in_progress_count)} in progress`);
-  }
-  if (activeWork.awaiting_human_merge_count > 0) {
-    parts.push(
-      `${formatCount(activeWork.awaiting_human_merge_count)} awaiting human merge`,
-    );
-  }
-  if (activeWork.escalated_count > 0) {
-    parts.push(`${formatCount(activeWork.escalated_count)} escalated`);
-  }
-  return parts.join(", ");
-}
-
 export function PhaseWaitStackedBar({
   breakdown,
   mergedPrs,
-  activeWork,
 }: PhaseWaitStackedBarProps) {
   const layout = useMemo(
     () => computePhaseWaitBarLayout(breakdown),
     [breakdown],
   );
 
-  const [hoveredBucket, setHoveredBucket] = useState<PhaseBucket | null>(null);
-  const [pinnedBucket, setPinnedBucket] = useState<PhaseBucket | null>(null);
+  const [hoveredBucket, setHoveredBucket] = useState<PhaseWaitBucketId | null>(
+    null,
+  );
+  const [pinnedBucket, setPinnedBucket] = useState<PhaseWaitBucketId | null>(
+    null,
+  );
 
   const activeBucket = hoveredBucket ?? pinnedBucket;
   const activeEntry =
     activeBucket !== null
       ? (layout.buckets.find((entry) => entry.bucket === activeBucket) ?? null)
       : null;
-
-  const rework = breakdown.rework_ms;
-  const reworkTotalMs = computeDistributionTotalMs(rework);
 
   const excludedUntrackedCount =
     mergedPrs !== undefined && mergedPrs > layout.sampledCount
@@ -85,16 +67,16 @@ export function PhaseWaitStackedBar({
 
   const svgAriaLabel = useMemo(() => {
     if (layout.totalMeanMs <= 0) {
-      return "7-bucket phase-wait breakdown chart: no phase durations recorded";
+      return "8-bucket phase-wait breakdown chart: no phase durations recorded";
     }
     const summaryParts = layout.segments.map(
       (segment) =>
         `${segment.label} ${formatDurationMs(segment.meanMs)} (${formatPercent(segment.share)})`,
     );
-    return `7-bucket additive mean phase-wait breakdown totaling ${formatDurationMs(layout.totalMeanMs)}: ${summaryParts.join(", ")}`;
+    return `8-bucket additive mean phase-wait breakdown totaling ${formatDurationMs(layout.totalMeanMs)}: ${summaryParts.join(", ")}`;
   }, [layout]);
 
-  function handleTogglePin(bucket: PhaseBucket): void {
+  function handleTogglePin(bucket: PhaseWaitBucketId): void {
     setPinnedBucket((current) => (current === bucket ? null : bucket));
   }
 
@@ -182,36 +164,53 @@ export function PhaseWaitStackedBar({
           >
             {activeEntry !== null ? (
               <>
-                <span className={styles["inspectorTitle"]}>
-                  <span
-                    className={cx(
-                      styles["swatch"],
-                      BUCKET_CLASS_MAP[activeEntry.bucket],
-                    )}
-                    aria-hidden="true"
-                  />
-                  {activeEntry.label}
-                </span>
-                <div className={styles["inspectorMetrics"]}>
-                  <span>{`Mean ${formatDurationMs(activeEntry.meanMs)} (${formatPercent(activeEntry.share)})`}</span>
-                  <span>{`Total ${formatDurationMs(activeEntry.totalMs)}`}</span>
-                  <span>{`p50 ${formatDurationMs(activeEntry.distribution.p50_ms)}`}</span>
-                  <span>{`p90 ${formatDurationMs(activeEntry.distribution.p90_ms)}`}</span>
-                  <span>{`p95 ${formatDurationMs(activeEntry.distribution.p95_ms)}`}</span>
-                  <span>{`n=${activeEntry.distribution.count}`}</span>
+                <div className={styles["inspectorMain"]}>
+                  <span className={styles["inspectorTitle"]}>
+                    <span
+                      className={cx(
+                        styles["swatch"],
+                        BUCKET_CLASS_MAP[activeEntry.bucket],
+                      )}
+                      aria-hidden="true"
+                    />
+                    {activeEntry.label}
+                  </span>
+                  <div className={styles["inspectorMetrics"]}>
+                    <span>{`Mean ${formatDurationMs(activeEntry.meanMs)} (${formatPercent(activeEntry.share)})`}</span>
+                    <span>{`Total ${formatDurationMs(activeEntry.totalMs)}`}</span>
+                    <span>{`p50 ${formatDurationMs(activeEntry.distribution.p50_ms)}`}</span>
+                    <span>{`p90 ${formatDurationMs(activeEntry.distribution.p90_ms)}`}</span>
+                    <span>{`p95 ${formatDurationMs(activeEntry.distribution.p95_ms)}`}</span>
+                    <span>{`n=${activeEntry.distribution.count}`}</span>
+                  </div>
                 </div>
+                {activeEntry.bucket === "rework" ? (
+                  <div
+                    className={styles["reworkSubAttribution"]}
+                    data-testid="phase-wait-rework-subattribution"
+                  >
+                    <span className={styles["reworkSubLabel"]}>
+                      Rework sub-attribution (mean / issue):
+                    </span>
+                    <div className={styles["inspectorMetrics"]}>
+                      <span>{`Execution ${formatDurationMs(layout.reworkSubAttribution.execution.mean_ms)}`}</span>
+                      <span>{`CI ${formatDurationMs(layout.reworkSubAttribution.ci.mean_ms)}`}</span>
+                      <span>{`Review queue ${formatDurationMs(layout.reworkSubAttribution.reviewQueue.mean_ms)}`}</span>
+                    </div>
+                  </div>
+                ) : null}
               </>
             ) : (
-              <>
+              <div className={styles["inspectorMain"]}>
                 <span className={styles["inspectorTitle"]}>
-                  Per-issue additive mean across 7 phase buckets
+                  Per-issue additive mean across 8 phase buckets
                 </span>
                 <div className={styles["inspectorMetrics"]}>
                   <span>{`Mean ${formatDurationMs(layout.totalMeanMs)}`}</span>
                   <span>{`Total ${formatDurationMs(layout.totalCumulativeMs)}`}</span>
                   <span>Select or hover a phase bucket to inspect</span>
                 </div>
-              </>
+              </div>
             )}
           </div>
 
@@ -252,7 +251,7 @@ export function PhaseWaitStackedBar({
         </div>
       )}
 
-      <DataTable caption="7-bucket wall-clock phase-wait distributions">
+      <DataTable caption="8-bucket wall-clock phase-wait distributions">
         <thead>
           <tr>
             <th scope="col">Phase bucket</th>
@@ -324,106 +323,6 @@ export function PhaseWaitStackedBar({
           ))}
         </tbody>
       </DataTable>
-
-      <aside
-        className={styles["reworkCallout"]}
-        aria-label="Orthogonal rework duration"
-        data-testid="rework-callout"
-      >
-        <div className={styles["reworkHeader"]}>
-          <h3 className={styles["reworkTitle"]}>
-            Rework time (orthogonal to stacked bar)
-          </h3>
-          <p className={styles["reworkNote"]}>
-            Measured separately across Stage 5 rework cycles so it is never
-            double-counted inside the 7-bucket wall-clock breakdown above.
-          </p>
-        </div>
-        <div className={styles["reworkStats"]}>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>Mean / issue</span>
-            <span>{formatDurationMs(rework.mean_ms)}</span>
-          </div>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>Total</span>
-            <span>{formatDurationMs(reworkTotalMs)}</span>
-          </div>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>p50</span>
-            <span>{formatDurationMs(rework.p50_ms)}</span>
-          </div>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>p90</span>
-            <span>{formatDurationMs(rework.p90_ms)}</span>
-          </div>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>p95</span>
-            <span>{formatDurationMs(rework.p95_ms)}</span>
-          </div>
-          <div className={styles["reworkStatItem"]}>
-            <span className={styles["reworkStatLabel"]}>Samples</span>
-            <span>{rework.count}</span>
-          </div>
-        </div>
-      </aside>
-
-      {activeWork !== undefined ? (
-        <aside
-          className={cx(
-            styles["activeWorkCallout"],
-            activeWork.issue_count === 0 && styles["activeWorkCalloutEmpty"],
-          )}
-          aria-label="Active and escalated in-flight work"
-          data-testid="active-work-callout"
-        >
-          <div className={styles["activeWorkHeader"]}>
-            <h3 className={styles["activeWorkTitle"]}>
-              Active & escalated in-flight work (excluded from merged breakdown)
-            </h3>
-            <p className={styles["activeWorkNote"]}>
-              {activeWork.issue_count > 0
-                ? `Live cumulative time across ${formatCount(activeWork.issue_count)} open ${activeWork.issue_count === 1 ? "issue" : "issues"} (${formatActiveWorkStatusParts(activeWork)}). Tracked separately so unfinished work does not distort merged-issue distributions.`
-                : "No active, awaiting-human-merge, or escalated issues are currently in flight for this scope. The 7-bucket breakdown above reflects merged issues only."}
-            </p>
-          </div>
-          {activeWork.issue_count > 0 ? (
-            <div className={styles["activeWorkStats"]}>
-              <div className={styles["activeWorkStatItem"]}>
-                <span className={styles["activeWorkStatLabel"]}>
-                  In-flight issues
-                </span>
-                <span>{formatCount(activeWork.issue_count)}</span>
-              </div>
-              <div className={styles["activeWorkStatItem"]}>
-                <span className={styles["activeWorkStatLabel"]}>
-                  Agent execution (total)
-                </span>
-                <span>
-                  {formatDurationMs(activeWork.total_active_agent_execution_ms)}
-                </span>
-              </div>
-              <div className={styles["activeWorkStatItem"]}>
-                <span className={styles["activeWorkStatLabel"]}>
-                  Human wait (total)
-                </span>
-                <span>{formatDurationMs(activeWork.total_human_wait_ms)}</span>
-              </div>
-              <div className={styles["activeWorkStatItem"]}>
-                <span className={styles["activeWorkStatLabel"]}>
-                  Awaiting merge
-                </span>
-                <span>
-                  {formatCount(activeWork.awaiting_human_merge_count)}
-                </span>
-              </div>
-              <div className={styles["activeWorkStatItem"]}>
-                <span className={styles["activeWorkStatLabel"]}>Escalated</span>
-                <span>{formatCount(activeWork.escalated_count)}</span>
-              </div>
-            </div>
-          ) : null}
-        </aside>
-      ) : null}
     </div>
   );
 }

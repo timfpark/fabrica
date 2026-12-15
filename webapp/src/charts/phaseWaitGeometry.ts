@@ -1,80 +1,158 @@
 import type { components } from "../api/client";
 
-export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
   components["schemas"]["PhaseBreakdownSummary"];
 export type PhaseBucket = components["schemas"]["PhaseBucket"];
 
-export type PhaseBreakdownBucketKey =
-  | "pre_claim_triage_wait_ms"
-  | "pre_claim_backlog_wait_ms"
-  | "active_agent_execution_ms"
-  | "remote_ci_wait_ms"
-  | "peer_review_queue_wait_ms"
-  | "human_wait_ms"
-  | "unattributed_gap_ms";
-
-export interface PhaseWaitBucketSpec {
+export interface PhaseSpanBucketSpec {
   readonly bucket: PhaseBucket;
-  readonly key: PhaseBreakdownBucketKey;
   readonly label: string;
   readonly shortLabel: string;
 }
 
 /**
- * The 7 additive wall-clock phase buckets per ADR 0007 / ADR 0008.
- * `rework_ms` is intentionally excluded here because it is orthogonal to the
- * 7-bucket decomposition and must never be double-counted in the stacked bar.
+ * The 7 raw wall-clock phase-span buckets used by individual issue Gantt
+ * timelines (`PhaseSpan.bucket`).
  */
-export const PHASE_WAIT_BUCKETS: ReadonlyArray<PhaseWaitBucketSpec> = [
+export const PHASE_SPAN_BUCKETS: ReadonlyArray<PhaseSpanBucketSpec> = [
   {
     bucket: "pre_claim_triage_wait",
-    key: "pre_claim_triage_wait_ms",
     label: "Pre-claim triage wait",
     shortLabel: "Triage wait",
   },
   {
     bucket: "pre_claim_backlog_wait",
-    key: "pre_claim_backlog_wait_ms",
     label: "Pre-claim backlog wait",
     shortLabel: "Backlog wait",
   },
   {
     bucket: "active_agent_execution",
-    key: "active_agent_execution_ms",
     label: "Active agent execution",
     shortLabel: "Agent execution",
   },
   {
     bucket: "remote_ci_wait",
-    key: "remote_ci_wait_ms",
     label: "Remote CI wait",
     shortLabel: "CI wait",
   },
   {
     bucket: "peer_review_queue_wait",
-    key: "peer_review_queue_wait_ms",
     label: "Peer review queue wait",
     shortLabel: "Review queue",
   },
   {
     bucket: "human_wait",
-    key: "human_wait_ms",
     label: "Human wait",
     shortLabel: "Human wait",
   },
   {
     bucket: "unattributed_gap",
-    key: "unattributed_gap_ms",
     label: "Unattributed gap",
     shortLabel: "Unattributed",
   },
 ];
 
+export type PhaseWaitBucketId =
+  | "pre_claim_triage_wait"
+  | "pre_claim_backlog_wait"
+  | "first_pass_active_agent_execution"
+  | "first_pass_remote_ci_wait"
+  | "first_pass_peer_review_queue_wait"
+  | "rework"
+  | "human_wait"
+  | "unattributed_gap";
+
+export type PhaseBreakdownBucketKey =
+  | "pre_claim_triage_wait_ms"
+  | "pre_claim_backlog_wait_ms"
+  | "first_pass_active_agent_execution_ms"
+  | "first_pass_remote_ci_wait_ms"
+  | "first_pass_peer_review_queue_wait_ms"
+  | "rework_ms"
+  | "human_wait_ms"
+  | "unattributed_gap_ms";
+
+export interface PhaseWaitBucketSpec {
+  readonly bucket: PhaseWaitBucketId;
+  readonly key: PhaseBreakdownBucketKey;
+  readonly fallbackKey?:
+    | "active_agent_execution_ms"
+    | "remote_ci_wait_ms"
+    | "peer_review_queue_wait_ms";
+  readonly label: string;
+  readonly shortLabel: string;
+}
+
+/**
+ * The 8 strictly additive Option A wall-clock phase buckets per ADR 0018 §3.3.
+ * Splits backward-loop `Rework` cleanly out of first-pass Execution, CI Wait,
+ * and Review Queue so all 8 bucket means sum to 100% of sampled Lead Time
+ * with zero double-counting.
+ */
+export const PHASE_WAIT_BUCKETS: ReadonlyArray<PhaseWaitBucketSpec> = [
+  {
+    bucket: "pre_claim_triage_wait",
+    key: "pre_claim_triage_wait_ms",
+    label: "Pre-claim Triage",
+    shortLabel: "Pre-claim Triage",
+  },
+  {
+    bucket: "pre_claim_backlog_wait",
+    key: "pre_claim_backlog_wait_ms",
+    label: "Pre-claim Backlog",
+    shortLabel: "Pre-claim Backlog",
+  },
+  {
+    bucket: "first_pass_active_agent_execution",
+    key: "first_pass_active_agent_execution_ms",
+    fallbackKey: "active_agent_execution_ms",
+    label: "First-pass Execution",
+    shortLabel: "First-pass Execution",
+  },
+  {
+    bucket: "first_pass_remote_ci_wait",
+    key: "first_pass_remote_ci_wait_ms",
+    fallbackKey: "remote_ci_wait_ms",
+    label: "First-pass CI Wait",
+    shortLabel: "First-pass CI Wait",
+  },
+  {
+    bucket: "first_pass_peer_review_queue_wait",
+    key: "first_pass_peer_review_queue_wait_ms",
+    fallbackKey: "peer_review_queue_wait_ms",
+    label: "First-pass Review Queue",
+    shortLabel: "First-pass Review Queue",
+  },
+  {
+    bucket: "rework",
+    key: "rework_ms",
+    label: "Rework",
+    shortLabel: "Rework",
+  },
+  {
+    bucket: "human_wait",
+    key: "human_wait_ms",
+    label: "Human Wait",
+    shortLabel: "Human Wait",
+  },
+  {
+    bucket: "unattributed_gap",
+    key: "unattributed_gap_ms",
+    label: "Unattributed Gap",
+    shortLabel: "Unattributed Gap",
+  },
+];
+
+export interface ReworkSubAttribution {
+  readonly execution: DurationDistribution;
+  readonly ci: DurationDistribution;
+  readonly reviewQueue: DurationDistribution;
+}
+
 export interface PhaseWaitBucketEntry {
-  readonly bucket: PhaseBucket;
+  readonly bucket: PhaseWaitBucketId;
   readonly key: PhaseBreakdownBucketKey;
   readonly label: string;
   readonly shortLabel: string;
@@ -106,12 +184,21 @@ export interface PhaseWaitBarLayout {
   readonly sampledCount: number;
   readonly buckets: ReadonlyArray<PhaseWaitBucketEntry>;
   readonly segments: ReadonlyArray<PhaseWaitSegment>;
+  readonly reworkSubAttribution: ReworkSubAttribution;
 }
 
 export const DEFAULT_PHASE_BAR_VIEWBOX_WIDTH = 640;
 export const DEFAULT_PHASE_BAR_VIEWBOX_HEIGHT = 36;
 export const DEFAULT_PHASE_BAR_HEIGHT = 24;
 export const DEFAULT_PHASE_BAR_MIN_SEGMENT_WIDTH = 8;
+
+const EMPTY_DISTRIBUTION: DurationDistribution = {
+  count: 0,
+  mean_ms: null,
+  p50_ms: null,
+  p90_ms: null,
+  p95_ms: null,
+};
 
 function sanitizeMeanMs(value: number | null | undefined): number {
   if (
@@ -123,6 +210,21 @@ function sanitizeMeanMs(value: number | null | undefined): number {
     return 0;
   }
   return value;
+}
+
+function resolveBucketDistribution(
+  breakdown: PhaseBreakdownSummary,
+  spec: PhaseWaitBucketSpec,
+  hasPositiveRework: boolean,
+): DurationDistribution {
+  const direct = breakdown[spec.key];
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (spec.fallbackKey !== undefined && !hasPositiveRework) {
+    return breakdown[spec.fallbackKey];
+  }
+  return EMPTY_DISTRIBUTION;
 }
 
 /**
@@ -146,7 +248,7 @@ export function computeDistributionTotalMs(
 }
 
 /**
- * Pure-math layout for the 7-bucket stacked phase-wait SVG bar.
+ * Pure-math layout for the Option A 8-bucket stacked phase-wait SVG bar.
  * Allocates horizontal widths from additive `mean_ms` proportions while
  * clamping very small positive buckets to `minSegmentWidth` without overlapping
  * adjacent segments or overflowing `viewBoxWidth`.
@@ -173,8 +275,20 @@ export function computePhaseWaitBarLayout(
     options.minSegmentWidth ?? DEFAULT_PHASE_BAR_MIN_SEGMENT_WIDTH,
   );
 
+  const hasPositiveRework = sanitizeMeanMs(breakdown.rework_ms.mean_ms) > 0;
+  const reworkSubAttribution: ReworkSubAttribution = {
+    execution: breakdown.rework_active_agent_execution_ms ?? EMPTY_DISTRIBUTION,
+    ci: breakdown.rework_remote_ci_wait_ms ?? EMPTY_DISTRIBUTION,
+    reviewQueue:
+      breakdown.rework_peer_review_queue_wait_ms ?? EMPTY_DISTRIBUTION,
+  };
+
   const rawMeans = PHASE_WAIT_BUCKETS.map((spec) => {
-    const distribution = breakdown[spec.key];
+    const distribution = resolveBucketDistribution(
+      breakdown,
+      spec,
+      hasPositiveRework,
+    );
     return {
       spec,
       distribution,
@@ -218,6 +332,7 @@ export function computePhaseWaitBarLayout(
       sampledCount,
       buckets,
       segments: [],
+      reworkSubAttribution,
     };
   }
 
@@ -234,6 +349,7 @@ export function computePhaseWaitBarLayout(
       sampledCount,
       buckets,
       segments: [{ ...single, x: 0, width: viewBoxWidth }],
+      reworkSubAttribution,
     };
   }
 
@@ -244,7 +360,7 @@ export function computePhaseWaitBarLayout(
 
   // Iteratively lock segments whose proportional share would fall below
   // `effectiveMinWidth`, then distribute remaining width across unlocked ones.
-  const lockedWidths = new Map<PhaseBucket, number>();
+  const lockedWidths = new Map<PhaseWaitBucketId, number>();
   let unlocked = positiveBuckets.slice();
   let remainingWidth = viewBoxWidth;
 
@@ -321,5 +437,6 @@ export function computePhaseWaitBarLayout(
     sampledCount,
     buckets,
     segments,
+    reworkSubAttribution,
   };
 }

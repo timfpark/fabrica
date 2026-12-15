@@ -8,7 +8,6 @@ import {
   PHASE_WAIT_BUCKETS,
 } from "./phaseWaitGeometry";
 import type {
-  ActiveWorkSummary,
   DurationDistribution,
   PhaseBreakdownSummary,
 } from "./phaseWaitGeometry";
@@ -35,12 +34,26 @@ function makeEmptyBreakdown(): PhaseBreakdownSummary {
     active_agent_execution_ms: dist(null),
     remote_ci_wait_ms: dist(null),
     peer_review_queue_wait_ms: dist(null),
+    first_pass_active_agent_execution_ms: dist(null),
+    first_pass_remote_ci_wait_ms: dist(null),
+    first_pass_peer_review_queue_wait_ms: dist(null),
+    rework_active_agent_execution_ms: dist(null),
+    rework_remote_ci_wait_ms: dist(null),
+    rework_peer_review_queue_wait_ms: dist(null),
     human_wait_ms: dist(null),
     unattributed_gap_ms: dist(null),
     rework_ms: dist(null),
   };
 }
 
+/**
+ * Exact Option A 8-bucket additive breakdown summing to 1_000_000ms mean Lead Time:
+ * - triage (60k) + backlog (120k)
+ * - first-pass execution (200k) + first-pass CI (130k) + first-pass review (190k)
+ * - rework (200k = exec 100k + CI 50k + review 50k)
+ * - human (90k) + unattributed (10k)
+ * Raw totals: execution=300k, CI=180k, review=240k (never double-counted).
+ */
 function makeFullBreakdown(): PhaseBreakdownSummary {
   return {
     pre_claim_triage_wait_ms: dist(60_000),
@@ -48,24 +61,35 @@ function makeFullBreakdown(): PhaseBreakdownSummary {
     active_agent_execution_ms: dist(300_000),
     remote_ci_wait_ms: dist(180_000),
     peer_review_queue_wait_ms: dist(240_000),
+    first_pass_active_agent_execution_ms: dist(200_000),
+    first_pass_remote_ci_wait_ms: dist(130_000),
+    first_pass_peer_review_queue_wait_ms: dist(190_000),
+    rework_ms: dist(200_000),
+    rework_active_agent_execution_ms: dist(100_000),
+    rework_remote_ci_wait_ms: dist(50_000),
+    rework_peer_review_queue_wait_ms: dist(50_000),
     human_wait_ms: dist(90_000),
     unattributed_gap_ms: dist(10_000),
-    rework_ms: dist(450_000, { count: 2 }),
   };
 }
 
 describe("computePhaseWaitBarLayout", () => {
-  it("computes contiguous 7-bucket geometry summing to viewBoxWidth and excludes orthogonal rework_ms", () => {
+  it("computes contiguous 8-bucket Option A geometry summing to 100% of Lead Time with zero double-counting", () => {
     const breakdown = makeFullBreakdown();
     const layout = computePhaseWaitBarLayout(breakdown);
 
-    expect(PHASE_WAIT_BUCKETS).toHaveLength(7);
+    expect(PHASE_WAIT_BUCKETS).toHaveLength(8);
     expect(layout.totalMeanMs).toBe(1_000_000);
     expect(layout.totalCumulativeMs).toBe(5_000_000);
     expect(layout.sampledCount).toBe(5);
-    expect(layout.segments).toHaveLength(7);
-    expect(computeDistributionTotalMs(breakdown.rework_ms)).toBe(900_000);
+    expect(layout.segments).toHaveLength(8);
+    expect(computeDistributionTotalMs(breakdown.rework_ms)).toBe(1_000_000);
     expect(computeDistributionTotalMs(dist(null))).toBeNull();
+
+    // Rework sub-attribution mirrors exact backend rework_*_ms distributions.
+    expect(layout.reworkSubAttribution.execution.mean_ms).toBe(100_000);
+    expect(layout.reworkSubAttribution.ci.mean_ms).toBe(50_000);
+    expect(layout.reworkSubAttribution.reviewQueue.mean_ms).toBe(50_000);
 
     const totalShare = layout.segments.reduce((sum, seg) => sum + seg.share, 0);
     expect(totalShare).toBeCloseTo(1, 6);
@@ -86,15 +110,11 @@ describe("computePhaseWaitBarLayout", () => {
   });
 
   it("handles zero-total breakdown cleanly with no segments", () => {
-    const breakdown: PhaseBreakdownSummary = {
-      ...makeEmptyBreakdown(),
-      rework_ms: dist(120_000),
-    };
-    const layout = computePhaseWaitBarLayout(breakdown);
+    const layout = computePhaseWaitBarLayout(makeEmptyBreakdown());
 
     expect(layout.totalMeanMs).toBe(0);
     expect(layout.segments).toHaveLength(0);
-    expect(layout.buckets).toHaveLength(7);
+    expect(layout.buckets).toHaveLength(8);
     for (const bucket of layout.buckets) {
       expect(bucket.share).toBe(0);
     }
@@ -103,13 +123,15 @@ describe("computePhaseWaitBarLayout", () => {
   it("handles single-bucket breakdown by spanning full viewBoxWidth", () => {
     const breakdown: PhaseBreakdownSummary = {
       ...makeEmptyBreakdown(),
-      active_agent_execution_ms: dist(240_000),
+      first_pass_active_agent_execution_ms: dist(240_000),
     };
     const layout = computePhaseWaitBarLayout(breakdown);
 
     expect(layout.totalMeanMs).toBe(240_000);
     expect(layout.segments).toHaveLength(1);
-    expect(layout.segments[0]!.bucket).toBe("active_agent_execution");
+    expect(layout.segments[0]!.bucket).toBe(
+      "first_pass_active_agent_execution",
+    );
     expect(layout.segments[0]!.x).toBe(0);
     expect(layout.segments[0]!.width).toBe(DEFAULT_PHASE_BAR_VIEWBOX_WIDTH);
     expect(layout.segments[0]!.share).toBe(1);
@@ -119,7 +141,7 @@ describe("computePhaseWaitBarLayout", () => {
     const breakdown: PhaseBreakdownSummary = {
       ...makeEmptyBreakdown(),
       pre_claim_triage_wait_ms: dist(1),
-      active_agent_execution_ms: dist(10_000_000),
+      first_pass_active_agent_execution_ms: dist(10_000_000),
       unattributed_gap_ms: dist(2),
     };
     const layout = computePhaseWaitBarLayout(breakdown, {
@@ -145,30 +167,36 @@ describe("computePhaseWaitBarLayout", () => {
 });
 
 describe("PhaseWaitStackedBar component", () => {
-  it("renders strictly geometric SVG with zero inline styles, HTML legend, companion table, and orthogonal rework callout", () => {
+  it("renders strictly geometric 8-bucket SVG with zero inline styles, HTML legend, companion table, and no retired callouts", () => {
     const { container } = render(
       <PhaseWaitStackedBar breakdown={makeFullBreakdown()} />,
     );
 
     const svg = screen.getByRole("img", {
-      name: /7-bucket additive mean phase-wait breakdown/,
+      name: /8-bucket additive mean phase-wait breakdown/,
     });
     expect(svg.tagName.toLowerCase()).toBe("svg");
 
     // Strictly geometric SVG: rects, lines, and native titles only — no <text> elements.
     expect(svg.querySelectorAll("text")).toHaveLength(0);
-    // 1 background track + 7 segment rects.
-    expect(svg.querySelectorAll("rect")).toHaveLength(8);
-    expect(svg.querySelectorAll("title")).toHaveLength(7);
-    expect(svg.querySelectorAll("line")).toHaveLength(6);
+    // 1 background track + 8 segment rects.
+    expect(svg.querySelectorAll("rect")).toHaveLength(9);
+    expect(svg.querySelectorAll("title")).toHaveLength(8);
+    expect(svg.querySelectorAll("line")).toHaveLength(7);
 
     // Strict CSP invariant: zero inline style attributes anywhere.
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
 
-    // Companion table renders all 7 phase buckets, Mean / issue, Total, and percentile columns.
+    // Legend renders all 8 additive buckets.
+    const legendButtons = screen
+      .getByRole("list", { name: "Phase-wait legend" })
+      .querySelectorAll("button");
+    expect(legendButtons).toHaveLength(8);
+
+    // Companion table renders all 8 Option A buckets.
     expect(
       screen.getByRole("table", {
-        name: "7-bucket wall-clock phase-wait distributions",
+        name: "8-bucket wall-clock phase-wait distributions",
       }),
     ).toBeInTheDocument();
     expect(
@@ -177,42 +205,66 @@ describe("PhaseWaitStackedBar component", () => {
     expect(
       screen.getByRole("columnheader", { name: "Total" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Active agent execution")).toBeInTheDocument();
-    expect(screen.getByText("Peer review queue wait")).toBeInTheDocument();
-
-    // Orthogonal rework callout is rendered separately with per-issue mean and cumulative total.
-    const reworkCallout = screen.getByTestId("rework-callout");
-    expect(reworkCallout).toHaveTextContent(
-      /Rework time \(orthogonal to stacked bar\)/,
+    expect(screen.getAllByText("First-pass Execution").length).toBeGreaterThan(
+      0,
     );
-    expect(reworkCallout).toHaveTextContent("7m 30s");
-    expect(reworkCallout).toHaveTextContent("15m 00s");
+    expect(
+      screen.getAllByText("First-pass Review Queue").length,
+    ).toBeGreaterThan(0);
+    expect(screen.getAllByText("Rework").length).toBeGreaterThan(0);
+
+    // Both retired callouts are absent.
+    expect(screen.queryByTestId("rework-callout")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("active-work-callout")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Rework time \(orthogonal to stacked bar\)/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Active & escalated in-flight work/),
+    ).not.toBeInTheDocument();
   });
 
-  it("updates the docked HTML inspector when a legend bucket is focused or clicked", () => {
+  it("displays Rework sub-attribution (Execution / CI / Review queue) in the inspector when Rework is hovered or pinned", () => {
     render(<PhaseWaitStackedBar breakdown={makeFullBreakdown()} />);
 
     const inspector = screen.getByTestId("phase-wait-inspector");
     expect(inspector).toHaveTextContent(
-      /Per-issue additive mean across 7 phase buckets/,
+      /Per-issue additive mean across 8 phase buckets/,
     );
     expect(inspector).toHaveTextContent("Mean 16m 40s");
     expect(inspector).toHaveTextContent("Total 1h 23m");
 
-    const ciButton = screen.getByRole("button", { name: /CI wait/ });
-    fireEvent.click(ciButton);
+    const reworkButton = screen.getByRole("button", { name: /Rework/ });
+    fireEvent.click(reworkButton);
 
+    expect(reworkButton).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("Rework");
+    expect(inspector).toHaveTextContent("Mean 3m 20s (20.0%)");
+    expect(inspector).toHaveTextContent("Total 16m 40s");
+
+    const sub = screen.getByTestId("phase-wait-rework-subattribution");
+    expect(sub).toHaveTextContent("Execution 1m 40s");
+    expect(sub).toHaveTextContent("CI 50.0s");
+    expect(sub).toHaveTextContent("Review queue 50.0s");
+
+    // Switching to a non-rework bucket hides rework sub-attribution.
+    const ciButton = screen.getByRole("button", {
+      name: /First-pass CI Wait/,
+    });
+    fireEvent.click(ciButton);
     expect(ciButton).toHaveAttribute("aria-pressed", "true");
-    expect(inspector).toHaveTextContent("Remote CI wait");
-    expect(inspector).toHaveTextContent("Mean 3m 00s (18.0%)");
-    expect(inspector).toHaveTextContent("Total 15m 00s");
-    expect(inspector).toHaveTextContent("n=5");
+    expect(reworkButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("First-pass CI Wait");
+    expect(inspector).toHaveTextContent("Mean 2m 10s (13.0%)");
+    expect(
+      screen.queryByTestId("phase-wait-rework-subattribution"),
+    ).not.toBeInTheDocument();
 
     // Clicking again unpins back to total view.
     fireEvent.click(ciButton);
     expect(ciButton).toHaveAttribute("aria-pressed", "false");
     expect(inspector).toHaveTextContent(
-      /Per-issue additive mean across 7 phase buckets/,
+      /Per-issue additive mean across 8 phase buckets/,
     );
   });
 
@@ -222,7 +274,7 @@ describe("PhaseWaitStackedBar component", () => {
     );
 
     const svg = screen.getByRole("img", {
-      name: /7-bucket additive mean phase-wait breakdown/,
+      name: /8-bucket additive mean phase-wait breakdown/,
     });
     const inspector = screen.getByTestId("phase-wait-inspector");
 
@@ -234,56 +286,44 @@ describe("PhaseWaitStackedBar component", () => {
       return match!;
     };
 
-    const ciSegment = findSegmentRect("Remote CI wait:");
-    const reviewSegment = findSegmentRect("Peer review queue wait:");
-    const ciButton = screen.getByRole("button", { name: /CI wait/ });
-    const reviewButton = screen.getByRole("button", { name: /Review queue/ });
+    const reworkSegment = findSegmentRect("Rework:");
+    const reviewSegment = findSegmentRect("First-pass Review Queue:");
+    const reworkButton = screen.getByRole("button", { name: /Rework/ });
+    const reviewButton = screen.getByRole("button", {
+      name: /First-pass Review Queue/,
+    });
 
-    expect(ciButton).toHaveAttribute("aria-pressed", "false");
+    // Hovering and clicking Rework SVG segment pins it and shows sub-attribution.
+    fireEvent.mouseEnter(reworkSegment);
+    fireEvent.click(reworkSegment);
+    fireEvent.mouseLeave(reworkSegment);
+
+    expect(reworkButton).toHaveAttribute("aria-pressed", "true");
     expect(reviewButton).toHaveAttribute("aria-pressed", "false");
+    expect(inspector).toHaveTextContent("Mean 3m 20s (20.0%)");
+    expect(
+      screen.getByTestId("phase-wait-rework-subattribution"),
+    ).toHaveTextContent("Execution 1m 40s");
 
-    // Hovering and clicking an SVG segment pins it so it stays shown after mouseLeave.
-    fireEvent.mouseEnter(ciSegment);
-    fireEvent.click(ciSegment);
-    fireEvent.mouseLeave(ciSegment);
-
-    expect(ciButton).toHaveAttribute("aria-pressed", "true");
-    expect(reviewButton).toHaveAttribute("aria-pressed", "false");
-    expect(inspector).toHaveTextContent("Remote CI wait");
-    expect(inspector).toHaveTextContent("Mean 3m 00s (18.0%)");
-    expect(inspector).toHaveTextContent("Total 15m 00s");
-
-    // Clicking another SVG segment transfers the pin and updates legend aria-pressed states.
+    // Clicking another SVG segment transfers the pin.
     fireEvent.click(reviewSegment);
-    expect(ciButton).toHaveAttribute("aria-pressed", "false");
+    expect(reworkButton).toHaveAttribute("aria-pressed", "false");
     expect(reviewButton).toHaveAttribute("aria-pressed", "true");
-    expect(inspector).toHaveTextContent("Peer review queue wait");
-    expect(inspector).toHaveTextContent("Mean 4m 00s (24.0%)");
+    expect(inspector).toHaveTextContent("First-pass Review Queue");
+    expect(inspector).toHaveTextContent("Mean 3m 10s (19.0%)");
 
-    // Clicking the pinned SVG segment again unpins back to the aggregate summary.
+    // Clicking the pinned SVG segment again unpins back to aggregate summary.
     fireEvent.click(reviewSegment);
     expect(reviewButton).toHaveAttribute("aria-pressed", "false");
     expect(inspector).toHaveTextContent(
-      /Per-issue additive mean across 7 phase buckets/,
+      /Per-issue additive mean across 8 phase buckets/,
     );
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
-  it("communicates sample scope for excluded pre-telemetry merges and surfaces active/escalated work separately", () => {
-    const activeWork: ActiveWorkSummary = {
-      issue_count: 2,
-      in_progress_count: 0,
-      awaiting_human_merge_count: 1,
-      escalated_count: 1,
-      total_active_agent_execution_ms: 1_800_000,
-      total_human_wait_ms: 39_600_000,
-    };
+  it("retains the pre-telemetry exclusion transparency note (#241)", () => {
     const { container } = render(
-      <PhaseWaitStackedBar
-        breakdown={makeFullBreakdown()}
-        mergedPrs={9}
-        activeWork={activeWork}
-      />,
+      <PhaseWaitStackedBar breakdown={makeFullBreakdown()} mergedPrs={9} />,
     );
 
     const scopeBanner = screen.getByTestId("phase-wait-scope");
@@ -291,16 +331,7 @@ describe("PhaseWaitStackedBar component", () => {
       /Per-issue means over 5 of 9 merged issues with reconciled phase telemetry \(4 pre-telemetry excluded to prevent zero-dilution\)/,
     );
     expect(scopeBanner).toHaveTextContent(/Cumulative tracked time: 1h 23m/);
-
-    const activeCallout = screen.getByTestId("active-work-callout");
-    expect(activeCallout).toHaveTextContent(
-      /Active & escalated in-flight work \(excluded from merged breakdown\)/,
-    );
-    expect(activeCallout).toHaveTextContent(
-      /1 awaiting human merge, 1 escalated/,
-    );
-    expect(activeCallout).toHaveTextContent("30m 00s");
-    expect(activeCallout).toHaveTextContent("11h 00m");
+    expect(screen.queryByTestId("active-work-callout")).not.toBeInTheDocument();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 
