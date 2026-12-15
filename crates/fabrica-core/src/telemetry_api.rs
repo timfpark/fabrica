@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
 use crate::telemetry::{
@@ -11,8 +12,13 @@ pub use crate::topology::{
     TopologyEdgeDescriptor, TopologyEdgeKind, TopologyLoopDescriptor, TopologyLoopKind,
     TopologyNodeDescriptor, TopologyNodeKind, TopologyNodeLane, TopologyUnitKind,
     UnitTopologyProjection, WorkflowLoopCycleItem, WorkflowStageExecutionRecord,
-    WorkflowTransitionItem, builtin_topology_descriptor, builtin_topology_descriptors,
+    WorkflowTransitionItem, WorkflowUnitAttributionInput, attribute_workflow_unit,
+    builtin_topology_descriptor, builtin_topology_descriptors,
     feature_delivery_topology_descriptor, security_review_topology_descriptor,
+};
+use crate::topology::{
+    ResolvedWaitIntervals, UnitAttributionBounds, attribute_unit_with_waits,
+    correlate_local_gate_repairs, is_active_command_source, split_spans_with_pass_kind,
 };
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -1721,13 +1727,13 @@ pub struct TimelinePhaseBreakdown {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Interval {
-    start_ms: i64,
-    end_ms: i64,
+pub(crate) struct Interval {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
 }
 
 impl Interval {
-    fn new(start_ms: i64, end_ms: i64) -> Option<Self> {
+    pub(crate) fn new(start_ms: i64, end_ms: i64) -> Option<Self> {
         if end_ms > start_ms {
             Some(Self { start_ms, end_ms })
         } else {
@@ -1735,16 +1741,16 @@ impl Interval {
         }
     }
 
-    fn clamp(self, min_ms: i64, max_ms: i64) -> Option<Self> {
+    pub(crate) fn clamp(self, min_ms: i64, max_ms: i64) -> Option<Self> {
         Self::new(self.start_ms.max(min_ms), self.end_ms.min(max_ms))
     }
 
-    const fn duration_ms(self) -> u64 {
+    pub(crate) const fn duration_ms(self) -> u64 {
         (self.end_ms - self.start_ms).cast_unsigned()
     }
 }
 
-fn merge_intervals(mut intervals: Vec<Interval>) -> Vec<Interval> {
+pub(crate) fn merge_intervals(mut intervals: Vec<Interval>) -> Vec<Interval> {
     if intervals.is_empty() {
         return Vec::new();
     }
@@ -1763,7 +1769,7 @@ fn merge_intervals(mut intervals: Vec<Interval>) -> Vec<Interval> {
 }
 
 /// Subtracts sorted, non-overlapping `subtract` intervals from sorted, non-overlapping `source`.
-fn subtract_intervals(source: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
+pub(crate) fn subtract_intervals(source: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
     let mut result = Vec::new();
     for &src in source {
         let mut cur_start = src.start_ms;
@@ -1862,17 +1868,17 @@ fn merge_staged_intervals(mut intervals: Vec<StagedInterval>) -> Vec<StagedInter
     coalesced
 }
 
-fn sum_intervals_ms(intervals: &[Interval]) -> u64 {
+pub(crate) fn sum_intervals_ms(intervals: &[Interval]) -> u64 {
     intervals
         .iter()
         .fold(0u64, |acc, iv| acc.saturating_add(iv.duration_ms()))
 }
 
-fn ms_to_dt(ms: i64) -> DateTime<Utc> {
+pub(crate) fn ms_to_dt(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
-fn is_pr_review_claim(ev: &LogRecord) -> bool {
+pub(crate) fn is_pr_review_claim(ev: &LogRecord) -> bool {
     let target_is_pr = ev
         .fields
         .get("target_type")
@@ -1881,6 +1887,98 @@ fn is_pr_review_claim(ev: &LogRecord) -> bool {
     let stage_is_review =
         ev.stage.as_ref().and_then(StageId::as_known_stage) == Some(Stage::Review);
     target_is_pr || stage_is_review
+}
+
+/// Inclusive-endpoint CI observation window (`end_ms >= start_ms`), preserving valid
+/// zero-duration check completions for chronological ordering and replay deduplication
+/// independently of positive-duration [`Interval`] wait accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CiWindow {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+}
+
+impl CiWindow {
+    pub(crate) fn new(start_ms: i64, end_ms: i64) -> Option<Self> {
+        if end_ms >= start_ms {
+            Some(Self { start_ms, end_ms })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn into_positive_interval(self) -> Option<Interval> {
+        Interval::new(self.start_ms, self.end_ms)
+    }
+}
+
+pub(crate) fn extract_ci_window(ev: &LogRecord) -> Option<CiWindow> {
+    let ev_ms = ev.ts.timestamp_millis();
+    let explicit_window = ev
+        .fields
+        .get(event_fields::CI_STARTED_AT)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .zip(
+            ev.fields
+                .get(event_fields::CI_COMPLETED_AT)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+        )
+        .and_then(|(start_dt, end_dt)| {
+            CiWindow::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
+        });
+
+    explicit_window.or_else(|| {
+        // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks
+        // for legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
+        let wait_ms = ev
+            .fields
+            .get(event_fields::WAIT_MS)
+            .or_else(|| ev.fields.get("ci_wait_ms"))
+            .or_else(|| ev.fields.get(event_fields::DURATION_MS))
+            .and_then(serde_json::Value::as_u64)?;
+        let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
+        let start = ev_ms.saturating_sub(wait_i64);
+        CiWindow::new(start, ev_ms)
+    })
+}
+
+pub(crate) fn extract_ci_interval(ev: &LogRecord) -> Option<Interval> {
+    extract_ci_window(ev).and_then(CiWindow::into_positive_interval)
+}
+
+pub(crate) fn collect_human_label_intervals(
+    github_events: &[StoredGitHubTimelineEvent],
+    min_ms: i64,
+    max_ms: i64,
+) -> Vec<Interval> {
+    let mut intervals = Vec::new();
+    let mut open_human_labels: BTreeMap<String, i64> = BTreeMap::new();
+    for ev in github_events {
+        let Some(label) = ev.label_name.as_deref() else {
+            continue;
+        };
+        let lower = label.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "needs-clarification" | "needs-human") {
+            continue;
+        }
+        let ts_ms = ev.occurred_at.timestamp_millis();
+        if ev.event_type.eq_ignore_ascii_case("labeled") {
+            open_human_labels.entry(lower).or_insert(ts_ms);
+        } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
+            && let Some(start_ms) = open_human_labels.remove(&lower)
+            && let Some(iv) = Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(min_ms, max_ms))
+        {
+            intervals.push(iv);
+        }
+    }
+    for start_ms in open_human_labels.into_values() {
+        if let Some(iv) = Interval::new(start_ms, max_ms).and_then(|i| i.clamp(min_ms, max_ms)) {
+            intervals.push(iv);
+        }
+    }
+    intervals
 }
 
 /// Decomposes sorted runner events and GitHub timeline milestones for an `issue_trace_id`
@@ -1903,7 +2001,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
 
     let first_claimed_ms = runner_events
         .iter()
-        .find(|e| e.event == events::WORK_CLAIMED)
+        .find(|e| e.event == events::WORK_CLAIMED && window_end_at.is_none_or(|end| e.ts <= end))
         .map(|e| e.ts.timestamp_millis().max(created_ms));
 
     let terminal_ms = terminal_at.map(|dt| dt.timestamp_millis().max(created_ms));
@@ -1940,18 +2038,9 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let triage_end_ms =
         inferred_triage_end_ms.map_or(created_ms, |t| t.clamp(created_ms, pre_claim_limit_ms));
 
-    if let Some(iv) = Interval::new(created_ms, triage_end_ms) {
+    let triage_interval = Interval::new(created_ms, triage_end_ms);
+    if let Some(iv) = triage_interval {
         breakdown.pre_claim_triage_wait_ms = iv.duration_ms();
-        breakdown.spans.push(PhaseSpan {
-            bucket: PhaseBucket::PreClaimTriageWait,
-            start_at: ms_to_dt(iv.start_ms),
-            end_at: ms_to_dt(iv.end_ms),
-            duration_ms: iv.duration_ms(),
-            stage: None,
-            pass_kind: None,
-            loop_id: None,
-            loop_cycle: None,
-        });
     }
 
     let pre_claim_backlog_window = Interval::new(triage_end_ms, pre_claim_limit_ms);
@@ -1966,11 +2055,17 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     let mut raw_review_queue = Vec::new();
     let mut raw_human = Vec::new();
 
-    let mut first_rework_ms: Option<i64> = None;
-    let mut rework_rounds: u32 = 0;
+    let local_repair_origins = correlate_local_gate_repairs(&runner_events);
 
-    for ev in &runner_events {
+    for (idx, ev) in runner_events.iter().enumerate() {
         let ev_ms = ev.ts.timestamp_millis();
+        if terminal_ms.is_none() && ev_ms > end_ms {
+            continue;
+        }
+        let effective_stage = local_repair_origins[idx]
+            .as_deref()
+            .and_then(|s| StageId::new(s).ok())
+            .or_else(|| ev.stage.clone());
         match ev.event.as_str() {
             events::COPILOT_COMPLETED => {
                 if let Some(dur) = ev
@@ -1986,7 +2081,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     {
                         raw_active.push(StagedInterval {
                             interval: iv,
-                            stage: ev.stage.clone(),
+                            stage: effective_stage.clone(),
                         });
                     }
                     if let Some(term_ms) = terminal_ms
@@ -2021,12 +2116,6 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         });
                     breakdown.copilot_llm_ms = breakdown.copilot_llm_ms.saturating_add(llm_ms);
                 }
-                if matches!(
-                    ev.stage.as_ref().and_then(StageId::as_known_stage),
-                    Some(Stage::CiFix | Stage::ConflictResolution | Stage::Feedback)
-                ) {
-                    first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
-                }
             }
             events::COMMAND_COMPLETED => {
                 if let Some(dur) = ev
@@ -2040,7 +2129,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         .get(event_fields::SOURCE)
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("");
-                    if source == "runner_gate" {
+                    if is_active_command_source(source) {
                         let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
                         let start = ev_ms.saturating_sub(dur_i64);
                         if let Some(window) = post_claim_window
@@ -2049,7 +2138,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         {
                             raw_active.push(StagedInterval {
                                 interval: iv,
-                                stage: ev.stage.clone(),
+                                stage: effective_stage.clone(),
                             });
                         }
                         if let Some(term_ms) = terminal_ms
@@ -2061,40 +2150,11 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 }
             }
             events::CI_RUN_COMPLETED => {
-                if let Some(window) = post_claim_window {
-                    let explicit_interval = ev
-                        .fields
-                        .get(event_fields::CI_STARTED_AT)
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .zip(
-                            ev.fields
-                                .get(event_fields::CI_COMPLETED_AT)
-                                .and_then(serde_json::Value::as_str)
-                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
-                        )
-                        .and_then(|(start_dt, end_dt)| {
-                            Interval::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
-                        });
-
-                    let interval = explicit_interval.or_else(|| {
-                        // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks
-                        // for legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
-                        let wait_ms = ev
-                            .fields
-                            .get(event_fields::WAIT_MS)
-                            .or_else(|| ev.fields.get("ci_wait_ms"))
-                            .or_else(|| ev.fields.get(event_fields::DURATION_MS))
-                            .and_then(serde_json::Value::as_u64)?;
-                        let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
-                        let start = ev_ms.saturating_sub(wait_i64);
-                        Interval::new(start, ev_ms)
-                    });
-
-                    if let Some(iv) = interval.and_then(|i| i.clamp(window.start_ms, window.end_ms))
-                    {
-                        raw_ci.push(iv);
-                    }
+                if let Some(window) = post_claim_window
+                    && let Some(iv) = extract_ci_interval(ev)
+                        .and_then(|i| i.clamp(window.start_ms, window.end_ms))
+                {
+                    raw_ci.push(iv);
                 }
             }
             events::WORK_CLAIMED if is_pr_review_claim(ev) => {
@@ -2122,63 +2182,17 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                     raw_human.push(iv);
                 }
             }
-            events::REVIEW_SUBMITTED => {
-                if ev
-                    .fields
-                    .get(event_fields::VERDICT)
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|v| {
-                        v.eq_ignore_ascii_case(ReviewVerdict::RequestChanges.as_str())
-                            || v.eq_ignore_ascii_case("changes_requested")
-                    })
-                {
-                    rework_rounds = rework_rounds.saturating_add(1);
-                    first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
-                }
-            }
-            events::STAGE_TRANSITION
-                if ev
-                    .fields
-                    .get("to")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| matches!(s, "ci_fix" | "conflict_resolution")) =>
-            {
-                rework_rounds = rework_rounds.saturating_add(1);
-                first_rework_ms = Some(first_rework_ms.map_or(ev_ms, |cur| cur.min(ev_ms)));
-            }
             _ => {}
         }
     }
 
     // Human-wait label intervals from GitHub timeline (`needs-clarification`, `needs-human`)
     // preserved across `[triage_end_ms, end_ms]` even before `first_claimed_ms` or when unclaimed.
-    let mut open_human_labels: BTreeMap<String, i64> = BTreeMap::new();
-    for ev in &github_events {
-        let Some(label) = ev.label_name.as_deref() else {
-            continue;
-        };
-        let lower = label.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "needs-clarification" | "needs-human") {
-            continue;
-        }
-        let ts_ms = ev.occurred_at.timestamp_millis();
-        if ev.event_type.eq_ignore_ascii_case("labeled") {
-            open_human_labels.entry(lower).or_insert(ts_ms);
-        } else if ev.event_type.eq_ignore_ascii_case("unlabeled")
-            && let Some(start_ms) = open_human_labels.remove(&lower)
-            && let Some(iv) =
-                Interval::new(start_ms, ts_ms).and_then(|i| i.clamp(triage_end_ms, end_ms))
-        {
-            raw_human.push(iv);
-        }
-    }
-    for start_ms in open_human_labels.into_values() {
-        if let Some(iv) =
-            Interval::new(start_ms, end_ms).and_then(|i| i.clamp(triage_end_ms, end_ms))
-        {
-            raw_human.push(iv);
-        }
-    }
+    raw_human.extend(collect_human_label_intervals(
+        &github_events,
+        triage_end_ms,
+        end_ms,
+    ));
 
     // 3. Merge & enforce non-overlapping precedence across `[triage_end_ms, end_ms]`:
     //    active_agent_execution > human_wait > peer_review_queue_wait > remote_ci_wait
@@ -2207,18 +2221,44 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
     breakdown.post_merge_agent_execution_ms =
         sum_intervals_ms(&merge_intervals(raw_post_merge_active));
 
-    let mut all_spans = breakdown.spans;
+    // 4. Deterministic ADR 0017 §2 stage, transition, and loop attribution.
+    let workflow = runner_events
+        .first()
+        .map_or_else(WorkflowId::feature_delivery, |e| e.workflow.clone());
+    let waits = ResolvedWaitIntervals {
+        human: human.clone(),
+        review_queue: review_queue.clone(),
+        ci: ci.clone(),
+    };
+    let merged_ms = input
+        .merged_at
+        .map(|dt| dt.timestamp_millis().max(created_ms));
+    let claim_floor_ms = first_claimed_ms.map(|c| c.min(end_ms));
+    let details = attribute_unit_with_waits(
+        &workflow,
+        &runner_events,
+        UnitAttributionBounds {
+            claim_floor_ms,
+            pre_claim_limit_ms: Some(pre_claim_limit_ms),
+            merged_ms,
+            terminal_ms,
+            window_end_ms: end_ms,
+        },
+        &waits,
+    );
+
+    // 5. Split all 7-bucket spans at `pre_claim_limit_ms` and loop boundaries to assign
+    //    orthogonal `pass_kind`, `loop_id`, and `loop_cycle` without altering any bucket sum.
+    let mut raw_spans: Vec<(PhaseBucket, Interval, Option<StageId>)> = Vec::new();
+    if let Some(iv) = triage_interval {
+        raw_spans.push((PhaseBucket::PreClaimTriageWait, iv, None));
+    }
     for staged in active_staged {
-        all_spans.push(PhaseSpan {
-            bucket: PhaseBucket::ActiveAgentExecution,
-            start_at: ms_to_dt(staged.interval.start_ms),
-            end_at: ms_to_dt(staged.interval.end_ms),
-            duration_ms: staged.interval.duration_ms(),
-            stage: staged.stage,
-            pass_kind: None,
-            loop_id: None,
-            loop_cycle: None,
-        });
+        raw_spans.push((
+            PhaseBucket::ActiveAgentExecution,
+            staged.interval,
+            staged.stage,
+        ));
     }
     for (bucket, list) in [
         (PhaseBucket::PreClaimBacklogWait, &pre_claim_backlog),
@@ -2227,53 +2267,70 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
         (PhaseBucket::RemoteCiWait, &ci),
         (PhaseBucket::UnattributedGap, &unattributed),
     ] {
-        for iv in list {
-            all_spans.push(PhaseSpan {
-                bucket,
-                start_at: ms_to_dt(iv.start_ms),
-                end_at: ms_to_dt(iv.end_ms),
-                duration_ms: iv.duration_ms(),
-                stage: None,
-                pass_kind: None,
-                loop_id: None,
-                loop_cycle: None,
-            });
+        for &iv in list {
+            raw_spans.push((bucket, iv, None));
         }
     }
-    all_spans.sort_by_key(|s| (s.start_at, s.end_at));
-    breakdown.spans = all_spans;
+    breakdown.spans =
+        split_spans_with_pass_kind(raw_spans, pre_claim_limit_ms, end_ms, &details.loop_cycles);
 
-    // 5. Orthogonal rework attribution slice (ADR 0007 + ADR 0018 §3.3 Option A sub-totals).
-    //    `active`, `ci`, and `review_queue` are already mutually disjoint merged interval sets,
-    //    so clamping each to `[rework_start, end_ms]` yields exact non-overlapping sub-totals
-    //    summing identically to `rework_ms` while excluding `human_wait_ms`,
-    //    `unattributed_gap_ms`, and pre-rework `local_check_retry` intra-phase loops.
-    breakdown.rework_rounds = rework_rounds;
-    if let Some(rework_start) = first_rework_ms {
-        let rework_active: Vec<Interval> = active
-            .iter()
-            .copied()
-            .filter_map(|iv| iv.clamp(rework_start, end_ms))
-            .collect();
-        let rework_ci: Vec<Interval> = ci
-            .iter()
-            .copied()
-            .filter_map(|iv| iv.clamp(rework_start, end_ms))
-            .collect();
-        let rework_review_queue: Vec<Interval> = review_queue
-            .iter()
-            .copied()
-            .filter_map(|iv| iv.clamp(rework_start, end_ms))
-            .collect();
-
-        breakdown.rework_active_agent_execution_ms = sum_intervals_ms(&rework_active);
-        breakdown.rework_remote_ci_wait_ms = sum_intervals_ms(&rework_ci);
-        breakdown.rework_peer_review_queue_wait_ms = sum_intervals_ms(&rework_review_queue);
-        breakdown.rework_ms = breakdown
-            .rework_active_agent_execution_ms
-            .saturating_add(breakdown.rework_remote_ci_wait_ms)
-            .saturating_add(breakdown.rework_peer_review_queue_wait_ms);
+    // 6. Derive orthogonal pass-kind partition totals and ADR 0018 §3.3 Option A rework
+    //    sub-totals directly from attributed `PhaseSpan`s (strictly excluding `local_check_retry`,
+    //    `human_wait_ms`, `unattributed_gap_ms`, and post-merge Stage 7 bleed).
+    for span in &breakdown.spans {
+        match span.pass_kind {
+            Some(SpanPassKind::PreClaim) => {
+                if span.bucket == PhaseBucket::HumanWait {
+                    breakdown.pre_claim_human_wait_ms = breakdown
+                        .pre_claim_human_wait_ms
+                        .saturating_add(span.duration_ms);
+                }
+            }
+            Some(SpanPassKind::FirstPass) => {
+                breakdown.first_pass_ms = breakdown.first_pass_ms.saturating_add(span.duration_ms);
+            }
+            Some(SpanPassKind::BackwardLoop) => {
+                breakdown.backward_loop_ms =
+                    breakdown.backward_loop_ms.saturating_add(span.duration_ms);
+                match span.bucket {
+                    PhaseBucket::ActiveAgentExecution => {
+                        breakdown.rework_active_agent_execution_ms = breakdown
+                            .rework_active_agent_execution_ms
+                            .saturating_add(span.duration_ms);
+                    }
+                    PhaseBucket::RemoteCiWait => {
+                        breakdown.rework_remote_ci_wait_ms = breakdown
+                            .rework_remote_ci_wait_ms
+                            .saturating_add(span.duration_ms);
+                    }
+                    PhaseBucket::PeerReviewQueueWait => {
+                        breakdown.rework_peer_review_queue_wait_ms = breakdown
+                            .rework_peer_review_queue_wait_ms
+                            .saturating_add(span.duration_ms);
+                    }
+                    _ => {}
+                }
+            }
+            Some(SpanPassKind::IntraPhaseLoop) => {
+                breakdown.intra_phase_loop_ms = breakdown
+                    .intra_phase_loop_ms
+                    .saturating_add(span.duration_ms);
+            }
+            None => {}
+        }
     }
+
+    breakdown.rework_ms = breakdown
+        .rework_active_agent_execution_ms
+        .saturating_add(breakdown.rework_remote_ci_wait_ms)
+        .saturating_add(breakdown.rework_peer_review_queue_wait_ms);
+    breakdown.rework_rounds = details.backward_loop_cycles;
+    breakdown.backward_loop_cycles = details.backward_loop_cycles;
+    breakdown.intra_phase_loop_cycles = details.intra_phase_loop_cycles;
+    breakdown.loop_breakdown = details.loop_breakdown;
+    breakdown.stage_executions = details.stage_executions;
+    breakdown.transitions = details.transitions;
+    breakdown.loop_cycles = details.loop_cycles;
 
     breakdown
 }
