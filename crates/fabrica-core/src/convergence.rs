@@ -7,6 +7,7 @@ use crate::attempt::{
     is_valid_sha40, latest_author_feedback_marker_at, parse_attempt_markers,
     strip_fenced_code_blocks,
 };
+use crate::diagnostics::is_bot_login;
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
     FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
@@ -606,6 +607,206 @@ pub fn active_changes_requested_reviews<'a>(
 /// Returns `true` if any non-author reviewer's latest decisive review is `CHANGES_REQUESTED`.
 pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bool {
     !active_changes_requested_reviews(pr_author, reviews).is_empty()
+}
+
+/// Returns each non-author automated (`[bot]`) reviewer's latest decisive review when it is
+/// `CHANGES_REQUESTED`, ordered deterministically by `(submitted_at, id)`.
+///
+/// Human (non-bot) reviewers are excluded so human `CHANGES_REQUESTED` reviews continue to
+/// escalate via Stage 5a (`changes_requested_awaiting_reviewer`) rather than stalling in
+/// `needs-review`.
+pub fn active_bot_changes_requested_reviews<'a>(
+    pr_author: &str,
+    reviews: &'a [PrReview],
+) -> Vec<&'a PrReview> {
+    active_changes_requested_reviews(pr_author, reviews)
+        .into_iter()
+        .filter(|r| is_bot_login(&r.author))
+        .collect()
+}
+
+/// Decision for Stage 1 Tier 1a / Tier 2 peer-review routing and stale `needs-review` cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerReviewRoutingDecision {
+    /// Proceed with Stage 4 peer review (claim in Tier 2 or resume in Tier 1a).
+    Proceed,
+    /// Approval quorum is met and no automated (`[bot]`) reviewer holds an active
+    /// `CHANGES_REQUESTED` review; skip Stage 4 and remove stale `needs-review`.
+    SkipAndRemoveNeedsReview,
+    /// `@me` already approved `head_sha` or approval quorum is already met while an automated
+    /// (`[bot]`) reviewer holds an active `CHANGES_REQUESTED` review; skip Stage 4 and keep
+    /// `needs-review`.
+    SkipAlreadySatisfiedKeepNeedsReview,
+    /// `@me` is not an active blocking `[bot]` reviewer and active blocking `[bot]`
+    /// `CHANGES_REQUESTED` reviewers cover the remaining required approval slots; defer to them
+    /// and keep `needs-review`.
+    DeferToBlockingBotReviewers,
+}
+
+/// Result of evaluating Stage 1 Tier 1a / Tier 2 peer-review routing on a PR head SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerReviewRouting {
+    pub decision: PeerReviewRoutingDecision,
+    pub approvals_count: usize,
+    pub active_blocking_bot_reviewers: Vec<String>,
+}
+
+/// Evaluates Stage 1 Tier 1a / Tier 2 peer-review routing and stale `needs-review` reconciliation.
+///
+/// - An active `[bot]` `CHANGES_REQUESTED` reviewer remains eligible (`Proceed`) even when other
+///   peers already satisfied `required_approvals` on `head_sha`, so it can clear its own blocking
+///   review.
+/// - Non-blocking peers never strip `needs-review` while another `[bot]` reviewer holds an active
+///   `CHANGES_REQUESTED` review, and defer when existing approvals plus distinct active blocking
+///   `[bot]` reviewers already cover `required_approvals`.
+/// - When only human (non-bot) `CHANGES_REQUESTED` reviews remain and `required_approvals` is met,
+///   returns `SkipAndRemoveNeedsReview` so Stage 5a escalates `changes_requested_awaiting_reviewer`.
+pub fn evaluate_peer_review_routing(
+    agent_login: &str,
+    pr_author: &str,
+    head_sha: &str,
+    required_approvals: u8,
+    reviews: &[PrReview],
+) -> PeerReviewRouting {
+    let approvers = count_distinct_peer_approvals(pr_author, head_sha, reviews);
+    let approvals_count = approvers.len();
+    let active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews);
+    let active_blocking_bot_reviewers: Vec<String> =
+        active_bot_cr.iter().map(|r| r.author.clone()).collect();
+    let agent_trimmed = agent_login.trim();
+    let agent_lower = agent_trimmed.to_ascii_lowercase();
+
+    let self_is_active_bot_cr = active_bot_cr
+        .iter()
+        .any(|r| r.author.trim().eq_ignore_ascii_case(agent_trimmed));
+    if self_is_active_bot_cr {
+        return PeerReviewRouting {
+            decision: PeerReviewRoutingDecision::Proceed,
+            approvals_count,
+            active_blocking_bot_reviewers,
+        };
+    }
+
+    let required = usize::from(required_approvals);
+    if required == 0 {
+        let decision = if active_bot_cr.is_empty() {
+            PeerReviewRoutingDecision::Proceed
+        } else {
+            PeerReviewRoutingDecision::DeferToBlockingBotReviewers
+        };
+        return PeerReviewRouting {
+            decision,
+            approvals_count,
+            active_blocking_bot_reviewers,
+        };
+    }
+
+    if approvals_count >= required {
+        let decision = if active_bot_cr.is_empty() {
+            PeerReviewRoutingDecision::SkipAndRemoveNeedsReview
+        } else {
+            PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
+        };
+        return PeerReviewRouting {
+            decision,
+            approvals_count,
+            active_blocking_bot_reviewers,
+        };
+    }
+
+    if approvers.contains(&agent_lower) {
+        return PeerReviewRouting {
+            decision: PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview,
+            approvals_count,
+            active_blocking_bot_reviewers,
+        };
+    }
+
+    if !active_bot_cr.is_empty() {
+        let additional_blocking_bots = active_bot_cr
+            .iter()
+            .filter(|r| !approvers.contains(&r.author.trim().to_ascii_lowercase()))
+            .count();
+        if approvals_count.saturating_add(additional_blocking_bots) >= required {
+            return PeerReviewRouting {
+                decision: PeerReviewRoutingDecision::DeferToBlockingBotReviewers,
+                approvals_count,
+                active_blocking_bot_reviewers,
+            };
+        }
+    }
+
+    PeerReviewRouting {
+        decision: PeerReviewRoutingDecision::Proceed,
+        approvals_count,
+        active_blocking_bot_reviewers,
+    }
+}
+
+/// Evaluates Stage 4 Step 7 (`ReviewVerdict::Approve`) approval count and whether `needs-review`
+/// should be removed.
+///
+/// Counts `approving_agent`'s just-submitted approval even under GitHub API read lag, treats
+/// `approving_agent`'s own prior `CHANGES_REQUESTED` review (if any) as superseded, and preserves
+/// `needs-review` whenever any other automated (`[bot]`) reviewer still holds an active
+/// `CHANGES_REQUESTED` review. Human `CHANGES_REQUESTED` reviews do not hold `needs-review` once
+/// `required_approvals` is satisfied so Stage 5a can escalate cleanly.
+pub fn evaluate_post_approval_needs_review(
+    approving_agent: &str,
+    pr_author: &str,
+    reviewed_head_sha: &str,
+    required_approvals: u8,
+    reviews: &[PrReview],
+) -> (usize, bool) {
+    let mut approvers = count_distinct_peer_approvals(pr_author, reviewed_head_sha, reviews);
+    let approving_trimmed = approving_agent.trim();
+    if !approving_trimmed.is_empty() && !approving_trimmed.eq_ignore_ascii_case(pr_author.trim()) {
+        approvers.insert(approving_trimmed.to_ascii_lowercase());
+    }
+    let count = approvers.len();
+    let other_active_bot_cr = active_bot_changes_requested_reviews(pr_author, reviews)
+        .into_iter()
+        .any(|r| !r.author.trim().eq_ignore_ascii_case(approving_trimmed));
+    let remove_needs_review = count >= usize::from(required_approvals) && !other_active_bot_cr;
+    (count, remove_needs_review)
+}
+
+/// Computes the reference start timestamp for bounded waiting on offline active `[bot]`
+/// `CHANGES_REQUESTED` reviewers while a PR carries `needs-review`.
+///
+/// Uses the PR author's latest `type=feedback` `AttemptMarker` comment within the active
+/// `needs-human` reset window when available, falling back to the latest `submitted_at` timestamp
+/// among `active_bot_changes_requested` (or `reset_at`) when no author `type=feedback` marker
+/// exists yet. Advances the start timestamp to `reset_at` (after an authorized human `needs-human`
+/// unlabel) and `ci_ready_at` (when `review.wait_for_ci` gated review eligibility until CI
+/// completed) so neither human resets nor slow CI runs trigger premature escalation.
+pub fn offline_blocking_bot_review_wait_since(
+    pr_author: &str,
+    active_bot_changes_requested: &[&PrReview],
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+    ci_ready_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if active_bot_changes_requested.is_empty() {
+        return None;
+    }
+    let latest_feedback_at = latest_author_feedback_marker_at(pr_author, comments, reset_at);
+    let latest_blocking_review_at = active_bot_changes_requested
+        .iter()
+        .filter_map(|r| r.submitted_at)
+        .max();
+    let base = latest_feedback_at
+        .max(latest_blocking_review_at)
+        .or(reset_at)?;
+    let with_reset = match reset_at {
+        Some(reset) => base.max(reset),
+        None => base,
+    };
+    let effective = match ci_ready_at {
+        Some(ci_at) => with_reset.max(ci_at),
+        None => with_reset,
+    };
+    Some(effective)
 }
 
 /// Returns `true` when `active_changes_requested` is non-empty and every active
@@ -2191,6 +2392,278 @@ mod tests {
             Vec::<&PrReview>::new()
         );
         assert!(!has_active_changes_requested("agent-author", &cleared));
+    }
+
+    #[test]
+    fn peer_review_routing_and_post_approval_preserve_needs_review_for_bot_blockers_only() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+
+        let alejandro_cr = PrReview {
+            id: 101,
+            author: "agent-alejandro[bot]".to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Fix edge case".to_string(),
+            submitted_at: Some(t1),
+        };
+        let carlos_approve = PrReview {
+            id: 102,
+            author: "agent-carlos[bot]".to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "APPROVED".to_string(),
+            commit_id: Some(SHA_2.to_string()),
+            body: "LGTM".to_string(),
+            submitted_at: Some(t2),
+        };
+        let human_cr = PrReview {
+            id: 103,
+            author: "human-reviewer".to_string(),
+            author_association: AuthorAssociation::Owner,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Please clarify".to_string(),
+            submitted_at: Some(t1),
+        };
+
+        // 1. required_approvals == 1, Alejandro[bot] holds active CR, 0 approvals on SHA_2:
+        // Carlos defers, Alejandro proceeds.
+        let cr_only = vec![alejandro_cr.clone()];
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &cr_only,
+            )
+            .decision,
+            PeerReviewRoutingDecision::DeferToBlockingBotReviewers
+        );
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-alejandro[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &cr_only,
+            )
+            .decision,
+            PeerReviewRoutingDecision::Proceed
+        );
+
+        // 2. required_approvals == 1, Carlos already approved SHA_2 while Alejandro still blocks:
+        // Carlos skips WITHOUT removing needs-review; Alejandro remains eligible to Proceed.
+        let race_reviews = vec![alejandro_cr.clone(), carlos_approve.clone()];
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &race_reviews,
+            )
+            .decision,
+            PeerReviewRoutingDecision::SkipAlreadySatisfiedKeepNeedsReview
+        );
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-alejandro[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &race_reviews,
+            )
+            .decision,
+            PeerReviewRoutingDecision::Proceed
+        );
+
+        // Stage 4 post-approval: Carlos approving keeps needs-review while Alejandro blocks;
+        // Alejandro approving supersedes own CR (even under read lag) and removes needs-review.
+        assert_eq!(
+            evaluate_post_approval_needs_review(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &cr_only,
+            ),
+            (1, false)
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(
+                "agent-alejandro[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &cr_only,
+            ),
+            (1, true)
+        );
+
+        // 3. required_approvals == 2, 0 approvals + 1 blocking bot -> Carlos may take 2nd slot,
+        // keeps needs-review on approval; once Carlos approved, Diego defers (1 + 1 >= 2);
+        // Alejandro approves (2/2) and clears needs-review.
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                2,
+                &cr_only,
+            )
+            .decision,
+            PeerReviewRoutingDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                2,
+                &cr_only,
+            ),
+            (1, false)
+        );
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-diego[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                2,
+                &race_reviews,
+            )
+            .decision,
+            PeerReviewRoutingDecision::DeferToBlockingBotReviewers
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(
+                "agent-alejandro[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                2,
+                &race_reviews,
+            ),
+            (2, true)
+        );
+
+        // 4. Human CHANGES_REQUESTED only: peer can claim, approving removes needs-review, and
+        // satisfied quorum removes stale needs-review so Stage 5a escalates to the human.
+        let human_only = vec![human_cr.clone()];
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &human_only,
+            )
+            .decision,
+            PeerReviewRoutingDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_post_approval_needs_review(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &human_only,
+            ),
+            (1, true)
+        );
+        let human_and_carlos = vec![human_cr, carlos_approve];
+        assert_eq!(
+            evaluate_peer_review_routing(
+                "agent-carlos[bot]",
+                "agent-beatriz[bot]",
+                SHA_2,
+                1,
+                &human_and_carlos,
+            )
+            .decision,
+            PeerReviewRoutingDecision::SkipAndRemoveNeedsReview
+        );
+    }
+
+    #[test]
+    fn offline_blocking_bot_review_wait_since_handles_feedback_fallback_reset_and_ci() {
+        let t_rev = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t_fb = Utc.with_ymd_and_hms(2026, 12, 10, 10, 10, 0).unwrap();
+        let t_ci = Utc.with_ymd_and_hms(2026, 12, 10, 10, 15, 0).unwrap();
+        let t_reset = Utc.with_ymd_and_hms(2026, 12, 10, 10, 30, 0).unwrap();
+
+        let blocking = PrReview {
+            id: 201,
+            author: "agent-alejandro[bot]".to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Fix issue".to_string(),
+            submitted_at: Some(t_rev),
+        };
+        let fb_comment = PrConversationComment {
+            id: "fb-1".to_string(),
+            author_login: "agent-beatriz[bot]".to_string(),
+            author_association: AuthorAssociation::Contributor,
+            created_at: t_fb,
+            body: format!(
+                "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_2} from={SHA_1} -->"
+            ),
+        };
+
+        // Empty active bot CR -> None.
+        assert_eq!(
+            offline_blocking_bot_review_wait_since("agent-beatriz[bot]", &[], &[], None, None),
+            None
+        );
+
+        // No feedback marker yet -> falls back to latest active blocking review timestamp.
+        assert_eq!(
+            offline_blocking_bot_review_wait_since(
+                "agent-beatriz[bot]",
+                &[&blocking],
+                &[],
+                None,
+                None,
+            ),
+            Some(t_rev)
+        );
+
+        // Author feedback marker present -> uses feedback timestamp, advanced by CI completion.
+        assert_eq!(
+            offline_blocking_bot_review_wait_since(
+                "agent-beatriz[bot]",
+                &[&blocking],
+                std::slice::from_ref(&fb_comment),
+                None,
+                None,
+            ),
+            Some(t_fb)
+        );
+        assert_eq!(
+            offline_blocking_bot_review_wait_since(
+                "agent-beatriz[bot]",
+                &[&blocking],
+                std::slice::from_ref(&fb_comment),
+                None,
+                Some(t_ci),
+            ),
+            Some(t_ci)
+        );
+
+        // Human `needs-human` unlabel reset advances the wait start so pre-reset markers/reviews
+        // do not immediately re-escalate.
+        assert_eq!(
+            offline_blocking_bot_review_wait_since(
+                "agent-beatriz[bot]",
+                &[&blocking],
+                std::slice::from_ref(&fb_comment),
+                Some(t_reset),
+                Some(t_ci),
+            ),
+            Some(t_reset)
+        );
     }
 
     #[test]
