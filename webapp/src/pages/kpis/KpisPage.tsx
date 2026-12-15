@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
+import {
+  SSE_EVENT_FLEET_UPDATED,
+  SSE_EVENT_LIFECYCLE_UPDATED,
+} from "../../api/stream";
+import { ConwipCapacityBar } from "../../charts/ConwipCapacityBar";
 import { PhaseWaitStackedBar } from "../../charts/PhaseWaitStackedBar";
 import { formatWindowScopeBadge } from "../../charts/throughputGeometry";
 import {
@@ -10,17 +15,19 @@ import {
   RepoBadge,
   StateNotice,
 } from "../../components";
+import { cx } from "../../lib/cx";
 import { formatDurationMs } from "../../lib/format";
 import { useShell } from "../../shell/ShellContext";
 import {
   buildKpisScopeKey,
+  CONWIP_SSE_DEBOUNCE_MS,
   formatCredits,
   formatInteger,
   formatTokensPerMerge,
   sortEscalations,
   sumEscalations,
 } from "./kpiHelpers";
-import type { KpisSummaryResponse } from "./kpiHelpers";
+import type { ConwipCapacitySummary, KpisSummaryResponse } from "./kpiHelpers";
 import { CiBaselinesPanel } from "./BaselinesPanels";
 import { ReviewEffectivenessPanel } from "./ReviewEffectivenessPanel";
 import { ThroughputPanel } from "./ThroughputPanel";
@@ -29,6 +36,12 @@ import styles from "./KpisPage.module.css";
 interface KpisSummaryState {
   readonly key: string;
   readonly summary: KpisSummaryResponse | null;
+  readonly error: string | null;
+}
+
+interface ConwipCapacityState {
+  readonly key: string;
+  readonly capacity: ConwipCapacitySummary | null;
   readonly error: string | null;
 }
 
@@ -72,11 +85,20 @@ async function fetchKpisSummary(
 }
 
 export function KpisPage() {
-  const { filters, getTimeBounds, telemetry, subscribeToRefresh } = useShell();
+  const {
+    filters,
+    getTimeBounds,
+    telemetry,
+    subscribeToStream,
+    subscribeToRefresh,
+  } = useShell();
 
   const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
 
   const [summaryState, setSummaryState] = useState<KpisSummaryState | null>(
+    null,
+  );
+  const [conwipState, setConwipState] = useState<ConwipCapacityState | null>(
     null,
   );
 
@@ -85,31 +107,88 @@ export function KpisPage() {
   const summaryError = isCurrentScope ? summaryState.error : null;
   const isLoading = !isCurrentScope;
 
+  const isConwipCurrentScope = conwipState?.key === currentScopeKey;
+  const conwipCapacity = isConwipCurrentScope ? conwipState.capacity : null;
+  const conwipError = isConwipCurrentScope ? conwipState.error : null;
+  const isConwipLoading = !isConwipCurrentScope;
+
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const conwipRequestSeqRef = useRef<number>(0);
+  const conwipDebounceTimerRef = useRef<number | null>(null);
 
   const loadKpis = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const conwipSeq = conwipRequestSeqRef.current + 1;
+    conwipRequestSeqRef.current = conwipSeq;
     const targetKey = currentScopeKey;
     const { from, to } = getTimeBounds();
     return fetchKpisSummary(filters.repo, filters.agent, from, to).then(
       (result) => {
-        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
+        if (!activeRef.current) {
           return;
         }
-        setSummaryState((prev) => {
+        if (requestSeqRef.current === requestSeq) {
+          setSummaryState((prev) => {
+            if (result.data !== null) {
+              return {
+                key: targetKey,
+                summary: result.data,
+                error: null,
+              };
+            }
+            const isSameKey = prev !== null && prev.key === targetKey;
+            return {
+              key: targetKey,
+              summary: isSameKey ? prev.summary : null,
+              error: result.error,
+            };
+          });
+        }
+        if (conwipRequestSeqRef.current === conwipSeq) {
+          setConwipState((prev) => {
+            if (result.data !== null) {
+              return {
+                key: targetKey,
+                capacity: result.data.conwip_capacity ?? null,
+                error: null,
+              };
+            }
+            const isSameKey = prev !== null && prev.key === targetKey;
+            return {
+              key: targetKey,
+              capacity: isSameKey ? prev.capacity : null,
+              error: result.error,
+            };
+          });
+        }
+      },
+    );
+  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
+
+  const refreshLiveConwip = useCallback((): Promise<void> => {
+    const conwipSeq = conwipRequestSeqRef.current + 1;
+    conwipRequestSeqRef.current = conwipSeq;
+    const targetKey = currentScopeKey;
+    const { from, to } = getTimeBounds();
+    return fetchKpisSummary(filters.repo, filters.agent, from, to).then(
+      (result) => {
+        if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
+          return;
+        }
+        setConwipState((prev) => {
           if (result.data !== null) {
             return {
               key: targetKey,
-              summary: result.data,
+              capacity: result.data.conwip_capacity ?? null,
               error: null,
             };
           }
           const isSameKey = prev !== null && prev.key === targetKey;
           return {
             key: targetKey,
-            summary: isSameKey ? prev.summary : null,
+            capacity: isSameKey ? prev.capacity : null,
             error: result.error,
           };
         });
@@ -123,6 +202,7 @@ export function KpisPage() {
     return () => {
       activeRef.current = false;
       requestSeqRef.current += 1;
+      conwipRequestSeqRef.current += 1;
     };
   }, [loadKpis]);
 
@@ -135,15 +215,68 @@ export function KpisPage() {
     });
   }, [subscribeToRefresh, loadKpis]);
 
+  useEffect(() => {
+    const scheduleConwipRefresh = (): void => {
+      if (conwipDebounceTimerRef.current !== null) {
+        window.clearTimeout(conwipDebounceTimerRef.current);
+      }
+      conwipDebounceTimerRef.current = window.setTimeout(() => {
+        conwipDebounceTimerRef.current = null;
+        void refreshLiveConwip();
+      }, CONWIP_SSE_DEBOUNCE_MS);
+    };
+
+    const unsubscribe = subscribeToStream((frame) => {
+      if (frame.type === SSE_EVENT_FLEET_UPDATED) {
+        if (filters.repo !== null && frame.data.agent.repo !== filters.repo) {
+          return;
+        }
+        scheduleConwipRefresh();
+        return;
+      }
+      if (frame.type === SSE_EVENT_LIFECYCLE_UPDATED) {
+        if (
+          filters.repo !== null &&
+          frame.data.lifecycle.repo !== filters.repo
+        ) {
+          return;
+        }
+        scheduleConwipRefresh();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (conwipDebounceTimerRef.current !== null) {
+        window.clearTimeout(conwipDebounceTimerRef.current);
+        conwipDebounceTimerRef.current = null;
+      }
+    };
+  }, [subscribeToStream, filters.repo, refreshLiveConwip]);
+
   const handleRetry = useCallback(() => {
     setSummaryState((prev) =>
       prev !== null && prev.key === currentScopeKey && prev.summary !== null
         ? { ...prev, error: null }
         : null,
     );
+    setConwipState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+        ? { ...prev, error: null }
+        : null,
+    );
     void loadKpis();
     void telemetry.refresh();
   }, [currentScopeKey, loadKpis, telemetry]);
+
+  const handleConwipRetry = useCallback(() => {
+    setConwipState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+        ? { ...prev, error: null }
+        : null,
+    );
+    void refreshLiveConwip();
+  }, [currentScopeKey, refreshLiveConwip]);
 
   const sortedEscalations = useMemo(
     () =>
@@ -180,6 +313,69 @@ export function KpisPage() {
           </p>
         </div>
       </header>
+
+      <section
+        className={cx(styles["bandSection"], styles["liveBandSection"])}
+        aria-label="Live Floor Capacity"
+        data-testid="kpis-band-1"
+      >
+        <div className={styles["bandHeader"]}>
+          <h2 className={styles["bandTitle"]}>Live Floor Capacity</h2>
+          <span className={styles["liveBadge"]} data-testid="band1-live-badge">
+            <span className={styles["liveDot"]} aria-hidden="true" />
+            Live · right now
+          </span>
+        </div>
+
+        {filters.agent !== null ? (
+          <p
+            className={styles["scopeNote"]}
+            data-testid="band1-agent-scope-note"
+          >
+            {`Floor capacity is repository-scoped; Band 2–3 metrics are filtered to ${filters.agent}`}
+          </p>
+        ) : null}
+
+        <Panel
+          title="CONWIP Utilization"
+          subtitle="Live repository-wide active slots partitioned into In Flight, Held by Human Merge, and Free capacity (Escalated issues do not consume CONWIP slots)"
+        >
+          {isConwipLoading ? (
+            <StateNotice
+              kind="loading"
+              title="Loading live floor capacity"
+              description="Fetching repository-scoped CONWIP utilization from /v1/kpis/summary."
+            />
+          ) : conwipCapacity === null && conwipError !== null ? (
+            <StateNotice
+              kind="error"
+              title="Unable to load live floor capacity"
+              description={conwipError}
+            />
+          ) : conwipCapacity !== null ? (
+            <div className={styles["sectionStack"]}>
+              {conwipError !== null ? (
+                <StateNotice
+                  kind="error"
+                  title="Live floor capacity refresh failed"
+                  description={conwipError}
+                  onRetry={handleConwipRetry}
+                />
+              ) : null}
+              <ConwipCapacityBar
+                capacity={conwipCapacity}
+                activeRepo={filters.repo}
+              />
+            </div>
+          ) : (
+            <StateNotice
+              kind="empty"
+              title="Live floor capacity unavailable"
+              description="CONWIP capacity telemetry was not included in this /v1/kpis/summary response."
+            />
+          )}
+        </Panel>
+      </section>
 
       {isLoading ? (
         <StateNotice

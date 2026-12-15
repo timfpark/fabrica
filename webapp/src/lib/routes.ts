@@ -68,6 +68,20 @@ export function buildIssuePath(
   return basePath;
 }
 
+export type IssuesStatusLinkFilter =
+  "in_progress,awaiting_review" | "awaiting_human_merge" | "escalated";
+
+export function buildIssuesStatusPath(
+  status: IssuesStatusLinkFilter,
+  repo?: string | null,
+): string {
+  const base = `/issues?status=${status}`;
+  if (repo && isValidRepoSlug(repo)) {
+    return `${base}&repo=${encodeURIComponent(repo)}`;
+  }
+  return base;
+}
+
 export function buildTabHref(
   targetPath: string,
   currentSearchParams: URLSearchParams,

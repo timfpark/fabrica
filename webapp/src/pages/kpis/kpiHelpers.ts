@@ -4,7 +4,12 @@ import type { ThroughputBucketUnit } from "../../charts/throughputGeometry";
 import { formatDurationMs } from "../../lib/format";
 
 export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
+export type ConwipCapacitySummary =
+  components["schemas"]["ConwipCapacitySummary"];
+export type RepoConwipCapacity = components["schemas"]["RepoConwipCapacity"];
 export type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
+
+export const CONWIP_SSE_DEBOUNCE_MS = 2_000;
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
