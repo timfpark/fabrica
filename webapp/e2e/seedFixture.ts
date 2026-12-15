@@ -201,7 +201,9 @@ export function seedFixtureDatabase(
         pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
         active_agent_execution_ms, remote_ci_wait_ms,
         peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-        rework_ms, rework_rounds, review_rounds, escalation_count,
+        rework_ms, rework_active_agent_execution_ms,
+        rework_remote_ci_wait_ms, rework_peer_review_queue_wait_ms,
+        rework_rounds, review_rounds, escalation_count,
         total_ai_credits, total_input_tokens, total_output_tokens, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
@@ -211,7 +213,9 @@ export function seedFixtureDatabase(
         ?, ?,
         ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?,
+        ?, ?,
+        ?, ?,
+        ?, ?, ?,
         ?, ?, ?, ?
       )
     `);
@@ -324,7 +328,8 @@ export function seedFixtureDatabase(
     // -----------------------------------------------------------------------
     // 2. Issue Lifecycles (2 merged + 2 active across 2 repositories)
     // -----------------------------------------------------------------------
-    // octo/alpha#101 (Merged): 7 additive phase buckets sum to exact 7_200_000ms (120m)
+    // octo/alpha#101 (Merged): 7 raw / 8 Option A additive buckets sum to exact 7_200_000ms (120m),
+    // with rework_ms=180_000 cleanly attributed to exec(90_000) + CI(60_000) + review(30_000).
     insertLifecycle.run(
       REPO_ALPHA,
       ISSUE_ALPHA_MERGED,
@@ -350,6 +355,9 @@ export function seedFixtureDatabase(
       1_800_000,
       960_000,
       180_000,
+      90_000,
+      60_000,
+      30_000,
       1,
       1,
       0,
@@ -388,13 +396,17 @@ export function seedFixtureDatabase(
       0,
       0,
       0,
+      0,
+      0,
+      0,
       0.9,
       12_000,
       2_800,
       isoAt(anchorMs, -minutes(5)),
     );
 
-    // octo/beta#301 (Merged): 7 additive phase buckets sum to exact 5_400_000ms (90m)
+    // octo/beta#301 (Merged): 7 raw / 8 Option A additive buckets sum to exact 5_400_000ms (90m),
+    // with rework_ms=120_000 cleanly attributed to exec(60_000) + CI(30_000) + review(30_000).
     insertLifecycle.run(
       REPO_BETA,
       ISSUE_BETA_MERGED,
@@ -420,6 +432,9 @@ export function seedFixtureDatabase(
       1_200_000,
       660_000,
       120_000,
+      60_000,
+      30_000,
+      30_000,
       1,
       2,
       1,
@@ -453,6 +468,9 @@ export function seedFixtureDatabase(
       300_000,
       240_000,
       600_000,
+      0,
+      0,
+      0,
       0,
       0,
       0,
