@@ -773,7 +773,10 @@ describe("IssuesPage (/issues)", () => {
       );
     });
 
-    expect(await within(table).findByText("Merged")).toBeInTheDocument();
+    const issueRow = within(table)
+      .getByRole("link", { name: "#150" })
+      .closest("tr")!;
+    expect(await within(issueRow).findByText("Merged")).toBeInTheDocument();
   });
 
   it("recomputes rolling preset timeBounds on visibility_resume refresh while pinning snapshot bounds for Load more", async () => {
@@ -1696,5 +1699,314 @@ describe("IssuesPage (/issues)", () => {
       cursor: "cursor-snap-1-next",
     });
     expect(screen.getByRole("link", { name: "#99" })).toBeInTheDocument();
+  });
+
+  it("explains the active Merged filter on empty default /issues and offers a one-click Show all statuses action", async () => {
+    const activeIssuesPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 329,
+          issue_trace_id: "trace-329",
+          status: "in_progress",
+        }),
+      ],
+      next_cursor: null,
+    };
+    const emptyPage: IssuesListResponse = {
+      issues: [],
+      next_cursor: null,
+    };
+
+    const { requestedUrls } = stubIssuesFetch((url) => {
+      const payload =
+        url.searchParams.get("status") === null &&
+        url.searchParams.get("repo") === null
+          ? activeIssuesPage
+          : emptyPage;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText("No issues match this scope"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "No Merged issues were found in the selected time window (Status filter: Merged). Switch Status to All statuses to view all tracked issues, or widen the time window.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "No tracked issue lifecycles have been recorded in the selected time window.",
+      ),
+    ).not.toBeInTheDocument();
+
+    const showAllButton = screen.getByRole("button", {
+      name: "Show all statuses",
+    });
+    fireEvent.click(showAllButton);
+
+    expect(
+      await screen.findByRole("link", { name: "#329" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Lifecycle status")).toHaveValue("all");
+    expect(
+      requestedUrls[requestedUrls.length - 1]?.searchParams.get("status"),
+    ).toBeNull();
+
+    unmount();
+
+    // Scoped empty non-default status preserves repo when clicking Show all statuses.
+    render(
+      <MemoryRouter initialEntries={["/issues?repo=octo%2Fdemo&status=closed"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText(
+        "No Closed issues were found in the selected scope and time window (Status filter: Closed). Switch Status to All statuses or broaden the role, repository, agent, or time window filters.",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show all statuses" }));
+
+    expect(
+      await screen.findByText(
+        "Try broadening the role, repository, agent, or time window filters.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Lifecycle status")).toHaveValue("all");
+    expect(
+      screen.queryByRole("button", { name: "Show all statuses" }),
+    ).not.toBeInTheDocument();
+    const lastRequest = requestedUrls[requestedUrls.length - 1];
+    expect(lastRequest?.searchParams.get("repo")).toBe("octo/demo");
+    expect(lastRequest?.searchParams.get("status")).toBeNull();
+  });
+
+  it("shows unfiltered empty-state copy without Show all statuses when ?status=all has no rows", async () => {
+    stubIssuesFetch(() => {
+      const emptyPage: IssuesListResponse = {
+        issues: [],
+        next_cursor: null,
+      };
+      return new Response(JSON.stringify(emptyPage), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues?status=all"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText(
+        "No tracked issue lifecycles have been recorded in the selected time window.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Show all statuses" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders contextual recency column headers and surfaces recency labels without hover across status views", async () => {
+    const mergedPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 701,
+          issue_trace_id: "trace-701",
+          status: "merged",
+          merged_at: "2026-12-12T08:15:00Z",
+          closed_at: "2026-12-12T08:15:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+        }),
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 702,
+          issue_trace_id: "trace-702",
+          status: "merged",
+          merged_at: null,
+          closed_at: null,
+          updated_at: "2026-12-12T09:00:00Z",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    const closedPage: IssuesListResponse = {
+      issues: [
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 703,
+          issue_trace_id: "trace-703",
+          status: "closed",
+          merged_at: null,
+          closed_at: "2026-12-11T14:30:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+        }),
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 704,
+          issue_trace_id: "trace-704",
+          status: "closed",
+          merged_at: null,
+          closed_at: null,
+          updated_at: "2026-12-11T12:00:00Z",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    const allStatusesPage: IssuesListResponse = {
+      issues: [
+        mergedPage.issues[0]!,
+        closedPage.issues[0]!,
+        makeIssueSummary({
+          repo: "timfpark/fabrica",
+          issue_number: 705,
+          issue_trace_id: "trace-705",
+          status: "in_progress",
+          merged_at: null,
+          closed_at: null,
+          updated_at: "2026-12-12T10:00:00Z",
+        }),
+      ],
+      next_cursor: null,
+    };
+
+    stubIssuesFetch((url) => {
+      const status = url.searchParams.get("status");
+      const payload =
+        status === "merged"
+          ? mergedPage
+          : status === "closed"
+            ? closedPage
+            : allStatusesPage;
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/issues"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const mergedTable = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+
+    // Default Merged view uses "Merged" column header instead of static "Updated".
+    expect(
+      within(mergedTable).getByRole("columnheader", { name: "Merged" }),
+    ).toBeInTheDocument();
+    expect(
+      within(mergedTable).queryByRole("columnheader", { name: "Updated" }),
+    ).not.toBeInTheDocument();
+
+    // Row with merged_at omits redundant inline "Merged" label; fallback row without merged_at surfaces "Updated".
+    const mergedRowCells = within(
+      within(mergedTable).getByRole("link", { name: "#701" }).closest("tr")!,
+    ).getAllByRole("cell");
+    const mergedRecencyCell = mergedRowCells[mergedRowCells.length - 1]!;
+    expect(
+      within(mergedRecencyCell).queryByText("Merged"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(mergedRecencyCell).queryByText("Updated"),
+    ).not.toBeInTheDocument();
+
+    const fallbackMergedRowCells = within(
+      within(mergedTable).getByRole("link", { name: "#702" }).closest("tr")!,
+    ).getAllByRole("cell");
+    const fallbackMergedRecencyCell =
+      fallbackMergedRowCells[fallbackMergedRowCells.length - 1]!;
+    expect(
+      within(fallbackMergedRecencyCell).getByText("Updated"),
+    ).toBeInTheDocument();
+
+    // Closed view uses "Closed" column header and surfaces "Updated" only on fallback rows.
+    const statusSelect = screen.getByLabelText("Lifecycle status");
+    fireEvent.change(statusSelect, { target: { value: "closed" } });
+
+    const closedTable = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+    await waitFor(() => {
+      expect(
+        within(closedTable).getByRole("link", { name: "#703" }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(closedTable).getByRole("columnheader", { name: "Closed" }),
+    ).toBeInTheDocument();
+
+    const closedRowCells = within(
+      within(closedTable).getByRole("link", { name: "#703" }).closest("tr")!,
+    ).getAllByRole("cell");
+    expect(
+      within(closedRowCells[closedRowCells.length - 1]!).queryByText("Closed"),
+    ).not.toBeInTheDocument();
+
+    const fallbackClosedRowCells = within(
+      within(closedTable).getByRole("link", { name: "#704" }).closest("tr")!,
+    ).getAllByRole("cell");
+    expect(
+      within(
+        fallbackClosedRowCells[fallbackClosedRowCells.length - 1]!,
+      ).getByText("Updated"),
+    ).toBeInTheDocument();
+
+    // Mixed-status "All statuses" view uses "Last Activity" header and surfaces Merged / Closed / Updated per row.
+    fireEvent.change(statusSelect, { target: { value: "all" } });
+
+    const allTable = await screen.findByRole("table", {
+      name: "Tracked issue lifecycles",
+    });
+    await waitFor(() => {
+      expect(
+        within(allTable).getByRole("link", { name: "#705" }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(allTable).getByRole("columnheader", { name: "Last Activity" }),
+    ).toBeInTheDocument();
+
+    const allMergedCells = within(
+      within(allTable).getByRole("link", { name: "#701" }).closest("tr")!,
+    ).getAllByRole("cell");
+    expect(
+      within(allMergedCells[allMergedCells.length - 1]!).getByText("Merged"),
+    ).toBeInTheDocument();
+
+    const allClosedCells = within(
+      within(allTable).getByRole("link", { name: "#703" }).closest("tr")!,
+    ).getAllByRole("cell");
+    expect(
+      within(allClosedCells[allClosedCells.length - 1]!).getByText("Closed"),
+    ).toBeInTheDocument();
+
+    const allActiveCells = within(
+      within(allTable).getByRole("link", { name: "#705" }).closest("tr")!,
+    ).getAllByRole("cell");
+    expect(
+      within(allActiveCells[allActiveCells.length - 1]!).getByText("Updated"),
+    ).toBeInTheDocument();
   });
 });
