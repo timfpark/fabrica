@@ -78,6 +78,13 @@ static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
 static ADR_MD_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[[^\]]+\]\(([^)]+\.md)\)").expect("valid adr link regex"));
 
+static LOCAL_GATE_CRASH_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:sigbus|sigsegv|sigabrt|sigill)\b|\bbus\s+error\b|\bsegmentation\s+fault\b|\b(?:worker|fork|child\s+process)\b[^\n]{0,80}\b(?:exited\s+unexpectedly|terminated\s+by\s+signal|killed\s+(?:by|with)\s+signal|exited\s+with\s+signal)\b)",
+    )
+    .expect("valid local gate crash signature regex")
+});
+
 // ---------- Core DTOs for Issue Agent orchestration ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +287,28 @@ pub struct LocalGateCommandResult {
     pub cancelled: bool,
     pub duration_ms: u64,
     pub output_tail: String,
+}
+
+/// Returns `true` when a failed pre-push local gate result exhibits transient host/runtime
+/// crash indicators (OS signal termination, POSIX signal exit code `129..=192`, or known
+/// runtime/worker crash signatures in `output_tail`).
+pub fn is_transient_local_gate_crash(res: &LocalGateCommandResult) -> bool {
+    if res.passed || res.cancelled || res.timed_out {
+        return false;
+    }
+
+    if res.exit_code.is_none() {
+        return true;
+    }
+
+    if res
+        .exit_code
+        .is_some_and(|code| (129..=192).contains(&code))
+    {
+        return true;
+    }
+
+    LOCAL_GATE_CRASH_SIGNATURE_RE.is_match(&res.output_tail)
 }
 
 /// Request passed across [`StageRunnerPort`] to invoke a single Copilot CLI stage.
@@ -1293,6 +1322,12 @@ pub trait GitHubAgentPort: Send + Sync {
         run_id: u64,
     ) -> BoxFuture<'a, Result<String, AgentPortError>>;
 
+    fn get_workflow_run_attempt<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<u32, AgentPortError>>;
+
     fn rerun_failed_workflow<'a>(
         &'a self,
         repo: &'a str,
@@ -2236,5 +2271,94 @@ Closes #42
             resolve_pr_title(&impl_out, 316, "Issue\ntitle"),
             "fix(core): primary title"
         );
+    }
+
+    #[test]
+    fn is_transient_local_gate_crash_classifies_signals_and_crash_signatures_precisely() {
+        let make = |passed: bool,
+                    cancelled: bool,
+                    timed_out: bool,
+                    exit_code: Option<i32>,
+                    output_tail: &str| LocalGateCommandResult {
+            command: "./tools/check".to_string(),
+            category: CommandCategory::Check,
+            command_fingerprint: "cmd:tools_check".to_string(),
+            cache_state: CacheState::Cold,
+            exit_code,
+            passed,
+            timed_out,
+            cancelled,
+            duration_ms: 100,
+            output_tail: output_tail.to_string(),
+        };
+
+        // Passed, cancelled, and timed-out results are never classified as transient crashes.
+        assert!(!is_transient_local_gate_crash(&make(
+            true,
+            false,
+            false,
+            Some(0),
+            "SIGBUS"
+        )));
+        assert!(!is_transient_local_gate_crash(&make(
+            false, true, false, None, "SIGBUS"
+        )));
+        assert!(!is_transient_local_gate_crash(&make(
+            false, false, true, None, "SIGSEGV"
+        )));
+
+        // Direct OS signal termination (exit_code: None) -> transient crash.
+        assert!(is_transient_local_gate_crash(&make(
+            false, false, false, None, ""
+        )));
+
+        // POSIX shell signal exit codes 129..=192 -> transient crash.
+        for sig_exit in [129, 134, 135, 137, 138, 139, 192] {
+            assert!(
+                is_transient_local_gate_crash(&make(false, false, false, Some(sig_exit), "")),
+                "expected exit code {sig_exit} to classify as transient crash"
+            );
+        }
+
+        // Non-signal exit codes without crash signatures -> NOT a transient crash.
+        for normal_exit in [1, 2, 126, 127, 128, 193] {
+            assert!(
+                !is_transient_local_gate_crash(&make(
+                    false,
+                    false,
+                    false,
+                    Some(normal_exit),
+                    "error[E0308]: mismatched types"
+                )),
+                "expected exit code {normal_exit} to NOT classify as transient crash"
+            );
+        }
+
+        // Crash signatures in output_tail even when wrapped by a parent script returning exit 1.
+        for tail in [
+            "Process terminated with SIGBUS while running webapp tests",
+            "fatal: received sigsegv in worker",
+            "Abort trap: 6 (SIGABRT)",
+            "Illegal instruction: SIGILL",
+            "zsh: bus error  npx vitest run",
+            "Segmentation fault (core dumped)",
+            "Error: Worker exited unexpectedly",
+            "Vitest worker fork exited with signal 10",
+            "Child process killed by signal 11",
+        ] {
+            assert!(
+                is_transient_local_gate_crash(&make(false, false, false, Some(1), tail)),
+                "expected output tail `{tail}` to classify as transient crash"
+            );
+        }
+
+        // Word-boundary check: normal identifiers containing signal substrings must not match.
+        assert!(!is_transient_local_gate_crash(&make(
+            false,
+            false,
+            false,
+            Some(1),
+            "test my_sigbus_handler ... FAILED\nassertion `left == right` failed"
+        )));
     }
 }

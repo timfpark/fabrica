@@ -43,6 +43,14 @@ const MAX_CONVERGENCE_ITERATIONS: u32 = 24;
 const MAX_MERGEABILITY_RETRIES: u32 = 3;
 const MAX_STAGE6_MERGE_RACE_RETRIES: u32 = 2;
 
+enum CiFlakeRerunOutcome {
+    RerunTriggered(PostRerunExpectation),
+    Escalate {
+        reason_code: &'static str,
+        detail: String,
+    },
+}
+
 impl IssueAgentRunner {
     /// Executes Stage 5 (PR Convergence Loop: 5a Feedback, 5b Watch/Attribute/Fix CI, 5c `main` Sync,
     /// and Human Escalation) per ADRs 0002 & 0003.
@@ -886,6 +894,58 @@ impl IssueAgentRunner {
                                 .await;
                         }
 
+                        // Ensure the local worktree HEAD matches the exact failing PR HEAD before
+                        // invoking `Stage::CiFix` (ADR 0003 unchanged failing-head invariant). If
+                        // the remote PR advanced externally since worktree setup, reconstruct once.
+                        let mut from_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
+                            let _ = worktree.cleanup();
+                            worktree =
+                                match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
+                                    Ok(wt) => {
+                                        let recon_corr = self.pr_corr(
+                                            Some(issue.number),
+                                            pr_number,
+                                            Some(Stage::CiFix),
+                                        );
+                                        self.emit_reaped_worktrees(
+                                            &recon_corr,
+                                            "reconstruct_remote_pr_worktree",
+                                            wt.reaped_worktrees(),
+                                        );
+                                        wt
+                                    }
+                                    Err(err) => {
+                                        return self
+                                            .escalate_pr_to_human(
+                                                issue.number,
+                                                pr_number,
+                                                Stage::CiFix,
+                                                "worktree_reconstruct_failed",
+                                                &err.to_string(),
+                                                &issue_budget,
+                                            )
+                                            .await;
+                                    }
+                                };
+                            from_sha = self.ports.git.current_head_sha(worktree.path())?;
+                            if !from_sha.eq_ignore_ascii_case(&current_head_sha) {
+                                let _ = worktree.cleanup();
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        pr_number,
+                                        Stage::CiFix,
+                                        "worktree_head_mismatch",
+                                        &format!(
+                                            "Local worktree HEAD `{from_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}` after reconstructing `{pr_branch}`."
+                                        ),
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                        }
+
                         self.emit_stage_transition(&ci_corr, prev_stage, Stage::CiFix);
                         prev_stage = Some(Stage::CiFix);
 
@@ -912,7 +972,6 @@ impl IssueAgentRunner {
                             })
                             .collect();
 
-                        let from_sha = self.ports.git.current_head_sha(worktree.path())?;
                         let credits_before = issue_budget.spent();
 
                         let ci_prompt_ctx = PromptContext {
@@ -1012,22 +1071,82 @@ impl IssueAgentRunner {
                             }
                         };
 
-                        if ci_fix_out.status == CiFixStatus::Unfixable {
-                            let detail = ci_fix_out
-                                .blocking_reason
-                                .as_deref()
-                                .unwrap_or("ci_fix reported status=unfixable.");
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    pr_number,
-                                    Stage::CiFix,
-                                    "ci_fix_unfixable",
-                                    detail,
-                                    &issue_budget,
-                                )
-                                .await;
+                        match ci_fix_out.status {
+                            CiFixStatus::Unfixable => {
+                                let detail = ci_fix_out
+                                    .blocking_reason
+                                    .as_deref()
+                                    .unwrap_or("ci_fix reported status=unfixable.");
+                                let _ = worktree.cleanup();
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        pr_number,
+                                        Stage::CiFix,
+                                        "ci_fix_unfixable",
+                                        detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                            CiFixStatus::TransientFlake => {
+                                // Defense in depth: confirm worktree HEAD still equals the failing
+                                // PR SHA before authorizing a no-commit flake rerun.
+                                let post_ci_fix_sha =
+                                    self.ports.git.current_head_sha(worktree.path())?;
+                                if !post_ci_fix_sha.eq_ignore_ascii_case(&current_head_sha) {
+                                    let _ = worktree.cleanup();
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            pr_number,
+                                            Stage::CiFix,
+                                            "worktree_head_mismatch",
+                                            &format!(
+                                                "ci_fix reported transient_flake, but local worktree HEAD `{post_ci_fix_sha}` does not match failing PR #{pr_number} HEAD `{current_head_sha}`."
+                                            ),
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                                // No new commit on HEAD: do NOT push or post a `type=ci_fix`
+                                // attempt marker; instead rerun failed workflow jobs under the
+                                // bounded `limits.max_ci_infra_reruns` ceiling.
+                                match self
+                                    .attempt_ci_flake_rerun(
+                                        pr_number,
+                                        &current_head_sha,
+                                        &ci_summary.failed_checks,
+                                        &ci_corr,
+                                        &mut infra_reruns_by_head,
+                                        "transient CI flake (reported by ci_fix)",
+                                        ci_fix_out.root_cause.as_deref(),
+                                    )
+                                    .await?
+                                {
+                                    CiFlakeRerunOutcome::RerunTriggered(expectation) => {
+                                        pending_post_rerun = Some(expectation);
+                                        continue;
+                                    }
+                                    CiFlakeRerunOutcome::Escalate {
+                                        reason_code,
+                                        detail,
+                                    } => {
+                                        let _ = worktree.cleanup();
+                                        return self
+                                            .escalate_pr_to_human(
+                                                issue.number,
+                                                pr_number,
+                                                Stage::CiFix,
+                                                reason_code,
+                                                &detail,
+                                                &issue_budget,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            CiFixStatus::Fixed => {}
                         }
 
                         // Run pre-push `checks.local_command` gate before pushing.
@@ -1296,82 +1415,39 @@ impl IssueAgentRunner {
                             .await;
                     }
                     CiFailureClass::InfraFlake => {
-                        let observed_reruns = ci_summary
-                            .failed_checks
-                            .iter()
-                            .map(|c| c.run_attempt.saturating_sub(1))
-                            .max()
-                            .unwrap_or(0);
-                        let local_reruns = infra_reruns_by_head
-                            .get(&current_head_sha)
-                            .copied()
-                            .unwrap_or(0);
-                        let current_reruns = local_reruns.max(observed_reruns);
-                        let limit = self.config.limits.max_ci_infra_reruns;
-                        let exceeded = current_reruns >= limit;
-                        self.emit_retry_checked(
-                            &ci_corr,
-                            "ci_infra_reruns",
-                            current_reruns,
-                            limit,
-                            exceeded,
-                        );
-                        if exceeded {
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    pr_number,
-                                    Stage::CiFix,
-                                    "max_ci_infra_reruns_exceeded",
-                                    &format!(
-                                        "PR #{pr_number} infrastructure flakes persisted after {current_reruns}/{limit} rerun(s)."
-                                    ),
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-
-                        let unique_runs: BTreeSet<u64> = ci_summary
-                            .failed_checks
-                            .iter()
-                            .filter_map(|c| c.run_id)
-                            .collect();
-                        let missing_run_id_checks: Vec<&str> = ci_summary
-                            .failed_checks
-                            .iter()
-                            .filter(|c| c.run_id.is_none())
-                            .map(|c| c.name.as_str())
-                            .collect();
-                        if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    pr_number,
-                                    Stage::CiFix,
-                                    "ci_infra_rerun_unavailable",
-                                    "Infrastructure flake detected, but no workflow run ID was available for `gh run rerun --failed`.",
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-
-                        for run_id in unique_runs {
-                            self.ports
-                                .github
-                                .rerun_failed_workflow(&self.ctx.repo, run_id)
-                                .await?;
-                        }
-                        infra_reruns_by_head
-                            .insert(current_head_sha.clone(), current_reruns.saturating_add(1));
-                        pending_post_rerun = Some(PostRerunExpectation {
-                            head_sha: current_head_sha.clone(),
-                            baselines: RerunCheckBaseline::from_check_runs(
+                        match self
+                            .attempt_ci_flake_rerun(
+                                pr_number,
+                                &current_head_sha,
                                 &ci_summary.failed_checks,
-                            ),
-                        });
-                        continue;
+                                &ci_corr,
+                                &mut infra_reruns_by_head,
+                                "infrastructure flakes",
+                                None,
+                            )
+                            .await?
+                        {
+                            CiFlakeRerunOutcome::RerunTriggered(expectation) => {
+                                pending_post_rerun = Some(expectation);
+                                continue;
+                            }
+                            CiFlakeRerunOutcome::Escalate {
+                                reason_code,
+                                detail,
+                            } => {
+                                let _ = worktree.cleanup();
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        pr_number,
+                                        Stage::CiFix,
+                                        reason_code,
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                        }
                     }
                     CiFailureClass::Unknown => {
                         let failing_names: Vec<String> = ci_summary
@@ -1874,6 +1950,107 @@ impl IssueAgentRunner {
             &issue_budget,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_ci_flake_rerun(
+        &self,
+        pr_number: u64,
+        current_head_sha: &str,
+        failed_checks: &[CheckRunInfo],
+        ci_corr: &CorrelationContext,
+        infra_reruns_by_head: &mut BTreeMap<String, u32>,
+        flake_label: &str,
+        root_cause: Option<&str>,
+    ) -> Result<CiFlakeRerunOutcome, AgentError> {
+        let root_cause_suffix = root_cause
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_default(|s| format!(" Root cause: {s}"));
+
+        let unique_runs: BTreeSet<u64> = failed_checks.iter().filter_map(|c| c.run_id).collect();
+        let missing_run_id_checks: Vec<&str> = failed_checks
+            .iter()
+            .filter(|c| c.run_id.is_none())
+            .map(|c| c.name.as_str())
+            .collect();
+
+        let mut observed_reruns = failed_checks
+            .iter()
+            .map(|c| c.run_attempt.saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        let local_reruns = infra_reruns_by_head
+            .get(current_head_sha)
+            .copied()
+            .unwrap_or(0);
+        let limit = self.config.limits.max_ci_infra_reruns;
+
+        // GitHub's `/commits/{ref}/check-runs` endpoint omits Actions `run_attempt` (defaulting
+        // `CheckRunInfo.run_attempt` to 1 in production). Query each failed workflow run's
+        // authoritative `run_attempt` so `limits.max_ci_infra_reruns` stays enforced across restarts.
+        if local_reruns.max(observed_reruns) < limit
+            && !unique_runs.is_empty()
+            && missing_run_id_checks.is_empty()
+        {
+            for &run_id in &unique_runs {
+                match self
+                    .ports
+                    .github
+                    .get_workflow_run_attempt(&self.ctx.repo, run_id)
+                    .await
+                {
+                    Ok(attempt) => {
+                        observed_reruns = observed_reruns.max(attempt.saturating_sub(1));
+                    }
+                    Err(err) => {
+                        return Ok(CiFlakeRerunOutcome::Escalate {
+                            reason_code: "ci_infra_rerun_unavailable",
+                            detail: format!(
+                                "PR #{pr_number} {flake_label} detected, but failed to query workflow run {run_id} attempt count ({err}); refusing to rerun without verifying limits.max_ci_infra_reruns.{root_cause_suffix}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let current_reruns = local_reruns.max(observed_reruns);
+        let exceeded = current_reruns >= limit;
+        self.emit_retry_checked(ci_corr, "ci_infra_reruns", current_reruns, limit, exceeded);
+
+        if exceeded {
+            return Ok(CiFlakeRerunOutcome::Escalate {
+                reason_code: "max_ci_infra_reruns_exceeded",
+                detail: format!(
+                    "PR #{pr_number} {flake_label} persisted after {current_reruns}/{limit} rerun(s).{root_cause_suffix}"
+                ),
+            });
+        }
+
+        if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
+            return Ok(CiFlakeRerunOutcome::Escalate {
+                reason_code: "ci_infra_rerun_unavailable",
+                detail: format!(
+                    "PR #{pr_number} {flake_label} detected, but no workflow run ID was available for `gh run rerun --failed`.{root_cause_suffix}"
+                ),
+            });
+        }
+
+        for run_id in unique_runs {
+            self.ports
+                .github
+                .rerun_failed_workflow(&self.ctx.repo, run_id)
+                .await?;
+        }
+        infra_reruns_by_head.insert(
+            current_head_sha.to_string(),
+            current_reruns.saturating_add(1),
+        );
+        Ok(CiFlakeRerunOutcome::RerunTriggered(PostRerunExpectation {
+            head_sha: current_head_sha.to_string(),
+            baselines: RerunCheckBaseline::from_check_runs(failed_checks),
+        }))
     }
 
     async fn return_to_stage1_if_review_needed_after_push(

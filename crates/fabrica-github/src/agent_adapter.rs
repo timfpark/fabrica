@@ -546,6 +546,19 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
         })
     }
 
+    fn get_workflow_run_attempt<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<u32, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .get_workflow_run_attempt(repo, run_id)
+                .await
+                .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
     fn rerun_failed_workflow<'a>(
         &'a self,
         repo: &'a str,
