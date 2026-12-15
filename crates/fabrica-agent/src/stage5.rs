@@ -59,6 +59,7 @@ impl IssueAgentRunner {
         &self,
         mut issue: AgentIssue,
         initial_pr_detail: AgentPullRequestDetail,
+        claimed_at: DateTime<Utc>,
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
         let pr_branch = initial_pr_detail.pr.head_ref.clone();
@@ -157,6 +158,7 @@ impl IssueAgentRunner {
         let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut pending_post_rerun: Option<PostRerunExpectation> = None;
         let mut prev_stage: Option<Stage> = None;
+        let mut active_segment_start = claimed_at;
 
         for _iteration in 0..MAX_CONVERGENCE_ITERATIONS {
             if self.ports.runtime.is_shutdown() {
@@ -363,6 +365,12 @@ impl IssueAgentRunner {
                     timeout_override: None,
                 };
 
+                self.emit_stage_completed(
+                    &fb_corr,
+                    "setup",
+                    active_segment_start,
+                    self.ports.runtime.now_utc(),
+                );
                 let fb_output = match self
                     .run_stage_with_retries(&fb_req, &mut issue_budget)
                     .await
@@ -443,10 +451,11 @@ impl IssueAgentRunner {
                 }
 
                 // Independently verify Git commit state (do not trust advisory `commits_created`).
+                let fb_post_copilot_at = self.ports.runtime.now_utc();
                 let post_fb_sha = self.ports.git.current_head_sha(worktree.path())?;
                 let actual_commits_created = post_fb_sha != prior_head_sha;
 
-                if actual_commits_created {
+                let fb_publish_start = if actual_commits_created {
                     match self
                         .run_local_check_gate(
                             &issue,
@@ -463,7 +472,9 @@ impl IssueAgentRunner {
                         )
                         .await?
                     {
-                        LocalGateOutcome::Passed { .. } => {}
+                        LocalGateOutcome::Passed { completed_at, .. } => {
+                            completed_at.unwrap_or_else(|| self.ports.runtime.now_utc())
+                        }
                         LocalGateOutcome::Cancelled => {
                             let _ = worktree.cleanup();
                             return Ok(CycleOutcome::Shutdown);
@@ -486,7 +497,9 @@ impl IssueAgentRunner {
                                 .await;
                         }
                     }
-                }
+                } else {
+                    fb_post_copilot_at
+                };
 
                 // Validate and format the canonical `type=feedback` attempt marker before
                 // pushing or mutating PR metadata/review threads so a formatting failure
@@ -707,6 +720,12 @@ impl IssueAgentRunner {
                         ""
                     };
                     let _ = worktree.cleanup();
+                    self.emit_stage_completed(
+                        &fb_corr,
+                        "publish",
+                        fb_publish_start,
+                        self.ports.runtime.now_utc(),
+                    );
                     return self
                         .escalate_pr_to_human(
                             issue.number,
@@ -742,12 +761,22 @@ impl IssueAgentRunner {
                         )
                         .await?;
                     let _ = worktree.cleanup();
+                    self.emit_stage_completed(
+                        &fb_corr,
+                        "publish",
+                        fb_publish_start,
+                        self.ports.runtime.now_utc(),
+                    );
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,
                         pr_number,
                         head_sha: new_head_sha,
                     });
                 }
+
+                let fb_publish_end = self.ports.runtime.now_utc();
+                self.emit_stage_completed(&fb_corr, "publish", fb_publish_start, fb_publish_end);
+                active_segment_start = fb_publish_end;
             }
 
             // ---------- Sub-phase 5b: Watch, Attribute, and Fix CI ----------
@@ -768,7 +797,12 @@ impl IssueAgentRunner {
                 )
                 .await
             {
-                CiWatchOutcome::Completed(summary) => summary,
+                CiWatchOutcome::Completed { summary, waited } => {
+                    if waited {
+                        active_segment_start = self.ports.runtime.now_utc();
+                    }
+                    summary
+                }
                 CiWatchOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -824,6 +858,7 @@ impl IssueAgentRunner {
 
                 // Wait for any in-flight default-branch baseline check runs before attributing so a
                 // concurrent merge to `main` does not trigger a spurious `ci_failure_unknown`.
+                let pre_baseline_end = self.ports.runtime.now_utc();
                 let (main_checks, main_baseline_error) = match self
                     .fetch_main_ci_baseline_waiting_if_pending(
                         &ci_summary.failed_checks,
@@ -835,7 +870,19 @@ impl IssueAgentRunner {
                     MainBaselineWatchOutcome::Ready {
                         checks,
                         baseline_error,
-                    } => (checks, baseline_error),
+                        waited,
+                    } => {
+                        if waited {
+                            self.emit_stage_completed(
+                                &ci_corr,
+                                "setup",
+                                active_segment_start,
+                                pre_baseline_end,
+                            );
+                            active_segment_start = self.ports.runtime.now_utc();
+                        }
+                        (checks, baseline_error)
+                    }
                     MainBaselineWatchOutcome::Cancelled => {
                         let _ = worktree.cleanup();
                         return Ok(CycleOutcome::Shutdown);
@@ -1011,6 +1058,12 @@ impl IssueAgentRunner {
                             timeout_override: None,
                         };
 
+                        self.emit_stage_completed(
+                            &ci_corr,
+                            "setup",
+                            active_segment_start,
+                            self.ports.runtime.now_utc(),
+                        );
                         let ci_fix_out = match self
                             .run_stage_with_retries(&ci_req, &mut issue_budget)
                             .await
@@ -1091,6 +1144,7 @@ impl IssueAgentRunner {
                                     .await;
                             }
                             CiFixStatus::TransientFlake => {
+                                let ci_flake_publish_start = self.ports.runtime.now_utc();
                                 // Defense in depth: confirm worktree HEAD still equals the failing
                                 // PR SHA before authorizing a no-commit flake rerun.
                                 let post_ci_fix_sha =
@@ -1126,6 +1180,14 @@ impl IssueAgentRunner {
                                     .await?
                                 {
                                     CiFlakeRerunOutcome::RerunTriggered(expectation) => {
+                                        let done_at = self.ports.runtime.now_utc();
+                                        self.emit_stage_completed(
+                                            &ci_corr,
+                                            "publish",
+                                            ci_flake_publish_start,
+                                            done_at,
+                                        );
+                                        active_segment_start = done_at;
                                         pending_post_rerun = Some(expectation);
                                         continue;
                                     }
@@ -1151,7 +1213,7 @@ impl IssueAgentRunner {
                         }
 
                         // Run pre-push `checks.local_command` gate before pushing.
-                        match self
+                        let ci_publish_start = match self
                             .run_local_check_gate(
                                 &issue,
                                 Some(pr_number),
@@ -1167,7 +1229,9 @@ impl IssueAgentRunner {
                             )
                             .await?
                         {
-                            LocalGateOutcome::Passed { .. } => {}
+                            LocalGateOutcome::Passed { completed_at, .. } => {
+                                completed_at.unwrap_or_else(|| self.ports.runtime.now_utc())
+                            }
                             LocalGateOutcome::Cancelled => {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
@@ -1189,7 +1253,7 @@ impl IssueAgentRunner {
                                     )
                                     .await;
                             }
-                        }
+                        };
 
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
                         // Validate and format the attempt marker before pushing so a marker
@@ -1261,8 +1325,22 @@ impl IssueAgentRunner {
                             .await?
                         {
                             let _ = worktree.cleanup();
+                            self.emit_stage_completed(
+                                &ci_corr,
+                                "publish",
+                                ci_publish_start,
+                                self.ports.runtime.now_utc(),
+                            );
                             return Ok(outcome);
                         }
+                        let ci_publish_end = self.ports.runtime.now_utc();
+                        self.emit_stage_completed(
+                            &ci_corr,
+                            "publish",
+                            ci_publish_start,
+                            ci_publish_end,
+                        );
+                        active_segment_start = ci_publish_end;
                         continue;
                     }
                     CiFailureClass::InheritedFromMain => {
@@ -1388,6 +1466,7 @@ impl IssueAgentRunner {
                                     &ci_summary.failed_checks,
                                 ),
                             });
+                            active_segment_start = self.ports.runtime.now_utc();
                             continue;
                         }
 
@@ -1429,6 +1508,14 @@ impl IssueAgentRunner {
                             .await?
                         {
                             CiFlakeRerunOutcome::RerunTriggered(expectation) => {
+                                let done_at = self.ports.runtime.now_utc();
+                                self.emit_stage_completed(
+                                    &ci_corr,
+                                    "publish",
+                                    active_segment_start,
+                                    done_at,
+                                );
+                                active_segment_start = done_at;
                                 pending_post_rerun = Some(expectation);
                                 continue;
                             }
@@ -1561,6 +1648,7 @@ impl IssueAgentRunner {
                         max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
                         issue_budget,
                         prev_stage,
+                        stage6_started_at: active_segment_start,
                     })
                     .await?
                 {
@@ -1585,6 +1673,7 @@ impl IssueAgentRunner {
                             return Ok(CycleOutcome::Shutdown);
                         }
 
+                        active_segment_start = self.ports.runtime.now_utc();
                         worktree = match retry.feature_worktree {
                             Some(wt) => wt,
                             None => match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch)
@@ -1678,7 +1767,15 @@ impl IssueAgentRunner {
                         )
                         .await;
                 }
-                MergeOriginMainResult::MergedCleanly { .. } => None,
+                MergeOriginMainResult::MergedCleanly { .. } => {
+                    self.emit_stage_completed(
+                        &sync_corr,
+                        "setup",
+                        active_segment_start,
+                        self.ports.runtime.now_utc(),
+                    );
+                    None
+                }
                 MergeOriginMainResult::Conflicts { conflict_files } => {
                     self.emit_stage_transition(&sync_corr, prev_stage, Stage::ConflictResolution);
                     prev_stage = Some(Stage::ConflictResolution);
@@ -1718,6 +1815,12 @@ impl IssueAgentRunner {
                         timeout_override: None,
                     };
 
+                    self.emit_stage_completed(
+                        &sync_corr,
+                        "setup",
+                        active_segment_start,
+                        self.ports.runtime.now_utc(),
+                    );
                     let cr_out = match self
                         .run_stage_with_retries(&cr_req, &mut issue_budget)
                         .await
@@ -1824,7 +1927,7 @@ impl IssueAgentRunner {
             }
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
-            match self
+            let sync_publish_start = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -1840,7 +1943,9 @@ impl IssueAgentRunner {
                 )
                 .await?
             {
-                LocalGateOutcome::Passed { .. } => {}
+                LocalGateOutcome::Passed { completed_at, .. } => {
+                    completed_at.unwrap_or_else(|| self.ports.runtime.now_utc())
+                }
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -1862,7 +1967,7 @@ impl IssueAgentRunner {
                         )
                         .await;
                 }
-            }
+            };
 
             let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
             // Validate and format the attempt marker before pushing so a marker
@@ -1936,8 +2041,17 @@ impl IssueAgentRunner {
                 .await?
             {
                 let _ = worktree.cleanup();
+                self.emit_stage_completed(
+                    &sync_corr,
+                    "publish",
+                    sync_publish_start,
+                    self.ports.runtime.now_utc(),
+                );
                 return Ok(outcome);
             }
+            let sync_publish_end = self.ports.runtime.now_utc();
+            self.emit_stage_completed(&sync_corr, "publish", sync_publish_start, sync_publish_end);
+            active_segment_start = sync_publish_end;
             // Otherwise loop back to Stage 5b to verify CI passes on the newly synced head!
         }
 
@@ -2109,6 +2223,7 @@ impl IssueAgentRunner {
         let poll_interval = Duration::from_secs(self.config.polling.ci_poll_interval_seconds);
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         let mut observed_non_terminal: BTreeSet<String> = BTreeSet::new();
+        let mut waited = false;
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -2219,7 +2334,7 @@ impl IssueAgentRunner {
                             now,
                         ));
 
-                        return CiWatchOutcome::Completed(summary);
+                        return CiWatchOutcome::Completed { summary, waited };
                     }
                     (None, waiting_for_rerun)
                 }
@@ -2240,6 +2355,7 @@ impl IssueAgentRunner {
             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
                 return CiWatchOutcome::Cancelled;
             }
+            waited = true;
         }
     }
 
@@ -2281,6 +2397,7 @@ impl IssueAgentRunner {
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
                                 baseline_error: None,
+                                waited: slept,
                             };
                         }
                         let empty_origin = *empty_wait_start.get_or_insert(now);
@@ -2296,6 +2413,7 @@ impl IssueAgentRunner {
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
                                 baseline_error: None,
+                                waited: slept,
                             };
                         }
                     } else {
@@ -2323,6 +2441,7 @@ impl IssueAgentRunner {
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
                                 baseline_error: None,
+                                waited: slept,
                             };
                         }
                     }
@@ -2332,6 +2451,7 @@ impl IssueAgentRunner {
                         return MainBaselineWatchOutcome::Ready {
                             checks: Vec::new(),
                             baseline_error: None,
+                            waited: slept,
                         };
                     }
                     let now = self.ports.runtime.now_utc();
@@ -2346,6 +2466,7 @@ impl IssueAgentRunner {
                         return MainBaselineWatchOutcome::Ready {
                             checks: Vec::new(),
                             baseline_error: Some(err.to_string()),
+                            waited: slept,
                         };
                     }
                 }
@@ -2612,7 +2733,10 @@ struct PostRerunExpectation {
 }
 
 enum CiWatchOutcome {
-    Completed(fabrica_core::convergence::CiChecksSummary),
+    Completed {
+        summary: fabrica_core::convergence::CiChecksSummary,
+        waited: bool,
+    },
     Cancelled,
     TimedOut {
         elapsed_secs: u64,
@@ -2625,6 +2749,7 @@ enum MainBaselineWatchOutcome {
     Ready {
         checks: Vec<CheckRunInfo>,
         baseline_error: Option<String>,
+        waited: bool,
     },
     Cancelled,
 }

@@ -2,6 +2,7 @@ use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     StageAttemptOutcome,
 };
+use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     extract_pr_linked_issues, extract_subsystems_from_issue_body, format_escalation_comment,
@@ -64,6 +65,7 @@ impl IssueAgentRunner {
     pub(crate) async fn execute_stage4_peer_review(
         &self,
         pr: AgentPullRequest,
+        claimed_at: DateTime<Utc>,
     ) -> Result<CycleOutcome, AgentError> {
         let linked_issue_number = Self::resolve_pr_issue_number(&pr);
         let reviewed_head_sha = pr.head_sha.clone();
@@ -84,6 +86,7 @@ impl IssueAgentRunner {
         ) {
             Ok(wt) => wt,
             Err(err) => {
+                self.emit_stage_completed(&corr, "setup", claimed_at, self.ports.runtime.now_utc());
                 return self
                     .handle_stage4_terminal_failure(
                         &pr,
@@ -107,6 +110,12 @@ impl IssueAgentRunner {
                 Ok(snap) => snap,
                 Err(err) => {
                     let _ = review_wt.cleanup();
+                    self.emit_stage_completed(
+                        &corr,
+                        "setup",
+                        claimed_at,
+                        self.ports.runtime.now_utc(),
+                    );
                     return self
                         .handle_stage4_terminal_failure(
                             &pr,
@@ -238,8 +247,10 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
+        self.emit_stage_completed(&corr, "setup", claimed_at, self.ports.runtime.now_utc());
         let stage_attempt = self.run_stage_with_retries(&req, &mut issue_budget).await;
         // Always delete the temporary review worktree immediately after Stage 4 exits.
+        let post_start = self.ports.runtime.now_utc();
         let _ = review_wt.cleanup();
 
         let stage_credits = (issue_budget.spent() > 0.0).then_some(issue_budget.spent());
@@ -248,10 +259,22 @@ impl IssueAgentRunner {
             StageAttemptOutcome::Cancelled => {
                 self.release_peer_review_claim(pr.number, &reviewed_head_sha)
                     .await;
+                self.emit_stage_completed(
+                    &corr,
+                    "cleanup",
+                    post_start,
+                    self.ports.runtime.now_utc(),
+                );
                 return Ok(CycleOutcome::Shutdown);
             }
             StageAttemptOutcome::BudgetExceeded { spent, limit } => {
                 self.emit_budget_exceeded(&corr, "issue", spent, limit);
+                self.emit_stage_completed(
+                    &corr,
+                    "cleanup",
+                    post_start,
+                    self.ports.runtime.now_utc(),
+                );
                 return self
                     .handle_stage4_terminal_failure(
                         &pr,
@@ -269,6 +292,12 @@ impl IssueAgentRunner {
                 reason_code,
                 detail,
             } => {
+                self.emit_stage_completed(
+                    &corr,
+                    "cleanup",
+                    post_start,
+                    self.ports.runtime.now_utc(),
+                );
                 return self
                     .handle_stage4_terminal_failure(
                         &pr,
@@ -280,9 +309,16 @@ impl IssueAgentRunner {
                     )
                     .await;
             }
-            StageAttemptOutcome::Completed(res) => match res.parsed_output.map(|p| p.output) {
-                Some(StageOutput::Review(out)) => out,
-                _ => {
+            StageAttemptOutcome::Completed(res) => {
+                if let Some(StageOutput::Review(out)) = res.parsed_output.map(|p| p.output) {
+                    out
+                } else {
+                    self.emit_stage_completed(
+                        &corr,
+                        "cleanup",
+                        post_start,
+                        self.ports.runtime.now_utc(),
+                    );
                     return self
                         .handle_stage4_terminal_failure(
                             &pr,
@@ -294,7 +330,7 @@ impl IssueAgentRunner {
                         )
                         .await;
                 }
-            },
+            }
         };
 
         // 4. Freshness re-check right before submitting: discard stale review if head moved.
@@ -311,6 +347,7 @@ impl IssueAgentRunner {
         {
             self.release_peer_review_claim(pr.number, &reviewed_head_sha)
                 .await;
+            self.emit_stage_completed(&corr, "cleanup", post_start, self.ports.runtime.now_utc());
             return Ok(CycleOutcome::PeerReviewDiscardedStale {
                 pr_number: pr.number,
                 reviewed_head_sha,
@@ -420,6 +457,7 @@ impl IssueAgentRunner {
             now,
             fields,
         ));
+        self.emit_stage_completed(&corr, "publish", post_start, now);
 
         for (severity, count) in [
             ("blocking", blocking_count),

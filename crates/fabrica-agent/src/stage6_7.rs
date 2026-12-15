@@ -1,5 +1,5 @@
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE,
     StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
@@ -22,7 +22,7 @@ use fabrica_core::convergence::{
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{OutputValidationContext, StageOutput};
 use fabrica_core::prompt::{CommentEntry, PromptContext};
-use fabrica_core::stage::Stage;
+use fabrica_core::stage::{Stage, StageId};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, METRIC_ISSUE_CYCLE_TIME_MS, METRIC_ISSUE_LEAD_TIME_MS,
     METRIC_PR_MERGED_COUNT, MetricRecord, events,
@@ -45,6 +45,7 @@ pub(crate) struct Stage6Context {
     pub max_merge_race_retries: u32,
     pub issue_budget: IssueCreditBudget,
     pub prev_stage: Option<Stage>,
+    pub stage6_started_at: DateTime<Utc>,
 }
 
 pub(crate) struct Stage6RetryState {
@@ -72,6 +73,7 @@ impl IssueAgentRunner {
         reviews: &[PrReview],
         total_checks: usize,
         first_claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+        stage6_started_at: DateTime<Utc>,
         gate_decision: HumanMergeGateDecision,
         feature_worktree: Box<dyn WorktreeLease>,
         manual_merge_only_reason: Option<&str>,
@@ -159,6 +161,10 @@ impl IssueAgentRunner {
 
         let now = self.ports.runtime.now_utc();
         let claim_to_handoff_ms = non_negative_duration_ms(first_claimed_at, Some(now));
+
+        let mut merge_stage_corr = handoff_corr.clone();
+        merge_stage_corr.stage = Some(StageId::merge());
+        self.emit_stage_completed(&merge_stage_corr, "handoff", stage6_started_at, now);
 
         let mut fields = Map::new();
         fields.insert(
@@ -318,6 +324,7 @@ impl IssueAgentRunner {
                         &s6.reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
+                        s6.stage6_started_at,
                         gate_decision,
                         s6.feature_worktree,
                         None,
@@ -336,6 +343,7 @@ impl IssueAgentRunner {
                         &s6.reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
+                        s6.stage6_started_at,
                         gate_decision,
                         s6.feature_worktree,
                         Some(
@@ -374,6 +382,7 @@ impl IssueAgentRunner {
                         &s6.reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
+                        s6.stage6_started_at,
                         gate_decision,
                         s6.feature_worktree,
                         Some(
@@ -384,6 +393,16 @@ impl IssueAgentRunner {
                     .await;
             }
             Err(err) => {
+                let mut merge_err_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
+                merge_err_corr.stage = Some(StageId::merge());
+                merge_err_corr.base_sha = Some(base_sha.clone());
+                merge_err_corr.head_sha = Some(head_sha.clone());
+                self.emit_stage_completed(
+                    &merge_err_corr,
+                    "merge",
+                    s6.stage6_started_at,
+                    self.ports.runtime.now_utc(),
+                );
                 let failure_kind = classify_pr_merge_failure(&err.to_string());
                 if failure_kind != PrMergeFailureKind::Permanent {
                     let exceeded = s6.merge_race_retries >= s6.max_merge_race_retries;
@@ -438,14 +457,22 @@ impl IssueAgentRunner {
         };
 
         let merge_commit_sha = merge_result.merge_commit_sha.clone();
-        let merged_at = merge_result
-            .merged_at
-            .unwrap_or_else(|| self.ports.runtime.now_utc());
+        let merge_done_at = self.ports.runtime.now_utc();
+        let merged_at = merge_result.merged_at.unwrap_or(merge_done_at);
 
         let mut merge_corr = self.pr_corr(Some(live_issue.number), pr_number, None);
         merge_corr.base_sha = Some(base_sha.clone());
         merge_corr.head_sha = Some(head_sha.clone());
         merge_corr.merge_commit_sha = Some(merge_commit_sha.clone());
+
+        let mut merge_stage_corr = merge_corr.clone();
+        merge_stage_corr.stage = Some(StageId::merge());
+        self.emit_stage_completed(
+            &merge_stage_corr,
+            "merge",
+            s6.stage6_started_at,
+            merge_done_at,
+        );
 
         let claim_to_merge_ms = non_negative_duration_ms(first_claimed_at, Some(merged_at));
         let pr_open_to_merge_ms =
@@ -742,6 +769,7 @@ impl IssueAgentRunner {
         issue_budget: &mut IssueCreditBudget,
         s7_corr: &CorrelationContext,
     ) -> (Vec<u64>, &'static str) {
+        let s7_setup_start = self.ports.runtime.now_utc();
         if self.ports.runtime.is_shutdown() {
             return (Vec::new(), "completed_followup_skipped");
         }
@@ -821,6 +849,12 @@ impl IssueAgentRunner {
             timeout_override: None,
         };
 
+        self.emit_stage_completed(
+            s7_corr,
+            "setup",
+            s7_setup_start,
+            self.ports.runtime.now_utc(),
+        );
         let followup_output = match self.run_stage_with_retries(&req, issue_budget).await {
             StageAttemptOutcome::Completed(res) => {
                 if let Some(StageOutput::Followup(out)) = res.parsed_output.map(|p| p.output) {
@@ -876,6 +910,7 @@ impl IssueAgentRunner {
         };
 
         // Always clean up detached Stage 7 worktree unconditionally.
+        let s7_publish_start = self.ports.runtime.now_utc();
         let _ = followup_wt.cleanup();
 
         let mut filed_numbers = Vec::new();
@@ -926,6 +961,12 @@ impl IssueAgentRunner {
             }
         }
 
+        self.emit_stage_completed(
+            s7_corr,
+            "publish",
+            s7_publish_start,
+            self.ports.runtime.now_utc(),
+        );
         (filed_numbers, "completed")
     }
 

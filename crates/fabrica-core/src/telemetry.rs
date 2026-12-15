@@ -845,6 +845,7 @@ pub mod events {
     pub const RUNNER_STOPPED: &str = "runner.stopped";
     pub const TELEMETRY_SHIP_DROPPED: &str = "telemetry.ship_dropped";
     pub const STAGE_TRANSITION: &str = "stage.transition";
+    pub const STAGE_COMPLETED: &str = "stage.completed";
     pub const WORK_CLAIMED: &str = "work.claimed";
     pub const WORK_CLAIM_LOST: &str = "work.claim_lost";
     pub const WORK_CLAIM_SKIPPED: &str = "work.claim_skipped";
@@ -907,6 +908,9 @@ pub mod event_fields {
     pub const CI_STARTED_AT: &str = "ci_started_at";
     pub const CI_COMPLETED_AT: &str = "ci_completed_at";
     pub const HEAD_SHA: &str = "head_sha";
+    pub const PHASE: &str = "phase";
+    pub const STARTED_AT: &str = "started_at";
+    pub const COMPLETED_AT: &str = "completed_at";
 }
 
 /// Returns `true` if `event` is one of the ADR 0007 milestone events preserved

@@ -99,6 +99,9 @@ impl FromStr for Stage {
 #[error("invalid stage identifier '{0}': must match ^[a-z][a-z0-9_]*$")]
 pub struct InvalidStageIdError(pub String);
 
+/// Canonical Stage 6 (`merge`) identifier for non-reasoning runner merge orchestration telemetry.
+pub const STAGE_MERGE: &str = "merge";
+
 /// Validated open-ended stage identifier for telemetry events, fleet state, and API DTOs.
 ///
 /// Accepts lowercase `snake_case` identifiers matching `^[a-z][a-z0-9_]*$`, including all
@@ -111,6 +114,12 @@ pub struct InvalidStageIdError(pub String);
 pub struct StageId(String);
 
 impl StageId {
+    /// Returns the canonical Stage 6 (`merge`) stage identifier.
+    #[must_use]
+    pub fn merge() -> Self {
+        Self(STAGE_MERGE.to_string())
+    }
+
     /// Validates and constructs a [`StageId`] matching `^[a-z][a-z0-9_]*$`.
     pub fn new(raw: impl Into<String>) -> Result<Self, InvalidStageIdError> {
         let s = raw.into();

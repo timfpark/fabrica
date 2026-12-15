@@ -1760,19 +1760,33 @@ fn subtract_intervals(source: &[Interval], subtract: &[Interval]) -> Vec<Interva
     result
 }
 
+/// Maximum gap in milliseconds between two adjacent same-stage `active_agent_execution`
+/// intervals that is coalesced as an instrumentation boundary sliver (strictly `< 1_000 ms`).
+const SUB_SECOND_COALESCE_GAP_MS: i64 = 1_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedInterval {
     interval: Interval,
     stage: Option<StageId>,
+    /// Direct execution events (`copilot.completed`, `runner_gate` `command.completed`) take
+    /// precedence over `stage.completed` orchestration intervals when resolving cross-stage
+    /// overlaps so coarse orchestration bounds never shadow an inner reasoning/gate stage.
+    is_orchestration: bool,
 }
 
-/// Resolves stage-attributed intervals into sorted, mutually non-overlapping spans whose union
-/// equals `merge_intervals` of the raw intervals.
+/// Resolves stage-attributed intervals into sorted, mutually non-overlapping spans.
 ///
-/// Overlapping or contiguous intervals with the same stage coalesce into one span, while stage
-/// boundaries are preserved. When intervals from different stages overlap, stage-attributed
-/// intervals take precedence over unattributed ones, then earlier start / shorter end / lexical
-/// stage order claims the overlap deterministically so no time is double-counted or dropped.
+/// Overlapping or contiguous intervals with the same stage coalesce into one span, and adjacent
+/// intervals sharing a known (`Some`) stage separated by a strictly sub-second sliver
+/// (`< 1_000 ms`) also coalesce so instrumentation boundaries between consecutive steps (such as
+/// `copilot.completed` -> `runner_gate` `command.completed`) do not emit standalone
+/// `unattributed_gap` spans. Cross-stage boundaries, unattributed (`None`) gaps, and `>= 1_000 ms`
+/// gaps are preserved verbatim.
+///
+/// When intervals from different stages overlap, stage-attributed intervals take precedence over
+/// unattributed ones, direct execution intervals take precedence over orchestration intervals,
+/// then earlier start / shorter end / lexical stage order claims the overlap deterministically so
+/// no time is double-counted or dropped.
 fn merge_staged_intervals(mut intervals: Vec<StagedInterval>) -> Vec<StagedInterval> {
     if intervals.is_empty() {
         return Vec::new();
@@ -1782,6 +1796,7 @@ fn merge_staged_intervals(mut intervals: Vec<StagedInterval>) -> Vec<StagedInter
         a.stage
             .is_none()
             .cmp(&b.stage.is_none())
+            .then_with(|| a.is_orchestration.cmp(&b.is_orchestration))
             .then_with(|| a.interval.start_ms.cmp(&b.interval.start_ms))
             .then_with(|| a.interval.end_ms.cmp(&b.interval.end_ms))
             .then_with(|| {
@@ -1804,6 +1819,7 @@ fn merge_staged_intervals(mut intervals: Vec<StagedInterval>) -> Vec<StagedInter
             resolved.push(StagedInterval {
                 interval: piece,
                 stage: item.stage.clone(),
+                is_orchestration: item.is_orchestration,
             });
         }
         claimed.push(item.interval);
@@ -1816,10 +1832,16 @@ fn merge_staged_intervals(mut intervals: Vec<StagedInterval>) -> Vec<StagedInter
     for item in resolved {
         if let Some(last) = coalesced.last_mut()
             && last.stage == item.stage
-            && item.interval.start_ms <= last.interval.end_ms
         {
-            last.interval.end_ms = last.interval.end_ms.max(item.interval.end_ms);
-            continue;
+            let gap_ms = item.interval.start_ms.saturating_sub(last.interval.end_ms);
+            let contiguous_or_overlapping = gap_ms <= 0;
+            let subsecond_same_stage_sliver =
+                last.stage.is_some() && gap_ms < SUB_SECOND_COALESCE_GAP_MS;
+            if contiguous_or_overlapping || subsecond_same_stage_sliver {
+                last.interval.end_ms = last.interval.end_ms.max(item.interval.end_ms);
+                last.is_orchestration = last.is_orchestration && item.is_orchestration;
+                continue;
+            }
         }
         coalesced.push(item);
     }
@@ -1949,6 +1971,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         raw_active.push(StagedInterval {
                             interval: iv,
                             stage: ev.stage.clone(),
+                            is_orchestration: false,
                         });
                     }
                     if let Some(term_ms) = terminal_ms
@@ -2012,6 +2035,7 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                             raw_active.push(StagedInterval {
                                 interval: iv,
                                 stage: ev.stage.clone(),
+                                is_orchestration: false,
                             });
                         }
                         if let Some(term_ms) = terminal_ms
@@ -2019,6 +2043,49 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                         {
                             raw_post_merge_active.push(iv);
                         }
+                    }
+                }
+            }
+            events::STAGE_COMPLETED => {
+                let explicit_interval = ev
+                    .fields
+                    .get(event_fields::STARTED_AT)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .zip(
+                        ev.fields
+                            .get(event_fields::COMPLETED_AT)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+                    )
+                    .and_then(|(start_dt, end_dt)| {
+                        Interval::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
+                    });
+
+                let interval = explicit_interval.or_else(|| {
+                    let dur = ev
+                        .fields
+                        .get(event_fields::DURATION_MS)
+                        .and_then(serde_json::Value::as_u64)?;
+                    let dur_i64 = i64::try_from(dur).unwrap_or(i64::MAX);
+                    let start = ev_ms.saturating_sub(dur_i64);
+                    Interval::new(start, ev_ms)
+                });
+
+                if let Some(raw_iv) = interval {
+                    if let Some(window) = post_claim_window
+                        && let Some(iv) = raw_iv.clamp(window.start_ms, window.end_ms)
+                    {
+                        raw_active.push(StagedInterval {
+                            interval: iv,
+                            stage: ev.stage.clone(),
+                            is_orchestration: true,
+                        });
+                    }
+                    if let Some(term_ms) = terminal_ms
+                        && let Some(iv) = Interval::new(raw_iv.start_ms.max(term_ms), raw_iv.end_ms)
+                    {
+                        raw_post_merge_active.push(iv);
                     }
                 }
             }
@@ -4494,6 +4561,537 @@ mod tests {
 
         assert_eq!(result.remote_ci_wait_ms, 240_000);
         assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_coalesces_subsecond_same_stage_slivers_and_preserves_boundaries() {
+        let created = dt("2026-12-14T10:00:00Z");
+        let claimed = dt("2026-12-14T10:00:00Z");
+        let merged = dt("2026-12-14T10:10:00Z"); // 600_000 ms
+
+        let base_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-467-coalesce".to_string(),
+            issue_number: Some(467),
+            pr_number: Some(500),
+            ..Default::default()
+        };
+        let impl_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Implementation)),
+            ..base_corr.clone()
+        };
+        let review_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Review)),
+            ..base_corr.clone()
+        };
+        let unstaged_corr = CorrelationContext {
+            stage: None,
+            ..base_corr
+        };
+
+        let dt_ms = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+
+        // 1. Same-stage `implementation`:
+        //    - copilot.completed: 10:00:00.000..10:01:00.000 (60_000 ms)
+        //    - 45ms sliver (10:01:00.000..10:01:00.045) -> MUST coalesce
+        //    - runner_gate command.completed: 10:01:00.045..10:02:00.045 (60_000 ms)
+        //    - 999ms boundary sliver (10:02:00.045..10:02:01.044) -> MUST coalesce (< 1_000 ms)
+        //    - stage.completed(publish): 10:02:01.044..10:02:06.044 (5_000 ms)
+        //    Total coalesced implementation span: 10:00:00.000..10:02:06.044 = 126_044 ms
+        //
+        // 2. Cross-stage 50ms gap (10:02:06.044..10:02:06.094) before `review` -> MUST NOT coalesce!
+        //    - review copilot.completed: 10:02:06.094..10:03:06.094 (60_000 ms)
+        //
+        // 3. Exact 1_000ms same-stage gap (10:03:06.094..10:03:07.094) in `review` -> MUST NOT coalesce!
+        //    - review stage.completed(publish): 10:03:07.094..10:03:10.094 (3_000 ms)
+        //
+        // 4. Unattributed (`stage: None`) 50ms gap (10:05:00.000..10:05:00.050) -> MUST NOT coalesce!
+        //    - unstaged 1: 10:04:00.000..10:05:00.000 (60_000 ms)
+        //    - unstaged 2: 10:05:00.050..10:06:00.050 (60_000 ms)
+        let mut impl_copilot = Map::new();
+        impl_copilot.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+        impl_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(55_000u64));
+
+        let mut impl_gate = Map::new();
+        impl_gate.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        impl_gate.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+
+        let mut impl_publish = Map::new();
+        impl_publish.insert(event_fields::PHASE.to_string(), json!("publish"));
+        impl_publish.insert(event_fields::DURATION_MS.to_string(), json!(5_000u64));
+
+        let mut rev_copilot = Map::new();
+        rev_copilot.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+        rev_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(60_000u64));
+
+        let mut rev_publish = Map::new();
+        rev_publish.insert(event_fields::PHASE.to_string(), json!("publish"));
+        rev_publish.insert(event_fields::DURATION_MS.to_string(), json!(3_000u64));
+
+        let mut unstaged_fields = Map::new();
+        unstaged_fields.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+        unstaged_fields.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(60_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &impl_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &impl_corr,
+                    dt_ms("2026-12-14T10:01:00.000Z"),
+                    impl_copilot,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &impl_corr,
+                    dt_ms("2026-12-14T10:02:00.045Z"),
+                    impl_gate,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::STAGE_COMPLETED,
+                    &impl_corr,
+                    dt_ms("2026-12-14T10:02:06.044Z"),
+                    impl_publish,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &review_corr,
+                    dt_ms("2026-12-14T10:03:06.094Z"),
+                    rev_copilot,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::STAGE_COMPLETED,
+                    &review_corr,
+                    dt_ms("2026-12-14T10:03:10.094Z"),
+                    rev_publish,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &unstaged_corr,
+                    dt_ms("2026-12-14T10:05:00.000Z"),
+                    unstaged_fields.clone(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &unstaged_corr,
+                    dt_ms("2026-12-14T10:06:00.050Z"),
+                    unstaged_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        // Sub-attributions must remain completely unaffected by stage.completed or sliver coalescing.
+        assert_eq!(result.copilot_llm_ms, 235_000); // 55k + 60k + 60k + 60k
+        assert_eq!(result.local_checks_ms, 60_000); // single runner_gate only
+
+        // Exact 7-bucket and span additive identities.
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.cycle_time_ms);
+        let span_sum: u64 = result.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(Some(span_sum), result.lead_time_ms);
+
+        let active_spans: Vec<&PhaseSpan> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::ActiveAgentExecution)
+            .collect();
+        assert_eq!(active_spans.len(), 5);
+        // 1. Single coalesced `implementation` span absorbing 45ms + 999ms slivers
+        assert_eq!(
+            active_spans[0].stage.as_ref().map(StageId::as_str),
+            Some("implementation")
+        );
+        assert_eq!(active_spans[0].duration_ms, 126_044);
+        // 2 & 3. Two separate `review` spans preserved across exact 1_000ms gap
+        assert_eq!(
+            active_spans[1].stage.as_ref().map(StageId::as_str),
+            Some("review")
+        );
+        assert_eq!(active_spans[1].duration_ms, 60_000);
+        assert_eq!(
+            active_spans[2].stage.as_ref().map(StageId::as_str),
+            Some("review")
+        );
+        assert_eq!(active_spans[2].duration_ms, 3_000);
+        // 4 & 5. Unstaged (`None`) spans preserved across 50ms gap
+        assert_eq!(active_spans[3].stage, None);
+        assert_eq!(active_spans[3].duration_ms, 60_000);
+        assert_eq!(active_spans[4].stage, None);
+        assert_eq!(active_spans[4].duration_ms, 60_000);
+
+        // Verify the preserved non-coalesced gaps explicitly appear as `unattributed_gap` spans.
+        let gap_durations: Vec<u64> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::UnattributedGap)
+            .map(|s| s.duration_ms)
+            .collect();
+        assert_eq!(gap_durations[0], 50); // cross-stage 50ms gap (implementation -> review)
+        assert_eq!(gap_durations[1], 1_000); // exact 1_000ms same-stage review gap
+        assert_eq!(gap_durations[3], 50); // unattributed stage=None 50ms gap
+    }
+
+    #[test]
+    fn timeline_decomposition_attributes_stage_completed_orchestration_and_preserves_option_a_rework()
+     {
+        let created = dt("2026-12-14T10:00:00Z");
+        let claimed = dt("2026-12-14T10:05:00Z"); // 5m backlog = 300_000 ms
+        let merged = dt("2026-12-14T10:30:00Z"); // 30m lead = 1_800_000 ms, 25m cycle = 1_500_000 ms
+
+        let base_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-467-orch".to_string(),
+            issue_number: Some(467),
+            pr_number: Some(501),
+            ..Default::default()
+        };
+        let impl_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Implementation)),
+            ..base_corr.clone()
+        };
+        let ci_fix_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::CiFix)),
+            ..base_corr.clone()
+        };
+        let review_corr = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            ..base_corr.clone()
+        };
+        let feedback_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Feedback)),
+            ..base_corr.clone()
+        };
+        let merge_corr = CorrelationContext {
+            stage: Some(StageId::merge()),
+            ..base_corr.clone()
+        };
+        let followup_corr = CorrelationContext {
+            stage: Some(StageId::from(Stage::Followup)),
+            ..base_corr
+        };
+
+        let make_stage_completed =
+            |corr: &CorrelationContext, phase: &str, start: &str, end: &str, dur_ms: u64| {
+                let mut fields = Map::new();
+                fields.insert(event_fields::PHASE.to_string(), json!(phase));
+                fields.insert(event_fields::DURATION_MS.to_string(), json!(dur_ms));
+                fields.insert(event_fields::STARTED_AT.to_string(), json!(start));
+                fields.insert(event_fields::COMPLETED_AT.to_string(), json!(end));
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::STAGE_COMPLETED,
+                    corr,
+                    DateTime::parse_from_rfc3339(end)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                    fields,
+                )
+            };
+
+        // First-pass Stage 3:
+        // - setup orchestration: 10:05:00..10:05:05 (5s)
+        // - copilot.completed:   10:05:05..10:08:05 (180s; llm=150s)
+        // - runner_gate:         10:08:05..10:09:05 (60s)
+        // - publish orchestration: 10:09:05..10:09:15 (10s)
+        // Plus verify direct execution wins cross-stage overlap against coarse orchestration:
+        // - coarse implementation stage.completed 10:09:15..10:09:35 (20s) overlapped by
+        //   direct runner_gate (ci_fix) 10:09:20..10:09:30 (10s) -> ci_fix keeps 10s, impl keeps 10s!
+        // Total first-pass active: 10:05:00..10:09:35 = 275_000 ms (no rework yet!)
+        //
+        // First-pass CI: 10:09:35..10:14:35 (300s)
+        // First-pass review queue: 10:14:35..10:15:35 (60s)
+        // Stage 4 review: setup 10:15:35..10:15:40 (5s) + copilot 10:15:40..10:17:40 (120s)
+        //                 + publish 10:17:40..10:17:45 (5s) = 130_000 ms
+        // REQUEST_CHANGES at 10:17:45 -> first_rework_ms = 10:17:45!
+        //
+        // Rework Stage 5a feedback:
+        // - setup 10:18:00..10:18:05 (5s) + copilot 10:18:05..10:20:05 (120s)
+        //   + runner_gate 10:20:05..10:21:05 (60s) + publish 10:21:05..10:21:15 (10s) = 195_000 ms
+        // Rework CI: 10:21:15..10:29:54 (519s)
+        // Stage 6 merge orchestration: 10:29:54..10:30:01 (7s; clamped to merged_at 10:30:00 -> 6s pre-merge + 1s post-merge!)
+        // Stage 7 post-merge setup: 10:30:05..10:30:08 (3s post-merge)
+        let mut impl_copilot = Map::new();
+        impl_copilot.insert(event_fields::DURATION_MS.to_string(), json!(180_000u64));
+        impl_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(150_000u64));
+
+        let mut impl_gate = Map::new();
+        impl_gate.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        impl_gate.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+
+        let mut inner_ci_fix_gate = Map::new();
+        inner_ci_fix_gate.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        inner_ci_fix_gate.insert(event_fields::DURATION_MS.to_string(), json!(10_000u64));
+
+        let mut ci_1 = Map::new();
+        ci_1.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-14T10:09:35Z"),
+        );
+        ci_1.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-14T10:14:35Z"),
+        );
+        ci_1.insert(event_fields::WAIT_MS.to_string(), json!(300_000u64));
+
+        let mut rev_claim = Map::new();
+        rev_claim.insert("tier".to_string(), json!(2));
+        rev_claim.insert("target_type".to_string(), json!("pr"));
+        rev_claim.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(60_000u64));
+
+        let mut rev_copilot = Map::new();
+        rev_copilot.insert(event_fields::DURATION_MS.to_string(), json!(120_000u64));
+        rev_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(120_000u64));
+
+        let mut req_changes = Map::new();
+        req_changes.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
+
+        let mut fb_copilot = Map::new();
+        fb_copilot.insert(event_fields::DURATION_MS.to_string(), json!(120_000u64));
+        fb_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(110_000u64));
+
+        let mut fb_gate = Map::new();
+        fb_gate.insert(event_fields::SOURCE.to_string(), json!("runner_gate"));
+        fb_gate.insert(event_fields::DURATION_MS.to_string(), json!(60_000u64));
+
+        let mut ci_2 = Map::new();
+        ci_2.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-14T10:21:15Z"),
+        );
+        ci_2.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-14T10:29:54Z"),
+        );
+        ci_2.insert(event_fields::WAIT_MS.to_string(), json!(519_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &impl_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                make_stage_completed(
+                    &impl_corr,
+                    "setup",
+                    "2026-12-14T10:05:00Z",
+                    "2026-12-14T10:05:05Z",
+                    5_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:08:05Z"),
+                    impl_copilot,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:09:05Z"),
+                    impl_gate,
+                ),
+                make_stage_completed(
+                    &impl_corr,
+                    "publish",
+                    "2026-12-14T10:09:05Z",
+                    "2026-12-14T10:09:15Z",
+                    10_000,
+                ),
+                make_stage_completed(
+                    &impl_corr,
+                    "publish",
+                    "2026-12-14T10:09:15Z",
+                    "2026-12-14T10:09:35Z",
+                    20_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &ci_fix_corr,
+                    dt("2026-12-14T10:09:30Z"),
+                    inner_ci_fix_gate,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &impl_corr,
+                    dt("2026-12-14T10:14:35Z"),
+                    ci_1,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &review_corr,
+                    dt("2026-12-14T10:15:35Z"),
+                    rev_claim,
+                ),
+                make_stage_completed(
+                    &review_corr,
+                    "setup",
+                    "2026-12-14T10:15:35Z",
+                    "2026-12-14T10:15:40Z",
+                    5_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &review_corr,
+                    dt("2026-12-14T10:17:40Z"),
+                    rev_copilot,
+                ),
+                make_stage_completed(
+                    &review_corr,
+                    "publish",
+                    "2026-12-14T10:17:40Z",
+                    "2026-12-14T10:17:45Z",
+                    5_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::REVIEW_SUBMITTED,
+                    &review_corr,
+                    dt("2026-12-14T10:17:45Z"),
+                    req_changes,
+                ),
+                make_stage_completed(
+                    &feedback_corr,
+                    "setup",
+                    "2026-12-14T10:18:00Z",
+                    "2026-12-14T10:18:05Z",
+                    5_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COPILOT_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:20:05Z"),
+                    fb_copilot,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::COMMAND_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:21:05Z"),
+                    fb_gate,
+                ),
+                make_stage_completed(
+                    &feedback_corr,
+                    "publish",
+                    "2026-12-14T10:21:05Z",
+                    "2026-12-14T10:21:15Z",
+                    10_000,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &feedback_corr,
+                    dt("2026-12-14T10:29:54Z"),
+                    ci_2,
+                ),
+                make_stage_completed(
+                    &merge_corr,
+                    "merge",
+                    "2026-12-14T10:29:54Z",
+                    "2026-12-14T10:30:01Z",
+                    7_000,
+                ),
+                make_stage_completed(
+                    &followup_corr,
+                    "setup",
+                    "2026-12-14T10:30:05Z",
+                    "2026-12-14T10:30:08Z",
+                    3_000,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        // Sub-attributions strictly unchanged by runner orchestration intervals.
+        assert_eq!(result.copilot_llm_ms, 380_000); // 150k + 120k + 110k
+        assert_eq!(result.local_checks_ms, 130_000); // 60k + 10k + 60k
+
+        // First-pass active = 275k (impl+inner ci_fix) + 130k (review) = 405_000 ms
+        // Rework active = 195k (feedback) + 6k (pre-merge Stage 6 merge) = 201_000 ms
+        assert_eq!(result.active_agent_execution_ms, 606_000);
+        assert_eq!(result.rework_active_agent_execution_ms, 201_000);
+        assert_eq!(result.rework_remote_ci_wait_ms, 519_000);
+        assert_eq!(result.rework_peer_review_queue_wait_ms, 0);
+        assert_eq!(result.rework_ms, 720_000);
+        // Only the 15s idle window between review.submitted (10:17:45) and feedback setup (10:18:00) is unattributed!
+        assert_eq!(result.unattributed_gap_ms, 15_000);
+        // Post-merge Stage 6 (1s after merged_at) + Stage 7 setup (3s) = 4_000 ms orthogonal.
+        assert_eq!(result.post_merge_agent_execution_ms, 4_000);
+
+        // Verify inner direct `ci_fix` gate was NOT shadowed by the overlapping `implementation` orchestration.
+        assert!(result.spans.iter().any(|s| {
+            s.bucket == PhaseBucket::ActiveAgentExecution
+                && s.stage.as_ref().map(StageId::as_str) == Some("ci_fix")
+                && s.duration_ms == 10_000
+        }));
+        // Verify Stage 6 `merge` span is attributed with `stage: Some("merge")` and clamped to `merged_at`.
+        assert!(result.spans.iter().any(|s| {
+            s.bucket == PhaseBucket::ActiveAgentExecution
+                && s.stage.as_ref().map(StageId::as_str) == Some("merge")
+                && s.duration_ms == 6_000
+                && s.end_at == merged
+        }));
+
+        // Exact 7-bucket Lead Time, Cycle Time, and 8-bucket Option A rework identities.
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        let post_claim_sum = result.active_agent_execution_ms
+            + result.remote_ci_wait_ms
+            + result.peer_review_queue_wait_ms
+            + result.human_wait_ms
+            + result.unattributed_gap_ms;
+        assert_eq!(Some(post_claim_sum), result.cycle_time_ms);
+
+        let first_pass_active =
+            result.active_agent_execution_ms - result.rework_active_agent_execution_ms;
+        let first_pass_ci = result.remote_ci_wait_ms - result.rework_remote_ci_wait_ms;
+        let first_pass_review =
+            result.peer_review_queue_wait_ms - result.rework_peer_review_queue_wait_ms;
+        let eight_bucket_sum = result.pre_claim_triage_wait_ms
+            + result.pre_claim_backlog_wait_ms
+            + first_pass_active
+            + first_pass_ci
+            + first_pass_review
+            + result.rework_ms
+            + result.human_wait_ms
+            + result.unattributed_gap_ms;
+        assert_eq!(Some(eight_bucket_sum), result.lead_time_ms);
+        let span_sum: u64 = result.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(Some(span_sum), result.lead_time_ms);
     }
 
     #[test]
