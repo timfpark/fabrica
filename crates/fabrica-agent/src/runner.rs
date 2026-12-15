@@ -2034,6 +2034,7 @@ impl IssueAgentRunner {
                 relevant_adrs: relevant_adrs.to_vec(),
                 agents_guide: agents_guide.to_string(),
                 pr_number,
+                base_branch: Some(self.ctx.default_branch.clone()),
                 head_branch: Some(branch.to_string()),
                 head_sha: Some(expected_head.clone()),
                 failed_checks: vec![local_cmd.clone()],
@@ -3980,6 +3981,7 @@ mod tests {
 
     struct FakeGitWorkspace {
         refreshed_config_yaml: Mutex<Option<String>>,
+        prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
         pushed_branches: Mutex<Vec<String>>,
         head_shas: Mutex<VecDeque<String>>,
@@ -3999,6 +4001,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 refreshed_config_yaml: Mutex::new(None),
+                prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
                 pushed_branches: Mutex::new(Vec::new()),
                 head_shas: Mutex::new(VecDeque::new()),
@@ -4042,7 +4045,7 @@ mod tests {
             _prompts_dir: &str,
             _stage: Stage,
         ) -> Result<PromptOverrides, AgentPortError> {
-            Ok(PromptOverrides::default())
+            Ok(self.prompt_overrides.lock().unwrap().clone())
         }
 
         fn load_scoped_guides(
@@ -4337,9 +4340,34 @@ mod tests {
         runtime: Arc<FakeRuntime>,
         telemetry: Arc<RecordingTelemetry>,
     ) -> IssueAgentRunner {
+        make_runner_with_default_branch(
+            config,
+            "main",
+            github,
+            backlog,
+            git,
+            stage_runner,
+            local_checks,
+            runtime,
+            telemetry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_runner_with_default_branch(
+        config: FabricaConfig,
+        default_branch: &str,
+        github: Arc<FakeGitHub>,
+        backlog: Arc<FakeBacklog>,
+        git: Arc<FakeGitWorkspace>,
+        stage_runner: Arc<FakeStageRunner>,
+        local_checks: Arc<FakeLocalChecks>,
+        runtime: Arc<FakeRuntime>,
+        telemetry: Arc<RecordingTelemetry>,
+    ) -> IssueAgentRunner {
         let ctx = RunnerContext {
             repo: "example-org/example-repo".to_string(),
-            default_branch: "main".to_string(),
+            default_branch: default_branch.to_string(),
             backlog_target: BacklogTarget::Issue { issue_number: 1 },
             agent_login: "agent-alpha".to_string(),
             run_id: "run-test-1".to_string(),
@@ -19053,5 +19081,393 @@ mod tests {
             assert!(git.pushed_branches.lock().unwrap().is_empty());
             assert_eq!(github.0.lock().unwrap().rerun_workflows, Vec::<u64>::new());
         }
+    }
+
+    #[tokio::test]
+    async fn stage5a_feedback_propagates_non_main_default_branch_to_prompt_context() {
+        let sha_before = "a".repeat(40);
+        let sha_after = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(57, base_issue(57, &["agent-alpha"], &[]));
+        let mut pr = make_pr(157, 57, "agent-alpha", &sha_before, &[], &[]);
+        pr.base_ref = "trunk".to_string();
+        gh_state.open_prs = vec![pr];
+        gh_state.pr_reviews.insert(
+            157,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_before.clone()),
+                body: "Please address finding".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_review_threads.insert(
+            157,
+            vec![PrReviewThread {
+                id: "PRRT_TRUNK_1".to_string(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(10),
+                comments: vec![],
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.prompt_overrides.lock().unwrap() = PromptOverrides {
+            common_append: Some("Common override base: origin/{{base_branch}}".to_string()),
+            stage_append: Some("Feedback override base: origin/{{base_branch}}".to_string()),
+            ..PromptOverrides::default()
+        };
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+
+        let captured_prompt = Arc::new(Mutex::new(String::new()));
+        let captured_prompt_cb = captured_prompt.clone();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            *captured_prompt_cb.lock().unwrap() = req.rendered_prompt.clone();
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Addressed feedback.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![
+                        FeedbackDisposition {
+                            thread_id: "PRRT_TRUNK_1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Fixed issue.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                        FeedbackDisposition {
+                            thread_id: "review:1".to_string(),
+                            action: DispositionAction::Implemented,
+                            rationale: "Addressed review body.".to_string(),
+                            commit_sha: Some("bbbbbbb".to_string()),
+                        },
+                    ],
+                    commits_created: true,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.5,
+            ))
+        })]);
+
+        let mut runner = make_runner_with_default_branch(
+            FabricaConfig::default(),
+            "trunk",
+            github,
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([57]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 57,
+                pr_number: 157,
+                head_sha: sha_after,
+            }
+        );
+
+        let prompt = captured_prompt.lock().unwrap();
+        assert!(
+            prompt.contains("Common override base: origin/trunk"),
+            "Stage::Feedback common_append must interpolate resolved default_branch"
+        );
+        assert!(
+            prompt.contains("Feedback override base: origin/trunk"),
+            "Stage::Feedback stage_append must interpolate resolved default_branch"
+        );
+        assert!(
+            !prompt.contains("origin/main"),
+            "Stage::Feedback prompt must not fall back to origin/main"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5b_remote_ci_fix_propagates_non_main_default_branch_to_prompt_context() {
+        let sha_before = "c".repeat(40);
+        let sha_after = "d".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(58, base_issue(58, &["agent-alpha"], &[]));
+        let mut pr = make_pr(
+            158,
+            58,
+            "agent-alpha",
+            &sha_before,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        );
+        pr.base_ref = "trunk".to_string();
+        gh_state.open_prs = vec![pr];
+        let fail_check = make_check(501, "Rust CI", "completed", Some("failure"), Some(998));
+        gh_state.check_runs_sequence.insert(
+            sha_before.clone(),
+            VecDeque::from([vec![fail_check.clone()], vec![fail_check]]),
+        );
+        gh_state.check_runs.insert(
+            "trunk".to_string(),
+            vec![make_check(
+                500,
+                "Rust CI",
+                "completed",
+                Some("success"),
+                Some(997),
+            )],
+        );
+        gh_state.check_runs.insert(
+            sha_after.clone(),
+            vec![make_check(
+                502,
+                "Rust CI",
+                "completed",
+                Some("success"),
+                Some(999),
+            )],
+        );
+        gh_state
+            .failed_run_logs
+            .insert(998, "assertion failed in unit test".to_string());
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.prompt_overrides.lock().unwrap() = PromptOverrides {
+            common_append: Some("Common override base: origin/{{base_branch}}".to_string()),
+            stage_append: Some("CiFix override base: origin/{{base_branch}}".to_string()),
+            ..PromptOverrides::default()
+        };
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_before.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+            sha_after.clone(),
+        ]);
+
+        let captured_prompt = Arc::new(Mutex::new(String::new()));
+        let captured_prompt_cb = captured_prompt.clone();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+            assert_eq!(req.stage, Stage::CiFix);
+            *captured_prompt_cb.lock().unwrap() = req.rendered_prompt.clone();
+            Ok(ok_stage_result(
+                StageOutput::CiFix(CiFixOutput {
+                    schema_version: 1,
+                    stage: Stage::CiFix,
+                    summary: "Fixed failing unit test.".to_string(),
+                    status: CiFixStatus::Fixed,
+                    root_cause: Some("Off-by-one bug".to_string()),
+                    failing_checks: vec!["Rust CI".to_string()],
+                    changes_summary: Some("Fixed boundary check.".to_string()),
+                    tests_run: vec![],
+                    blocking_reason: None,
+                }),
+                0.5,
+            ))
+        })]);
+
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.ci_timeout_seconds = 300;
+        cfg.polling.ci_poll_interval_seconds = 30;
+
+        let mut runner = make_runner_with_default_branch(
+            cfg,
+            "trunk",
+            github,
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([58]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git,
+            stages,
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 58,
+                pr_number: 158,
+                head_sha: sha_after,
+            }
+        );
+
+        let prompt = captured_prompt.lock().unwrap();
+        assert!(
+            prompt.contains("Common override base: origin/trunk"),
+            "Stage 5b Stage::CiFix common_append must interpolate resolved default_branch"
+        );
+        assert!(
+            prompt.contains("CiFix override base: origin/trunk"),
+            "Stage 5b Stage::CiFix stage_append must interpolate resolved default_branch"
+        );
+        assert!(
+            !prompt.contains("origin/main"),
+            "Stage 5b Stage::CiFix prompt must not fall back to origin/main"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_check_gate_ci_fix_propagates_non_main_default_branch_to_prompt_context() {
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(59, base_issue(59, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.prompt_overrides.lock().unwrap() = PromptOverrides {
+            common_append: Some("Common override base: origin/{{base_branch}}".to_string()),
+            stage_append: Some("LocalCiFix override base: origin/{{base_branch}}".to_string()),
+            ..PromptOverrides::default()
+        };
+
+        let captured_prompt = Arc::new(Mutex::new(String::new()));
+        let captured_prompt_cb = captured_prompt.clone();
+        let stages = FakeStageRunner::new(vec![
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Readiness(ReadinessOutput {
+                        schema_version: 1,
+                        stage: Stage::Readiness,
+                        summary: "Ready".to_string(),
+                        verdict: ReadinessVerdict::Ready,
+                        questions: vec![],
+                        resolution_evidence: vec![],
+                        complexity_rationale: None,
+                        suggested_subtasks: vec![],
+                        acceptance_criteria_checked: vec![],
+                        assumptions: vec![],
+                    }),
+                    0.5,
+                ))
+            }),
+            Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Implementation(ImplementationOutput {
+                        schema_version: 1,
+                        stage: Stage::Implementation,
+                        summary: "Implemented".to_string(),
+                        status: ImplementationStatus::Completed,
+                        commit_summary: None,
+                        pr_title: Some("feat: add feature".to_string()),
+                        pr_summary_bullets: vec![],
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    1.0,
+                ))
+            }),
+            Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                assert_eq!(req.correlation.pr_number, None);
+                *captured_prompt_cb.lock().unwrap() = req.rendered_prompt.clone();
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed local check warning".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Unused var".to_string()),
+                        failing_checks: vec!["./tools/check".to_string()],
+                        changes_summary: Some("Removed unused var".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            }),
+        ]);
+        let checks = FakeLocalChecks::new(vec![
+            gate_result(false, 1, "clippy warning"),
+            gate_result(true, 0, "ok"),
+        ]);
+
+        let mut runner = make_runner_with_default_branch(
+            FabricaConfig::default(),
+            "trunk",
+            github,
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([59]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git,
+            stages,
+            checks,
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 59,
+                pr_number: 100,
+                branch: "issue/59-implement-feature-59".to_string(),
+                local_fix_attempts: 1,
+            }
+        );
+
+        let prompt = captured_prompt.lock().unwrap();
+        assert!(
+            prompt.contains("Common override base: origin/trunk"),
+            "pre-push local-gate Stage::CiFix common_append must interpolate resolved default_branch"
+        );
+        assert!(
+            prompt.contains("LocalCiFix override base: origin/trunk"),
+            "pre-push local-gate Stage::CiFix stage_append must interpolate resolved default_branch"
+        );
+        assert!(
+            !prompt.contains("origin/main"),
+            "pre-push local-gate Stage::CiFix prompt must not fall back to origin/main"
+        );
     }
 }
