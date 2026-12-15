@@ -2815,7 +2815,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
     let executable = strip_non_executable_markdown(body);
     let mut paragraph: Vec<ExecutableLine<'_>> = Vec::new();
     let mut prev_line_number: Option<usize> = None;
-    let mut in_gfm_table = false;
+    let mut gfm_table_cols: Option<usize> = None;
 
     for line in executable {
         let is_blank = line.text.trim().is_empty();
@@ -2825,7 +2825,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
         if is_blank {
             collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
             paragraph.clear();
-            in_gfm_table = false;
+            gfm_table_cols = None;
             prev_line_number = Some(line.span.line_number);
             continue;
         }
@@ -2833,13 +2833,13 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
         if has_line_gap {
             collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
             paragraph.clear();
-            in_gfm_table = false;
+            gfm_table_cols = None;
         }
 
         // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab) at the start
         // of a block so their backticks never pair with a subsequent paragraph.
         if paragraph.is_empty() && after_indent.is_none() {
-            in_gfm_table = false;
+            gfm_table_cols = None;
             prev_line_number = Some(line.span.line_number);
             continue;
         }
@@ -2852,7 +2852,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
             {
                 collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
                 paragraph.clear();
-                in_gfm_table = false;
+                gfm_table_cols = None;
                 prev_line_number = Some(line.span.line_number);
                 continue;
             }
@@ -2862,7 +2862,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
             if is_atx_heading_line(trimmed) || is_html_block_interrupt_line(trimmed) {
                 collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
                 paragraph.clear();
-                in_gfm_table = false;
+                gfm_table_cols = None;
                 collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
                 prev_line_number = Some(line.span.line_number);
                 continue;
@@ -2879,20 +2879,30 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
             {
                 let header_trimmed = header_line.text.trim_start_matches([' ', '\t']);
                 collect_closing_issues_from_paragraph(preceding_lines, target_repo, &mut issues);
-                collect_closing_issues_from_table_row(header_trimmed, target_repo, &mut issues);
+                collect_closing_issues_from_table_row(
+                    header_trimmed,
+                    delimiter_cols,
+                    target_repo,
+                    &mut issues,
+                );
                 paragraph.clear();
-                in_gfm_table = true;
+                gfm_table_cols = Some(delimiter_cols);
                 prev_line_number = Some(line.span.line_number);
                 continue;
             }
 
-            if in_gfm_table {
+            if let Some(table_cols) = gfm_table_cols {
                 if !is_list_item_start(trimmed) {
-                    collect_closing_issues_from_table_row(trimmed, target_repo, &mut issues);
+                    collect_closing_issues_from_table_row(
+                        trimmed,
+                        table_cols,
+                        target_repo,
+                        &mut issues,
+                    );
                     prev_line_number = Some(line.span.line_number);
                     continue;
                 }
-                in_gfm_table = false;
+                gfm_table_cols = None;
             }
 
             // CommonMark §5.2 list-item starts interrupt paragraphs and isolate sibling items.
@@ -2939,29 +2949,50 @@ fn collect_closing_issues_from_paragraph(
     }
 }
 
-/// Parses a single GFM §4.10 table row cell-by-cell (splitting on unescaped `|`) so unmatched
-/// backticks in one cell never pair across cell boundaries to hide a closing reference in another.
+/// Parses a single GFM §4.10 table row cell-by-cell (splitting on unescaped `|`) up to the
+/// table's declared `max_cols`, discarding excess body cells per GFM §4.10 while isolating
+/// unmatched backticks inside each cell.
 fn collect_closing_issues_from_table_row(
     after_indent: &str,
+    max_cols: usize,
     target_repo: &str,
     issues: &mut BTreeSet<u64>,
 ) {
-    let bytes = after_indent.as_bytes();
+    if max_cols == 0 {
+        return;
+    }
+    let trimmed = after_indent.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return;
+    }
+    let rest = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    if rest.is_empty() {
+        return;
+    }
+
+    let bytes = rest.as_bytes();
     let mut cell_start = 0usize;
+    let mut scanned_cols = 0usize;
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b'|' && !is_escaped_pipe(bytes, idx) {
-            let cell = &after_indent[cell_start..idx];
+            let cell = &rest[cell_start..idx];
             if !cell.trim().is_empty() {
                 let sanitized = strip_inline_code_and_html_comments(cell);
                 collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
             }
+            scanned_cols += 1;
+            if scanned_cols == max_cols {
+                return;
+            }
             cell_start = idx + 1;
         }
     }
-    let tail = &after_indent[cell_start..];
-    if !tail.trim().is_empty() {
-        let sanitized = strip_inline_code_and_html_comments(tail);
-        collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
+    if cell_start < rest.len() {
+        let tail = &rest[cell_start..];
+        if !tail.trim().is_empty() {
+            let sanitized = strip_inline_code_and_html_comments(tail);
+            collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
+        }
     }
 }
 
@@ -5513,6 +5544,51 @@ mod tests {
                 "| Col A | Col B | Col C |",
                 "| --- | --- | --- |",
                 "| ` | Closes #99 | ` |",
+                &trace_line,
+            ],
+            // GFM §4.10 discards body cells beyond the declared column count: the excess third
+            // cell (`Closes #42`) must not dilute the conflicting real `Closes #99`.
+            vec![
+                "| A | B |",
+                "| --- | --- |",
+                "| a | `b | Closes #42` |",
+                "",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Same excess-cell discard rule when optional outer pipes are omitted.
+            vec![
+                "| A | B |",
+                "| --- | --- |",
+                "a | `b | Closes #42`",
+                "",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Empty cells count toward the declared column budget before excess cells are
+            // discarded.
+            vec![
+                "| A | B |",
+                "| --- | --- |",
+                "| | | Closes #42 |",
+                "",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Empty leading cell, live conflicting reference in the final declared column, and
+            // discarded excess cell without a trailing pipe.
+            vec![
+                "| A | B |",
+                "| --- | --- |",
+                "| | Closes #99 | Closes #42",
+                &trace_line,
+            ],
+            // Escaped pipe stays inside declared column 2 while unescaped excess column 3 is
+            // discarded.
+            vec![
+                "| A | B |",
+                "| --- | --- |",
+                "| a | b \\| Closes #99 | Closes #42 |",
                 &trace_line,
             ],
         ];
