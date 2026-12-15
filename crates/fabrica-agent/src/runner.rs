@@ -3042,6 +3042,9 @@ mod tests {
         next_issue_number: u64,
         /// Optional override: changes PR `head_sha` on the next `get_pr_uncached` call (stale-head test).
         pr_head_sha_on_get: HashMap<u64, VecDeque<String>>,
+        /// Optional override: updates PR mergeability metadata on each `get_pr_uncached` call.
+        pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
+        pr_reviews_calls: u32,
     }
 
     struct FakeGitHub(Mutex<FakeGitHubState>);
@@ -3376,6 +3379,13 @@ mod tests {
                 {
                     pr.head_sha = next_sha;
                 }
+                if let Some(next_mergeable) = guard
+                    .pr_mergeable_on_get
+                    .get_mut(&pr_number)
+                    .and_then(VecDeque::pop_front)
+                {
+                    guard.pr_mergeable.insert(pr_number, next_mergeable);
+                }
                 let pr = guard
                     .open_prs
                     .iter()
@@ -3403,10 +3413,9 @@ mod tests {
             pr_number: u64,
         ) -> BoxFuture<'a, Result<Vec<PrReview>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut guard = self.0.lock().unwrap();
+                guard.pr_reviews_calls += 1;
+                Ok(guard
                     .pr_reviews
                     .get(&pr_number)
                     .cloned()
@@ -12070,6 +12079,267 @@ mod tests {
                 && e.fields.get("counter") == Some(&json!("stage6_merge_race"))
                 && e.fields.get("exceeded") == Some(&json!(false))
         }));
+    }
+
+    #[tokio::test]
+    async fn stage5c_restarts_convergence_and_blocks_merge_when_head_changes_during_mergeability_polling()
+     {
+        let sha_unapproved = "1".repeat(40);
+        let sha_approved = "2".repeat(40);
+        let sha_synced = "3".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        gh_state
+            .issues
+            .insert(13, base_issue(13, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(114, 13, "agent-alpha", &sha_approved, &[], &[])];
+        // Call 1 (Tier 1c): sha_approved, mergeable unknown
+        // Call 2 (Stage 5 iter 0 start): sha_approved, mergeable unknown
+        // Call 3 (Stage 5c mergeability poll): branch moved back to sha_unapproved, mergeable clean
+        // Call 4+ (Stage 5 iter 1 after restart): sha_unapproved, mergeable clean
+        gh_state.pr_head_sha_on_get.insert(
+            114,
+            VecDeque::from([
+                sha_approved.clone(),
+                sha_approved.clone(),
+                sha_unapproved.clone(),
+            ]),
+        );
+        gh_state.pr_mergeable_on_get.insert(
+            114,
+            VecDeque::from([
+                (None, Some("unknown".to_string()), None),
+                (None, Some("unknown".to_string()), None),
+                (Some(true), Some("clean".to_string()), None),
+            ]),
+        );
+        gh_state.pr_reviews.insert(
+            114,
+            vec![
+                PrReview {
+                    id: 1,
+                    author: "agent-beta[bot]".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_unapproved.clone()),
+                    body: "LGTM on earlier commit".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 9, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 2,
+                    author: "agent-beta[bot]".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_approved.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 3,
+                    author: "maintainer-alice".to_string(),
+                    author_association: AuthorAssociation::Owner,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_approved.clone()),
+                    body: "Approved sha_approved only".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+                },
+            ],
+        );
+        gh_state.check_runs.insert(
+            sha_approved.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_state.check_runs.insert(
+            sha_unapproved.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(2))],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+        *git.merge_results.lock().unwrap() =
+            VecDeque::from([MergeOriginMainResult::MergedCleanly {
+                new_head_sha: sha_synced.clone(),
+            }]);
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_unapproved.clone(),
+            sha_synced.clone(),
+            sha_synced.clone(),
+            sha_synced.clone(),
+        ]);
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([13]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 13,
+                pr_number: 114,
+                head_sha: sha_synced.clone(),
+            },
+            "head change during mergeability polling must restart convergence and never merge unapproved head"
+        );
+        assert_eq!(
+            git.reconstructed_worktree_count.load(Ordering::SeqCst),
+            2,
+            "worktree must be reconstructed when PR head changes during mergeability polling"
+        );
+        assert_eq!(
+            git.live_worktrees.load(Ordering::SeqCst),
+            0,
+            "stale and reconstructed worktrees must both be cleaned up"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
+        assert!(
+            g.merged_prs.is_empty(),
+            "unapproved head must NOT be merged"
+        );
+        assert!(
+            g.pr_reviews_calls >= 2,
+            "reviews must be re-fetched after restarting convergence"
+        );
+        assert!(
+            g.permission_checks.is_empty(),
+            "must not preverify human approval on stale head or unapproved new head"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage6a_rejects_preverified_human_merge_approval_bound_to_different_head_sha() {
+        use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
+
+        let sha_unapproved = "1".repeat(40);
+        let sha_approved = "2".repeat(40);
+        let mut gh_state = FakeGitHubState {
+            human_owner: Some("maintainer-alice".to_string()),
+            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            ..Default::default()
+        };
+        let issue = base_issue(13, &["agent-alpha"], &[]);
+        gh_state.issues.insert(13, issue.clone());
+        let pr = make_pr(115, 13, "agent-alpha", &sha_unapproved, &[], &[]);
+        gh_state.open_prs = vec![pr.clone()];
+        gh_state.check_runs.insert(
+            sha_unapproved.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+
+        let reviews = vec![
+            PrReview {
+                id: 1,
+                author: "agent-beta[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_unapproved.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 9, 0, 0).unwrap()),
+            },
+            PrReview {
+                id: 2,
+                author: "maintainer-alice".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_approved.clone()),
+                body: "Approved sha_approved only".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
+            },
+        ];
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.pr_diff.lock().unwrap() = PrDiffSnapshot {
+            unified_diff: "diff --git a/.fabrica/config.yml b/.fabrica/config.yml\n".to_string(),
+            diff_stat: "1 file changed".to_string(),
+            changed_files: vec![".fabrica/config.yml".to_string()],
+        };
+        let worktree = git.reconstruct_remote_pr_worktree(&pr.head_ref).unwrap();
+
+        let runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner
+            .execute_stage6_and_stage7(Stage6Context {
+                issue,
+                merge_detail: AgentPullRequestDetail {
+                    pr,
+                    mergeable: Some(true),
+                    mergeable_state: Some("clean".to_string()),
+                    review_decision: Some("APPROVED".to_string()),
+                    created_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 8, 0, 0).unwrap()),
+                },
+                feature_worktree: worktree,
+                reviews,
+                threads: vec![],
+                pr_comments: vec![],
+                issue_comment_entries: vec![],
+                review_rounds: 0,
+                ci_fix_attempts: 0,
+                sync_attempts: 0,
+                merge_race_retries: 0,
+                max_merge_race_retries: 2,
+                preverified_human_merge_approval: Some(PreverifiedHumanMergeApproval {
+                    head_sha: sha_approved,
+                    approver: "maintainer-alice".to_string(),
+                }),
+                issue_budget: IssueCreditBudget::new(None, 0.0),
+                prev_stage: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                Stage6Outcome::Completed(CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 115,
+                    ..
+                })
+            ),
+            "Stage 6a must reject preverified approval bound to a different SHA and hand off for human merge"
+        );
+        let g = github.0.lock().unwrap();
+        assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
+        assert!(
+            g.merged_prs.is_empty(),
+            "unapproved head must NOT be merged"
+        );
     }
 
     #[tokio::test]

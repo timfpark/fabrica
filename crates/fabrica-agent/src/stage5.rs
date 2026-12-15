@@ -2,7 +2,7 @@ use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     LocalGateOutcome, StageAttemptOutcome,
 };
-use crate::stage6_7::{Stage6Context, Stage6Outcome};
+use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest, clean_pr_title,
@@ -1540,12 +1540,58 @@ impl IssueAgentRunner {
                     .github
                     .get_pr_uncached(&self.ctx.repo, pr_number)
                     .await?;
+                if !merge_detail
+                    .pr
+                    .head_sha
+                    .eq_ignore_ascii_case(&current_head_sha)
+                {
+                    break;
+                }
+            }
+
+            // If the PR head changed during mergeability polling, discard the stale worktree and
+            // restart convergence so reviews, CI, ancestry, and human-approval checks evaluate
+            // against the new head SHA.
+            if !merge_detail
+                .pr
+                .head_sha
+                .eq_ignore_ascii_case(&current_head_sha)
+            {
+                let _ = worktree.cleanup();
+                worktree = match self.ports.git.reconstruct_remote_pr_worktree(&pr_branch) {
+                    Ok(wt) => {
+                        let recon_corr = self.pr_corr(
+                            Some(issue.number),
+                            pr_number,
+                            Some(Stage::ConflictResolution),
+                        );
+                        self.emit_reaped_worktrees(
+                            &recon_corr,
+                            "reconstruct_remote_pr_worktree",
+                            wt.reaped_worktrees(),
+                        );
+                        wt
+                    }
+                    Err(err) => {
+                        return self
+                            .escalate_pr_to_human(
+                                issue.number,
+                                pr_number,
+                                Stage::ConflictResolution,
+                                "worktree_reconstruct_failed",
+                                &err.to_string(),
+                                &issue_budget,
+                            )
+                            .await;
+                    }
+                };
+                continue;
             }
 
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
-            let mut preverified_human_merge_approver: Option<String> = None;
+            let mut preverified_human_merge_approval: Option<PreverifiedHumanMergeApproval> = None;
 
             if is_ancestry_only_stage5c_sync(
                 &merge_detail,
@@ -1572,20 +1618,27 @@ impl IssueAgentRunner {
                     &live_issue.labels,
                 );
                 if gate_decision.requires_human_merge {
-                    preverified_human_merge_approver = self
+                    preverified_human_merge_approval = self
                         .resolve_authorized_human_merge_approver(
                             &pr_author,
                             &current_head_sha,
                             &reviews,
                         )
-                        .await?;
+                        .await?
+                        .map(|approver| PreverifiedHumanMergeApproval {
+                            head_sha: current_head_sha.clone(),
+                            approver,
+                        });
                 }
             }
 
             if !needs_stage5c_sync(
                 &merge_detail,
                 origin_main_is_ancestor,
-                preverified_human_merge_approver.is_some(),
+                preverified_human_merge_approval
+                    .as_ref()
+                    .and_then(|verified| verified.approver_for_head(&merge_detail.pr.head_sha))
+                    .is_some(),
                 stage6_base_sync_required,
             ) {
                 let merge_race_retries = merge_race_retries_by_head
@@ -1606,7 +1659,7 @@ impl IssueAgentRunner {
                         sync_attempts: counts.sync_attempts,
                         merge_race_retries,
                         max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
-                        preverified_human_merge_approver,
+                        preverified_human_merge_approval,
                         issue_budget,
                         prev_stage,
                     })
