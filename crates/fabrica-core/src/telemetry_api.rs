@@ -2023,21 +2023,37 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 }
             }
             events::CI_RUN_COMPLETED => {
-                // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks for
-                // legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
-                let wait = ev
-                    .fields
-                    .get(event_fields::WAIT_MS)
-                    .or_else(|| ev.fields.get("ci_wait_ms"))
-                    .or_else(|| ev.fields.get(event_fields::DURATION_MS))
-                    .and_then(serde_json::Value::as_u64);
-                if let Some(wait_ms) = wait
-                    && let Some(window) = post_claim_window
-                {
-                    let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
-                    let start = ev_ms.saturating_sub(wait_i64);
-                    if let Some(iv) = Interval::new(start, ev_ms)
-                        .and_then(|i| i.clamp(window.start_ms, window.end_ms))
+                if let Some(window) = post_claim_window {
+                    let explicit_interval = ev
+                        .fields
+                        .get(event_fields::CI_STARTED_AT)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .zip(
+                            ev.fields
+                                .get(event_fields::CI_COMPLETED_AT)
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+                        )
+                        .and_then(|(start_dt, end_dt)| {
+                            Interval::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
+                        });
+
+                    let interval = explicit_interval.or_else(|| {
+                        // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks
+                        // for legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
+                        let wait_ms = ev
+                            .fields
+                            .get(event_fields::WAIT_MS)
+                            .or_else(|| ev.fields.get("ci_wait_ms"))
+                            .or_else(|| ev.fields.get(event_fields::DURATION_MS))
+                            .and_then(serde_json::Value::as_u64)?;
+                        let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
+                        let start = ev_ms.saturating_sub(wait_i64);
+                        Interval::new(start, ev_ms)
+                    });
+
+                    if let Some(iv) = interval.and_then(|i| i.clamp(window.start_ms, window.end_ms))
                     {
                         raw_ci.push(iv);
                     }
@@ -4281,6 +4297,203 @@ mod tests {
             ),
             straddled.lead_time_ms
         );
+    }
+
+    #[test]
+    fn timeline_decomposition_prefers_explicit_ci_interval_over_event_ts_fallback() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:40:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-465".to_string(),
+            stage: Some(StageId::from(Stage::CiFix)),
+            issue_number: Some(465),
+            pr_number: Some(470),
+            ..Default::default()
+        };
+
+        // PR CI ran 10:08..10:12 (4m) but ci.run.completed was emitted at 10:30 after 18m idle.
+        // Even with a deliberately larger legacy wait_ms, explicit [ci_started_at, ci_completed_at]
+        // must govern interval placement and Option A rework attribution.
+        let mut pr_ci_fields = Map::new();
+        pr_ci_fields.insert("branch_context".to_string(), json!("pr"));
+        pr_ci_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:08:00.000Z"),
+        );
+        pr_ci_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:12:00.000Z"),
+        );
+        pr_ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(1_320_000u64));
+
+        let mut req_changes = Map::new();
+        req_changes.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
+
+        // Post-rework main_baseline wait: 10:31..10:34 (3m).
+        let mut main_ci_fields = Map::new();
+        main_ci_fields.insert("branch_context".to_string(), json!("main_baseline"));
+        main_ci_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:31:00.000Z"),
+        );
+        main_ci_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:34:00.000Z"),
+        );
+        main_ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(180_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::REVIEW_SUBMITTED,
+                    &corr,
+                    dt("2026-12-11T10:20:00Z"),
+                    req_changes,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:30:00Z"),
+                    pr_ci_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:34:00Z"),
+                    main_ci_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.remote_ci_wait_ms, 420_000);
+        // Only the 10:31..10:34 span falls after first rework at 10:20; 10:08..10:12 is first-pass.
+        assert_eq!(result.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(result.rework_ms, 180_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        assert_eq!(
+            result.rework_ms,
+            result.rework_active_agent_execution_ms
+                + result.rework_remote_ci_wait_ms
+                + result.rework_peer_review_queue_wait_ms
+        );
+
+        let ci_spans: Vec<_> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::RemoteCiWait)
+            .collect();
+        assert_eq!(ci_spans.len(), 2);
+        assert_eq!(ci_spans[0].start_at, dt("2026-12-11T10:08:00Z"));
+        assert_eq!(ci_spans[0].end_at, dt("2026-12-11T10:12:00Z"));
+        assert_eq!(ci_spans[1].start_at, dt("2026-12-11T10:31:00Z"));
+        assert_eq!(ci_spans[1].end_at, dt("2026-12-11T10:34:00Z"));
+    }
+
+    #[test]
+    fn timeline_decomposition_falls_back_to_wait_ms_for_legacy_or_invalid_ci_timestamps() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:30:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-465-legacy".to_string(),
+            stage: Some(StageId::from(Stage::CiFix)),
+            issue_number: Some(465),
+            pr_number: Some(471),
+            ..Default::default()
+        };
+
+        // 1. Legacy record without ci_started_at/ci_completed_at: [10:13..10:15] (120s)
+        let mut legacy = Map::new();
+        legacy.insert(event_fields::WAIT_MS.to_string(), json!(120_000u64));
+
+        // 2. Malformed ci_started_at -> fallback [10:19..10:20] (60s)
+        let mut malformed = Map::new();
+        malformed.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("not-a-timestamp"),
+        );
+        malformed.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:20:00Z"),
+        );
+        malformed.insert(event_fields::WAIT_MS.to_string(), json!(60_000u64));
+
+        // 3. Inverted ci_completed_at <= ci_started_at -> fallback [10:24..10:25] (60s)
+        let mut inverted = Map::new();
+        inverted.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:25:00Z"),
+        );
+        inverted.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:24:00Z"),
+        );
+        inverted.insert(event_fields::WAIT_MS.to_string(), json!(60_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:15:00Z"),
+                    legacy,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:20:00Z"),
+                    malformed,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:25:00Z"),
+                    inverted,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.remote_ci_wait_ms, 240_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
     }
 
     #[test]

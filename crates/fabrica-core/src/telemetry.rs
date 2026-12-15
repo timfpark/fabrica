@@ -904,6 +904,9 @@ pub mod event_fields {
     pub const QUEUE_WAIT_MS: &str = "queue_wait_ms";
     pub const VERDICT: &str = "verdict";
     pub const SOURCE: &str = "source";
+    pub const CI_STARTED_AT: &str = "ci_started_at";
+    pub const CI_COMPLETED_AT: &str = "ci_completed_at";
+    pub const HEAD_SHA: &str = "head_sha";
 }
 
 /// Returns `true` if `event` is one of the ADR 0007 milestone events preserved
