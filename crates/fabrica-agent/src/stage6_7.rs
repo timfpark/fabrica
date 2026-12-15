@@ -278,8 +278,9 @@ impl IssueAgentRunner {
             .merge_detail
             .pr
             .author
-            .clone()
-            .unwrap_or_else(|| self.ctx.agent_login.clone());
+            .as_deref()
+            .map_or("", str::trim)
+            .to_string();
 
         // Re-fetch live issue so any human-added `require-human-merge` label is honored.
         let live_issue = self
@@ -288,6 +289,23 @@ impl IssueAgentRunner {
             .get_issue_uncached(&self.ctx.repo, s6.issue.number)
             .await
             .unwrap_or(s6.issue);
+
+        if pr_author.is_empty() {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(Stage6Outcome::Completed(
+                self.escalate_pr_to_human(
+                    live_issue.number,
+                    pr_number,
+                    Stage::Feedback,
+                    "missing_pr_author",
+                    &format!(
+                        "PR #{pr_number} has no GitHub author login; refusing to merge without verified PR authorship."
+                    ),
+                    &s6.issue_budget,
+                )
+                .await?,
+            ));
+        }
 
         // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
         let live_checks = self

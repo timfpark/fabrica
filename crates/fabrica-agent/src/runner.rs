@@ -1779,7 +1779,10 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let pr_author = linked_pr.author.as_deref().unwrap_or(&self.ctx.agent_login);
+        let pr_author = linked_pr.author.as_deref().map_or("", str::trim);
+        if pr_author.is_empty() {
+            return Ok(None);
+        }
         let reviews = self
             .ports
             .github
@@ -1891,11 +1894,10 @@ impl IssueAgentRunner {
             return Ok(None);
         }
 
-        let live_author = live_detail
-            .pr
-            .author
-            .as_deref()
-            .unwrap_or(&self.ctx.agent_login);
+        let live_author = live_detail.pr.author.as_deref().map_or("", str::trim);
+        if live_author.is_empty() {
+            return Ok(None);
+        }
         let live_reviews = self
             .ports
             .github
@@ -23030,5 +23032,192 @@ mod tests {
                 ("claim-stale-head".to_string(), "scope_mismatch".to_string()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn tier1c_linked_pr_with_missing_author_rejects_markers_and_never_falls_back_to_agent_login()
+     {
+        let sha_1 = "1".repeat(40);
+        let t_review = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t_feedback = Utc.with_ymd_and_hms(2026, 12, 10, 10, 10, 0).unwrap();
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+
+        // Case A: Actionable linked PR #351 on owned issue #350 has `author: None`, a peer
+        // `review_failure` with credits exceeding `max_credits_per_issue`, and a self-authored
+        // `type=feedback` marker. Stage 5 must preserve missing-author context (rejecting both
+        // markers with `scope_mismatch` and 0 credits) and escalate `missing_pr_author` rather
+        // than falling back to `agent-alpha` or invoking Copilot.
+        let mut gh_stage5 = FakeGitHubState::default();
+        gh_stage5
+            .issues
+            .insert(350, base_issue(350, &["agent-alpha"], &[]));
+        let mut pr_stage5 = make_pr(351, 350, "agent-alpha", &sha_1, &[], &[]);
+        pr_stage5.author = None;
+        pr_stage5.author_user_type = None;
+        gh_stage5.open_prs = vec![pr_stage5];
+        gh_stage5.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_stage5.pr_reviews.insert(
+            351,
+            vec![
+                PrReview {
+                    id: 951,
+                    author: "agent-beatriz[bot]".to_string(),
+                    author_association: AuthorAssociation::Contributor,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "Fix this.".to_string(),
+                    submitted_at: Some(t_review),
+                },
+                PrReview {
+                    id: 952,
+                    author: "agent-carlos[bot]".to_string(),
+                    author_association: AuthorAssociation::Contributor,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(t_feedback),
+                },
+            ],
+        );
+        gh_stage5.pr_conversation_comments.insert(
+            351,
+            vec![
+                PrConversationComment {
+                    id: "c-peer-rf-no-author".to_string(),
+                    author_login: "agent-beatriz[bot]".to_string(),
+                    author_user_type: Some(fabrica_core::marker::ActorUserType::Bot),
+                    author_association: AuthorAssociation::Contributor,
+                    created_at: t_review,
+                    body: format!(
+                        "<!-- fabrica:attempt v=1 type=review_failure count=1 head={sha_1} credits=2.5 -->"
+                    ),
+                },
+                PrConversationComment {
+                    id: "c-self-fb-no-author".to_string(),
+                    author_login: "agent-alpha".to_string(),
+                    author_user_type: Some(fabrica_core::marker::ActorUserType::User),
+                    author_association: AuthorAssociation::Member,
+                    created_at: t_feedback,
+                    body: format!(
+                        "<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_1} credits=0.5 -->"
+                    ),
+                },
+            ],
+        );
+
+        let mut cfg_stage5 = FabricaConfig::default();
+        cfg_stage5.limits.max_credits_per_issue = Some(1.0);
+        cfg_stage5.agents.trusted_logins = vec![
+            "agent-beatriz[bot]".to_string(),
+            "agent-carlos[bot]".to_string(),
+        ];
+        let telemetry_stage5 = RecordingTelemetry::new();
+        let mut runner_stage5 = make_runner(
+            cfg_stage5,
+            FakeGitHub::new(gh_stage5),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry_stage5.clone(),
+        );
+        let stage5_outcome = runner_stage5.run_once().await.unwrap();
+        assert_eq!(
+            stage5_outcome,
+            CycleOutcome::Escalated {
+                issue_number: 350,
+                reason_code: "missing_pr_author".to_string(),
+            }
+        );
+
+        let rejected_comments: Vec<(String, String)> = telemetry_stage5
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.event == events::MARKER_REJECTED && e.fields["marker_kind"] == json!("attempt")
+            })
+            .map(|e| {
+                (
+                    e.fields["comment_id"].as_str().unwrap_or("").to_string(),
+                    e.fields["reason_code"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rejected_comments,
+            vec![
+                (
+                    "c-peer-rf-no-author".to_string(),
+                    "scope_mismatch".to_string()
+                ),
+                (
+                    "c-self-fb-no-author".to_string(),
+                    "scope_mismatch".to_string()
+                ),
+            ]
+        );
+
+        // Case B: Non-actionable linked PR #361 (`needs-review`, CI green) with `author: None`
+        // and an expired active `[bot]` `CHANGES_REQUESTED` review must NOT fall back to
+        // `self.ctx.agent_login` in `try_escalate_offline_blocking_bot_reviewer`.
+        let mut gh_offline = FakeGitHubState::default();
+        gh_offline
+            .issues
+            .insert(360, base_issue(360, &["agent-alpha"], &[]));
+        let mut pr_offline = make_pr(361, 360, "agent-alpha", &sha_1, &[LABEL_NEEDS_REVIEW], &[]);
+        pr_offline.author = None;
+        pr_offline.author_user_type = None;
+        gh_offline.open_prs = vec![pr_offline];
+        gh_offline.check_runs.insert(
+            sha_1.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        gh_offline.pr_reviews.insert(
+            361,
+            vec![PrReview {
+                id: 961,
+                author: "agent-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Offline reviewer blocking.".to_string(),
+                submitted_at: Some(t_review),
+            }],
+        );
+        gh_offline.pr_conversation_comments.insert(
+            361,
+            vec![PrConversationComment {
+                id: "c-offline-self-fb".to_string(),
+                author_login: "agent-alpha".to_string(),
+                author_user_type: Some(fabrica_core::marker::ActorUserType::User),
+                author_association: AuthorAssociation::Member,
+                created_at: t_feedback,
+                body: format!(
+                    "<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_1} credits=0.5 -->"
+                ),
+            }],
+        );
+
+        let mut cfg_offline = FabricaConfig::default();
+        cfg_offline.polling.blocking_reviewer_timeout_seconds = 60;
+        cfg_offline.agents.trusted_logins = vec!["agent-beatriz[bot]".to_string()];
+        let runtime_offline = FakeRuntime::new();
+        *runtime_offline.now.lock().unwrap() = t_now;
+        let mut runner_offline = make_runner(
+            cfg_offline,
+            FakeGitHub::new(gh_offline),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime_offline,
+            RecordingTelemetry::new(),
+        );
+        let offline_outcome = runner_offline.run_once().await.unwrap();
+        assert_eq!(offline_outcome, CycleOutcome::Idle);
     }
 }

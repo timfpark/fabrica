@@ -3,7 +3,7 @@ use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::marker::{
     ActorUserType, KnownMarkerKind, MarkerActor, MarkerFormatError, MarkerRejection,
     MarkerRejectionReason, MarkerSurface, MarkerVerificationContext, ParsedMarker,
-    TrustedActorPolicy, VerifiedTraceAnchor, extract_markers, format_kv_marker,
+    TrustedActorPolicy, VerifiedTraceAnchor, extract_markers, format_kv_marker, parse_positive_u32,
     verify_attempt_marker,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -380,17 +380,13 @@ fn attempt_marker_from_parsed(
             "fabrica:attempt missing required 'count' field",
         )
     })?;
-    let count = raw_count
-        .parse::<u32>()
-        .ok()
-        .filter(|&c| c >= 1)
-        .ok_or_else(|| {
-            make_attempt_rejection(
-                parsed,
-                MarkerRejectionReason::MissingRequiredField,
-                "fabrica:attempt 'count' must be a positive integer >= 1",
-            )
-        })?;
+    let count = parse_positive_u32(raw_count).ok_or_else(|| {
+        make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'count' must be a positive 32-bit integer >= 1",
+        )
+    })?;
 
     let head = parsed.field("head").ok_or_else(|| {
         make_attempt_rejection(
@@ -615,8 +611,8 @@ pub fn evaluate_pr_attempt_counts(
             }
 
             match verify_attempt_marker(parsed, &active_ctx, policy) {
-                Ok(true) => {
-                    if let Ok(Some(marker)) = attempt_marker_from_parsed(parsed) {
+                Ok(true) => match attempt_marker_from_parsed(parsed) {
+                    Ok(Some(marker)) => {
                         if let Some(c) = marker.credits {
                             cumulative_credits += c;
                         }
@@ -636,7 +632,17 @@ pub fn evaluate_pr_attempt_counts(
                             }
                         }
                     }
-                }
+                    Ok(None) => {
+                        // Forward-compatible unrecognized snake_case `type` slug.
+                    }
+                    Err(conv_rejection) => {
+                        rejections.push(CommentMarkerRejection {
+                            comment_id: comment.id.clone(),
+                            actor_login: comment.author_login.clone(),
+                            rejection: conv_rejection,
+                        });
+                    }
+                },
                 Ok(false) => {
                     // Forward-compatible unrecognized snake_case `type` slug.
                 }
@@ -656,13 +662,25 @@ pub fn evaluate_pr_attempt_counts(
                         if matches!(
                             verify_attempt_marker(parsed, &lifetime_ctx, policy),
                             Ok(true)
-                        ) && let Ok(Some(marker)) = attempt_marker_from_parsed(parsed)
-                        {
-                            if let Some(c) = marker.credits {
-                                cumulative_credits += c;
-                            }
-                            if marker.attempt_type == AttemptType::Feedback {
-                                lifetime_verified_feedback_comment_ids.insert(comment.id.clone());
+                        ) {
+                            match attempt_marker_from_parsed(parsed) {
+                                Ok(Some(marker)) => {
+                                    if let Some(c) = marker.credits {
+                                        cumulative_credits += c;
+                                    }
+                                    if marker.attempt_type == AttemptType::Feedback {
+                                        lifetime_verified_feedback_comment_ids
+                                            .insert(comment.id.clone());
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(conv_rejection) => {
+                                    rejections.push(CommentMarkerRejection {
+                                        comment_id: comment.id.clone(),
+                                        actor_login: comment.author_login.clone(),
+                                        rejection: conv_rejection,
+                                    });
+                                }
                             }
                         }
                     }
@@ -732,6 +750,10 @@ pub fn comment_has_verified_author_feedback_marker(
         parsed.known_kind == KnownMarkerKind::Attempt
             && parsed.field("type") == Some(AttemptType::Feedback.as_str())
             && matches!(verify_attempt_marker(parsed, &ctx, policy), Ok(true))
+            && matches!(
+                attempt_marker_from_parsed(parsed),
+                Ok(Some(marker)) if marker.attempt_type == AttemptType::Feedback
+            )
     })
 }
 
@@ -1475,6 +1497,117 @@ mod tests {
                 .rejections
                 .iter()
                 .all(|r| r.rejection.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
+    }
+
+    #[test]
+    fn attempt_marker_count_u32_boundary_is_consistent_across_counting_and_feedback_eligibility() {
+        let policy = TrustedActorPolicy::new("octo-agent-alejandro[bot]", Vec::<String>::new());
+        let max_u32 = u32::MAX;
+        let overflow_u32 = u64::from(u32::MAX) + 1;
+
+        let comment_valid_max = make_comment(
+            "c-count-max",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:00:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count={max_u32} head={SHA_A} credits=0.5 -->"
+            ),
+        );
+        let comment_overflow = make_comment(
+            "c-count-overflow",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:05:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count={overflow_u32} head={SHA_A} credits=1.25 -->"
+            ),
+        );
+        let comment_leading_zero = make_comment(
+            "c-count-leading-zero",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:06:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count=01 head={SHA_A} credits=0.25 -->"
+            ),
+        );
+
+        let eval = evaluate_pr_attempt_counts(
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+            &[
+                comment_valid_max.clone(),
+                comment_overflow.clone(),
+                comment_leading_zero.clone(),
+            ],
+            &[],
+            &[],
+            &policy,
+        );
+
+        // Only `count=u32::MAX` is accepted; overflow and leading-zero counts are rejected
+        // with `MissingRequiredField` telemetry and contribute zero attempts and zero credits.
+        assert_eq!(eval.counts.feedback_attempts, 1);
+        assert!((eval.counts.cumulative_credits - 0.5).abs() < 1e-6);
+        assert!(eval.verified_feedback_comment_ids.contains("c-count-max"));
+        assert!(
+            !eval
+                .verified_feedback_comment_ids
+                .contains("c-count-overflow")
+        );
+        assert!(
+            !eval
+                .lifetime_verified_feedback_comment_ids
+                .contains("c-count-overflow")
+        );
+        assert_eq!(eval.rejections.len(), 2);
+        assert_eq!(eval.rejections[0].comment_id, "c-count-overflow");
+        assert_eq!(
+            eval.rejections[0].rejection.reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+        assert_eq!(eval.rejections[1].comment_id, "c-count-leading-zero");
+        assert_eq!(
+            eval.rejections[1].rejection.reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+
+        // Feedback eligibility and standalone typed parsing agree on all three boundary inputs.
+        assert!(comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_valid_max,
+            None,
+            &policy,
+        ));
+        assert!(!comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_overflow,
+            None,
+            &policy,
+        ));
+        assert!(!comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_leading_zero,
+            None,
+            &policy,
+        ));
+        assert_eq!(parse_attempt_markers(&comment_valid_max.body).len(), 1);
+        assert_eq!(
+            parse_attempt_markers(&comment_valid_max.body)[0].count,
+            max_u32
+        );
+        assert_eq!(
+            parse_attempt_markers(&comment_overflow.body),
+            Vec::<AttemptMarker>::new()
+        );
+        assert_eq!(
+            parse_attempt_markers(&comment_leading_zero.body),
+            Vec::<AttemptMarker>::new()
         );
     }
 }

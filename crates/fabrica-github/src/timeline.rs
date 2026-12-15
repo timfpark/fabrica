@@ -316,12 +316,12 @@ impl HttpGitHubTimelineClient {
         }
     }
 
-    async fn get_conditional_raw(
+    async fn send_conditional_request(
         &self,
         repo: &str,
         url: &str,
         etag: Option<&str>,
-    ) -> Result<RawConditionalPage, GitHubTimelineClientError> {
+    ) -> Result<RawConditionalFetch, GitHubTimelineClientError> {
         let can_retry_auth = matches!(
             self.credential_source,
             TimelineCredentialSource::GitHubApp { .. }
@@ -351,7 +351,7 @@ impl HttpGitHubTimelineClient {
             let status = resp.status();
             if status == StatusCode::NOT_MODIFIED {
                 let link = combine_link_headers(resp.headers())?;
-                return Ok(RawConditionalPage::NotModified { link });
+                return Ok(RawConditionalFetch::NotModified { link });
             }
 
             let response_etag = resp
@@ -402,17 +402,39 @@ impl HttpGitHubTimelineClient {
                     }
                     return Err(GitHubTimelineClientError::Auth(detail));
                 }
+                if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                    return Ok(RawConditionalFetch::NotFound { detail });
+                }
                 return Err(GitHubTimelineClientError::Request(detail));
             }
 
             let link = link_result?;
-            return Ok(RawConditionalPage::Modified {
+            return Ok(RawConditionalFetch::Modified {
                 page: RawPage { body, link },
                 etag: response_etag,
             });
         }
 
         unreachable!("max_attempts is always >= 1")
+    }
+
+    async fn get_conditional_raw(
+        &self,
+        repo: &str,
+        url: &str,
+        etag: Option<&str>,
+    ) -> Result<RawConditionalPage, GitHubTimelineClientError> {
+        match self.send_conditional_request(repo, url, etag).await? {
+            RawConditionalFetch::NotModified { link } => {
+                Ok(RawConditionalPage::NotModified { link })
+            }
+            RawConditionalFetch::Modified { page, etag } => {
+                Ok(RawConditionalPage::Modified { page, etag })
+            }
+            RawConditionalFetch::NotFound { detail } => {
+                Err(GitHubTimelineClientError::Request(detail))
+            }
+        }
     }
 
     async fn get_paginated<T>(
@@ -534,6 +556,12 @@ impl HttpGitHubTimelineClient {
             ),
         )))
     }
+}
+
+enum RawConditionalFetch {
+    NotModified { link: Option<String> },
+    Modified { page: RawPage, etag: Option<String> },
+    NotFound { detail: String },
 }
 
 enum RawConditionalPage {
@@ -788,34 +816,44 @@ impl HttpGitHubTimelineClient {
         owner: &str,
         name: &str,
         pr_number: u64,
-    ) -> Option<TimelinePrProvenance> {
+    ) -> Result<Option<TimelinePrProvenance>, GitHubTimelineClientError> {
         let url = format!(
             "{}/repos/{owner}/{name}/pulls/{pr_number}",
             self.api_base_url.trim_end_matches('/')
         );
-        let Ok(RawConditionalPage::Modified { page, .. }) =
-            self.get_conditional_raw(repo, &url, None).await
-        else {
-            return None;
+        let redactor = self.redactor_snapshot();
+        let page = match self.send_conditional_request(repo, &url, None).await? {
+            RawConditionalFetch::NotFound { .. } => return Ok(None),
+            RawConditionalFetch::NotModified { .. } => {
+                return Err(GitHubTimelineClientError::Request(
+                    "unexpected HTTP 304 Not Modified on uncached PR provenance lookup".to_string(),
+                ));
+            }
+            RawConditionalFetch::Modified { page, .. } => page,
         };
-        let Ok(parsed) = serde_json::from_str::<ApiPrProvenanceResponse>(&page.body) else {
-            return None;
-        };
+        let parsed: ApiPrProvenanceResponse = serde_json::from_str(&page.body)
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
 
-        let head = parsed.head?;
-        let base_full = parsed.base?.repo?.full_name?;
+        let Some(head) = parsed.head else {
+            return Ok(None);
+        };
+        let Some(base_full) = parsed.base.and_then(|b| b.repo).and_then(|r| r.full_name) else {
+            return Ok(None);
+        };
         let base_trimmed = base_full.trim();
         if base_trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
         let is_fork = match head.repo {
             // Deleted fork repositories serialize as `head.repo: null`; treat as fork fail-closed.
             None => true,
             Some(head_repo) => {
-                let head_full = head_repo.full_name?;
+                let Some(head_full) = head_repo.full_name else {
+                    return Ok(None);
+                };
                 let head_trimmed = head_full.trim();
                 if head_trimmed.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 !head_trimmed.eq_ignore_ascii_case(base_trimmed)
                     || !head_trimmed.eq_ignore_ascii_case(repo.trim())
@@ -838,12 +876,12 @@ impl HttpGitHubTimelineClient {
             && author.is_explicit_non_bot_user()
             && let Some(perm) = self
                 .fetch_collaborator_permission(repo, owner, name, &author.login)
-                .await
+                .await?
         {
             author = author.with_collaborator_permission(perm);
         }
 
-        Some(TimelinePrProvenance { is_fork, author })
+        Ok(Some(TimelinePrProvenance { is_fork, author }))
     }
 
     async fn fetch_collaborator_permission(
@@ -852,28 +890,42 @@ impl HttpGitHubTimelineClient {
         owner: &str,
         name: &str,
         login: &str,
-    ) -> Option<CollaboratorPermission> {
+    ) -> Result<Option<CollaboratorPermission>, GitHubTimelineClientError> {
         let trimmed = login.trim().trim_start_matches('@');
         if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
-            return None;
+            return Ok(None);
         }
+        let redactor = self.redactor_snapshot();
         let mut url = Url::parse(&format!(
             "{}/repos/{owner}/{name}/collaborators",
             self.api_base_url.trim_end_matches('/')
         ))
-        .ok()?;
+        .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
         {
-            let mut segments = url.path_segments_mut().ok()?;
+            let Ok(mut segments) = url.path_segments_mut() else {
+                return Err(GitHubTimelineClientError::Request(
+                    "invalid collaborator permission base URL".to_string(),
+                ));
+            };
             segments.push(trimmed);
             segments.push("permission");
         }
-        let Ok(RawConditionalPage::Modified { page, .. }) =
-            self.get_conditional_raw(repo, url.as_str(), None).await
-        else {
-            return None;
+        let page = match self
+            .send_conditional_request(repo, url.as_str(), None)
+            .await?
+        {
+            RawConditionalFetch::NotFound { .. } => return Ok(None),
+            RawConditionalFetch::NotModified { .. } => {
+                return Err(GitHubTimelineClientError::Request(
+                    "unexpected HTTP 304 Not Modified on uncached collaborator permission lookup"
+                        .to_string(),
+                ));
+            }
+            RawConditionalFetch::Modified { page, .. } => page,
         };
-        let parsed = serde_json::from_str::<ApiCollaboratorPermission>(&page.body).ok()?;
-        parse_collaborator_permission(&parsed.permission)
+        let parsed: ApiCollaboratorPermission = serde_json::from_str(&page.body)
+            .map_err(|e| GitHubTimelineClientError::Request(redactor.redact(&e.to_string())))?;
+        Ok(parse_collaborator_permission(&parsed.permission))
     }
 }
 
@@ -1017,7 +1069,7 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                                 cached.as_ref()
                             } else {
                                 let fetched =
-                                    self.fetch_pr_provenance(repo, owner, name, pr_num).await;
+                                    self.fetch_pr_provenance(repo, owner, name, pr_num).await?;
                                 provenance_cache.insert(pr_num, fetched);
                                 provenance_cache.get(&pr_num).and_then(Option::as_ref)
                             }
@@ -2349,5 +2401,268 @@ mod tests {
         assert_eq!(backlog_events.len(), 1);
         assert_eq!(backlog_events[0].event_type, "cross-referenced");
         assert_eq!(backlog_events[0].pr_number, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_issue_timeline_propagates_provenance_and_collaborator_auth_and_rate_limit_errors()
+     {
+        let trace_45 = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);
+        let timeline_single = |pr_num: u64| {
+            serde_json::json!([
+                {
+                    "node_id": format!("CE_pr_{pr_num}"),
+                    "event": "cross-referenced",
+                    "actor": { "login": "maintainer-bob" },
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "source": {
+                        "issue": {
+                            "number": pr_num,
+                            "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:50:00Z -->"),
+                            "repository": { "full_name": "octo/demo" },
+                            "pull_request": { "url": format!("https://api.github.com/repos/octo/demo/pulls/{pr_num}") }
+                        }
+                    }
+                }
+            ])
+            .to_string()
+        };
+
+        let tl_pr_rl = timeline_single(81);
+        let tl_pr_auth = timeline_single(82);
+        let tl_collab_rl = timeline_single(83);
+        let tl_collab_auth = timeline_single(84);
+
+        let base_url = spawn_mock_server(move |req| {
+            let (status, extra_headers, body) = if req
+                .starts_with("GET /repos/octo/demo/issues/45/timeline")
+            {
+                ("200 OK", "ETag: W/\"tl-err\"\r\n", tl_pr_rl.clone())
+            } else if req.starts_with("GET /repos/octo/demo/issues/46/timeline") {
+                ("200 OK", "ETag: W/\"tl-err\"\r\n", tl_pr_auth.clone())
+            } else if req.starts_with("GET /repos/octo/demo/issues/47/timeline") {
+                ("200 OK", "ETag: W/\"tl-err\"\r\n", tl_collab_rl.clone())
+            } else if req.starts_with("GET /repos/octo/demo/issues/48/timeline") {
+                ("200 OK", "ETag: W/\"tl-err\"\r\n", tl_collab_auth.clone())
+            } else if req.starts_with("GET /repos/octo/demo/pulls/81 ") {
+                (
+                    "429 Too Many Requests",
+                    "Retry-After: 60\r\n",
+                    r#"{"message":"rate limit exceeded"}"#.to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/pulls/82 ") {
+                (
+                    "401 Unauthorized",
+                    "",
+                    r#"{"message":"Bad credentials"}"#.to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/pulls/83 ") {
+                (
+                    "200 OK",
+                    "",
+                    r#"{"user":{"login":"rl-user","type":"User"},"head":{"repo":{"full_name":"rl-user/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/pulls/84 ") {
+                (
+                    "200 OK",
+                    "",
+                    r#"{"user":{"login":"auth-user","type":"User"},"head":{"repo":{"full_name":"auth-user/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/collaborators/rl-user/permission ") {
+                (
+                    "403 Forbidden",
+                    "X-RateLimit-Remaining: 0\r\n",
+                    r#"{"message":"API rate limit exceeded"}"#.to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/collaborators/auth-user/permission ") {
+                (
+                    "403 Forbidden",
+                    "",
+                    r#"{"message":"Resource not accessible by integration"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "", r#"{"message":"Not Found"}"#.to_string())
+            };
+            format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_err_prop"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        assert!(matches!(
+            client.fetch_issue_timeline("octo/demo", 45, None).await,
+            Err(GitHubTimelineClientError::RateLimited(_))
+        ));
+        assert!(matches!(
+            client.fetch_issue_timeline("octo/demo", 46, None).await,
+            Err(GitHubTimelineClientError::Auth(_))
+        ));
+        assert!(matches!(
+            client.fetch_issue_timeline("octo/demo", 47, None).await,
+            Err(GitHubTimelineClientError::RateLimited(_))
+        ));
+        assert!(matches!(
+            client.fetch_issue_timeline("octo/demo", 48, None).await,
+            Err(GitHubTimelineClientError::Auth(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_issue_timeline_transient_lookup_failure_prevents_etag_commit_and_recovers_on_unchanged_timeline()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let trace_45 = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);
+        let timeline_45 = serde_json::json!([
+            {
+                "node_id": "CE_non_fork_transient",
+                "event": "cross-referenced",
+                "actor": { "login": "octo-agent-carlos[bot]" },
+                "created_at": "2026-12-11T10:00:00Z",
+                "source": {
+                    "issue": {
+                        "number": 91,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:50:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/91" }
+                    }
+                }
+            },
+            {
+                "node_id": "CE_fork_collab_transient",
+                "event": "cross-referenced",
+                "actor": { "login": "maintainer-bob" },
+                "created_at": "2026-12-11T10:05:00Z",
+                "source": {
+                    "issue": {
+                        "number": 92,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:51:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/92" }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let pr91_calls = Arc::new(AtomicUsize::new(0));
+        let collab_calls = Arc::new(AtomicUsize::new(0));
+        let pr91_calls_srv = Arc::clone(&pr91_calls);
+        let collab_calls_srv = Arc::clone(&collab_calls);
+
+        let base_url = spawn_mock_server(move |req| {
+            if req.starts_with("GET /repos/octo/demo/issues/45/timeline") {
+                if req.to_ascii_lowercase().contains("if-none-match: w/\"tl-unchanged-1\"") {
+                    return "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string();
+                }
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: W/\"tl-unchanged-1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    timeline_45.len(),
+                    timeline_45
+                );
+            }
+            if req.starts_with("GET /repos/octo/demo/pulls/91 ") {
+                let n = pr91_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let body = r#"{"message":"Service Unavailable"}"#;
+                    return format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                let body = r#"{"user":{"login":"octo-agent-carlos[bot]","type":"Bot"},"head":{"repo":{"full_name":"octo/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            if req.starts_with("GET /repos/octo/demo/pulls/92 ") {
+                let body = r#"{"user":{"login":"maintainer-bob","type":"User"},"head":{"repo":{"full_name":"maintainer-bob/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            if req.starts_with("GET /repos/octo/demo/collaborators/maintainer-bob/permission ") {
+                let n = collab_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let body = r#"{"message":"Bad Gateway"}"#;
+                    return format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                let body = r#"{"permission":"write"}"#;
+                return format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_transient_recovery"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url);
+
+        // Attempt 1: transient 503 on PR provenance lookup fails the timeline fetch so no
+        // unlinked cross-reference or reusable ETag is committed.
+        let mut cached_etag: Option<String> = None;
+        assert!(matches!(
+            client
+                .fetch_issue_timeline("octo/demo", 45, cached_etag.as_deref())
+                .await,
+            Err(GitHubTimelineClientError::Request(_))
+        ));
+        assert_eq!(cached_etag, None);
+
+        // Attempt 2: PR #91 succeeds, but collaborator lookup for fork PR #92 hits 502;
+        // timeline fetch still fails without committing an ETag.
+        assert!(matches!(
+            client
+                .fetch_issue_timeline("octo/demo", 45, cached_etag.as_deref())
+                .await,
+            Err(GitHubTimelineClientError::Request(_))
+        ));
+        assert_eq!(cached_etag, None);
+
+        // Attempt 3: timeline on GitHub is unchanged (same ETag), both lookups succeed,
+        // both PRs promote to `connected`, and the timeline ETag is now returned.
+        let ConditionalResponse::Modified { value, etag } = client
+            .fetch_issue_timeline("octo/demo", 45, cached_etag.as_deref())
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified response after transient failure recovery");
+        };
+        assert_eq!(value.len(), 2);
+        assert_eq!(value[0].event_type, "connected");
+        assert_eq!(value[0].pr_number, Some(91));
+        assert_eq!(value[1].event_type, "connected");
+        assert_eq!(value[1].pr_number, Some(92));
+        assert_eq!(etag.as_deref(), Some("W/\"tl-unchanged-1\""));
+        cached_etag = etag;
+
+        // Attempt 4: subsequent conditional poll with the committed ETag receives 304 Not Modified.
+        assert_eq!(
+            client
+                .fetch_issue_timeline("octo/demo", 45, cached_etag.as_deref())
+                .await
+                .unwrap(),
+            ConditionalResponse::NotModified
+        );
     }
 }
