@@ -61,6 +61,15 @@ enum ClosedBacklogReconcileOutcome {
     Completed { reconciled_any: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerReviewReconcileMode {
+    /// Tier 1a: `pr` is an already-verified uncached snapshot and `@me` holds a claim to release if skipped.
+    Tier1aLiveClaimed,
+    /// Tier 2: `pr` comes from the `list_open_prs` snapshot; verify live eligibility and `head_sha`
+    /// via `get_pr_uncached` before removing `needs-review`.
+    Tier2Snapshot,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error("fatal configuration error: {0}")]
@@ -483,7 +492,10 @@ impl IssueAgentRunner {
                         continue;
                     }
                     if self
-                        .reconcile_or_skip_satisfied_peer_review(&live_detail.pr, true)
+                        .reconcile_or_skip_satisfied_peer_review(
+                            &live_detail.pr,
+                            PeerReviewReconcileMode::Tier1aLiveClaimed,
+                        )
                         .await?
                     {
                         tier1a_skipped_prs.insert(live_detail.pr.number);
@@ -510,7 +522,10 @@ impl IssueAgentRunner {
                     .await?;
                 if is_interrupted_peer_review(&live_detail.pr, &self.ctx.agent_login) {
                     if self
-                        .reconcile_or_skip_satisfied_peer_review(&live_detail.pr, true)
+                        .reconcile_or_skip_satisfied_peer_review(
+                            &live_detail.pr,
+                            PeerReviewReconcileMode::Tier1aLiveClaimed,
+                        )
                         .await?
                     {
                         tier1a_skipped_prs.insert(live_detail.pr.number);
@@ -713,7 +728,10 @@ impl IssueAgentRunner {
             // Skip PRs already at approval quorum or already approved by `@me` on `headRefOid`
             // whenever peer approvals are required, reconciling stale `needs-review` when quorum is met.
             if self
-                .reconcile_or_skip_satisfied_peer_review(candidate_pr, false)
+                .reconcile_or_skip_satisfied_peer_review(
+                    candidate_pr,
+                    PeerReviewReconcileMode::Tier2Snapshot,
+                )
                 .await?
             {
                 continue;
@@ -1222,21 +1240,26 @@ impl IssueAgentRunner {
     /// Evaluates existing peer approvals on `pr.head_sha` when `review.required_approvals >= 1`.
     ///
     /// Returns `Ok(true)` when Stage 4 should be skipped after performing best-effort cleanup:
-    /// - Quorum already met: best-effort removes stale `needs-review` (logging a warning on
-    ///   failure) and releases `@me`'s stale claim when `release_claim` is `true` (Tier 1a).
+    /// - Quorum already met: in [`PeerReviewReconcileMode::Tier2Snapshot`], fetches the uncached
+    ///   PR first and verifies it remains Tier 2-eligible on the same `head_sha` before removing
+    ///   `needs-review` (leaving the label intact and skipping if the PR moved or lost
+    ///   eligibility). When verified (or already verified in
+    ///   [`PeerReviewReconcileMode::Tier1aLiveClaimed`]), best-effort removes stale `needs-review`
+    ///   (logging a warning on failure) and releases `@me`'s stale claim in Tier 1a.
     /// - Partial quorum already approved by `@me`: leaves `needs-review` intact and releases
-    ///   `@me`'s stale claim when `release_claim` is `true` (Tier 1a).
+    ///   `@me`'s stale claim in Tier 1a.
     /// - Active `CHANGES_REQUESTED` on an unchanged `head_sha` is never skipped or reconciled,
     ///   because Stage 5a intentionally re-applies `needs-review` after metadata/declined updates.
     async fn reconcile_or_skip_satisfied_peer_review(
         &self,
         pr: &AgentPullRequest,
-        release_claim: bool,
+        mode: PeerReviewReconcileMode,
     ) -> Result<bool, AgentError> {
         let required_approvals = self.config.review.required_approvals;
         if required_approvals < 1 {
             return Ok(false);
         }
+        let release_claim = mode == PeerReviewReconcileMode::Tier1aLiveClaimed;
         let pr_author = pr.author.as_deref().unwrap_or("");
         let reviews = self
             .ports
@@ -1246,6 +1269,18 @@ impl IssueAgentRunner {
         let approvers = count_distinct_peer_approvals(pr_author, &pr.head_sha, &reviews);
         let approvals_count = approvers.len();
         if approvals_count >= usize::from(required_approvals) {
+            if mode == PeerReviewReconcileMode::Tier2Snapshot {
+                let live_detail = self
+                    .ports
+                    .github
+                    .get_pr_uncached(&self.ctx.repo, pr.number)
+                    .await?;
+                if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login)
+                    || !live_detail.pr.head_sha.eq_ignore_ascii_case(&pr.head_sha)
+                {
+                    return Ok(true);
+                }
+            }
             if let Err(err) = self
                 .ports
                 .github
@@ -7611,6 +7646,127 @@ mod tests {
             assert_eq!(warn.level, LogLevel::Warn);
             assert_eq!(warn.pr_number, Some(68));
         }
+    }
+
+    #[tokio::test]
+    async fn tier2_keeps_needs_review_and_continues_scanning_when_live_head_moved_past_approved_sha()
+     {
+        let sha_old = "a".repeat(40);
+        let sha_new = "b".repeat(40);
+        let sha_unreviewed = "c".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(28, base_issue(28, &["agent-beta"], &[]));
+        gh_state
+            .issues
+            .insert(29, base_issue(29, &["agent-beta"], &[]));
+        gh_state.open_prs = vec![
+            make_pr(68, 28, "agent-beta", &sha_old, &[LABEL_NEEDS_REVIEW], &[]),
+            make_pr(
+                69,
+                29,
+                "agent-beta",
+                &sha_unreviewed,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            ),
+        ];
+        gh_state.check_runs.insert(
+            sha_old.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.check_runs.insert(
+            sha_unreviewed.clone(),
+            vec![make_check(2, "CI", "completed", Some("success"), Some(10))],
+        );
+        // Another peer approved the stale snapshot SHA, while the author pushed sha_new before
+        // uncached verification runs.
+        gh_state.pr_reviews.insert(
+            68,
+            vec![PrReview {
+                id: 603,
+                author: "agent-gamma".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_old),
+                body: "LGTM from peer gamma on old SHA".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        gh_state
+            .pr_head_sha_on_get
+            .insert(68, VecDeque::from([sha_new.clone()]));
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 2,
+                active_owner_issues: BTreeSet::from([28, 29]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Review);
+            Ok(ok_stage_result(
+                StageOutput::Review(ReviewOutput {
+                    schema_version: 1,
+                    stage: Stage::Review,
+                    summary: "Looks good.".to_string(),
+                    verdict: ReviewVerdict::Approve,
+                    review_body: "LGTM.".to_string(),
+                    findings: vec![],
+                }),
+                0.2,
+            ))
+        })]);
+
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog,
+            FakeGitWorkspace::new(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 69,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.submitted_reviews.len(), 1);
+        assert_eq!(guard.submitted_reviews[0].0, 69);
+        assert!(
+            !guard
+                .removed_labels
+                .contains(&(68, LABEL_NEEDS_REVIEW.to_string())),
+            "Tier 2 must not remove needs-review from PR #68 when live head moved past approved SHA"
+        );
+        let pr68 = guard.open_prs.iter().find(|p| p.number == 68).unwrap();
+        assert_eq!(pr68.head_sha, sha_new);
+        assert!(
+            pr68.labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(LABEL_NEEDS_REVIEW)),
+            "needs-review must remain intact on PR #68 for the unreviewed new SHA"
+        );
+        assert!(
+            pr68.assignees.is_empty(),
+            "Tier 2 must not claim PR #68 when skipping stale head snapshot"
+        );
     }
 
     #[tokio::test]
