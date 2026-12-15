@@ -12,8 +12,8 @@ use fabrica_core::attempt::{
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     ReviewSubmissionOutcome, build_review_submission, build_stage4_review_context_entries,
-    count_distinct_peer_approvals, format_review_escalation_comment, format_review_failure_comment,
-    parse_diff_commentable_lines,
+    evaluate_post_approval_needs_review, format_review_escalation_comment,
+    format_review_failure_comment, parse_diff_commentable_lines,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -373,14 +373,13 @@ impl IssueAgentRunner {
                     .github
                     .get_pr_reviews(&self.ctx.repo, pr.number)
                     .await?;
-                let mut approvers =
-                    count_distinct_peer_approvals(&pr_author, &reviewed_head_sha, &reviews);
-                // Ensure our just-submitted non-author approval is counted even under read lag.
-                if !self.ctx.agent_login.eq_ignore_ascii_case(&pr_author) {
-                    approvers.insert(self.ctx.agent_login.trim().to_ascii_lowercase());
-                }
-                let count = approvers.len();
-                let met = count >= usize::from(required_approvals);
+                let (count, met) = evaluate_post_approval_needs_review(
+                    &self.ctx.agent_login,
+                    &pr_author,
+                    &reviewed_head_sha,
+                    required_approvals,
+                    &reviews,
+                );
                 if met {
                     self.ports
                         .github

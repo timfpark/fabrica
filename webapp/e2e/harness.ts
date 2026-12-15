@@ -169,3 +169,17 @@ export async function assertZeroInlineStyleAttributes(
     `Expected zero inline style attributes on ${context}`,
   ).toBe(0);
 }
+
+/**
+ * Verifies zero `<text>` elements appear inside any rendered `<svg>`,
+ * enforcing ADR 0009/0018 strictly geometric SVG charts with HTML chrome.
+ */
+export async function assertZeroSvgTextElements(
+  page: Page,
+  context: string,
+): Promise<void> {
+  const svgTextCount = await page.locator("svg text").count();
+  expect(svgTextCount, `Expected zero SVG <text> elements on ${context}`).toBe(
+    0,
+  );
+}

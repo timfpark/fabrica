@@ -154,7 +154,10 @@ export function LiveEventTail({
     >
       {isExpanded ? (
         <div id="live-event-tail-body" className={styles["body"]}>
-          <div className={styles["filters"]} aria-label="Live event filters">
+          <fieldset
+            className={styles["filters"]}
+            aria-label="Live event filters"
+          >
             <label className={styles["filterField"]}>
               <span className={styles["filterLabel"]}>Event repo</span>
               <select
@@ -252,7 +255,7 @@ export function LiveEventTail({
                 Reset filters
               </button>
             ) : null}
-          </div>
+          </fieldset>
 
           {filteredEvents.length === 0 ? (
             <div className={styles["emptyWrap"]}>

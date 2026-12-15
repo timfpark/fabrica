@@ -9,11 +9,15 @@ import {
   AGENT_CARLOS,
   CI_CHECK_NAME,
   COMMAND_FINGERPRINT,
+  CONWIP_CAP_ALPHA,
+  CONWIP_CAP_BETA,
   ISSUE_ALPHA_ACTIVE,
+  ISSUE_ALPHA_ESCALATED,
   ISSUE_ALPHA_MERGED,
   ISSUE_BETA_HANDOFF,
   ISSUE_BETA_MERGED,
   PR_ALPHA_ACTIVE,
+  PR_ALPHA_ESCALATED,
   PR_ALPHA_MERGED,
   PR_BETA_HANDOFF,
   PR_BETA_MERGED,
@@ -99,9 +103,11 @@ function makeTraceId(repo: string, issueNumber: number): string {
 
 /**
  * Runs canonical `fabrica-telemetry-api --migrate-only` migrations on `dbPath`
- * and populates a deterministic multi-repo SQLite fixture covering all five
- * Observability Web UI views, all seven routes, `[bot]` agent identities,
- * and all three declarative SVG charts.
+ * and populates a deterministic multi-repo SQLite fixture covering all active
+ * Observability Web UI views and routes, `[bot]` agent identities, ADR 0018
+ * Factory Metrics (Band 1 CONWIP caps & escalated work, Band 2 autonomous +
+ * human-merged throughput and 8-bucket Option A rework sub-attribution, Band 3
+ * PR+main and PR-only CI baselines), and the Issue Trace Gantt timeline.
  */
 export function seedFixtureDatabase(
   dbPath: string,
@@ -139,6 +145,7 @@ export function seedFixtureDatabase(
 
   const traceAlphaMerged = makeTraceId(REPO_ALPHA, ISSUE_ALPHA_MERGED);
   const traceAlphaActive = makeTraceId(REPO_ALPHA, ISSUE_ALPHA_ACTIVE);
+  const traceAlphaEscalated = makeTraceId(REPO_ALPHA, ISSUE_ALPHA_ESCALATED);
   const traceBetaMerged = makeTraceId(REPO_BETA, ISSUE_BETA_MERGED);
   const traceBetaHandoff = makeTraceId(REPO_BETA, ISSUE_BETA_HANDOFF);
 
@@ -176,12 +183,14 @@ export function seedFixtureDatabase(
         repo, agent, run_id, runner_version, host_profile_json, reported_state,
         workflow, stage, stage_started_at, issue_number, issue_trace_id, pr_number,
         model, active_issue_count, polling_interval_seconds,
-        heartbeat_interval_seconds, last_error, last_seen_at, stopped_at
+        heartbeat_interval_seconds, max_active_backlog_items, last_error,
+        last_seen_at, stopped_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         'feature_delivery', ?, ?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?,
+        ?, ?
       )
     `);
 
@@ -201,7 +210,9 @@ export function seedFixtureDatabase(
         pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
         active_agent_execution_ms, remote_ci_wait_ms,
         peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
-        rework_ms, rework_rounds, review_rounds, escalation_count,
+        rework_ms, rework_active_agent_execution_ms,
+        rework_remote_ci_wait_ms, rework_peer_review_queue_wait_ms,
+        rework_rounds, review_rounds, escalation_count,
         total_ai_credits, total_input_tokens, total_output_tokens, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
@@ -211,7 +222,9 @@ export function seedFixtureDatabase(
         ?, ?,
         ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?,
+        ?, ?,
+        ?, ?,
+        ?, ?, ?,
         ?, ?, ?, ?
       )
     `);
@@ -253,6 +266,7 @@ export function seedFixtureDatabase(
       1,
       30,
       30,
+      CONWIP_CAP_ALPHA,
       null,
       isoAt(anchorMs, -seconds(10)),
       null,
@@ -274,6 +288,7 @@ export function seedFixtureDatabase(
       0,
       30,
       30,
+      CONWIP_CAP_BETA,
       null,
       isoAt(anchorMs, -seconds(15)),
       null,
@@ -295,6 +310,7 @@ export function seedFixtureDatabase(
       1,
       30,
       30,
+      CONWIP_CAP_BETA,
       null,
       isoAt(anchorMs, -seconds(12)),
       null,
@@ -316,15 +332,17 @@ export function seedFixtureDatabase(
       0,
       30,
       30,
+      CONWIP_CAP_ALPHA,
       "transient git fetch timeout",
       isoAt(anchorMs, -seconds(180)),
       null,
     );
 
     // -----------------------------------------------------------------------
-    // 2. Issue Lifecycles (2 merged + 2 active across 2 repositories)
+    // 2. Issue Lifecycles (2 merged [1 human + 1 autonomous] + 2 CONWIP + 1 escalated)
     // -----------------------------------------------------------------------
-    // octo/alpha#101 (Merged): 7 additive phase buckets sum to exact 7_200_000ms (120m)
+    // octo/alpha#101 (Human-merged): 7 raw / 8 Option A additive buckets sum to exact 7_200_000ms (120m),
+    // with rework_ms=180_000 cleanly attributed to exec(90_000) + CI(60_000) + review(30_000).
     insertLifecycle.run(
       REPO_ALPHA,
       ISSUE_ALPHA_MERGED,
@@ -350,6 +368,9 @@ export function seedFixtureDatabase(
       1_800_000,
       960_000,
       180_000,
+      90_000,
+      60_000,
+      30_000,
       1,
       1,
       0,
@@ -359,7 +380,7 @@ export function seedFixtureDatabase(
       isoAt(anchorMs, -minutes(60)),
     );
 
-    // octo/alpha#102 (In Progress): active CONWIP on octo/alpha
+    // octo/alpha#102 (In Progress): active CONWIP (In Flight) on octo/alpha
     insertLifecycle.run(
       REPO_ALPHA,
       ISSUE_ALPHA_ACTIVE,
@@ -388,13 +409,55 @@ export function seedFixtureDatabase(
       0,
       0,
       0,
+      0,
+      0,
+      0,
       0.9,
       12_000,
       2_800,
       isoAt(anchorMs, -minutes(5)),
     );
 
-    // octo/beta#301 (Merged): 7 additive phase buckets sum to exact 5_400_000ms (90m)
+    // octo/alpha#103 (Escalated): excluded from active CONWIP slots (rendered adjacent to gauge)
+    insertLifecycle.run(
+      REPO_ALPHA,
+      ISSUE_ALPHA_ESCALATED,
+      traceAlphaEscalated,
+      "escalated",
+      AGENT_CARLOS,
+      PR_ALPHA_ESCALATED,
+      isoAt(anchorMs, -minutes(75)),
+      isoAt(anchorMs, -minutes(68)),
+      isoAt(anchorMs, -minutes(60)),
+      isoAt(anchorMs, -minutes(42)),
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      420_000,
+      480_000,
+      900_000,
+      300_000,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0.8,
+      10_400,
+      2_300,
+      isoAt(anchorMs, -minutes(18)),
+    );
+
+    // octo/beta#301 (Autonomous merge): 7 raw / 8 Option A additive buckets sum to exact 5_400_000ms (90m),
+    // with human_wait_ms=0 and rework_ms=120_000 cleanly attributed to exec(60_000) + CI(30_000) + review(30_000).
     insertLifecycle.run(
       REPO_BETA,
       ISSUE_BETA_MERGED,
@@ -406,20 +469,23 @@ export function seedFixtureDatabase(
       isoAt(anchorMs, -minutes(140)),
       isoAt(anchorMs, -minutes(125)),
       isoAt(anchorMs, -minutes(105)),
-      isoAt(anchorMs, -minutes(80)),
+      null,
       isoAt(anchorMs, -minutes(60)),
       isoAt(anchorMs, -minutes(60)),
-      "octo-maintainer",
+      AGENT_BEATRIZ,
       5_400_000,
       3_900_000,
       600_000,
       900_000,
-      1_080_000,
-      540_000,
-      420_000,
-      1_200_000,
+      1_500_000,
+      900_000,
+      840_000,
+      0,
       660_000,
       120_000,
+      60_000,
+      30_000,
+      30_000,
       1,
       2,
       1,
@@ -453,6 +519,9 @@ export function seedFixtureDatabase(
       300_000,
       240_000,
       600_000,
+      0,
+      0,
+      0,
       0,
       0,
       0,
@@ -493,6 +562,15 @@ export function seedFixtureDatabase(
       "author",
       isoAt(anchorMs, -minutes(25)),
       isoAt(anchorMs, -minutes(5)),
+    );
+    insertParticipant.run(
+      REPO_ALPHA,
+      ISSUE_ALPHA_ESCALATED,
+      traceAlphaEscalated,
+      AGENT_CARLOS,
+      "author",
+      isoAt(anchorMs, -minutes(60)),
+      isoAt(anchorMs, -minutes(18)),
     );
     insertParticipant.run(
       REPO_BETA,
@@ -570,7 +648,7 @@ export function seedFixtureDatabase(
       PR_BETA_MERGED,
       "gh-beta-301-merged",
       "merged",
-      "octo-maintainer",
+      AGENT_BEATRIZ,
       null,
       PR_BETA_MERGED,
       "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
@@ -905,10 +983,28 @@ export function seedFixtureDatabase(
       JSON.stringify({ reason: "ci_failure" }),
     );
     insertEvent.run(
+      "evt-alpha-103-escalation",
+      isoAt(anchorMs, -minutes(18)),
+      "warn",
+      "escalation.triggered",
+      AGENT_CARLOS,
+      REPO_ALPHA,
+      "run-alpha-carlos-1",
+      "implementation",
+      ISSUE_ALPHA_ESCALATED,
+      traceAlphaEscalated,
+      PR_ALPHA_ESCALATED,
+      null,
+      null,
+      null,
+      null,
+      JSON.stringify({ reason: "local_check_failure" }),
+    );
+    insertEvent.run(
       "evt-beta-301-merged",
       isoAt(anchorMs, -minutes(60)),
       "info",
-      "pr.merged_reconciled",
+      "pr.merged",
       AGENT_BEATRIZ,
       REPO_BETA,
       "run-beta-beatriz-0",
@@ -920,7 +1016,7 @@ export function seedFixtureDatabase(
       "2222222222222222222222222222222222222301",
       "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
       null,
-      JSON.stringify({ merged_by: "octo-maintainer" }),
+      JSON.stringify({ merged_by: AGENT_BEATRIZ }),
     );
 
     // Lock health and backlog diagnostics events across both repos
@@ -1054,9 +1150,22 @@ export function seedFixtureDatabase(
     // -----------------------------------------------------------------------
     // 6. Rolling Command & CI Execution Baselines (powers TrendSparkline charts)
     // -----------------------------------------------------------------------
+    // octo/alpha seeds both PR and post-merge main CI baselines (comparison view);
+    // octo/beta seeds PR-only CI baselines (exercises ADR 0018 simplified CI view).
+    // Command baselines remain seeded to prove the UI no longer renders them.
     const repoConfigs = [
-      { repo: REPO_ALPHA, agent: AGENT_ALEJANDRO, key: "alpha" },
-      { repo: REPO_BETA, agent: AGENT_BEATRIZ, key: "beta" },
+      {
+        repo: REPO_ALPHA,
+        agent: AGENT_ALEJANDRO,
+        key: "alpha",
+        seedPostMergeCi: true,
+      },
+      {
+        repo: REPO_BETA,
+        agent: AGENT_BEATRIZ,
+        key: "beta",
+        seedPostMergeCi: false,
+      },
     ] as const;
 
     const commandDurationsPr = [42_000, 44_500, 41_200, 43_800];
@@ -1134,28 +1243,30 @@ export function seedFixtureDatabase(
         );
       });
 
-      ciDurationsMain.forEach((durationMs, idx) => {
-        insertBaseline.run(
-          `base-ci-main-${cfg.key}-${idx}`,
-          cfg.repo,
-          cfg.agent,
-          "ci_check",
-          "ci",
-          null,
-          CI_CHECK_NAME,
-          null,
-          null,
-          "ubuntu-latest",
-          "main",
-          `00000000000000000000000000000000000000d${idx}`,
-          null,
-          `22222222222222222222222222222222222222d${idx}`,
-          durationMs,
-          null,
-          "success",
-          isoAt(anchorMs, -minutes(105 - idx * 20)),
-        );
-      });
+      if (cfg.seedPostMergeCi) {
+        ciDurationsMain.forEach((durationMs, idx) => {
+          insertBaseline.run(
+            `base-ci-main-${cfg.key}-${idx}`,
+            cfg.repo,
+            cfg.agent,
+            "ci_check",
+            "ci",
+            null,
+            CI_CHECK_NAME,
+            null,
+            null,
+            "ubuntu-latest",
+            "main",
+            `00000000000000000000000000000000000000d${idx}`,
+            null,
+            `22222222222222222222222222222222222222d${idx}`,
+            durationMs,
+            null,
+            "success",
+            isoAt(anchorMs, -minutes(105 - idx * 20)),
+          );
+        });
+      }
     }
 
     db.exec("COMMIT");

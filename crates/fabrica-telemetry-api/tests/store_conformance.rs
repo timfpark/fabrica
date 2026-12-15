@@ -3708,34 +3708,15 @@ impl<S> ProjectionCountingStore<S> {
 }
 
 impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
-    fn backend_name(&self) -> &'static str {
-        self.inner.backend_name()
-    }
-
-    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
-        self.inner.schema_version()
-    }
-
-    fn ingest_events<'a>(
-        &'a self,
-        events: &'a [LogRecord],
-    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
-        self.inner.ingest_events(events)
-    }
-
-    fn ingest_metrics<'a>(
-        &'a self,
-        metrics: &'a [MetricRecord],
-    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
-        self.inner.ingest_metrics(metrics)
-    }
-
-    fn upsert_github_timeline_events<'a>(
-        &'a self,
-        events: &'a [StoredGitHubTimelineEvent],
-    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
-        self.inner.upsert_github_timeline_events(events)
-    }
+    fabrica_core::delegate_telemetry_store!(
+        self => self.inner,
+        except: [
+            get_fleet_state,
+            upsert_fleet_state,
+            upsert_issue_participants,
+            insert_execution_baselines,
+        ]
+    );
 
     fn get_fleet_state<'a>(
         &'a self,
@@ -3756,128 +3737,6 @@ impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
         self.inner.upsert_fleet_state(state)
     }
 
-    fn list_fleet_agents<'a>(
-        &'a self,
-        repo: Option<&'a str>,
-        agent: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
-        self.inner.list_fleet_agents(repo, agent)
-    }
-
-    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
-        self.inner.latest_event_seq()
-    }
-
-    fn list_events_after_seq<'a>(
-        &'a self,
-        repo: Option<&'a str>,
-        agent: Option<&'a str>,
-        after_seq: i64,
-        limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        self.inner
-            .list_events_after_seq(repo, agent, after_seq, limit)
-    }
-
-    fn list_agent_events<'a>(
-        &'a self,
-        query: &'a TimeRangeQuery,
-        pagination: &'a PaginationQuery,
-    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
-        self.inner.list_agent_events(query, pagination)
-    }
-
-    fn list_events_by_names<'a>(
-        &'a self,
-        event_names: &'a [&'a str],
-        query: &'a TimeRangeQuery,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        self.inner.list_events_by_names(event_names, query)
-    }
-
-    fn list_events_for_work_items<'a>(
-        &'a self,
-        event_names: &'a [&'a str],
-        work_items: &'a [EventWorkItemFilter],
-        to: Option<DateTime<Utc>>,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        self.inner
-            .list_events_for_work_items(event_names, work_items, to)
-    }
-
-    fn get_issue_events<'a>(
-        &'a self,
-        repo: &'a str,
-        issue_trace_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
-        self.inner.get_issue_events(repo, issue_trace_id)
-    }
-
-    fn get_issue_github_timeline<'a>(
-        &'a self,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
-        self.inner.get_issue_github_timeline(repo, issue_number)
-    }
-
-    fn get_issue_lifecycle<'a>(
-        &'a self,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
-        self.inner.get_issue_lifecycle(repo, issue_number)
-    }
-
-    fn get_issue_lifecycles_batch<'a>(
-        &'a self,
-        keys: &'a [IssueLifecycleKey],
-    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
-        self.inner.get_issue_lifecycles_batch(keys)
-    }
-
-    fn list_issue_lifecycles<'a>(
-        &'a self,
-        query: &'a IssuesQuery,
-        pagination: &'a PaginationQuery,
-    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
-        self.inner.list_issue_lifecycles(query, pagination)
-    }
-
-    fn list_merged_issue_throughput_records<'a>(
-        &'a self,
-        repo: Option<&'a str>,
-        agent: Option<&'a str>,
-        workflow: Option<&'a WorkflowId>,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
-    ) -> BoxFuture<
-        'a,
-        Result<Vec<fabrica_core::telemetry_api::MergedIssueThroughputRecord>, TelemetryStoreError>,
-    > {
-        self.inner
-            .list_merged_issue_throughput_records(repo, agent, workflow, from, to)
-    }
-
-    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
-        self.inner.list_known_repos()
-    }
-
-    fn upsert_issue_lifecycle<'a>(
-        &'a self,
-        summary: &'a IssueLifecycleSummary,
-    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        self.inner.upsert_issue_lifecycle(summary)
-    }
-
-    fn delete_issue_lifecycle<'a>(
-        &'a self,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
-        self.inner.delete_issue_lifecycle(repo, issue_number)
-    }
-
     fn upsert_issue_participants<'a>(
         &'a self,
         participants: &'a [IssueParticipantRecord],
@@ -3887,14 +3746,6 @@ impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
         self.inner.upsert_issue_participants(participants)
     }
 
-    fn list_issue_participants<'a>(
-        &'a self,
-        query: &'a TimeRangeQuery,
-        role: Option<AgentIssueRole>,
-    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
-        self.inner.list_issue_participants(query, role)
-    }
-
     fn insert_execution_baselines<'a>(
         &'a self,
         baselines: &'a [ExecutionBaselineRecord],
@@ -3902,14 +3753,6 @@ impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
         self.insert_execution_baselines_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.insert_execution_baselines(baselines)
-    }
-
-    fn query_execution_baselines<'a>(
-        &'a self,
-        source: Option<BaselineSourceFilter<'a>>,
-        query: &'a TimeRangeQuery,
-    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
-        self.inner.query_execution_baselines(source, query)
     }
 }
 

@@ -1,9 +1,16 @@
 import type { components } from "../../api/client";
 import type { SparklineInputSample } from "../../charts/sparklineGeometry";
+import type { ThroughputBucketUnit } from "../../charts/throughputGeometry";
 import { formatDurationMs } from "../../lib/format";
 
 export type ActiveWorkSummary = components["schemas"]["ActiveWorkSummary"];
+export type ConwipCapacitySummary =
+  components["schemas"]["ConwipCapacitySummary"];
+export type RepoConwipCapacity = components["schemas"]["RepoConwipCapacity"];
 export type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
+
+export const CONWIP_SSE_DEBOUNCE_MS = 2_000;
+export const CONWIP_SSE_MAX_WAIT_MS = 5_000;
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
@@ -15,6 +22,8 @@ export type ReviewEffectivenessGroup =
 export type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 export type CiBaselineGroup = components["schemas"]["CiBaselineGroup"];
 export type CiBaselineSample = components["schemas"]["CiBaselineSample"];
+export type ThroughputSeriesResponse =
+  components["schemas"]["ThroughputSeriesResponse"];
 
 export interface KpisScopeFilters {
   readonly repo: string | null;
@@ -31,6 +40,20 @@ export function buildKpisScopeKey(filters: KpisScopeFilters): string {
     filters.window,
     filters.from,
     filters.to,
+  ]);
+}
+
+export function buildThroughputScopeKey(
+  filters: KpisScopeFilters,
+  bucket: ThroughputBucketUnit,
+): string {
+  return JSON.stringify([
+    filters.repo,
+    filters.agent,
+    filters.window,
+    filters.from,
+    filters.to,
+    bucket,
   ]);
 }
 

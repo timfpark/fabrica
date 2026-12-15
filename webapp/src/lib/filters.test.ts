@@ -113,8 +113,8 @@ describe("URL filter state and route helpers", () => {
     expect(buildTabHref("/kpis", params)).toBe(
       "/kpis?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d",
     );
-    expect(buildTabHref("/backlog", params)).toBe(
-      "/backlog?repo=timfpark%2Ffabrica&window=7d",
+    expect(buildTabHref("/agents", params)).toBe(
+      "/agents?repo=timfpark%2Ffabrica&window=7d",
     );
   });
 });

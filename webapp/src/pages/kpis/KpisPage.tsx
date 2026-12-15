@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
+import {
+  SSE_EVENT_FLEET_UPDATED,
+  SSE_EVENT_LIFECYCLE_UPDATED,
+} from "../../api/stream";
+import { ConwipCapacityBar } from "../../charts/ConwipCapacityBar";
 import { PhaseWaitStackedBar } from "../../charts/PhaseWaitStackedBar";
+import { formatWindowScopeBadge } from "../../charts/throughputGeometry";
 import {
   DataTable,
   dataTableClasses,
@@ -14,21 +20,29 @@ import { formatDurationMs } from "../../lib/format";
 import { useShell } from "../../shell/ShellContext";
 import {
   buildKpisScopeKey,
-  computeAutonomousMergedPrs,
+  CONWIP_SSE_DEBOUNCE_MS,
+  CONWIP_SSE_MAX_WAIT_MS,
   formatCredits,
   formatInteger,
   formatTokensPerMerge,
   sortEscalations,
   sumEscalations,
 } from "./kpiHelpers";
-import type { KpisSummaryResponse } from "./kpiHelpers";
+import type { ConwipCapacitySummary, KpisSummaryResponse } from "./kpiHelpers";
 import { CiBaselinesPanel } from "./BaselinesPanels";
 import { ReviewEffectivenessPanel } from "./ReviewEffectivenessPanel";
+import { ThroughputPanel } from "./ThroughputPanel";
 import styles from "./KpisPage.module.css";
 
 interface KpisSummaryState {
   readonly key: string;
   readonly summary: KpisSummaryResponse | null;
+  readonly error: string | null;
+}
+
+interface ConwipCapacityState {
+  readonly key: string;
+  readonly capacity: ConwipCapacitySummary | null;
   readonly error: string | null;
 }
 
@@ -39,6 +53,7 @@ async function fetchKpisSummary(
   to: string,
 ): Promise<{
   readonly data: KpisSummaryResponse | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }> {
   const query: { repo?: string; agent?: string; from?: string; to?: string } = {
@@ -57,26 +72,37 @@ async function fetchKpisSummary(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, error: null };
+      return { data: result.data, notFound: false, error: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       error: `Unable to load KPI summary (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       error: "Unable to reach /v1/kpis/summary telemetry endpoint",
     };
   }
 }
 
 export function KpisPage() {
-  const { filters, getTimeBounds, telemetry, subscribeToRefresh } = useShell();
+  const {
+    filters,
+    getTimeBounds,
+    telemetry,
+    subscribeToStream,
+    subscribeToRefresh,
+  } = useShell();
 
   const currentScopeKey = useMemo(() => buildKpisScopeKey(filters), [filters]);
 
   const [summaryState, setSummaryState] = useState<KpisSummaryState | null>(
+    null,
+  );
+  const [conwipState, setConwipState] = useState<ConwipCapacityState | null>(
     null,
   );
 
@@ -85,37 +111,167 @@ export function KpisPage() {
   const summaryError = isCurrentScope ? summaryState.error : null;
   const isLoading = !isCurrentScope;
 
+  const isConwipCurrentScope = conwipState?.key === currentScopeKey;
+  const conwipCapacity = isConwipCurrentScope ? conwipState.capacity : null;
+  const conwipError = isConwipCurrentScope ? conwipState.error : null;
+  const isConwipLoading = !isConwipCurrentScope;
+
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const conwipRequestSeqRef = useRef<number>(0);
+  const conwipInFlightRef = useRef<{
+    readonly key: string;
+    readonly seq: number;
+  } | null>(null);
+  const conwipPendingRefreshRef = useRef<boolean>(false);
+  const conwipDebounceTimerRef = useRef<number | null>(null);
+  const conwipMaxWaitTimerRef = useRef<number | null>(null);
 
-  const loadKpis = useCallback((): Promise<void> => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
+  const clearConwipTimers = useCallback((): void => {
+    if (conwipDebounceTimerRef.current !== null) {
+      window.clearTimeout(conwipDebounceTimerRef.current);
+      conwipDebounceTimerRef.current = null;
+    }
+    if (conwipMaxWaitTimerRef.current !== null) {
+      window.clearTimeout(conwipMaxWaitTimerRef.current);
+      conwipMaxWaitTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshLiveConwip = useCallback(async (): Promise<void> => {
     const targetKey = currentScopeKey;
-    const { from, to } = getTimeBounds();
-    return fetchKpisSummary(filters.repo, filters.agent, from, to).then(
-      (result) => {
-        if (!activeRef.current || requestSeqRef.current !== requestSeq) {
-          return;
+    if (
+      conwipInFlightRef.current !== null &&
+      conwipInFlightRef.current.key === targetKey
+    ) {
+      conwipPendingRefreshRef.current = true;
+      return;
+    }
+
+    let shouldFetch = true;
+    while (shouldFetch) {
+      shouldFetch = false;
+      clearConwipTimers();
+      conwipPendingRefreshRef.current = false;
+      const conwipSeq = conwipRequestSeqRef.current + 1;
+      conwipRequestSeqRef.current = conwipSeq;
+      conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
+      const { from, to } = getTimeBounds();
+
+      let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
+      try {
+        result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
+      } finally {
+        if (conwipInFlightRef.current?.seq === conwipSeq) {
+          conwipInFlightRef.current = null;
         }
-        setSummaryState((prev) => {
-          if (result.data !== null) {
-            return {
-              key: targetKey,
-              summary: result.data,
-              error: null,
-            };
-          }
-          const isSameKey = prev !== null && prev.key === targetKey;
+      }
+
+      if (!activeRef.current || conwipRequestSeqRef.current !== conwipSeq) {
+        return;
+      }
+
+      setConwipState((prev) => {
+        if (result.data !== null) {
           return {
             key: targetKey,
-            summary: isSameKey ? prev.summary : null,
-            error: result.error,
+            capacity: result.data.conwip_capacity ?? null,
+            error: null,
           };
-        });
-      },
-    );
-  }, [currentScopeKey, filters.repo, filters.agent, getTimeBounds]);
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          capacity: retainPrevious ? prev.capacity : null,
+          error: result.error,
+        };
+      });
+
+      if (conwipPendingRefreshRef.current) {
+        conwipPendingRefreshRef.current = false;
+        shouldFetch = true;
+      }
+    }
+  }, [
+    clearConwipTimers,
+    currentScopeKey,
+    filters.repo,
+    filters.agent,
+    getTimeBounds,
+  ]);
+
+  const loadKpis = useCallback(async (): Promise<void> => {
+    clearConwipTimers();
+    conwipPendingRefreshRef.current = false;
+    const requestSeq = requestSeqRef.current + 1;
+    requestSeqRef.current = requestSeq;
+    const conwipSeq = conwipRequestSeqRef.current + 1;
+    conwipRequestSeqRef.current = conwipSeq;
+    const targetKey = currentScopeKey;
+    conwipInFlightRef.current = { key: targetKey, seq: conwipSeq };
+    const { from, to } = getTimeBounds();
+
+    let result: Awaited<ReturnType<typeof fetchKpisSummary>>;
+    try {
+      result = await fetchKpisSummary(filters.repo, filters.agent, from, to);
+    } finally {
+      if (conwipInFlightRef.current?.seq === conwipSeq) {
+        conwipInFlightRef.current = null;
+      }
+    }
+
+    if (!activeRef.current) {
+      return;
+    }
+    if (requestSeqRef.current === requestSeq) {
+      setSummaryState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            summary: result.data,
+            error: null,
+          };
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          summary: retainPrevious ? prev.summary : null,
+          error: result.error,
+        };
+      });
+    }
+    if (conwipRequestSeqRef.current === conwipSeq) {
+      setConwipState((prev) => {
+        if (result.data !== null) {
+          return {
+            key: targetKey,
+            capacity: result.data.conwip_capacity ?? null,
+            error: null,
+          };
+        }
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          capacity: retainPrevious ? prev.capacity : null,
+          error: result.error,
+        };
+      });
+      if (conwipPendingRefreshRef.current) {
+        conwipPendingRefreshRef.current = false;
+        void refreshLiveConwip();
+      }
+    }
+  }, [
+    clearConwipTimers,
+    currentScopeKey,
+    filters.repo,
+    filters.agent,
+    getTimeBounds,
+    refreshLiveConwip,
+  ]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -123,8 +279,12 @@ export function KpisPage() {
     return () => {
       activeRef.current = false;
       requestSeqRef.current += 1;
+      conwipRequestSeqRef.current += 1;
+      conwipInFlightRef.current = null;
+      conwipPendingRefreshRef.current = false;
+      clearConwipTimers();
     };
-  }, [loadKpis]);
+  }, [loadKpis, clearConwipTimers]);
 
   useEffect(() => {
     return subscribeToRefresh((reason) => {
@@ -135,15 +295,76 @@ export function KpisPage() {
     });
   }, [subscribeToRefresh, loadKpis]);
 
+  useEffect(() => {
+    const flushConwipRefresh = (): void => {
+      clearConwipTimers();
+      void refreshLiveConwip();
+    };
+
+    const scheduleConwipRefresh = (): void => {
+      if (conwipDebounceTimerRef.current !== null) {
+        window.clearTimeout(conwipDebounceTimerRef.current);
+      }
+      conwipDebounceTimerRef.current = window.setTimeout(
+        flushConwipRefresh,
+        CONWIP_SSE_DEBOUNCE_MS,
+      );
+      if (conwipMaxWaitTimerRef.current === null) {
+        conwipMaxWaitTimerRef.current = window.setTimeout(
+          flushConwipRefresh,
+          CONWIP_SSE_MAX_WAIT_MS,
+        );
+      }
+    };
+
+    const unsubscribe = subscribeToStream((frame) => {
+      if (frame.type === SSE_EVENT_FLEET_UPDATED) {
+        if (filters.repo !== null && frame.data.agent.repo !== filters.repo) {
+          return;
+        }
+        scheduleConwipRefresh();
+        return;
+      }
+      if (frame.type === SSE_EVENT_LIFECYCLE_UPDATED) {
+        if (
+          filters.repo !== null &&
+          frame.data.lifecycle.repo !== filters.repo
+        ) {
+          return;
+        }
+        scheduleConwipRefresh();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      clearConwipTimers();
+    };
+  }, [subscribeToStream, filters.repo, refreshLiveConwip, clearConwipTimers]);
+
   const handleRetry = useCallback(() => {
     setSummaryState((prev) =>
       prev !== null && prev.key === currentScopeKey && prev.summary !== null
         ? { ...prev, error: null }
         : null,
     );
+    setConwipState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+        ? { ...prev, error: null }
+        : null,
+    );
     void loadKpis();
     void telemetry.refresh();
   }, [currentScopeKey, loadKpis, telemetry]);
+
+  const handleConwipRetry = useCallback(() => {
+    setConwipState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.capacity !== null
+        ? { ...prev, error: null }
+        : null,
+    );
+    void refreshLiveConwip();
+  }, [currentScopeKey, refreshLiveConwip]);
 
   const sortedEscalations = useMemo(
     () =>
@@ -155,16 +376,16 @@ export function KpisPage() {
       summary !== null ? sumEscalations(summary.escalations_by_reason) : 0,
     [summary],
   );
-  const autonomousMerges = useMemo(
-    () => (summary !== null ? computeAutonomousMergedPrs(summary) : 0),
-    [summary],
+  const windowScopeBadge = useMemo(
+    () => formatWindowScopeBadge(filters),
+    [filters],
   );
 
   return (
     <div className={styles["page"]}>
       <header className={styles["header"]}>
         <div>
-          <h1 className={styles["title"]}>Engineering KPIs & Baselines</h1>
+          <h1 className={styles["title"]}>Factory Metrics</h1>
           <p className={styles["description"]}>
             {filters.repo !== null ? (
               <>
@@ -180,6 +401,70 @@ export function KpisPage() {
           </p>
         </div>
       </header>
+
+      <section
+        className={cx(styles["bandSection"], styles["liveBandSection"])}
+        aria-label="Live Floor Capacity"
+        data-testid="kpis-band-1"
+      >
+        <div className={styles["bandHeader"]}>
+          <h2 className={styles["bandTitle"]}>Live Floor Capacity</h2>
+          <span className={styles["liveBadge"]} data-testid="band1-live-badge">
+            <span className={styles["liveDot"]} aria-hidden="true" />
+            Live · right now
+          </span>
+        </div>
+
+        {filters.agent !== null ? (
+          <p
+            className={styles["scopeNote"]}
+            data-testid="band1-agent-scope-note"
+          >
+            {`Floor capacity is repository-scoped; Band 2–3 metrics are filtered to ${filters.agent}`}
+          </p>
+        ) : null}
+
+        <Panel
+          title="CONWIP Utilization"
+          subtitle="Live repository-wide active slots partitioned into In Flight, Held by Human Merge, and Free capacity (Escalated issues do not consume CONWIP slots)"
+        >
+          {isConwipLoading ? (
+            <StateNotice
+              kind="loading"
+              title="Loading live floor capacity"
+              description="Fetching repository-scoped CONWIP utilization from /v1/kpis/summary."
+            />
+          ) : conwipCapacity === null && conwipError !== null ? (
+            <StateNotice
+              kind="error"
+              title="Unable to load live floor capacity"
+              description={conwipError}
+              {...(summary !== null ? { onRetry: handleConwipRetry } : {})}
+            />
+          ) : conwipCapacity !== null ? (
+            <div className={styles["sectionStack"]}>
+              {conwipError !== null ? (
+                <StateNotice
+                  kind="error"
+                  title="Live floor capacity refresh failed"
+                  description={conwipError}
+                  onRetry={handleConwipRetry}
+                />
+              ) : null}
+              <ConwipCapacityBar
+                capacity={conwipCapacity}
+                activeRepo={filters.repo}
+              />
+            </div>
+          ) : (
+            <StateNotice
+              kind="empty"
+              title="Live floor capacity unavailable"
+              description="CONWIP capacity telemetry was not included in this /v1/kpis/summary response."
+            />
+          )}
+        </Panel>
+      </section>
 
       {isLoading ? (
         <StateNotice
@@ -275,161 +560,174 @@ export function KpisPage() {
               </span>
             </div>
           </section>
-
-          <Panel
-            title="Throughput & Lead / Cycle Time"
-            subtitle="Merged pull requests and wall-clock delivery percentiles"
-            actions={
-              <div className={styles["throughputBadges"]}>
-                <span className={styles["badge"]}>
-                  {`${formatInteger(autonomousMerges)} autonomous`}
-                </span>
-                <span className={cx(styles["badge"], styles["badgeHighlight"])}>
-                  {`${formatInteger(summary.human_merged_prs)} human-merged`}
-                </span>
-              </div>
-            }
-            flush
-          >
-            <DataTable caption="Lead time and cycle time duration distributions">
-              <thead>
-                <tr>
-                  <th scope="col">Metric</th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    Samples
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    Mean
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    p50
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    p90
-                  </th>
-                  <th scope="col" className={dataTableClasses.numeric}>
-                    p95
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>Lead time (issue created to merge)</td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatInteger(summary.lead_time_ms.count)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.lead_time_ms.mean_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.lead_time_ms.p50_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.lead_time_ms.p90_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.lead_time_ms.p95_ms)}
-                  </td>
-                </tr>
-                <tr>
-                  <td>Cycle time (claim to merge)</td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatInteger(summary.cycle_time_ms.count)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.cycle_time_ms.mean_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.cycle_time_ms.p50_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.cycle_time_ms.p90_ms)}
-                  </td>
-                  <td className={dataTableClasses.numeric}>
-                    {formatDurationMs(summary.cycle_time_ms.p95_ms)}
-                  </td>
-                </tr>
-              </tbody>
-            </DataTable>
-          </Panel>
-
-          <Panel
-            title="Phase-Wait Breakdown"
-            subtitle="Per-issue 7-bucket additive means and cumulative totals across merged issues with reconciled phase telemetry (in-flight work surfaced separately)"
-          >
-            <PhaseWaitStackedBar
-              breakdown={summary.phase_breakdown}
-              mergedPrs={summary.merged_prs}
-              activeWork={summary.active_work}
-            />
-          </Panel>
-
-          <Panel
-            title="Escalations & AI Spend"
-            subtitle="Escalation breakdown by reason and AI resource utilization"
-          >
-            <div className={styles["sectionStack"]}>
-              <div>
-                <h3 className={styles["subheading"]}>AI Spend</h3>
-                <KeyValueList
-                  items={[
-                    {
-                      label: "Total AI credits",
-                      value: formatCredits(summary.total_ai_credits),
-                      mono: true,
-                    },
-                    {
-                      label: "Credits per merge",
-                      value: formatCredits(summary.credits_per_merge),
-                      mono: true,
-                    },
-                    {
-                      label: "Tokens per merge",
-                      value: formatTokensPerMerge(summary.tokens_per_merge),
-                      mono: true,
-                    },
-                  ]}
-                />
-              </div>
-
-              <div>
-                <h3 className={styles["subheading"]}>Escalations by reason</h3>
-                {sortedEscalations.length === 0 ? (
-                  <StateNotice
-                    kind="empty"
-                    title="No escalations recorded"
-                    description="Zero human escalations were logged for this scope and time window."
-                  />
-                ) : (
-                  <DataTable caption="Escalation counts grouped by reason">
-                    <thead>
-                      <tr>
-                        <th scope="col">Reason</th>
-                        <th scope="col" className={dataTableClasses.numeric}>
-                          Count
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sortedEscalations.map((item) => (
-                        <tr key={item.reason}>
-                          <td>
-                            <span className={styles["reasonCode"]}>
-                              {item.reason}
-                            </span>
-                          </td>
-                          <td className={dataTableClasses.numeric}>
-                            {formatInteger(item.count)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </DataTable>
-                )}
-              </div>
-            </div>
-          </Panel>
         </>
+      ) : null}
+
+      <section
+        className={styles["bandSection"]}
+        aria-label="Throughput & Delivery Flow"
+        data-testid="kpis-band-2"
+      >
+        <div className={styles["bandHeader"]}>
+          <h2 className={styles["bandTitle"]}>Throughput & Delivery Flow</h2>
+          <span
+            className={styles["windowBadge"]}
+            data-testid="band2-window-badge"
+          >
+            {windowScopeBadge}
+          </span>
+        </div>
+
+        <ThroughputPanel />
+
+        {summary !== null ? (
+          <>
+            <Panel
+              title="Lead Time & Cycle Time"
+              subtitle="Wall-clock delivery percentiles across merged pull requests"
+              flush
+            >
+              <DataTable caption="Lead time and cycle time duration distributions">
+                <thead>
+                  <tr>
+                    <th scope="col">Metric</th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      Samples
+                    </th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      Mean
+                    </th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      p50
+                    </th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      p90
+                    </th>
+                    <th scope="col" className={dataTableClasses.numeric}>
+                      p95
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Lead time (issue created to merge)</td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatInteger(summary.lead_time_ms.count)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.lead_time_ms.mean_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.lead_time_ms.p50_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.lead_time_ms.p90_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.lead_time_ms.p95_ms)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Cycle time (claim to merge)</td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatInteger(summary.cycle_time_ms.count)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.cycle_time_ms.mean_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.cycle_time_ms.p50_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.cycle_time_ms.p90_ms)}
+                    </td>
+                    <td className={dataTableClasses.numeric}>
+                      {formatDurationMs(summary.cycle_time_ms.p95_ms)}
+                    </td>
+                  </tr>
+                </tbody>
+              </DataTable>
+            </Panel>
+
+            <Panel
+              title="Phase-Wait Breakdown"
+              subtitle="Per-issue 8-bucket additive means and cumulative totals across merged issues with reconciled phase telemetry"
+            >
+              <PhaseWaitStackedBar
+                breakdown={summary.phase_breakdown}
+                mergedPrs={summary.merged_prs}
+              />
+            </Panel>
+          </>
+        ) : null}
+      </section>
+
+      {summary !== null ? (
+        <Panel
+          title="Escalations & AI Spend"
+          subtitle="Escalation breakdown by reason and AI resource utilization"
+        >
+          <div className={styles["sectionStack"]}>
+            <div>
+              <h3 className={styles["subheading"]}>AI Spend</h3>
+              <KeyValueList
+                items={[
+                  {
+                    label: "Total AI credits",
+                    value: formatCredits(summary.total_ai_credits),
+                    mono: true,
+                  },
+                  {
+                    label: "Credits per merge",
+                    value: formatCredits(summary.credits_per_merge),
+                    mono: true,
+                  },
+                  {
+                    label: "Tokens per merge",
+                    value: formatTokensPerMerge(summary.tokens_per_merge),
+                    mono: true,
+                  },
+                ]}
+              />
+            </div>
+
+            <div>
+              <h3 className={styles["subheading"]}>Escalations by reason</h3>
+              {sortedEscalations.length === 0 ? (
+                <StateNotice
+                  kind="empty"
+                  title="No escalations recorded"
+                  description="Zero human escalations were logged for this scope and time window."
+                />
+              ) : (
+                <DataTable caption="Escalation counts grouped by reason">
+                  <thead>
+                    <tr>
+                      <th scope="col">Reason</th>
+                      <th scope="col" className={dataTableClasses.numeric}>
+                        Count
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedEscalations.map((item) => (
+                      <tr key={item.reason}>
+                        <td>
+                          <span className={styles["reasonCode"]}>
+                            {item.reason}
+                          </span>
+                        </td>
+                        <td className={dataTableClasses.numeric}>
+                          {formatInteger(item.count)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </DataTable>
+              )}
+            </div>
+          </div>
+        </Panel>
       ) : null}
 
       <ReviewEffectivenessPanel />
