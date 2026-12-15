@@ -585,7 +585,8 @@ function computeLaidOutSlots(
       (sum, idx) => sum + rawSlots[idx]!.durationMs,
       0,
     );
-    let lockedAny = false;
+    const passWidth = remainingWidth;
+    let newlyLockedCount = 0;
     const nextUnlocked: number[] = [];
 
     for (const idx of unlockedIndices) {
@@ -597,22 +598,25 @@ function computeLaidOutSlots(
 
       const proportionalWidth =
         unlockedDuration > 0
-          ? (slot.durationMs / unlockedDuration) * remainingWidth
+          ? (slot.durationMs / unlockedDuration) * passWidth
           : 0;
 
       if (proportionalWidth < effectiveMinWidth) {
         lockedIndices.set(idx, effectiveMinWidth);
-        remainingWidth = Math.max(0, remainingWidth - effectiveMinWidth);
-        lockedAny = true;
+        newlyLockedCount += 1;
       } else {
         nextUnlocked.push(idx);
       }
     }
 
     unlockedIndices = nextUnlocked;
-    if (!lockedAny) {
+    if (newlyLockedCount === 0) {
       break;
     }
+    remainingWidth = Math.max(
+      0,
+      remainingWidth - newlyLockedCount * effectiveMinWidth,
+    );
   }
 
   const unlockedDuration = unlockedIndices.reduce(

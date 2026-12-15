@@ -404,6 +404,67 @@ describe("computePhaseGanttLayout", () => {
     expect(layout.bars[1]!.compressed).toBe(true);
   });
 
+  it("evaluates minimum-width locking against a consistent per-pass snapshot on dense timelines", () => {
+    const spans: PhaseSpan[] = [];
+    let cursorMs = Date.parse("2026-12-10T09:00:00.000Z");
+
+    const pushSpan = (bucket: PhaseSpan["bucket"], durationMs: number) => {
+      const startAt = new Date(cursorMs).toISOString();
+      cursorMs += durationMs;
+      const endAt = new Date(cursorMs).toISOString();
+      spans.push({
+        bucket,
+        start_at: startAt,
+        end_at: endAt,
+        duration_ms: durationMs,
+      });
+    };
+
+    for (let i = 0; i < 40; i += 1) {
+      pushSpan("remote_ci_wait", 10_000);
+    }
+    for (let i = 0; i < 20; i += 1) {
+      pushSpan("active_agent_execution", 30_000);
+    }
+    pushSpan("unattributed_gap", 36);
+
+    const layout = computePhaseGanttLayout(spans, [], {
+      viewBoxWidth: 800,
+      minSpanWidth: 12,
+    });
+
+    expect(layout.bars).toHaveLength(61);
+
+    // 40 short 10s spans lock at minSpanWidth (12).
+    for (let i = 0; i < 40; i += 1) {
+      expect(layout.bars[i]!.width).toBeCloseTo(12, 6);
+      expect(layout.bars[i]!.compressed).toBe(true);
+    }
+
+    // 20 longer 30s spans retain their proportional share (~16 units each) rather than locking at 12.
+    const expectedLongWidth = (30_000 / 600_036) * 320;
+    for (let i = 40; i < 60; i += 1) {
+      expect(layout.bars[i]!.width).toBeCloseTo(expectedLongWidth, 6);
+      expect(layout.bars[i]!.width).toBeGreaterThan(15);
+      expect(layout.bars[i]!.compressed).toBe(false);
+    }
+
+    // The 36ms unattributed_gap stays tiny (< 1 unit) instead of absorbing leftover width.
+    const gapBar = layout.bars[60]!;
+    expect(gapBar.bucket).toBe("unattributed_gap");
+    expect(gapBar.width).toBeLessThan(1);
+    expect(gapBar.width).toBeCloseTo((36 / 600_036) * 320, 6);
+    expect(gapBar.compressed).toBe(false);
+
+    // Bars remain contiguous and fill the entire [0, 800] viewBox.
+    let expectedX = 0;
+    for (const bar of layout.bars) {
+      expect(bar.x).toBeCloseTo(expectedX, 6);
+      expectedX += bar.width;
+    }
+    expect(expectedX).toBeCloseTo(800, 6);
+  });
+
   it("attaches adjacent phase labels and capped non-heartbeat boundary events to unattributed_gap bars", () => {
     const spans: PhaseSpan[] = [
       {
