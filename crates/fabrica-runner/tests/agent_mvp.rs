@@ -429,6 +429,19 @@ impl GhExecutor for MockGitHubApiExecutor {
                     .as_ref()
                     .and_then(|p| p["query"].as_str())
                     .unwrap_or("");
+                if query.contains("owner { __typename }") && query.contains("blockedBy") {
+                    let resp = json!({
+                        "data": {
+                            "repository": {
+                                "owner": { "__typename": "Organization" },
+                                "issues": {
+                                    "nodes": [{ "blockedBy": { "totalCount": 0 } }]
+                                }
+                            }
+                        }
+                    });
+                    return std::future::ready(Ok(Self::http(200, "OK", &resp.to_string())));
+                }
                 let mut repo_obj = serde_json::Map::new();
                 for token in query.split_whitespace() {
                     if let Some(alias) = token.strip_suffix(':')
