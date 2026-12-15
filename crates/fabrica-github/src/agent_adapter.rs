@@ -860,7 +860,8 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 corr.clone(),
                 self.runtime.clone(),
             )
-            .with_dependency_source(config.backlog.dependency_source);
+            .with_dependency_source(config.backlog.dependency_source)
+            .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder));
             if matches!(mutation, BacklogMutation::Claim { .. }) {
                 coordinator = coordinator.with_claim_conwip(ClaimConwipLimit {
                     max_active_backlog_items: config.limits.max_active_backlog_items as usize,

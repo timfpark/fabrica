@@ -2288,7 +2288,7 @@ fn normalize_trusted_logins(field: &str, logins: &[String]) -> Result<Vec<String
     Ok(normalized)
 }
 
-fn parse_trusted_agent_logins_csv(field: &str, raw: &str) -> Result<Vec<String>, ConfigError> {
+pub fn parse_trusted_agent_logins_csv(field: &str, raw: &str) -> Result<Vec<String>, ConfigError> {
     let parts: Vec<String> = raw
         .split(',')
         .map(str::trim)

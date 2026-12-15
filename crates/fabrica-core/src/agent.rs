@@ -1,6 +1,5 @@
 use crate::attempt::{
     MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
-    parse_trace_anchor,
 };
 use crate::backlog::{
     BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
@@ -488,51 +487,73 @@ pub fn extract_pr_linked_issues_with_verified_trace(
 }
 
 /// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
-/// or `<!-- fabrica:trace ... issue=<n> ... -->`.
-pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
-    let mut linked = extract_pr_linked_issues_without_trace(pr);
-
-    if let Some(anchor) = parse_trace_anchor(&pr.body) {
-        linked.insert(anchor.issue);
-    }
-
-    linked
+/// or an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->` anchor.
+pub fn extract_pr_linked_issues(
+    pr: &AgentPullRequest,
+    repo: &str,
+    backlog_issue: Option<u64>,
+    policy: &TrustedActorPolicy,
+) -> BTreeSet<u64> {
+    let pr_author = pr.author_marker_actor();
+    let trace_ctx = TraceVerificationContext {
+        repo,
+        backlog_issue,
+        is_fork: pr.is_fork,
+        pr_author: &pr_author,
+    };
+    let verified_trace = verify_trace_anchor(&pr.body, &trace_ctx, policy).anchor;
+    extract_pr_linked_issues_with_verified_trace(pr, verified_trace.as_ref())
 }
 
-pub fn pr_links_issue(pr: &AgentPullRequest, issue_number: u64) -> bool {
-    extract_pr_linked_issues(pr).contains(&issue_number)
+pub fn pr_links_issue(
+    pr: &AgentPullRequest,
+    issue_number: u64,
+    repo: &str,
+    backlog_issue: Option<u64>,
+    policy: &TrustedActorPolicy,
+) -> bool {
+    extract_pr_linked_issues(pr, repo, backlog_issue, policy).contains(&issue_number)
 }
 
 /// Returns the first open pull request in `open_prs` linking to `issue_number` via
-/// [`pr_links_issue`], regardless of PR author, draft status, or labels.
+/// [`pr_links_issue`] (enforcing ADR 0016 verified `fabrica:trace` context), regardless of PR
+/// author, draft status, or labels.
 #[must_use]
-pub fn find_open_linked_pr(
-    open_prs: &[AgentPullRequest],
+pub fn find_open_linked_pr<'a>(
+    open_prs: &'a [AgentPullRequest],
     issue_number: u64,
-) -> Option<&AgentPullRequest> {
-    open_prs
-        .iter()
-        .find(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue_number))
+    repo: &str,
+    backlog_issue: Option<u64>,
+    policy: &TrustedActorPolicy,
+) -> Option<&'a AgentPullRequest> {
+    open_prs.iter().find(|pr| {
+        pr.state.eq_ignore_ascii_case("open")
+            && pr_links_issue(pr, issue_number, repo, backlog_issue, policy)
+    })
 }
 
 /// Returns `true` when `body` contains an authoritative closing-issue linkage for
-/// `(repo, issue_number)`: either a GitHub closing keyword (`Closes`/`Fixes`/`Resolves`
-/// followed by `#<n>` or `<repo>#<n>`) or an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->`
-/// anchor (with deterministic `trace_id` cryptographic verification and single cardinality).
+/// `(repo, issue_number)`: either an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->`
+/// anchor (only when caller supplies PR fork/author provenance and trust policy via
+/// `trace_verification`) or a GitHub closing keyword (`Closes`/`Fixes`/`Resolves` followed by
+/// `#<n>` or `<repo>#<n>`).
+///
+/// When `trace_verification` is `None` (PR provenance cannot be established), `fabrica:trace` is
+/// not trusted and linkage falls back strictly to authoritative closing keywords.
 #[must_use]
-pub fn pr_body_links_issue_authoritatively(body: &str, repo: &str, issue_number: u64) -> bool {
-    let pr_author = MarkerActor::new("");
-    let trace_ctx = TraceVerificationContext {
-        repo,
-        backlog_issue: None,
-        is_fork: false,
-        pr_author: &pr_author,
-    };
-    let trace_res = verify_trace_anchor(body, &trace_ctx, &TrustedActorPolicy::default());
-    if let Some(anchor) = trace_res.anchor
-        && anchor.issue == issue_number
-    {
-        return true;
+pub fn pr_body_links_issue_authoritatively(
+    body: &str,
+    repo: &str,
+    issue_number: u64,
+    trace_verification: Option<(&TraceVerificationContext<'_>, &TrustedActorPolicy)>,
+) -> bool {
+    if let Some((trace_ctx, policy)) = trace_verification {
+        let trace_res = verify_trace_anchor(body, trace_ctx, policy);
+        if let Some(anchor) = trace_res.anchor
+            && anchor.issue == issue_number
+        {
+            return true;
+        }
     }
 
     let target_repo = repo.trim();
@@ -550,14 +571,13 @@ pub fn pr_body_links_issue_authoritatively(body: &str, repo: &str, issue_number:
     false
 }
 
-/// Checks whether an open issue assigned to `agent_login` should be resumed in Stage 1 Tier 1
-/// (excluding the central Backlog Issue, `needs-clarification`, `needs-human`, and issues that
-/// already have an open linked PR).
-pub fn is_issue_resumable_in_tier1(
+/// Checks whether an open issue owned by `agent_login` satisfies Stage 1 Tier 1b issue-level
+/// resume preconditions (open, not a PR, not the central Backlog Issue, actor-appropriate
+/// ownership, and no Tier 1 excluded labels), independent of open PR checks.
+pub fn is_issue_eligible_for_tier1_resume(
     issue: &AgentIssue,
     agent_login: &str,
     backlog_issue_number: u64,
-    open_prs: &[AgentPullRequest],
 ) -> bool {
     let ownership_ok = if crate::diagnostics::is_bot_login(agent_login) {
         // `[bot]` actors own issues via the central Backlog Issue Owner column (ADR 0006)
@@ -567,16 +587,30 @@ pub fn is_issue_resumable_in_tier1(
         issue.has_assignee(agent_login)
     };
 
-    if !issue.is_open()
-        || issue.is_pull_request
-        || issue.number == backlog_issue_number
-        || !ownership_ok
-        || issue.has_any_label(TIER1_EXCLUDED_LABELS)
-    {
+    issue.is_open()
+        && !issue.is_pull_request
+        && issue.number != backlog_issue_number
+        && ownership_ok
+        && !issue.has_any_label(TIER1_EXCLUDED_LABELS)
+}
+
+/// Checks whether an open issue assigned to `agent_login` should be resumed in Stage 1 Tier 1
+/// (excluding the central Backlog Issue, `needs-clarification`, `needs-human`, and issues that
+/// already have an open linked PR verified under ADR 0016).
+pub fn is_issue_resumable_in_tier1(
+    issue: &AgentIssue,
+    agent_login: &str,
+    backlog_issue_number: u64,
+    open_prs: &[AgentPullRequest],
+    repo: &str,
+    policy: &TrustedActorPolicy,
+) -> bool {
+    if !is_issue_eligible_for_tier1_resume(issue, agent_login, backlog_issue_number) {
         return false;
     }
 
-    find_open_linked_pr(open_prs, issue.number).is_none()
+    let backlog_issue = (backlog_issue_number > 0).then_some(backlog_issue_number);
+    find_open_linked_pr(open_prs, issue.number, repo, backlog_issue, policy).is_none()
 }
 
 /// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
@@ -1659,6 +1693,7 @@ mod tests {
 
     #[test]
     fn tier1_resume_skips_backlog_excluded_labels_and_issues_with_open_prs() {
+        let policy = TrustedActorPolicy::new("agent-alpha", Vec::<String>::new());
         let open_prs = vec![
             make_pr(32, "issue/10-harness", "Closes #10"),
             make_pr(33, "feat/other", "Fixes #12"),
@@ -1667,40 +1702,52 @@ mod tests {
             &make_issue(11, &["enhancement"], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
         // Already has open PR via branch/Closes
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(10, &[], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(12, &[], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
         // Excluded labels
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-clarification"], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(11, &["needs-human"], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
         // Backlog issue itself is excluded
         assert!(!is_issue_resumable_in_tier1(
             &make_issue(1, &["fabrica:backlog"], &["agent-alpha"]),
             "agent-alpha",
             1,
-            &open_prs
+            &open_prs,
+            "octo/demo",
+            &policy,
         ));
     }
 
@@ -1725,33 +1772,124 @@ mod tests {
     fn pr_body_links_issue_authoritatively_distinguishes_closing_keywords_from_mentions() {
         let body = "Implements #21. Related to #157, #158, and #196.\n\nCloses #21\nFixes: octo/demo#22\nResolves other/repo#23\n```\nCloses #157\n```";
 
-        assert!(pr_body_links_issue_authoritatively(body, "octo/demo", 21));
-        assert!(pr_body_links_issue_authoritatively(body, "OCTO/DEMO", 22));
-        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 23));
-        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 157));
-        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 158));
-        assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 2));
+        assert!(pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            21,
+            None
+        ));
+        assert!(pr_body_links_issue_authoritatively(
+            body,
+            "OCTO/DEMO",
+            22,
+            None
+        ));
+        assert!(!pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            23,
+            None
+        ));
+        assert!(!pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            157,
+            None
+        ));
+        assert!(!pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            158,
+            None
+        ));
+        assert!(!pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            2,
+            None
+        ));
 
         let valid_trace_id = crate::telemetry::compute_issue_trace_id("octo/demo", 45);
         let trace_body = format!(
             "<!-- fabrica:trace v=1 issue=45 trace_id={valid_trace_id} claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99"
         );
+        let non_fork_author = MarkerActor::new("octo-agent-carlos[bot]");
+        let non_fork_ctx = TraceVerificationContext {
+            repo: "octo/demo",
+            backlog_issue: Some(1),
+            is_fork: false,
+            pr_author: &non_fork_author,
+        };
+        let policy = TrustedActorPolicy::new("octo-agent-carlos[bot]", ["octo-agent-beatriz[bot]"]);
+
+        // Without provenance, `fabrica:trace` is NOT trusted (falls back to closing keywords only).
+        assert!(!pr_body_links_issue_authoritatively(
+            &trace_body,
+            "octo/demo",
+            45,
+            None,
+        ));
+        // With verified non-fork provenance, valid `fabrica:trace` links authoritatively.
         assert!(pr_body_links_issue_authoritatively(
             &trace_body,
             "octo/demo",
-            45
+            45,
+            Some((&non_fork_ctx, &policy)),
         ));
         assert!(!pr_body_links_issue_authoritatively(
             &trace_body,
             "octo/demo",
-            99
+            99,
+            Some((&non_fork_ctx, &policy)),
+        ));
+        // Untrusted fork PR with a valid deterministic `trace_id` fails closed per ADR 0016.
+        let untrusted_fork_author =
+            MarkerActor::new("external-forker").with_user_type(ActorUserType::User);
+        let untrusted_fork_ctx = TraceVerificationContext {
+            repo: "octo/demo",
+            backlog_issue: Some(1),
+            is_fork: true,
+            pr_author: &untrusted_fork_author,
+        };
+        assert!(!pr_body_links_issue_authoritatively(
+            &trace_body,
+            "octo/demo",
+            45,
+            Some((&untrusted_fork_ctx, &policy)),
+        ));
+        // Trusted-pool fork PR with valid deterministic `trace_id` succeeds.
+        let trusted_fork_author =
+            MarkerActor::new("octo-agent-beatriz[bot]").with_user_type(ActorUserType::Bot);
+        let trusted_fork_ctx = TraceVerificationContext {
+            repo: "octo/demo",
+            backlog_issue: Some(1),
+            is_fork: true,
+            pr_author: &trusted_fork_author,
+        };
+        assert!(pr_body_links_issue_authoritatively(
+            &trace_body,
+            "octo/demo",
+            45,
+            Some((&trusted_fork_ctx, &policy)),
+        ));
+        // Backlog issue number is excluded even with a matching deterministic hash.
+        let backlog_trace_id = crate::telemetry::compute_issue_trace_id("octo/demo", 1);
+        let backlog_trace_body = format!(
+            "<!-- fabrica:trace v=1 issue=1 trace_id={backlog_trace_id} claimed_at=2026-12-11T10:00:00Z -->"
+        );
+        assert!(!pr_body_links_issue_authoritatively(
+            &backlog_trace_body,
+            "octo/demo",
+            1,
+            Some((&non_fork_ctx, &policy)),
         ));
         // Forged/mismatched deterministic trace_id must fail closed per ADR 0016.
         let forged_trace_body = "<!-- fabrica:trace v=1 issue=45 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99";
         assert!(!pr_body_links_issue_authoritatively(
             forged_trace_body,
             "octo/demo",
-            45
+            45,
+            Some((&non_fork_ctx, &policy)),
         ));
     }
 
@@ -2069,6 +2207,7 @@ mod tests {
 
     #[test]
     fn find_open_linked_pr_matches_open_prs_across_link_forms_and_ignores_closed() {
+        let policy = TrustedActorPolicy::new("timfpark-agent-alejandro[bot]", Vec::<String>::new());
         let mut closed_pr = make_pr(400, "issue/328-old-attempt", "Closes #328");
         closed_pr.state = "closed".to_string();
 
@@ -2083,31 +2222,85 @@ mod tests {
         keyword_pr.author = Some("human-contributor".to_string());
         keyword_pr.labels = vec![];
 
+        let valid_trace_330 = crate::telemetry::compute_issue_trace_id("octo/demo", 330);
         let mut trace_pr = make_pr(
             404,
             "feat/traced-fix",
-            "<!-- fabrica:trace v=1 issue=330 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=330 trace_id={valid_trace_330} claimed_at=2026-12-10T18:30:00Z -->"
+            ),
         );
         trace_pr.author = None;
         trace_pr.state = "OPEN".to_string();
 
-        let prs = vec![closed_pr, merged_pr, branch_pr, keyword_pr, trace_pr];
+        // Trace-only PR with forged hash must NOT link.
+        let forged_hash_pr = make_pr(
+            405,
+            "feat/forged-hash",
+            "<!-- fabrica:trace v=1 issue=331 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->",
+        );
+
+        // Trace-only PR from an untrusted fork with a valid hash must NOT link.
+        let valid_trace_332 = crate::telemetry::compute_issue_trace_id("octo/demo", 332);
+        let mut untrusted_fork_pr = make_pr(
+            406,
+            "feat/fork-spoof",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=332 trace_id={valid_trace_332} claimed_at=2026-12-10T18:30:00Z -->"
+            ),
+        );
+        untrusted_fork_pr.is_fork = true;
+        untrusted_fork_pr.author = Some("external-forker".to_string());
+        untrusted_fork_pr.author_user_type = Some(ActorUserType::User);
+
+        let prs = vec![
+            closed_pr,
+            merged_pr,
+            branch_pr,
+            keyword_pr,
+            trace_pr,
+            forged_hash_pr,
+            untrusted_fork_pr,
+        ];
 
         // Skips closed and merged PRs, returning the open branch-linked PR even with `needs-human`.
-        let matched_328 = find_open_linked_pr(&prs, 328).expect("open PR #402 links #328");
+        let matched_328 = find_open_linked_pr(&prs, 328, "octo/demo", Some(1), &policy)
+            .expect("open PR #402 links #328");
         assert_eq!(matched_328.number, 402);
 
         // Matches human-authored PR via closing keyword.
-        let matched_329 = find_open_linked_pr(&prs, 329).expect("open PR #403 links #329");
+        let matched_329 = find_open_linked_pr(&prs, 329, "octo/demo", Some(1), &policy)
+            .expect("open PR #403 links #329");
         assert_eq!(matched_329.number, 403);
 
-        // Matches case-insensitive OPEN state via `fabrica:trace` anchor even without author.
-        let matched_330 = find_open_linked_pr(&prs, 330).expect("open PR #404 links #330");
+        // Matches case-insensitive OPEN state via verified non-fork `fabrica:trace` anchor.
+        let matched_330 = find_open_linked_pr(&prs, 330, "octo/demo", Some(1), &policy)
+            .expect("open PR #404 links #330");
         assert_eq!(matched_330.number, 404);
 
-        // Unlinked issue or issue with only closed/merged PRs returns None.
-        assert!(find_open_linked_pr(&prs, 331).is_none());
-        assert!(find_open_linked_pr(&prs[..2], 328).is_none());
+        // Rejects trace-only PR with wrong deterministic hash and untrusted fork PR.
+        assert!(find_open_linked_pr(&prs, 331, "octo/demo", Some(1), &policy).is_none());
+        assert!(find_open_linked_pr(&prs, 332, "octo/demo", Some(1), &policy).is_none());
+        assert!(find_open_linked_pr(&prs[..2], 328, "octo/demo", Some(1), &policy).is_none());
+
+        // Tier 1 resume must still allow resuming #331 and #332 when only invalid/untrusted
+        // trace-only PRs exist.
+        assert!(is_issue_resumable_in_tier1(
+            &make_issue(331, &[], &[]),
+            "timfpark-agent-alejandro[bot]",
+            1,
+            &prs,
+            "octo/demo",
+            &policy,
+        ));
+        assert!(is_issue_resumable_in_tier1(
+            &make_issue(332, &[], &[]),
+            "timfpark-agent-alejandro[bot]",
+            1,
+            &prs,
+            "octo/demo",
+            &policy,
+        ));
     }
 
     #[test]

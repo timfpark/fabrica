@@ -1,8 +1,13 @@
 use crate::app::{DEFAULT_GITHUB_API_BASE_URL, mint_read_only_installation_token_with_base_url};
 use chrono::{DateTime, Duration, Utc};
 use fabrica_core::agent::pr_body_links_issue_authoritatively;
+use fabrica_core::config::parse_trusted_agent_logins_csv;
 use fabrica_core::diagnostics::validate_read_only_token;
 use fabrica_core::http::{parse_next_link_url, requested_per_page};
+use fabrica_core::marker::{
+    ActorUserType, CollaboratorPermission, MarkerActor, TraceVerificationContext,
+    TrustedActorPolicy,
+};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::telemetry_api::{
     BoxFuture, ConditionalResponse, GitHubIssueSnapshot, GitHubPrSnapshot, GitHubTimelineClient,
@@ -11,7 +16,7 @@ use fabrica_core::telemetry_api::{
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, IF_NONE_MATCH, LINK, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration as StdDuration;
@@ -67,6 +72,8 @@ pub struct HttpGitHubTimelineClient {
     http: Client,
     redactor: Arc<RwLock<SecretRedactor>>,
     cached_tokens: AsyncMutex<BTreeMap<String, CachedRepoToken>>,
+    trusted_actor_policy: TrustedActorPolicy,
+    backlog_issues: RwLock<BTreeMap<String, u64>>,
 }
 
 impl HttpGitHubTimelineClient {
@@ -108,6 +115,8 @@ impl HttpGitHubTimelineClient {
             http,
             redactor: Arc::new(RwLock::new(redactor)),
             cached_tokens: AsyncMutex::new(BTreeMap::new()),
+            trusted_actor_policy: TrustedActorPolicy::default(),
+            backlog_issues: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -137,6 +146,9 @@ impl HttpGitHubTimelineClient {
     /// Constructs a client from ADR 0007 environment variables:
     /// `FABRICA_GITHUB_READ_APP_ID` + `FABRICA_GITHUB_READ_APP_KEY_FILE`, falling back to
     /// `FABRICA_GITHUB_READ_TOKEN` or `GH_TOKEN`.
+    ///
+    /// Also honors `FABRICA_TRUSTED_AGENT_LOGINS` when set to populate ADR 0016 Tier 1
+    /// `fabrica:trace` verification policy for fork pull requests.
     pub fn from_env(redactor: SecretRedactor) -> Result<Self, GitHubTimelineClientError> {
         let app_id = std::env::var("FABRICA_GITHUB_READ_APP_ID")
             .ok()
@@ -145,25 +157,32 @@ impl HttpGitHubTimelineClient {
             .ok()
             .filter(|v| !v.trim().is_empty());
 
-        if let (Some(app_id), Some(key_file)) = (app_id, key_file) {
-            return Self::from_read_only_app(app_id, key_file, redactor);
-        }
-
-        if let Ok(token) = std::env::var("FABRICA_GITHUB_READ_TOKEN")
+        let mut client = if let (Some(app_id), Some(key_file)) = (app_id, key_file) {
+            Self::from_read_only_app(app_id, key_file, redactor)?
+        } else if let Ok(token) = std::env::var("FABRICA_GITHUB_READ_TOKEN")
             && !token.trim().is_empty()
         {
-            return Self::from_read_only_token(SecretString::new(token), redactor);
-        }
-
-        if let Ok(token) = std::env::var("GH_TOKEN")
+            Self::from_read_only_token(SecretString::new(token), redactor)?
+        } else if let Ok(token) = std::env::var("GH_TOKEN")
             && !token.trim().is_empty()
         {
-            return Self::from_read_only_token(SecretString::new(token), redactor);
+            Self::from_read_only_token(SecretString::new(token), redactor)?
+        } else {
+            return Err(GitHubTimelineClientError::Auth(
+                "missing read-only GitHub credentials: set FABRICA_GITHUB_READ_APP_ID + FABRICA_GITHUB_READ_APP_KEY_FILE or a read-only FABRICA_GITHUB_READ_TOKEN / GH_TOKEN".to_string(),
+            ));
+        };
+
+        if let Ok(raw_trusted) = std::env::var("FABRICA_TRUSTED_AGENT_LOGINS")
+            && !raw_trusted.trim().is_empty()
+        {
+            let logins =
+                parse_trusted_agent_logins_csv("FABRICA_TRUSTED_AGENT_LOGINS", &raw_trusted)
+                    .map_err(|e| GitHubTimelineClientError::Auth(e.to_string()))?;
+            client.trusted_actor_policy = TrustedActorPolicy::new("", logins);
         }
 
-        Err(GitHubTimelineClientError::Auth(
-            "missing read-only GitHub credentials: set FABRICA_GITHUB_READ_APP_ID + FABRICA_GITHUB_READ_APP_KEY_FILE or a read-only FABRICA_GITHUB_READ_TOKEN / GH_TOKEN".to_string(),
-        ))
+        Ok(client)
     }
 
     /// Overrides the GitHub REST API base URL (primarily for tests or GitHub Enterprise).
@@ -179,6 +198,46 @@ impl HttpGitHubTimelineClient {
     pub fn with_max_pagination_pages(mut self, max_pages: usize) -> Self {
         self.max_pagination_pages = max_pages.max(1);
         self
+    }
+
+    /// Configures the ADR 0016 [`TrustedActorPolicy`] used when verifying `fabrica:trace` anchors
+    /// on cross-referenced pull requests.
+    #[must_use]
+    pub fn with_trusted_actor_policy(mut self, policy: TrustedActorPolicy) -> Self {
+        self.trusted_actor_policy = policy;
+        self
+    }
+
+    /// Registers the authoritative central Backlog Issue number for `repo` so `fabrica:trace`
+    /// verification rejects traces targeting the Backlog Issue (ADR 0016 Section 1).
+    #[must_use]
+    pub fn with_backlog_issue(self, repo: impl Into<String>, issue_number: u64) -> Self {
+        if issue_number > 0
+            && let Ok(mut map) = self.backlog_issues.write()
+        {
+            map.insert(repo.into().trim().to_ascii_lowercase(), issue_number);
+        }
+        self
+    }
+
+    fn record_backlog_issue_if_labeled(&self, repo: &str, snapshot: &GitHubIssueSnapshot) {
+        if snapshot.number > 0
+            && snapshot
+                .labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("fabrica:backlog"))
+            && let Ok(mut map) = self.backlog_issues.write()
+        {
+            map.entry(repo.trim().to_ascii_lowercase())
+                .or_insert(snapshot.number);
+        }
+    }
+
+    fn backlog_issue_for(&self, repo: &str) -> Option<u64> {
+        self.backlog_issues
+            .read()
+            .ok()
+            .and_then(|map| map.get(&repo.trim().to_ascii_lowercase()).copied())
     }
 
     /// Overrides the HTTP connect and per-request timeouts (primarily for tests or deployments).
@@ -667,10 +726,164 @@ struct ApiTimelineEvent {
     source: Option<ApiTimelineSource>,
 }
 
+#[derive(Debug, Clone)]
+struct TimelinePrProvenance {
+    is_fork: bool,
+    author: MarkerActor,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPrProvenanceUser {
+    login: String,
+    #[serde(default, rename = "type")]
+    user_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPrRef {
+    #[serde(default)]
+    repo: Option<ApiTimelineSourceRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPrProvenanceResponse {
+    #[serde(default)]
+    user: Option<ApiPrProvenanceUser>,
+    #[serde(default)]
+    head: Option<ApiPrRef>,
+    #[serde(default)]
+    base: Option<ApiPrRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiCollaboratorPermission {
+    #[serde(default)]
+    permission: String,
+}
+
+fn parse_actor_user_type(raw: Option<&str>) -> Option<ActorUserType> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(ActorUserType::from_github_str(trimmed))
+}
+
+fn parse_collaborator_permission(raw: &str) -> Option<CollaboratorPermission> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "admin" => Some(CollaboratorPermission::Admin),
+        "maintain" => Some(CollaboratorPermission::Maintain),
+        "write" => Some(CollaboratorPermission::Write),
+        "triage" => Some(CollaboratorPermission::Triage),
+        "read" => Some(CollaboratorPermission::Read),
+        "none" => Some(CollaboratorPermission::None),
+        _ => None,
+    }
+}
+
+impl HttpGitHubTimelineClient {
+    async fn fetch_pr_provenance(
+        &self,
+        repo: &str,
+        owner: &str,
+        name: &str,
+        pr_number: u64,
+    ) -> Option<TimelinePrProvenance> {
+        let url = format!(
+            "{}/repos/{owner}/{name}/pulls/{pr_number}",
+            self.api_base_url.trim_end_matches('/')
+        );
+        let Ok(RawConditionalPage::Modified { page, .. }) =
+            self.get_conditional_raw(repo, &url, None).await
+        else {
+            return None;
+        };
+        let Ok(parsed) = serde_json::from_str::<ApiPrProvenanceResponse>(&page.body) else {
+            return None;
+        };
+
+        let head = parsed.head?;
+        let base_full = parsed.base?.repo?.full_name?;
+        let base_trimmed = base_full.trim();
+        if base_trimmed.is_empty() {
+            return None;
+        }
+        let is_fork = match head.repo {
+            // Deleted fork repositories serialize as `head.repo: null`; treat as fork fail-closed.
+            None => true,
+            Some(head_repo) => {
+                let head_full = head_repo.full_name?;
+                let head_trimmed = head_full.trim();
+                if head_trimmed.is_empty() {
+                    return None;
+                }
+                !head_trimmed.eq_ignore_ascii_case(base_trimmed)
+                    || !head_trimmed.eq_ignore_ascii_case(repo.trim())
+            }
+        };
+
+        let mut author = match parsed.user {
+            Some(u) => {
+                let mut actor = MarkerActor::new(u.login);
+                if let Some(user_type) = parse_actor_user_type(u.user_type.as_deref()) {
+                    actor = actor.with_user_type(user_type);
+                }
+                actor
+            }
+            None => MarkerActor::new(""),
+        };
+
+        if is_fork
+            && !self.trusted_actor_policy.is_in_trusted_pool(&author.login)
+            && author.is_explicit_non_bot_user()
+            && let Some(perm) = self
+                .fetch_collaborator_permission(repo, owner, name, &author.login)
+                .await
+        {
+            author = author.with_collaborator_permission(perm);
+        }
+
+        Some(TimelinePrProvenance { is_fork, author })
+    }
+
+    async fn fetch_collaborator_permission(
+        &self,
+        repo: &str,
+        owner: &str,
+        name: &str,
+        login: &str,
+    ) -> Option<CollaboratorPermission> {
+        let trimmed = login.trim().trim_start_matches('@');
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
+            return None;
+        }
+        let mut url = Url::parse(&format!(
+            "{}/repos/{owner}/{name}/collaborators",
+            self.api_base_url.trim_end_matches('/')
+        ))
+        .ok()?;
+        {
+            let mut segments = url.path_segments_mut().ok()?;
+            segments.push(trimmed);
+            segments.push("permission");
+        }
+        let Ok(RawConditionalPage::Modified { page, .. }) =
+            self.get_conditional_raw(repo, url.as_str(), None).await
+        else {
+            return None;
+        };
+        let parsed = serde_json::from_str::<ApiCollaboratorPermission>(&page.body).ok()?;
+        parse_collaborator_permission(&parsed.permission)
+    }
+}
+
 fn normalize_timeline_event(
     repo: &str,
     issue_number: u64,
     raw: ApiTimelineEvent,
+    provenance: Option<&TimelinePrProvenance>,
+    backlog_issue: Option<u64>,
+    policy: &TrustedActorPolicy,
 ) -> Option<StoredGitHubTimelineEvent> {
     let event_type = raw.event?.trim().to_string();
     if event_type.is_empty() {
@@ -694,7 +907,19 @@ fn normalize_timeline_event(
         let verified_pr = source_pr
             .filter(|i| {
                 i.body.as_deref().is_some_and(|body| {
-                    pr_body_links_issue_authoritatively(body, repo, issue_number)
+                    let trace_ctx = provenance.map(|p| TraceVerificationContext {
+                        repo,
+                        backlog_issue,
+                        is_fork: p.is_fork,
+                        pr_author: &p.author,
+                    });
+                    let trace_verification = trace_ctx.as_ref().map(|ctx| (ctx, policy));
+                    pr_body_links_issue_authoritatively(
+                        body,
+                        repo,
+                        issue_number,
+                        trace_verification,
+                    )
                 })
             })
             .map(|i| i.number);
@@ -762,10 +987,56 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
             {
                 ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
                 ConditionalResponse::Modified { value, etag } => {
-                    let normalized = value
-                        .into_iter()
-                        .filter_map(|raw| normalize_timeline_event(repo, issue_number, raw))
-                        .collect();
+                    let backlog_issue = self.backlog_issue_for(repo);
+                    let mut provenance_cache: HashMap<u64, Option<TimelinePrProvenance>> =
+                        HashMap::new();
+                    let mut normalized = Vec::with_capacity(value.len());
+
+                    for raw in value {
+                        let trace_pr_number = raw
+                            .event
+                            .as_deref()
+                            .filter(|ev| ev.trim().eq_ignore_ascii_case("cross-referenced"))
+                            .and_then(|_| raw.source.as_ref()?.issue.as_ref())
+                            .filter(|i| i.pull_request.is_some() && i.is_same_repo(repo))
+                            .filter(|i| {
+                                i.body.as_deref().is_some_and(|body| {
+                                    body.contains("fabrica:")
+                                        && !pr_body_links_issue_authoritatively(
+                                            body,
+                                            repo,
+                                            issue_number,
+                                            None,
+                                        )
+                                })
+                            })
+                            .map(|i| i.number);
+
+                        let provenance = if let Some(pr_num) = trace_pr_number {
+                            if let Some(cached) = provenance_cache.get(&pr_num) {
+                                cached.as_ref()
+                            } else {
+                                let fetched =
+                                    self.fetch_pr_provenance(repo, owner, name, pr_num).await;
+                                provenance_cache.insert(pr_num, fetched);
+                                provenance_cache.get(&pr_num).and_then(Option::as_ref)
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some(ev) = normalize_timeline_event(
+                            repo,
+                            issue_number,
+                            raw,
+                            provenance,
+                            backlog_issue,
+                            &self.trusted_actor_policy,
+                        ) {
+                            normalized.push(ev);
+                        }
+                    }
+
                     Ok(ConditionalResponse::Modified {
                         value: normalized,
                         etag,
@@ -797,8 +1068,10 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                         serde_json::from_str(&page.body).map_err(|e| {
                             GitHubTimelineClientError::Request(redactor.redact(&e.to_string()))
                         })?;
+                    let snapshot: GitHubIssueSnapshot = parsed.into();
+                    self.record_backlog_issue_if_labeled(repo, &snapshot);
                     Ok(ConditionalResponse::Modified {
-                        value: parsed.into(),
+                        value: snapshot,
                         etag,
                     })
                 }
@@ -866,11 +1139,14 @@ impl GitHubTimelineClient for HttpGitHubTimelineClient {
                 ConditionalResponse::NotModified => Ok(ConditionalResponse::NotModified),
                 ConditionalResponse::Modified { value, etag } => {
                     // GitHub's /issues endpoint includes PRs; filter them out.
-                    let issues = value
+                    let issues: Vec<GitHubIssueSnapshot> = value
                         .into_iter()
                         .filter(|item| item.pull_request.is_none())
                         .map(GitHubIssueSnapshot::from)
                         .collect();
+                    for snap in &issues {
+                        self.record_backlog_issue_if_labeled(repo, snap);
+                    }
                     Ok(ConditionalResponse::Modified {
                         value: issues,
                         etag,
@@ -1338,11 +1614,16 @@ mod tests {
             }),
         };
 
+        let empty_policy = TrustedActorPolicy::default();
+
         // Native `connected` event links the PR even without a body.
         let connected = normalize_timeline_event(
             "octo/demo",
             45,
             make_raw("connected", 77, None, Some("octo/demo"), true),
+            None,
+            None,
+            &empty_policy,
         )
         .unwrap();
         assert_eq!(connected.event_type, "connected");
@@ -1359,6 +1640,9 @@ mod tests {
                 Some("octo/demo"),
                 true,
             ),
+            None,
+            None,
+            &empty_policy,
         )
         .unwrap();
         assert_eq!(verified_xref.event_type, "connected");
@@ -1375,6 +1659,9 @@ mod tests {
                 Some("octo/demo"),
                 true,
             ),
+            None,
+            None,
+            &empty_policy,
         )
         .unwrap();
         assert_eq!(incidental_xref.event_type, "cross-referenced");
@@ -1391,6 +1678,9 @@ mod tests {
                 Some("other/repo"),
                 true,
             ),
+            None,
+            None,
+            &empty_policy,
         )
         .unwrap();
         assert_eq!(cross_repo_xref.event_type, "cross-referenced");
@@ -1407,6 +1697,9 @@ mod tests {
                 Some("octo/demo"),
                 false,
             ),
+            None,
+            None,
+            &empty_policy,
         )
         .unwrap();
         assert_eq!(issue_xref.event_type, "cross-referenced");
@@ -1867,5 +2160,194 @@ mod tests {
             matches!(err, GitHubTimelineClientError::Request(msg) if msg.contains("safety limit"))
         );
         assert_eq!(cap_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_issue_timeline_verifies_pr_trace_fork_provenance_backlog_exclusion_and_fallback()
+    {
+        let trace_45 = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 45);
+        let trace_1 = fabrica_core::telemetry::compute_issue_trace_id("octo/demo", 1);
+
+        let timeline_45 = serde_json::json!([
+            {
+                "node_id": "CE_non_fork_trace",
+                "event": "cross-referenced",
+                "actor": { "login": "octo-agent-carlos[bot]" },
+                "created_at": "2026-12-11T10:00:00Z",
+                "source": {
+                    "issue": {
+                        "number": 71,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:50:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/71" }
+                    }
+                }
+            },
+            {
+                "node_id": "CE_untrusted_fork_trace",
+                "event": "cross-referenced",
+                "actor": { "login": "external-forker" },
+                "created_at": "2026-12-11T10:05:00Z",
+                "source": {
+                    "issue": {
+                        "number": 72,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:51:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/72" }
+                    }
+                }
+            },
+            {
+                "node_id": "CE_trusted_fork_trace",
+                "event": "cross-referenced",
+                "actor": { "login": "octo-agent-beatriz[bot]" },
+                "created_at": "2026-12-11T10:10:00Z",
+                "source": {
+                    "issue": {
+                        "number": 73,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:52:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/73" }
+                    }
+                }
+            },
+            {
+                "node_id": "CE_missing_provenance_trace",
+                "event": "cross-referenced",
+                "actor": { "login": "someone" },
+                "created_at": "2026-12-11T10:15:00Z",
+                "source": {
+                    "issue": {
+                        "number": 74,
+                        "body": format!("<!-- fabrica:trace v=1 issue=45 trace_id={trace_45} claimed_at=2026-12-11T09:53:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/74" }
+                    }
+                }
+            },
+            {
+                "node_id": "CE_closing_keyword_fallback",
+                "event": "cross-referenced",
+                "actor": { "login": "external-forker" },
+                "created_at": "2026-12-11T10:20:00Z",
+                "source": {
+                    "issue": {
+                        "number": 75,
+                        "body": "Closes #45",
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/75" }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let timeline_1 = serde_json::json!([
+            {
+                "node_id": "CE_backlog_trace",
+                "event": "cross-referenced",
+                "actor": { "login": "octo-agent-beatriz[bot]" },
+                "created_at": "2026-12-11T10:25:00Z",
+                "source": {
+                    "issue": {
+                        "number": 76,
+                        "body": format!("<!-- fabrica:trace v=1 issue=1 trace_id={trace_1} claimed_at=2026-12-11T09:55:00Z -->"),
+                        "repository": { "full_name": "octo/demo" },
+                        "pull_request": { "url": "https://api.github.com/repos/octo/demo/pulls/76" }
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        let base_url = spawn_mock_server(move |req| {
+            let (status, body) = if req.starts_with("GET /repos/octo/demo/issues/45/timeline") {
+                ("200 OK", timeline_45.clone())
+            } else if req.starts_with("GET /repos/octo/demo/issues/1/timeline") {
+                ("200 OK", timeline_1.clone())
+            } else if req.starts_with("GET /repos/octo/demo/pulls/71 ") {
+                (
+                    "200 OK",
+                    r#"{"user":{"login":"octo-agent-carlos[bot]","type":"Bot"},"head":{"repo":{"full_name":"octo/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/pulls/72 ") {
+                (
+                    "200 OK",
+                    r#"{"user":{"login":"external-forker","type":"User"},"head":{"repo":{"full_name":"external-forker/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/collaborators/external-forker/permission ") {
+                ("200 OK", r#"{"permission":"read"}"#.to_string())
+            } else if req.starts_with("GET /repos/octo/demo/pulls/73 ") {
+                (
+                    "200 OK",
+                    r#"{"user":{"login":"octo-agent-beatriz[bot]","type":"Bot"},"head":{"repo":{"full_name":"octo-agent-beatriz/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else if req.starts_with("GET /repos/octo/demo/pulls/76 ") {
+                (
+                    "200 OK",
+                    r#"{"user":{"login":"octo-agent-beatriz[bot]","type":"Bot"},"head":{"repo":{"full_name":"octo/demo"}},"base":{"repo":{"full_name":"octo/demo"}}}"#
+                        .to_string(),
+                )
+            } else {
+                ("404 Not Found", r#"{"message":"Not Found"}"#.to_string())
+            };
+            format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+
+        let client = HttpGitHubTimelineClient::from_read_only_token(
+            SecretString::new("github_pat_readonly_trace_prov"),
+            SecretRedactor::new(),
+        )
+        .unwrap()
+        .with_api_base_url(base_url)
+        .with_trusted_actor_policy(TrustedActorPolicy::new("", ["octo-agent-beatriz[bot]"]))
+        .with_backlog_issue("octo/demo", 1);
+
+        let ConditionalResponse::Modified { value, .. } = client
+            .fetch_issue_timeline("octo/demo", 45, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified response");
+        };
+
+        assert_eq!(value.len(), 5);
+        // 71: Non-fork PR with valid trace -> promoted to `connected`.
+        assert_eq!(value[0].event_type, "connected");
+        assert_eq!(value[0].pr_number, Some(71));
+        // 72: Untrusted fork PR with valid trace -> rejected fail-closed!
+        assert_eq!(value[1].event_type, "cross-referenced");
+        assert_eq!(value[1].pr_number, None);
+        // 73: Trusted-pool fork PR with valid trace -> promoted to `connected`.
+        assert_eq!(value[2].event_type, "connected");
+        assert_eq!(value[2].pr_number, Some(73));
+        // 74: Provenance unavailable (404) -> trace not trusted; stays `cross-referenced`.
+        assert_eq!(value[3].event_type, "cross-referenced");
+        assert_eq!(value[3].pr_number, None);
+        // 75: Authoritative closing keyword works without needing provenance lookup.
+        assert_eq!(value[4].event_type, "connected");
+        assert_eq!(value[4].pr_number, Some(75));
+
+        // Backlog issue #1 must NOT be linked via `fabrica:trace`.
+        let ConditionalResponse::Modified {
+            value: backlog_events,
+            ..
+        } = client
+            .fetch_issue_timeline("octo/demo", 1, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Modified response for issue #1");
+        };
+        assert_eq!(backlog_events.len(), 1);
+        assert_eq!(backlog_events[0].event_type, "cross-referenced");
+        assert_eq!(backlog_events[0].pr_number, None);
     }
 }

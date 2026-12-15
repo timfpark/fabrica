@@ -169,11 +169,22 @@ impl IssueAgentRunner {
             .get_pr_conversation_comments(&self.ctx.repo, pr.number)
             .await
             .unwrap_or_default();
+        let (_, comment_policy) = self
+            .evaluate_pr_attempt_counts_with_policy(
+                pr.number,
+                &pr_author,
+                &reviewed_head_sha,
+                &prior_comments,
+                &[],
+                &corr,
+            )
+            .await;
         let review_thread_entries = build_stage4_review_context_entries(
             &pr_author,
             &prior_threads,
             &prior_reviews,
             &prior_comments,
+            &comment_policy,
         );
 
         let prompt_ctx = PromptContext {

@@ -203,8 +203,8 @@ impl IssueAgentRunner {
                 .await?;
             let mut iter_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
             iter_corr.head_sha = Some(self.redact(&current_head_sha));
-            let counts = self
-                .evaluate_pr_attempt_counts_verified(
+            let (counts, comment_policy) = self
+                .evaluate_pr_attempt_counts_with_policy(
                     pr_number,
                     &pr_author,
                     &current_head_sha,
@@ -244,6 +244,7 @@ impl IssueAgentRunner {
                         &active_changes_requested,
                         &pr_comments,
                         counts.reset_at,
+                        &comment_policy,
                     )
                 {
                     let reviewers = active_changes_requested

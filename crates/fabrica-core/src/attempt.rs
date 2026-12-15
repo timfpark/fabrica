@@ -2,8 +2,9 @@ use crate::diagnostics::is_bot_login;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::marker::{
     ActorUserType, KnownMarkerKind, MarkerActor, MarkerFormatError, MarkerRejection,
-    MarkerRejectionReason, MarkerSurface, ParsedMarker, TrustedActorPolicy, VerifiedTraceAnchor,
-    extract_markers, format_kv_marker,
+    MarkerRejectionReason, MarkerSurface, MarkerVerificationContext, ParsedMarker,
+    TrustedActorPolicy, VerifiedTraceAnchor, extract_markers, format_kv_marker,
+    verify_attempt_marker,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -519,6 +520,12 @@ pub struct CommentMarkerRejection {
 pub struct PrAttemptCountsEvaluation {
     pub counts: PrAttemptCounts,
     pub rejections: Vec<CommentMarkerRejection>,
+    /// Comment IDs containing an ADR 0016 verified PR-author `type=feedback` marker
+    /// within the active `needs-human` reset window.
+    pub verified_feedback_comment_ids: BTreeSet<String>,
+    /// Comment IDs containing an ADR 0016 verified PR-author `type=feedback` marker
+    /// across the full PR lifetime (independent of `needs-human` resets).
+    pub lifetime_verified_feedback_comment_ids: BTreeSet<String>,
 }
 
 /// Timeline `unlabeled` event for `needs-human` retry-window reset detection.
@@ -579,11 +586,11 @@ pub fn evaluate_pr_attempt_counts(
     let mut sync_heads: BTreeSet<String> = BTreeSet::new();
     let mut review_failure_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
+    let mut lifetime_verified_feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut cumulative_credits = 0.0_f64;
     let mut rejections = Vec::new();
 
     for comment in ordered {
-        let in_active_window = reset_at.is_none_or(|reset| comment.created_at > reset);
         let actor = comment.to_marker_actor();
         let extracted = extract_markers(&comment.body, MarkerSurface::PrComment);
 
@@ -595,101 +602,75 @@ pub fn evaluate_pr_attempt_counts(
             });
         }
 
+        let mut active_ctx =
+            MarkerVerificationContext::for_pr_comment(&actor, pr_author, current_head_sha)
+                .with_comment_created_at(comment.created_at);
+        if let Some(reset) = reset_at {
+            active_ctx = active_ctx.with_needs_human_reset_at(reset);
+        }
+
         for parsed in &extracted.markers {
             if parsed.known_kind != KnownMarkerKind::Attempt {
                 continue;
             }
 
-            // Step 5a: Tier 1 trust verification (`is_trusted_runner`) via TrustedActorPolicy.
-            if let Err(reason_code) = policy.verify_trusted_runner(&actor) {
-                rejections.push(CommentMarkerRejection {
-                    comment_id: comment.id.clone(),
-                    actor_login: comment.author_login.clone(),
-                    rejection: make_attempt_rejection(
-                        parsed,
-                        reason_code,
-                        format!(
-                            "actor failed {} verification for marker '{}'",
-                            parsed.trust_tier, parsed.kind
-                        ),
-                    ),
-                });
-                continue;
-            }
-
-            // Step 5b: Required/typed field validation (unknown snake_case `type` ignored).
-            let marker = match attempt_marker_from_parsed(parsed) {
-                Ok(Some(m)) => m,
-                Ok(None) => continue,
+            match verify_attempt_marker(parsed, &active_ctx, policy) {
+                Ok(true) => {
+                    if let Ok(Some(marker)) = attempt_marker_from_parsed(parsed) {
+                        if let Some(c) = marker.credits {
+                            cumulative_credits += c;
+                        }
+                        match marker.attempt_type {
+                            AttemptType::CiFix => {
+                                ci_fix_heads.insert(marker.head);
+                            }
+                            AttemptType::Sync => {
+                                sync_heads.insert(marker.head);
+                            }
+                            AttemptType::ReviewFailure => {
+                                review_failure_comment_ids.insert(comment.id.clone());
+                            }
+                            AttemptType::Feedback => {
+                                feedback_comment_ids.insert(comment.id.clone());
+                                lifetime_verified_feedback_comment_ids.insert(comment.id.clone());
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {
+                    // Forward-compatible unrecognized snake_case `type` slug.
+                }
                 Err(rejection) => {
+                    // Cumulative per-issue credits (and Stage 4 feedback summaries) span the full
+                    // PR lifetime across `needs-human` resets and prior-head `review_failure`
+                    // comments, provided trust, syntax, and role/author checks still succeed.
+                    if rejection.reason_code == MarkerRejectionReason::ScopeMismatch
+                        && let Some(marker_head) = parsed.field("head")
+                    {
+                        let lifetime_ctx = MarkerVerificationContext::for_pr_comment(
+                            &actor,
+                            pr_author,
+                            marker_head,
+                        )
+                        .with_comment_created_at(comment.created_at);
+                        if matches!(
+                            verify_attempt_marker(parsed, &lifetime_ctx, policy),
+                            Ok(true)
+                        ) && let Ok(Some(marker)) = attempt_marker_from_parsed(parsed)
+                        {
+                            if let Some(c) = marker.credits {
+                                cumulative_credits += c;
+                            }
+                            if marker.attempt_type == AttemptType::Feedback {
+                                lifetime_verified_feedback_comment_ids.insert(comment.id.clone());
+                            }
+                        }
+                    }
                     rejections.push(CommentMarkerRejection {
                         comment_id: comment.id.clone(),
                         actor_login: comment.author_login.clone(),
                         rejection,
                     });
-                    continue;
-                }
-            };
-
-            // Step 5c: Per-kind role boundary (`pr.author` vs peer runner).
-            let is_author = comment.author_login.eq_ignore_ascii_case(pr_author);
-            match marker.attempt_type {
-                AttemptType::CiFix | AttemptType::Sync | AttemptType::Feedback => {
-                    if !is_author {
-                        rejections.push(CommentMarkerRejection {
-                            comment_id: comment.id.clone(),
-                            actor_login: comment.author_login.clone(),
-                            rejection: make_attempt_rejection(
-                                parsed,
-                                MarkerRejectionReason::UntrustedAuthor,
-                                format!(
-                                    "fabrica:attempt type={} must be authored by pr.author",
-                                    marker.attempt_type
-                                ),
-                            ),
-                        });
-                        continue;
-                    }
-                }
-                AttemptType::ReviewFailure => {
-                    if is_author {
-                        rejections.push(CommentMarkerRejection {
-                            comment_id: comment.id.clone(),
-                            actor_login: comment.author_login.clone(),
-                            rejection: make_attempt_rejection(
-                                parsed,
-                                MarkerRejectionReason::UntrustedAuthor,
-                                "fabrica:attempt type=review_failure must be authored by a peer runner, not pr.author",
-                            ),
-                        });
-                        continue;
-                    }
-                }
-            }
-
-            // Cumulative per-issue credits span the entire PR lifetime (even across human resets).
-            if let Some(c) = marker.credits {
-                cumulative_credits += c;
-            }
-
-            if !in_active_window {
-                continue;
-            }
-
-            match marker.attempt_type {
-                AttemptType::CiFix => {
-                    ci_fix_heads.insert(marker.head);
-                }
-                AttemptType::Sync => {
-                    sync_heads.insert(marker.head);
-                }
-                AttemptType::ReviewFailure => {
-                    if marker.head.eq_ignore_ascii_case(current_head_sha) {
-                        review_failure_comment_ids.insert(comment.id.clone());
-                    }
-                }
-                AttemptType::Feedback => {
-                    feedback_comment_ids.insert(comment.id.clone());
                 }
             }
         }
@@ -705,6 +686,8 @@ pub fn evaluate_pr_attempt_counts(
             cumulative_credits,
         },
         rejections,
+        verified_feedback_comment_ids: feedback_comment_ids,
+        lifetime_verified_feedback_comment_ids,
     }
 }
 
@@ -728,32 +711,44 @@ pub fn compute_pr_attempt_counts(
     .counts
 }
 
+/// Returns `true` when `comment` contains at least one ADR 0016 verified PR-author
+/// `type=feedback` `AttemptMarker` under `policy` (and strictly after `reset_at` when provided).
+pub fn comment_has_verified_author_feedback_marker(
+    pr_author: &str,
+    comment: &PrConversationComment,
+    reset_at: Option<DateTime<Utc>>,
+    policy: &TrustedActorPolicy,
+) -> bool {
+    let actor = comment.to_marker_actor();
+    let mut ctx = MarkerVerificationContext::new(&actor)
+        .with_pr_author(pr_author)
+        .with_comment_created_at(comment.created_at);
+    if let Some(reset) = reset_at {
+        ctx = ctx.with_needs_human_reset_at(reset);
+    }
+
+    let extracted = extract_markers(&comment.body, MarkerSurface::PrComment);
+    extracted.markers.iter().any(|parsed| {
+        parsed.known_kind == KnownMarkerKind::Attempt
+            && parsed.field("type") == Some(AttemptType::Feedback.as_str())
+            && matches!(verify_attempt_marker(parsed, &ctx, policy), Ok(true))
+    })
+}
+
 /// Returns the latest server-authored GitHub comment `created_at` timestamp among comments
-/// posted by `pr_author` containing a valid `type=feedback` `AttemptMarker` within the active
-/// `needs-human` reset window (`reset_at.is_none_or(|reset| comment.created_at > reset)`).
+/// posted by a trusted `pr_author` containing an ADR 0016 verified `type=feedback`
+/// `AttemptMarker` within the active `needs-human` reset window
+/// (`reset_at.is_none_or(|reset| comment.created_at > reset)`).
 pub fn latest_author_feedback_marker_at(
     pr_author: &str,
     comments: &[PrConversationComment],
     reset_at: Option<DateTime<Utc>>,
+    policy: &TrustedActorPolicy,
 ) -> Option<DateTime<Utc>> {
-    let pr_author_trimmed = pr_author.trim();
-    if pr_author_trimmed.is_empty() {
-        return None;
-    }
-
     comments
         .iter()
         .filter(|comment| {
-            comment
-                .author_login
-                .trim()
-                .eq_ignore_ascii_case(pr_author_trimmed)
-        })
-        .filter(|comment| reset_at.is_none_or(|reset| comment.created_at > reset))
-        .filter(|comment| {
-            parse_attempt_markers(&comment.body)
-                .into_iter()
-                .any(|marker| marker.attempt_type == AttemptType::Feedback)
+            comment_has_verified_author_feedback_marker(pr_author, comment, reset_at, policy)
         })
         .map(|comment| comment.created_at)
         .max()
@@ -1016,11 +1011,22 @@ mod tests {
         assert_eq!(counts.review_failures, 1);
         assert_eq!(counts.feedback_attempts, 1);
         assert!((counts.cumulative_credits - 5.0).abs() < 1e-6);
-        assert_eq!(eval.rejections.len(), 3);
-        assert!(
-            eval.rejections
-                .iter()
-                .all(|r| r.rejection.reason_code == MarkerRejectionReason::UntrustedAuthor)
+
+        let rejected: Vec<(&str, MarkerRejectionReason)> = eval
+            .rejections
+            .iter()
+            .map(|r| (r.comment_id.as_str(), r.rejection.reason_code))
+            .collect();
+        assert_eq!(
+            rejected,
+            vec![
+                ("c1", MarkerRejectionReason::ScopeMismatch),
+                ("c9", MarkerRejectionReason::ScopeMismatch),
+                ("c2", MarkerRejectionReason::UntrustedAuthor),
+                ("c6", MarkerRejectionReason::ScopeMismatch),
+                ("c8", MarkerRejectionReason::UntrustedAuthor),
+                ("c10", MarkerRejectionReason::UntrustedAuthor),
+            ]
         );
     }
 
@@ -1195,13 +1201,28 @@ mod tests {
             ),
         ];
 
+        let policy = TrustedActorPolicy::new("fabrica-alejandro[bot]", Vec::<String>::new());
+        let untrusted_policy =
+            TrustedActorPolicy::new("fabrica-beatriz[bot]", Vec::<String>::new());
+
         assert_eq!(
             latest_author_feedback_marker_at(
                 "fabrica-alejandro[bot]",
                 &comments,
                 Some(ts("2026-12-10T11:00:00Z")),
+                &policy,
             ),
             Some(ts("2026-12-10T11:10:00Z"))
+        );
+        // Untrusted PR author (not in policy) fails closed even when comment.author == pr.author.
+        assert_eq!(
+            latest_author_feedback_marker_at(
+                "fabrica-alejandro[bot]",
+                &comments,
+                Some(ts("2026-12-10T11:00:00Z")),
+                &untrusted_policy,
+            ),
+            None
         );
         // Reset at exact timestamp of c5 excludes c5 (strict `>`).
         assert_eq!(
@@ -1209,12 +1230,13 @@ mod tests {
                 "fabrica-alejandro[bot]",
                 &comments,
                 Some(ts("2026-12-10T11:10:00Z")),
+                &policy,
             ),
             None
         );
         // Empty PR author fails closed.
         assert_eq!(
-            latest_author_feedback_marker_at("  ", &comments, None),
+            latest_author_feedback_marker_at("  ", &comments, None, &policy),
             None
         );
     }
@@ -1391,5 +1413,68 @@ mod tests {
              <!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->"
         );
         assert_eq!(parse_trace_anchor(&identical).map(|a| a.issue), Some(42));
+    }
+
+    #[test]
+    fn evaluate_pr_attempt_counts_emits_scope_mismatch_for_stale_head_and_missing_pr_author_preserving_credits()
+     {
+        let comments = vec![
+            make_comment(
+                "c-stale-rf",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:00:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} agent=octo-agent-beatriz[bot] credits=0.75 -->"
+                ),
+            ),
+            make_comment(
+                "c-current-rf",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:05:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_B} agent=octo-agent-beatriz[bot] credits=0.25 -->"
+                ),
+            ),
+        ];
+
+        let policy =
+            TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"]);
+
+        // Stale-head `review_failure` produces `ScopeMismatch`, does not increment active
+        // `review_failures`, and preserves lifetime `credits` (0.75 + 0.25 = 1.0).
+        let eval = evaluate_pr_attempt_counts(
+            "octo-agent-alejandro[bot]",
+            SHA_B,
+            &comments,
+            &[],
+            &[],
+            &policy,
+        );
+        assert_eq!(eval.counts.review_failures, 1);
+        assert!((eval.counts.cumulative_credits - 1.0).abs() < 1e-6);
+        assert_eq!(eval.rejections.len(), 1);
+        assert_eq!(eval.rejections[0].comment_id, "c-stale-rf");
+        assert_eq!(
+            eval.rejections[0].rejection.reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Missing/empty PR author fails closed with `ScopeMismatch` and accumulates zero
+        // counts and zero credits even for trusted peer `review_failure` comments.
+        let missing_author_eval =
+            evaluate_pr_attempt_counts("   ", SHA_B, &comments, &[], &[], &policy);
+        assert_eq!(missing_author_eval.counts.review_failures, 0);
+        assert!((missing_author_eval.counts.cumulative_credits - 0.0).abs() < 1e-6);
+        assert_eq!(missing_author_eval.rejections.len(), 2);
+        assert!(
+            missing_author_eval
+                .rejections
+                .iter()
+                .all(|r| r.rejection.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
     }
 }

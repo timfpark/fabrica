@@ -1558,7 +1558,7 @@ fn verify_tier1_actor(
     })
 }
 
-fn verify_attempt_marker(
+pub(crate) fn verify_attempt_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
@@ -1711,7 +1711,7 @@ fn verify_attempt_marker(
     Ok(true)
 }
 
-fn verify_review_claim_marker(
+pub(crate) fn verify_review_claim_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
