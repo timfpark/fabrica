@@ -3,7 +3,7 @@ use crate::runner::{
     LocalGateOutcome, StageAttemptOutcome,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest, clean_pr_title,
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
@@ -820,6 +820,7 @@ impl IssueAgentRunner {
                     .fetch_main_ci_baseline_waiting_if_pending(
                         &ci_summary.failed_checks,
                         &logs_by_run_id,
+                        &ci_corr,
                     )
                     .await
                 {
@@ -1970,14 +1971,14 @@ impl IssueAgentRunner {
                         &observed_non_terminal,
                     );
                     if summary.all_terminal && !waiting_for_rerun {
-                        let earliest_start = checks
-                            .iter()
-                            .filter_map(|c| c.started_at)
-                            .min()
-                            .unwrap_or(watch_start);
-                        let wait_origin = earliest_start.min(watch_start);
+                        let earliest_start = checks.iter().filter_map(|c| c.started_at).min();
+                        let latest_completed = checks.iter().filter_map(|c| c.completed_at).max();
+                        // Bound ci_end to latest_completed when available and not ahead of now so
+                        // already-terminal PR checks never inflate wait_ms across prior idle time.
+                        let ci_end = latest_completed.map_or(now, |lc| lc.min(now));
+                        let ci_start = earliest_start.unwrap_or(watch_start).min(ci_end);
                         let wait_ms = u64::try_from(
-                            now.signed_duration_since(wait_origin).num_milliseconds(),
+                            ci_end.signed_duration_since(ci_start).num_milliseconds(),
                         )
                         .unwrap_or(0);
 
@@ -2000,8 +2001,19 @@ impl IssueAgentRunner {
                         } else {
                             LogLevel::Warn
                         };
+                        let mut record_corr = corr.clone();
+                        record_corr.head_sha = Some(head_sha.to_string());
+
                         let mut fields = Map::new();
                         fields.insert("branch_context".to_string(), json!("pr"));
+                        fields.insert(
+                            event_fields::CI_STARTED_AT.to_string(),
+                            json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
+                        );
+                        fields.insert(
+                            event_fields::CI_COMPLETED_AT.to_string(),
+                            json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
+                        );
                         fields.insert("outcome".to_string(), json!(outcome_str));
                         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
                         fields.insert("check_count".to_string(), json!(summary.total_checks));
@@ -2012,7 +2024,7 @@ impl IssueAgentRunner {
                         self.ports.telemetry.emit(LogRecord::new(
                             level,
                             events::CI_RUN_COMPLETED,
-                            corr,
+                            &record_corr,
                             now,
                             fields,
                         ));
@@ -2058,6 +2070,7 @@ impl IssueAgentRunner {
         &self,
         failed_checks: &[CheckRunInfo],
         logs_by_run_id: &BTreeMap<u64, String>,
+        corr: &CorrelationContext,
     ) -> MainBaselineWatchOutcome {
         let wait_start = self.ports.runtime.now_utc();
         let timeout = Duration::from_secs(self.config.polling.ci_timeout_seconds);
@@ -2069,6 +2082,7 @@ impl IssueAgentRunner {
         let empty_grace_ms = i64::try_from(empty_grace_window.as_millis()).unwrap_or(i64::MAX);
         let has_non_infra = has_non_infra_ci_failures(failed_checks, logs_by_run_id);
         let mut empty_wait_start: Option<DateTime<Utc>> = None;
+        let mut slept = false;
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -2096,6 +2110,15 @@ impl IssueAgentRunner {
                         let empty_elapsed_ms =
                             now.signed_duration_since(empty_origin).num_milliseconds();
                         if empty_elapsed_ms >= empty_grace_ms || elapsed_ms >= timeout_ms {
+                            if slept {
+                                self.emit_main_baseline_ci_run_completed(
+                                    corr,
+                                    wait_start,
+                                    now,
+                                    &main_checks,
+                                    true,
+                                );
+                            }
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
                                 baseline_error: None,
@@ -2103,12 +2126,21 @@ impl IssueAgentRunner {
                         }
                     } else {
                         empty_wait_start = None;
-                        if !has_pending_main_baseline_for_failures(
+                        let still_pending = has_pending_main_baseline_for_failures(
                             failed_checks,
                             &main_checks,
                             logs_by_run_id,
-                        ) || elapsed_ms >= timeout_ms
-                        {
+                        );
+                        if !still_pending || elapsed_ms >= timeout_ms {
+                            if slept {
+                                self.emit_main_baseline_ci_run_completed(
+                                    corr,
+                                    wait_start,
+                                    now,
+                                    &main_checks,
+                                    still_pending,
+                                );
+                            }
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
                                 baseline_error: None,
@@ -2126,6 +2158,15 @@ impl IssueAgentRunner {
                     let now = self.ports.runtime.now_utc();
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
                     if elapsed_ms >= timeout_ms {
+                        if slept {
+                            self.emit_main_baseline_ci_run_completed(
+                                corr,
+                                wait_start,
+                                now,
+                                &[],
+                                true,
+                            );
+                        }
                         return MainBaselineWatchOutcome::Ready {
                             checks: Vec::new(),
                             baseline_error: Some(err.to_string()),
@@ -2137,7 +2178,84 @@ impl IssueAgentRunner {
             if self.ports.runtime.sleep_or_shutdown(poll_interval).await {
                 return MainBaselineWatchOutcome::Cancelled;
             }
+            slept = true;
         }
+    }
+
+    fn emit_main_baseline_ci_run_completed(
+        &self,
+        corr: &CorrelationContext,
+        wait_start: DateTime<Utc>,
+        now: DateTime<Utc>,
+        main_checks: &[CheckRunInfo],
+        timed_out: bool,
+    ) {
+        let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
+        if elapsed_ms <= 0 {
+            return;
+        }
+        let wait_ms = u64::try_from(elapsed_ms).unwrap_or(0);
+        let summary = summarize_check_runs(main_checks);
+        let outcome_str = if timed_out {
+            "timed_out"
+        } else if summary.has_any_failure {
+            let all_cancelled = summary.failed_checks.iter().all(|c| {
+                c.conclusion
+                    .as_deref()
+                    .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
+            });
+            if all_cancelled { "cancelled" } else { "failed" }
+        } else {
+            match summary.status {
+                CiCheckStatus::Passed => "passed",
+                CiCheckStatus::Failed => "failed",
+                CiCheckStatus::Pending => "pending",
+            }
+        };
+
+        let level = if outcome_str == "passed" {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+
+        let mut fields = Map::new();
+        fields.insert("branch_context".to_string(), json!("main_baseline"));
+        fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!(wait_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        );
+        fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        );
+        fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
+        fields.insert("check_count".to_string(), json!(summary.total_checks));
+        fields.insert(
+            "failed_count".to_string(),
+            json!(summary.failed_checks.len()),
+        );
+        self.ports.telemetry.emit(LogRecord::new(
+            level,
+            events::CI_RUN_COMPLETED,
+            corr,
+            now,
+            fields,
+        ));
+
+        let mut labels = BTreeMap::new();
+        labels.insert("repo".to_string(), corr.repo.clone());
+        labels.insert("agent".to_string(), corr.agent.clone());
+        labels.insert("branch_context".to_string(), "main_baseline".to_string());
+        labels.insert("outcome".to_string(), outcome_str.to_string());
+        #[allow(clippy::cast_precision_loss)]
+        self.ports.metrics.record(MetricRecord::histogram(
+            METRIC_CI_WAIT_MS,
+            wait_ms as f64,
+            labels,
+            now,
+        ));
     }
 
     fn emit_ci_check_completed(
