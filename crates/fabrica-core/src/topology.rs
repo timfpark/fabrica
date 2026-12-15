@@ -2393,11 +2393,13 @@ pub(crate) fn attribute_unit_with_waits(
 
     let loop_active_floor = claim_floor_ms.unwrap_or(i64::MIN);
     let loop_active_ceil = terminal_ms.map_or(window_end_ms, |t| t.min(window_end_ms));
+    // Scan `runner_events` directly (independent of the transition snapshot filter) so
+    // `stage.completed` intervals that overlap the terminal boundary or carry a lagged
+    // event timestamp still contribute their clamped pre-terminal active time to loops.
     let loop_active = merge_intervals(
-        prepared_events
+        runner_events
             .iter()
-            .filter_map(|prep| {
-                let ev = prep.ev;
+            .filter_map(|ev| {
                 let ev_ms = ev.ts.timestamp_millis();
                 if terminal_ms.is_none() && ev_ms > window_end_ms {
                     return None;
@@ -2573,7 +2575,9 @@ pub(crate) fn attribute_unit_with_waits(
         if *merge_recorded {
             return;
         }
+        let mut closed_merge_visit = false;
         if let Some(prev) = current_visit.take() {
+            closed_merge_visit = prev.node_id == "merge";
             let close_at = if prev.is_post_merge {
                 prev.last_event_ms
             } else {
@@ -2599,13 +2603,15 @@ pub(crate) fn attribute_unit_with_waits(
                 None,
             );
         }
-        stage_executions.push(record_milestone_visit(
-            "merge",
-            at_ms,
-            agent,
-            pre_claim_limit_ms,
-            &overlays,
-        ));
+        if !closed_merge_visit {
+            stage_executions.push(record_milestone_visit(
+                "merge",
+                at_ms,
+                agent,
+                pre_claim_limit_ms,
+                &overlays,
+            ));
+        }
         *last_node_id = Some("merge".to_string());
         *last_node_ms = Some(last_node_ms.map_or(at_ms, |prev| prev.max(at_ms)));
         *merge_recorded = true;
@@ -3175,6 +3181,157 @@ pub(crate) fn attribute_unit_with_waits(
                     last_node_ms = Some(last_node_ms.map_or(ev_ms, |prev| prev.max(ev_ms)));
                 }
             }
+            events::STAGE_COMPLETED => {
+                let Some(raw_iv) = extract_stage_completed_interval(ev) else {
+                    continue;
+                };
+                let stage_str = prep
+                    .local_repair_origin
+                    .as_deref()
+                    .or_else(|| ev.stage.as_ref().map(StageId::as_str));
+                let is_post_merge = is_feature_delivery
+                    && (stage_str == Some("followup")
+                        || (stage_str.is_none()
+                            && current_visit.as_ref().is_some_and(|v| v.is_post_merge))
+                        || terminal_ms.is_some_and(|t| raw_iv.start_ms >= t));
+                let active_iv = if is_post_merge {
+                    raw_iv
+                } else {
+                    let floor = if is_feature_delivery {
+                        claim_floor_ms.unwrap_or(i64::MIN)
+                    } else {
+                        i64::MIN
+                    };
+                    let ceil = if is_feature_delivery {
+                        loop_active_ceil
+                    } else {
+                        window_end_ms
+                    };
+                    let Some(clamped) = raw_iv.clamp(floor, ceil) else {
+                        continue;
+                    };
+                    clamped
+                };
+                let start_ms = active_iv.start_ms;
+                let end_ms = active_iv.end_ms;
+
+                if let Some(s) = stage_str {
+                    register_observed(s, &mut observed_ordinals);
+                }
+
+                // Orchestration steps belonging to the active `local_checks` visit for the same
+                // write stage (failed-gate repairs and post-gate push/PR-open steps) remain inside
+                // `local_checks` without emitting a spurious backward edge.
+                if is_feature_delivery
+                    && !is_post_merge
+                    && let Some(cur) = &mut current_visit
+                    && cur.node_id == "local_checks"
+                    && cur.owning_write_stage.as_deref() == stage_str
+                {
+                    if cur.had_failed_gate
+                        && prep.local_repair_origin.is_some()
+                        && !cur.retry_transition_emitted
+                    {
+                        emit_transition(
+                            &mut transitions,
+                            &observed_ordinals,
+                            "local_checks",
+                            "local_checks",
+                            start_ms,
+                            ev_agent.clone(),
+                            ev_model.clone(),
+                        );
+                        cur.retry_transition_emitted = true;
+                    }
+                    cur.active_intervals.push(active_iv);
+                    cur.started_ms = cur.started_ms.min(start_ms);
+                    cur.last_event_ms = cur.last_event_ms.max(end_ms);
+                    if cur.agent.is_none() {
+                        cur.agent = ev_agent;
+                    }
+                    last_node_ms = Some(last_node_ms.map_or(end_ms, |prev| prev.max(end_ms)));
+                    continue;
+                }
+
+                if let Some(s) = stage_str {
+                    if is_post_merge && let Some(m_ms) = merged_ms {
+                        ensure_merge_milestone(
+                            &mut current_visit,
+                            &mut last_node_id,
+                            &mut last_node_ms,
+                            &mut merge_recorded,
+                            &mut stage_executions,
+                            &mut transitions,
+                            &observed_ordinals,
+                            m_ms,
+                            ev_agent.clone(),
+                        );
+                    }
+
+                    if current_visit.as_ref().is_none_or(|v| v.node_id != s) {
+                        if let Some(prev) = current_visit.take() {
+                            let close_at = if !prev.is_post_merge && is_post_merge {
+                                terminal_ms.unwrap_or(start_ms)
+                            } else {
+                                start_ms
+                            };
+                            stage_executions.push(finalize_open_visit(
+                                prev,
+                                close_at,
+                                pre_claim_limit_ms,
+                                &overlays,
+                            ));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != s
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                s,
+                                start_ms,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                        current_visit = Some(OpenStageVisit {
+                            node_id: s.to_string(),
+                            stage: StageId::new(s).ok().or_else(|| ev.stage.clone()),
+                            owning_write_stage: is_write_stage(s).then(|| s.to_string()),
+                            agent: ev_agent.clone(),
+                            model: None,
+                            started_ms: start_ms,
+                            last_event_ms: end_ms,
+                            active_intervals: Vec::new(),
+                            ai_credits: 0.0,
+                            has_copilot_completed: false,
+                            had_failed_gate: false,
+                            retry_transition_emitted: false,
+                            is_post_merge,
+                        });
+                        last_node_id = Some(s.to_string());
+                    }
+
+                    if let Some(cur) = &mut current_visit {
+                        cur.active_intervals.push(active_iv);
+                        cur.started_ms = cur.started_ms.min(start_ms);
+                        cur.last_event_ms = cur.last_event_ms.max(end_ms);
+                        if cur.agent.is_none() {
+                            cur.agent = ev_agent;
+                        }
+                    }
+                    last_node_ms = Some(last_node_ms.map_or(end_ms, |prev| prev.max(end_ms)));
+                } else if let Some(cur) = &mut current_visit {
+                    cur.active_intervals.push(active_iv);
+                    cur.started_ms = cur.started_ms.min(start_ms);
+                    cur.last_event_ms = cur.last_event_ms.max(end_ms);
+                    if cur.agent.is_none() {
+                        cur.agent = ev_agent;
+                    }
+                    last_node_ms = Some(last_node_ms.map_or(end_ms, |prev| prev.max(end_ms)));
+                }
+            }
             events::COMMAND_COMPLETED => {
                 let source = ev
                     .fields
@@ -3710,8 +3867,9 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
                 }
             }
             events::STAGE_COMPLETED => {
+                let active_floor = pre_claim_limit_ms.unwrap_or(i64::MIN);
                 if let Some(iv) = extract_stage_completed_interval(ev)
-                    .and_then(|i| i.clamp(i64::MIN, window_end_ms))
+                    .and_then(|i| i.clamp(active_floor, window_end_ms))
                 {
                     raw_active.push(iv);
                 }
@@ -6876,5 +7034,397 @@ mod tests {
                 .iter()
                 .all(|e| e.ended_at <= dt("2026-12-15T10:10:00Z"))
         );
+    }
+
+    #[test]
+    fn stage_completed_followup_visit_merges_overlap_and_supports_orchestration_only_followup() {
+        let author = "octo-agent-alejandro[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(540),
+            Some(558),
+        );
+        let c_followup = base_corr(author, Some(Stage::Followup.into()), Some(540), Some(558));
+        let merged = dt("2026-12-15T10:20:00Z");
+
+        // Case A: Orchestration-only Stage 7 followup (no copilot.completed event).
+        let orch_only_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 180_000, "ai_credits": 1.25}),
+            ),
+            ev(
+                events::PR_MERGED,
+                &c_impl,
+                "2026-12-15T10:20:00Z",
+                json!({}),
+            ),
+            ev(
+                events::STAGE_COMPLETED,
+                &c_followup,
+                "2026-12-15T10:20:25Z",
+                json!({
+                    "phase": "cleanup",
+                    "started_at": "2026-12-15T10:20:10Z",
+                    "completed_at": "2026-12-15T10:20:25Z",
+                    "duration_ms": 15_000
+                }),
+            ),
+        ];
+
+        let orch_timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: orch_only_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_timeline_invariants(&orch_timeline);
+        assert_eq!(orch_timeline.post_merge_agent_execution_ms, 15_000);
+
+        let followup = orch_timeline
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "followup")
+            .expect("orchestration-only followup must record a stage visit");
+        assert_eq!(followup.pass_kind, SpanPassKind::FirstPass);
+        assert_eq!(followup.stage, Some(StageId::from(Stage::Followup)));
+        assert_eq!(followup.started_at, dt("2026-12-15T10:20:10Z"));
+        assert_eq!(followup.ended_at, dt("2026-12-15T10:20:25Z"));
+        assert_eq!(followup.wall_clock_ms, 15_000);
+        assert_eq!(followup.active_duration_ms, 15_000);
+        assert!((followup.ai_credits - 0.0).abs() < f64::EPSILON);
+        assert!(
+            orch_timeline
+                .transitions
+                .iter()
+                .any(|t| t.from_node == "merge" && t.to_node == "followup")
+        );
+
+        let orch_unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-540-orch-only".to_string(),
+            issue_number: Some(540),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: orch_only_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_eq!(orch_unit.stage_executions, orch_timeline.stage_executions);
+        assert_eq!(orch_unit.transitions, orch_timeline.transitions);
+        assert_eq!(orch_unit.loop_cycles, orch_timeline.loop_cycles);
+
+        // Case B: Overlapping Stage 7 orchestration (10:20:10..10:20:25) + Copilot (10:20:20..10:21:00).
+        let mut overlap_events = orch_only_events;
+        overlap_events.push(ev(
+            events::COPILOT_COMPLETED,
+            &c_followup,
+            "2026-12-15T10:21:00Z",
+            json!({"duration_ms": 40_000, "ai_credits": 0.5}),
+        ));
+
+        let overlap_timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: overlap_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_timeline_invariants(&overlap_timeline);
+        assert_eq!(overlap_timeline.post_merge_agent_execution_ms, 50_000);
+
+        let overlap_followup = overlap_timeline
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "followup")
+            .expect("overlapping followup visit recorded");
+        assert_eq!(overlap_followup.started_at, dt("2026-12-15T10:20:10Z"));
+        assert_eq!(overlap_followup.ended_at, dt("2026-12-15T10:21:00Z"));
+        assert_eq!(overlap_followup.wall_clock_ms, 50_000);
+        assert_eq!(overlap_followup.active_duration_ms, 50_000);
+        assert!((overlap_followup.ai_credits - 0.5).abs() < f64::EPSILON);
+
+        let overlap_unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-540-overlap".to_string(),
+            issue_number: Some(540),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: overlap_events,
+            github_events: Vec::new(),
+        });
+        assert_eq!(
+            overlap_unit.stage_executions,
+            overlap_timeline.stage_executions
+        );
+        assert_eq!(overlap_unit.transitions, overlap_timeline.transitions);
+        assert_eq!(overlap_unit.loop_cycles, overlap_timeline.loop_cycles);
+    }
+
+    #[test]
+    fn open_backward_loop_spanning_merge_credits_terminal_clamped_and_lagged_stage_completed() {
+        let author = "octo-agent-alejandro[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(540),
+            Some(559),
+        );
+        let c_conflict = base_corr(
+            author,
+            Some(Stage::ConflictResolution.into()),
+            Some(540),
+            Some(559),
+        );
+        let c_merge = base_corr(author, Some(StageId::merge()), Some(540), Some(559));
+        let merged = dt("2026-12-15T10:20:00Z");
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 180_000}),
+            ),
+            // Open `conflict_resolution` backward loop that stays open until merge at 10:20:00Z.
+            ev(
+                events::STAGE_TRANSITION,
+                &c_conflict,
+                "2026-12-15T10:15:00Z",
+                json!({"from": "merge", "to": "conflict_resolution"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_conflict,
+                "2026-12-15T10:17:10Z",
+                json!({"duration_ms": 120_000}),
+            ),
+            // Lagged event timestamp after merge whose explicit interval ends before merge (10s).
+            ev(
+                events::STAGE_COMPLETED,
+                &c_conflict,
+                "2026-12-15T10:20:00.200Z",
+                json!({
+                    "phase": "push",
+                    "started_at": "2026-12-15T10:19:40Z",
+                    "completed_at": "2026-12-15T10:19:50Z",
+                    "duration_ms": 10_000
+                }),
+            ),
+            // Merge orchestration straddling the 10:20:00Z merge boundary (8s pre-merge + 3s post-merge).
+            ev(
+                events::STAGE_COMPLETED,
+                &c_merge,
+                "2026-12-15T10:20:03Z",
+                json!({
+                    "phase": "merge",
+                    "started_at": "2026-12-15T10:19:52Z",
+                    "completed_at": "2026-12-15T10:20:03Z",
+                    "duration_ms": 11_000
+                }),
+            ),
+        ];
+
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: runner_events.clone(),
+            github_events: Vec::new(),
+        });
+        assert_timeline_invariants(&timeline);
+        // 120s copilot + 10s lagged push + 8s pre-merge merge-orchestration = 138s inside loop.
+        assert_eq!(timeline.rework_active_agent_execution_ms, 138_000);
+        assert_eq!(timeline.post_merge_agent_execution_ms, 3_000);
+        assert_eq!(timeline.loop_cycles.len(), 1);
+        assert_eq!(timeline.loop_cycles[0].loop_id, LOOP_CONFLICT_RESOLUTION);
+        assert_eq!(timeline.loop_cycles[0].active_duration_ms, 138_000);
+
+        let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-540-merge-loop".to_string(),
+            issue_number: Some(540),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+        assert_eq!(unit.stage_executions, timeline.stage_executions);
+        assert_eq!(unit.transitions, timeline.transitions);
+        assert_eq!(unit.loop_cycles, timeline.loop_cycles);
+        assert_eq!(unit.loop_cycles[0].active_duration_ms, 138_000);
+        assert!(unit.transitions.iter().all(|t| t.occurred_at <= merged));
+    }
+
+    #[test]
+    fn claim_straddling_stage_completed_preserves_pre_claim_human_wait_parity() {
+        let author = "octo-agent-alejandro[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(540),
+            Some(560),
+        );
+        let merged = dt("2026-12-15T10:15:00Z");
+
+        let github_events = vec![
+            gh_label(
+                "nh-straddle-1",
+                540,
+                "labeled",
+                "needs-human",
+                "2026-12-15T10:02:00Z",
+            ),
+            gh_label(
+                "nh-straddle-2",
+                540,
+                "unlabeled",
+                "needs-human",
+                "2026-12-15T10:05:00Z",
+            ),
+        ];
+
+        // Setup orchestration straddles first claim (10:05:00Z), overlapping the pre-claim
+        // `needs-human` interval by 10 seconds (10:04:50Z..10:05:00Z).
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::STAGE_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:05:10Z",
+                json!({
+                    "phase": "setup",
+                    "started_at": "2026-12-15T10:04:50Z",
+                    "completed_at": "2026-12-15T10:05:10Z",
+                    "duration_ms": 20_000
+                }),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:07:10Z",
+                json!({"duration_ms": 120_000, "ai_credits": 1.5}),
+            ),
+            ev(
+                events::PR_MERGED,
+                &c_impl,
+                "2026-12-15T10:15:00Z",
+                json!({}),
+            ),
+        ];
+
+        let timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: runner_events.clone(),
+            github_events: github_events.clone(),
+        });
+        assert_timeline_invariants(&timeline);
+        assert_eq!(timeline.pre_claim_human_wait_ms, 180_000);
+        assert_eq!(timeline.human_wait_ms, 180_000);
+        assert_eq!(timeline.active_agent_execution_ms, 130_000); // 10s post-claim setup + 120s copilot
+
+        let unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-540-claim-straddle".to_string(),
+            issue_number: Some(540),
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events,
+            github_events,
+        });
+        assert_eq!(unit.stage_executions, timeline.stage_executions);
+        assert_eq!(unit.transitions, timeline.transitions);
+        assert_eq!(unit.loop_cycles, timeline.loop_cycles);
+
+        let human_gate = unit
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "human_gate")
+            .expect("pre-claim human_gate visit preserved");
+        assert_eq!(human_gate.pass_kind, SpanPassKind::PreClaim);
+        assert_eq!(human_gate.wall_clock_ms, 180_000);
+        assert_eq!(human_gate.started_at, dt("2026-12-15T10:02:00Z"));
+        assert_eq!(human_gate.ended_at, dt("2026-12-15T10:05:00Z"));
+
+        let impl_visit = unit
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "implementation")
+            .expect("implementation visit recorded");
+        assert_eq!(impl_visit.started_at, dt("2026-12-15T10:05:00Z"));
+        assert_eq!(impl_visit.active_duration_ms, 130_000);
+
+        // Non-feature-delivery workflows keep the unbounded lower floor for stage.completed.
+        let sr_workflow = WorkflowId::new(SECURITY_REVIEW_WORKFLOW).expect("valid workflow");
+        let c_scan = CorrelationContext {
+            agent: "octo-agent-carlos[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "sec-run-stage-completed".to_string(),
+            workflow: Some(sr_workflow.clone()),
+            stage: Some(StageId::new("security_scan").expect("stage")),
+            ..CorrelationContext::default()
+        };
+        let sr_unit = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: sr_workflow,
+            unit_key: "sec-run-stage-completed".to_string(),
+            issue_number: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(dt("2026-12-15T10:05:00Z")),
+            runner_events: vec![ev(
+                events::STAGE_COMPLETED,
+                &c_scan,
+                "2026-12-15T10:01:00Z",
+                json!({
+                    "phase": "setup",
+                    "started_at": "2026-12-15T10:00:00Z",
+                    "completed_at": "2026-12-15T10:01:00Z",
+                    "duration_ms": 60_000
+                }),
+            )],
+            github_events: Vec::new(),
+        });
+        assert_eq!(sr_unit.stage_executions.len(), 1);
+        assert_eq!(sr_unit.stage_executions[0].node_id, "security_scan");
+        assert_eq!(sr_unit.stage_executions[0].active_duration_ms, 60_000);
     }
 }

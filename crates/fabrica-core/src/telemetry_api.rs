@@ -5944,6 +5944,7 @@ mod tests {
         let mut followup_copilot = Map::new();
         followup_copilot.insert(event_fields::DURATION_MS.to_string(), json!(40_000u64));
         followup_copilot.insert(event_fields::COPILOT_LLM_MS.to_string(), json!(40_000u64));
+        followup_copilot.insert("ai_credits".to_string(), json!(0.75f64));
 
         let result = decompose_issue_timeline(&TimelineDecompositionInput {
             issue_created_at: created,
@@ -6041,6 +6042,44 @@ mod tests {
             Some("merge")
         );
         assert_eq!(active_spans[1].duration_ms, 8_000);
+
+        // ADR 0017 stage-visit attribution: orchestration time reaches `implementation`,
+        // `local_checks` (post-gate `pr_open` without spurious backward edge), and post-merge
+        // `followup` (merging 15s orchestration + overlapping 40s Copilot into 50s without
+        // inflating Copilot credits).
+        let impl_visit = result
+            .stage_executions
+            .iter()
+            .find(|v| v.node_id == "implementation")
+            .expect("implementation visit recorded");
+        assert_eq!(impl_visit.active_duration_ms, 190_000);
+        let local_checks_visit = result
+            .stage_executions
+            .iter()
+            .find(|v| v.node_id == "local_checks")
+            .expect("local_checks visit recorded");
+        assert_eq!(local_checks_visit.active_duration_ms, 70_000);
+        let followup_visit = result
+            .stage_executions
+            .iter()
+            .find(|v| v.node_id == "followup")
+            .expect("followup visit recorded");
+        assert_eq!(followup_visit.pass_kind, SpanPassKind::FirstPass);
+        assert_eq!(
+            followup_visit.stage.as_ref().map(StageId::as_str),
+            Some("followup")
+        );
+        assert_eq!(followup_visit.wall_clock_ms, 50_000);
+        assert_eq!(followup_visit.active_duration_ms, 50_000);
+        assert!((followup_visit.ai_credits - 0.75).abs() < f64::EPSILON);
+        assert!(
+            !result
+                .transitions
+                .iter()
+                .any(|t| t.from_node == "local_checks" && t.to_node == "implementation"),
+            "post-gate pr_open orchestration must not emit a spurious backward edge: {:?}",
+            result.transitions
+        );
     }
 
     #[test]
@@ -6219,6 +6258,15 @@ mod tests {
         assert_eq!(unit.loop_cycles, result.loop_cycles);
         assert_eq!(result.loop_cycles.len(), 1);
         assert_eq!(result.loop_cycles[0].active_duration_ms, 250_000);
+
+        let feedback_visit = result
+            .stage_executions
+            .iter()
+            .find(|v| v.node_id == "feedback")
+            .expect("feedback visit recorded");
+        assert_eq!(feedback_visit.active_duration_ms, 190_000); // 10s setup + 180s copilot
+        assert_eq!(feedback_visit.pass_kind, SpanPassKind::BackwardLoop);
+        assert_eq!(feedback_visit.loop_id.as_deref(), Some("review_feedback"));
     }
 
     #[test]
