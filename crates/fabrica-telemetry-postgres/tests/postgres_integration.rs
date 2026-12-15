@@ -18,11 +18,13 @@ use fabrica_core::telemetry_api::{
     StoredGitHubTimelineEvent, TelemetryStore, TimeRangeQuery,
 };
 use fabrica_telemetry_postgres::{
-    LATEST_SCHEMA_VERSION, PostgresTelemetryStore, acquire_ingest_seq_lock,
+    LATEST_SCHEMA_VERSION, MIGRATIONS, PostgresTelemetryStore, acquire_ingest_seq_lock,
+    migrations::split_sql_statements,
+    query::{IssuesCursor, push_list_issue_lifecycles_query},
 };
 use serde_json::{Map, json};
-use sqlx_core::executor::Executor;
-use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx_core::{executor::Executor, query_builder::QueryBuilder, row::Row};
+use sqlx_postgres::{PgConnectOptions, PgPool, PgPoolOptions, Postgres};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -843,4 +845,347 @@ async fn round_trips_custom_stage_and_workflow_identifiers() {
     assert_eq!(fleet.stage, Some(security_stage));
 
     env.teardown().await;
+}
+
+#[tokio::test]
+async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_queries() {
+    struct PlanCase<'a> {
+        label: &'a str,
+        query: IssuesQuery,
+        cursor: Option<&'a IssuesCursor>,
+        expected_indexes: &'a [&'a str],
+        allow_sort: bool,
+    }
+
+    let Ok(url) = std::env::var(TEST_URL_ENV) else {
+        eprintln!("skipping postgres integration test ({TEST_URL_ENV} not set)");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping postgres integration test ({TEST_URL_ENV} is empty)");
+        return;
+    }
+
+    let schema_name = format!("fabrica_test_{}", Uuid::new_v4().simple());
+    let base_opts = PgConnectOptions::from_str(&url).expect("valid FABRICA_TEST_POSTGRES_URL");
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(base_opts.clone())
+        .await
+        .expect("connect admin pool");
+
+    admin_pool
+        .execute(format!("CREATE SCHEMA \"{schema_name}\"").as_str())
+        .await
+        .expect("create isolated test schema");
+
+    let schema_for_hook = schema_name.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _meta| {
+            let schema = schema_for_hook.clone();
+            Box::pin(async move {
+                conn.execute(format!("SET search_path TO \"{schema}\"").as_str())
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(base_opts)
+        .await
+        .expect("connect isolated pool");
+
+    // 1. Seed schema at version 4 (migrations 0001..=0004) with pre-existing rows.
+    for m in MIGRATIONS.iter().filter(|m| m.version <= 4) {
+        for stmt in split_sql_statements(m.sql) {
+            pool.execute(stmt.as_str())
+                .await
+                .unwrap_or_else(|e| panic!("failed applying {}: {e}", m.name));
+        }
+        sqlx_core::query::query(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())",
+        )
+        .bind(i32::try_from(m.version).unwrap())
+        .execute(&pool)
+        .await
+        .expect("record migration");
+    }
+
+    // Seed 20,000 rows across 5 repos and 6 statuses with deterministically permuted
+    // timestamps (gcd(7919, 20000) = 1). This matches production heap layout where lifecycle
+    // updates arrive asynchronously out of insert order (avoiding artificial correlation = 1.0
+    // on the recency expression) and is large enough for Postgres's cost model to prefer
+    // ordered Index Scans over Bitmap Heap Scan + Sort while remaining under the default
+    // ANALYZE sample threshold (30,000 rows) for 100% deterministic statistics.
+    pool.execute(
+        "INSERT INTO issue_lifecycles (
+            repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+            merged_at, closed_at, updated_at
+         )
+         SELECT
+            (ARRAY['octo/alpha', 'octo/beta', 'octo/gamma', 'octo/delta', 'octo/epsilon'])[(g % 5) + 1],
+            g::bigint,
+            'trace-' || g::text,
+            (ARRAY['merged', 'in_progress', 'awaiting_review', 'awaiting_human_merge', 'closed', 'escalated'])[((g / 5) % 6) + 1],
+            'agent-a[bot]',
+            (g + 10000)::bigint,
+            CASE WHEN ((g / 5) % 6) = 0 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval ELSE NULL END,
+            CASE WHEN ((g / 5) % 6) = 4 THEN TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval ELSE NULL END,
+            TIMESTAMPTZ '2026-12-01T00:00:00Z' + (((g * 7919) % 20000) || ' minutes')::interval
+         FROM generate_series(1, 20000) AS g",
+    )
+    .await
+    .expect("seed issue_lifecycles");
+
+    // 2. Apply v4 -> v5 upgrade via PostgresTelemetryStore::migrate().
+    let store = PostgresTelemetryStore::from_pool(pool);
+    assert_eq!(store.migrate().await.unwrap(), LATEST_SCHEMA_VERSION);
+    assert_eq!(store.schema_version().await.unwrap(), LATEST_SCHEMA_VERSION);
+
+    store
+        .pool()
+        .execute("ANALYZE issue_lifecycles")
+        .await
+        .expect("analyze issue_lifecycles");
+
+    let from = dt("2026-12-03T00:00:00Z");
+    let to = dt("2026-12-10T00:00:00Z");
+    let throughput_to = dt("2026-12-04T00:00:00Z");
+    let cursor = IssuesCursor {
+        updated_at: dt("2026-12-08T00:00:00Z"),
+        repo: "octo/alpha".to_string(),
+        issue_number: 700,
+    };
+
+    let cases = vec![
+        PlanCase {
+            label: "unfiltered",
+            query: IssuesQuery::default(),
+            cursor: None,
+            expected_indexes: &["idx_issue_lifecycles_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "unfiltered + time bounds",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            cursor: None,
+            expected_indexes: &["idx_issue_lifecycles_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "unfiltered + cursor",
+            query: IssuesQuery::default(),
+            cursor: Some(&cursor),
+            expected_indexes: &["idx_issue_lifecycles_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "status=merged (default /issues)",
+            query: IssuesQuery {
+                statuses: vec![IssueLifecycleStatus::Merged],
+                ..Default::default()
+            },
+            cursor: None,
+            expected_indexes: &["idx_issue_lifecycles_status_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "status=merged + time bounds + cursor",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                statuses: vec![IssueLifecycleStatus::Merged],
+                ..Default::default()
+            },
+            cursor: Some(&cursor),
+            expected_indexes: &["idx_issue_lifecycles_status_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "repo + status=merged",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    ..Default::default()
+                },
+                statuses: vec![IssueLifecycleStatus::Merged],
+                ..Default::default()
+            },
+            cursor: None,
+            expected_indexes: &["idx_issue_lifecycles_repo_status_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "repo + status=merged + time bounds + cursor",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                statuses: vec![IssueLifecycleStatus::Merged],
+                ..Default::default()
+            },
+            cursor: Some(&cursor),
+            expected_indexes: &["idx_issue_lifecycles_repo_status_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "repo unfiltered (all statuses) + time bounds + cursor",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    repo: Some("octo/alpha".to_string()),
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            cursor: Some(&cursor),
+            expected_indexes: &["idx_issue_lifecycles_repo_recency"],
+            allow_sort: false,
+        },
+        PlanCase {
+            label: "multi-status (in_progress, awaiting_review) + time bounds",
+            query: IssuesQuery {
+                range: TimeRangeQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                statuses: vec![
+                    IssueLifecycleStatus::InProgress,
+                    IssueLifecycleStatus::AwaitingReview,
+                ],
+                ..Default::default()
+            },
+            cursor: None,
+            expected_indexes: &[
+                "idx_issue_lifecycles_recency",
+                "idx_issue_lifecycles_status_recency",
+            ],
+            allow_sort: true,
+        },
+    ];
+
+    let mut tx = store.pool().begin().await.expect("begin explain tx");
+    tx.execute("SET LOCAL enable_seqscan = off")
+        .await
+        .expect("disable seqscan in explain tx");
+
+    for case in cases {
+        let mut qb = QueryBuilder::<Postgres>::new("EXPLAIN ");
+        push_list_issue_lifecycles_query(&mut qb, &case.query, case.cursor, 51);
+        let rows = qb
+            .build()
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN failed for '{}': {e}", case.label));
+        let plan = rows
+            .iter()
+            .map(|r| r.try_get::<String, _>(0).expect("plan text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            case.expected_indexes.iter().any(|idx| plan.contains(idx)),
+            "case '{}' expected one of {:?}, got plan:\n{plan}",
+            case.label,
+            case.expected_indexes
+        );
+        assert!(
+            !plan.contains("Seq Scan"),
+            "case '{}' unexpectedly used Seq Scan:\n{plan}",
+            case.label
+        );
+        if !case.allow_sort {
+            assert!(
+                !plan.contains("Sort  ("),
+                "case '{}' unexpectedly introduced a Sort node:\n{plan}",
+                case.label
+            );
+        }
+        if case.cursor.is_some() || case.query.range.from.is_some() || case.query.range.to.is_some()
+        {
+            assert!(
+                plan.contains("Index Cond:"),
+                "case '{}' expected Index Cond range seek, got plan:\n{plan}",
+                case.label
+            );
+        }
+    }
+
+    // ADR 0018 §3.2 GET /v1/kpis/throughput access patterns (all-repo and repo-scoped)
+    let tp_all_rows = sqlx_core::query::query(
+        "EXPLAIN SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
+         FROM issue_lifecycles \
+         WHERE status = 'merged' \
+           AND COALESCE(merged_at, closed_at, updated_at) >= $1 \
+           AND COALESCE(merged_at, closed_at, updated_at) <= $2",
+    )
+    .bind(from)
+    .bind(throughput_to)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("EXPLAIN all-repo throughput");
+    let tp_all_plan = tp_all_rows
+        .iter()
+        .map(|r| r.try_get::<String, _>(0).expect("plan text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tp_all_plan.contains("idx_issue_lifecycles_status_recency"),
+        "all-repo throughput query should use idx_issue_lifecycles_status_recency, got:\n{tp_all_plan}"
+    );
+    assert!(
+        tp_all_plan.contains("Index Cond:"),
+        "all-repo throughput query should use Index Cond, got:\n{tp_all_plan}"
+    );
+
+    let tp_repo_rows = sqlx_core::query::query(
+        "EXPLAIN SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
+         FROM issue_lifecycles \
+         WHERE repo = $1 \
+           AND status = 'merged' \
+           AND COALESCE(merged_at, closed_at, updated_at) >= $2 \
+           AND COALESCE(merged_at, closed_at, updated_at) <= $3",
+    )
+    .bind("octo/alpha")
+    .bind(from)
+    .bind(throughput_to)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("EXPLAIN repo-scoped throughput");
+    let tp_repo_plan = tp_repo_rows
+        .iter()
+        .map(|r| r.try_get::<String, _>(0).expect("plan text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tp_repo_plan.contains("idx_issue_lifecycles_repo_status_recency"),
+        "repo-scoped throughput query should use idx_issue_lifecycles_repo_status_recency, got:\n{tp_repo_plan}"
+    );
+    assert!(
+        tp_repo_plan.contains("Index Cond:"),
+        "repo-scoped throughput query should use Index Cond, got:\n{tp_repo_plan}"
+    );
+
+    tx.rollback().await.expect("rollback explain tx");
+
+    store.pool().close().await;
+    let _ = admin_pool
+        .execute(format!("DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE").as_str())
+        .await;
+    admin_pool.close().await;
 }

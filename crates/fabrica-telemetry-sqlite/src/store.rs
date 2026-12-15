@@ -685,6 +685,144 @@ fn decode_baseline_row(row: &Row<'_>) -> Result<ExecutionBaselineRecord, Telemet
     })
 }
 
+/// Builds the SQL query and parameter vector for `list_issue_lifecycles`.
+///
+/// Extracted so unit tests can inspect the exact production query via `EXPLAIN QUERY PLAN`.
+fn build_list_issue_lifecycles_sql(
+    query: &IssuesQuery,
+    cursor: Option<&(String, String, i64)>,
+    fetch_limit: i64,
+) -> (String, Vec<SqlValue>) {
+    let mut sql = String::from(
+        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent,
+                l.pr_number, l.issue_created_at, l.triage_completed_at,
+                l.first_claimed_at, l.pr_opened_at, l.handoff_at, l.merged_at,
+                l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms,
+                l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms,
+                l.active_agent_execution_ms, l.remote_ci_wait_ms,
+                l.peer_review_queue_wait_ms, l.human_wait_ms,
+                l.unattributed_gap_ms, l.rework_ms,
+                l.rework_active_agent_execution_ms, l.rework_remote_ci_wait_ms,
+                l.rework_peer_review_queue_wait_ms, l.rework_rounds,
+                l.review_rounds, l.escalation_count, l.total_ai_credits,
+                l.total_input_tokens, l.total_output_tokens, l.updated_at
+         FROM issue_lifecycles l
+         WHERE 1 = 1",
+    );
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    if let Some(r) = query.range.repo.as_deref() {
+        values.push(SqlValue::Text(r.to_owned()));
+        let _ = write!(sql, " AND l.repo = ?{}", values.len());
+    }
+    let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
+    if !statuses.is_empty() {
+        sql.push_str(" AND l.status IN (");
+        for (idx, status) in statuses.into_iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            values.push(SqlValue::Text(lifecycle_status_to_str(status).to_string()));
+            let _ = write!(sql, "?{}", values.len());
+        }
+        sql.push(')');
+    }
+    if let Some(from) = query.range.from {
+        values.push(SqlValue::Text(format_ts(from)));
+        let _ = write!(
+            sql,
+            " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ?{}",
+            values.len()
+        );
+    }
+    if let Some(to) = query.range.to {
+        values.push(SqlValue::Text(format_ts(to)));
+        let _ = write!(
+            sql,
+            " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ?{}",
+            values.len()
+        );
+    }
+    if let Some(agent) = query.range.agent.as_deref() {
+        let role_filter = query.role.unwrap_or(AgentRoleFilter::Any);
+        match role_filter {
+            AgentRoleFilter::Reviewer => {
+                values.push(SqlValue::Text(agent.to_owned()));
+                let idx = values.len();
+                let _ = write!(
+                    sql,
+                    " AND EXISTS (
+                        SELECT 1 FROM issue_participants p
+                        WHERE p.repo = l.repo
+                          AND p.issue_number = l.issue_number
+                          AND p.agent = ?{idx}
+                          AND p.role = 'reviewer'
+                    )"
+                );
+            }
+            AgentRoleFilter::Author => {
+                values.push(SqlValue::Text(agent.to_owned()));
+                let idx = values.len();
+                let _ = write!(
+                    sql,
+                    " AND (
+                        l.owner_agent = ?{idx}
+                        OR EXISTS (
+                            SELECT 1 FROM issue_participants p
+                            WHERE p.repo = l.repo
+                              AND p.issue_number = l.issue_number
+                              AND p.agent = ?{idx}
+                              AND p.role = 'author'
+                        )
+                    )"
+                );
+            }
+            AgentRoleFilter::Any => {
+                values.push(SqlValue::Text(agent.to_owned()));
+                let idx = values.len();
+                let _ = write!(
+                    sql,
+                    " AND (
+                        l.owner_agent = ?{idx}
+                        OR EXISTS (
+                            SELECT 1 FROM issue_participants p
+                            WHERE p.repo = l.repo
+                              AND p.issue_number = l.issue_number
+                              AND p.agent = ?{idx}
+                        )
+                    )"
+                );
+            }
+        }
+    }
+    if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
+        values.push(SqlValue::Text(cur_ts.clone()));
+        let ts_idx = values.len();
+        values.push(SqlValue::Text(cur_repo.clone()));
+        let repo_idx = values.len();
+        values.push(SqlValue::Integer(*cur_issue));
+        let issue_idx = values.len();
+        let _ = write!(
+            sql,
+            " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ?{ts_idx}
+              AND (
+                COALESCE(l.merged_at, l.closed_at, l.updated_at) < ?{ts_idx}
+                OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo > ?{repo_idx})
+                OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo = ?{repo_idx} AND l.issue_number < ?{issue_idx})
+            )"
+        );
+    }
+
+    values.push(SqlValue::Integer(fetch_limit));
+    let _ = write!(
+        sql,
+        " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT ?{}",
+        values.len()
+    );
+
+    (sql, values)
+}
+
 impl TelemetryStore for SqliteTelemetryStore {
     fn backend_name(&self) -> &'static str {
         "sqlite"
@@ -710,7 +848,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                 let mut resp = IngestResponse::default();
                 let mut accepted_event_ids = Vec::new();
                 let mut accepted_event_seqs = Vec::new();
-                let mut fleet_records: Vec<&LogRecord> = Vec::new();
+                let mut fleet_records: Vec<(&LogRecord, i64)> = Vec::new();
 
                 for record in &owned {
                     if record.event_id.trim().is_empty() || record.event.trim().is_empty() {
@@ -780,7 +918,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     ) && !record.repo.trim().is_empty()
                         && !record.agent.trim().is_empty()
                     {
-                        fleet_records.push(record);
+                        fleet_records.push((record, seq));
                     }
                     if let Some(participant) = derive_issue_participant(record) {
                         upsert_participant_tx(&tx, &participant)?;
@@ -788,7 +926,7 @@ impl TelemetryStore for SqliteTelemetryStore {
                     project_execution_baseline(&tx, record)?;
                 }
 
-                project_fleet_batch(&tx, &fleet_records)?;
+                let updated_fleet_states = project_fleet_batch(&tx, &fleet_records)?;
 
                 tx.commit().map_err(|err| {
                     TelemetryStoreError::Query(format!(
@@ -800,6 +938,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                     response: resp,
                     accepted_event_ids,
                     accepted_event_seqs,
+                    projections_applied: true,
+                    updated_fleet_states,
                 })
             })
             .await
@@ -1271,145 +1411,20 @@ impl TelemetryStore for SqliteTelemetryStore {
             let limit = effective_page_limit(pagination.limit);
 
             self.with_conn(move |conn| {
-                let mut sql = String::from(
-                    "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent,
-                            l.pr_number, l.issue_created_at, l.triage_completed_at,
-                            l.first_claimed_at, l.pr_opened_at, l.handoff_at, l.merged_at,
-                            l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms,
-                            l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms,
-                            l.active_agent_execution_ms, l.remote_ci_wait_ms,
-                            l.peer_review_queue_wait_ms, l.human_wait_ms,
-                            l.unattributed_gap_ms, l.rework_ms,
-                            l.rework_active_agent_execution_ms, l.rework_remote_ci_wait_ms,
-                            l.rework_peer_review_queue_wait_ms, l.rework_rounds,
-                            l.review_rounds, l.escalation_count, l.total_ai_credits,
-                            l.total_input_tokens, l.total_output_tokens, l.updated_at
-                     FROM issue_lifecycles l
-                     WHERE 1 = 1",
-                );
-                let mut values: Vec<SqlValue> = Vec::new();
-
-                if let Some(r) = query.range.repo {
-                    values.push(SqlValue::Text(r));
-                    let _ = write!(sql, " AND l.repo = ?{}", values.len());
-                }
-                let statuses = normalize_issue_lifecycle_statuses(&query.statuses);
-                if !statuses.is_empty() {
-                    sql.push_str(" AND l.status IN (");
-                    for (idx, status) in statuses.into_iter().enumerate() {
-                        if idx > 0 {
-                            sql.push_str(", ");
-                        }
-                        values.push(SqlValue::Text(lifecycle_status_to_str(status).to_string()));
-                        let _ = write!(sql, "?{}", values.len());
-                    }
-                    sql.push(')');
-                }
-                if let Some(from) = query.range.from {
-                    values.push(SqlValue::Text(format_ts(from)));
-                    let _ = write!(
-                        sql,
-                        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ?{}",
-                        values.len()
-                    );
-                }
-                if let Some(to) = query.range.to {
-                    values.push(SqlValue::Text(format_ts(to)));
-                    let _ = write!(
-                        sql,
-                        " AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ?{}",
-                        values.len()
-                    );
-                }
-                if let Some(agent) = query.range.agent {
-                    let role_filter = query.role.unwrap_or(AgentRoleFilter::Any);
-                    match role_filter {
-                        AgentRoleFilter::Reviewer => {
-                            values.push(SqlValue::Text(agent));
-                            let idx = values.len();
-                            let _ = write!(
-                                sql,
-                                " AND EXISTS (
-                                    SELECT 1 FROM issue_participants p
-                                    WHERE p.repo = l.repo
-                                      AND p.issue_number = l.issue_number
-                                      AND p.agent = ?{idx}
-                                      AND p.role = 'reviewer'
-                                )"
-                            );
-                        }
-                        AgentRoleFilter::Author => {
-                            values.push(SqlValue::Text(agent));
-                            let idx = values.len();
-                            let _ = write!(
-                                sql,
-                                " AND (
-                                    l.owner_agent = ?{idx}
-                                    OR EXISTS (
-                                        SELECT 1 FROM issue_participants p
-                                        WHERE p.repo = l.repo
-                                          AND p.issue_number = l.issue_number
-                                          AND p.agent = ?{idx}
-                                          AND p.role = 'author'
-                                    )
-                                )"
-                            );
-                        }
-                        AgentRoleFilter::Any => {
-                            values.push(SqlValue::Text(agent));
-                            let idx = values.len();
-                            let _ = write!(
-                                sql,
-                                " AND (
-                                    l.owner_agent = ?{idx}
-                                    OR EXISTS (
-                                        SELECT 1 FROM issue_participants p
-                                        WHERE p.repo = l.repo
-                                          AND p.issue_number = l.issue_number
-                                          AND p.agent = ?{idx}
-                                    )
-                                )"
-                            );
-                        }
-                    }
-                }
-                if let Some((cur_ts, cur_repo, cur_issue)) = cursor {
-                    values.push(SqlValue::Text(cur_ts));
-                    let ts_idx = values.len();
-                    values.push(SqlValue::Text(cur_repo));
-                    let repo_idx = values.len();
-                    values.push(SqlValue::Integer(cur_issue));
-                    let issue_idx = values.len();
-                    let _ = write!(
-                        sql,
-                        " AND (
-                            COALESCE(l.merged_at, l.closed_at, l.updated_at) < ?{ts_idx}
-                            OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo > ?{repo_idx})
-                            OR (COALESCE(l.merged_at, l.closed_at, l.updated_at) = ?{ts_idx} AND l.repo = ?{repo_idx} AND l.issue_number < ?{issue_idx})
-                        )"
-                    );
-                }
-
                 let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-                values.push(SqlValue::Integer(fetch_limit));
-                let _ = write!(
-                    sql,
-                    " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC LIMIT ?{}",
-                    values.len()
-                );
+                let (sql, values) =
+                    build_list_issue_lifecycles_sql(&query, cursor.as_ref(), fetch_limit);
 
                 let mut stmt = conn.prepare(&sql).map_err(|err| {
                     TelemetryStoreError::Query(format!(
                         "failed preparing list_issue_lifecycles: {err}"
                     ))
                 })?;
-                let mut rows = stmt
-                    .query(params_from_iter(values.iter()))
-                    .map_err(|err| {
-                        TelemetryStoreError::Query(format!(
-                            "failed querying list_issue_lifecycles: {err}"
-                        ))
-                    })?;
+                let mut rows = stmt.query(params_from_iter(values.iter())).map_err(|err| {
+                    TelemetryStoreError::Query(format!(
+                        "failed querying list_issue_lifecycles: {err}"
+                    ))
+                })?;
 
                 let mut issues = Vec::new();
                 while let Some(row) = rows.next().map_err(|err| {
@@ -2230,6 +2245,7 @@ mod tests {
     use fabrica_core::config::LogLevel;
     use fabrica_core::stage::{Stage, StageId};
     use fabrica_core::telemetry::{RunnerState, WorkflowId};
+    use fabrica_core::telemetry_api::IssueLifecycleStatus;
 
     #[test]
     fn decode_stored_event_reads_columns_by_name_regardless_of_projection_order() {
@@ -2392,6 +2408,331 @@ mod tests {
         assert!(
             msg.contains("failed reading event_id"),
             "unexpected error message: {msg}"
+        );
+    }
+
+    fn seed_lifecycles_for_plan_tests(conn: &Connection) {
+        let repos = ["octo/alpha", "octo/beta", "octo/gamma"];
+        let statuses = [
+            "merged",
+            "in_progress",
+            "awaiting_review",
+            "awaiting_human_merge",
+            "closed",
+            "escalated",
+        ];
+        let base = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("ts")
+            .to_utc();
+
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO issue_lifecycles (
+                    repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                    merged_at, closed_at,
+                    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                    active_agent_execution_ms, remote_ci_wait_ms,
+                    peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+                    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+                    escalation_count, total_ai_credits, total_input_tokens, total_output_tokens,
+                    updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, 'agent-a[bot]', ?5,
+                    ?6, ?7,
+                    0, 0, 1000, 500, 200, 0, 0,
+                    0, 0, 0, 0, 0, 1,
+                    0, 1.0, 100, 50,
+                    ?8
+                )",
+            )
+            .expect("prepare seed insert");
+
+        for (r_idx, repo) in repos.iter().enumerate() {
+            for i in 1i64..=60 {
+                let status = statuses[(usize::try_from(i).expect("pos") + r_idx) % statuses.len()];
+                let ts = format_ts(
+                    base + chrono::Duration::hours(i * 2 + i64::try_from(r_idx).expect("r")),
+                );
+                let merged_at = (status == "merged").then_some(ts.as_str());
+                let closed_at = (status == "closed").then_some(ts.as_str());
+                let trace = format!("trace-{repo}-{i}");
+                stmt.execute(params![
+                    repo,
+                    i,
+                    trace,
+                    status,
+                    i + 1000,
+                    merged_at,
+                    closed_at,
+                    ts
+                ])
+                .expect("insert lifecycle");
+            }
+        }
+        conn.execute_batch("ANALYZE;").expect("analyze");
+    }
+
+    fn explain_plan(conn: &Connection, sql: &str, values: &[SqlValue]) -> Vec<String> {
+        let eqp_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&eqp_sql).expect("prepare eqp");
+        let mut rows = stmt
+            .query(params_from_iter(values.iter()))
+            .expect("query eqp");
+        let mut details = Vec::new();
+        while let Some(row) = rows.next().expect("next eqp row") {
+            let detail: String = row.get(3).expect("detail col");
+            details.push(detail);
+        }
+        details
+    }
+
+    #[test]
+    fn list_issue_lifecycles_uses_coalesce_expression_indexes_across_filter_combinations() {
+        struct PlanCase<'a> {
+            label: &'a str,
+            query: IssuesQuery,
+            cursor: Option<&'a (String, String, i64)>,
+            expected_indexes: &'a [&'a str],
+            allow_temp_sort: bool,
+        }
+
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        run_migrations(&mut conn).expect("run migrations");
+        seed_lifecycles_for_plan_tests(&conn);
+
+        let from = DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .expect("from")
+            .to_utc();
+        let to = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .expect("to")
+            .to_utc();
+        let cursor = (
+            format_ts(
+                DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
+                    .expect("cursor")
+                    .to_utc(),
+            ),
+            "octo/alpha".to_string(),
+            20i64,
+        );
+
+        let cases = vec![
+            PlanCase {
+                label: "unfiltered",
+                query: IssuesQuery::default(),
+                cursor: None,
+                expected_indexes: &["idx_issue_lifecycles_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "unfiltered + time bounds",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                cursor: None,
+                expected_indexes: &["idx_issue_lifecycles_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "unfiltered + cursor",
+                query: IssuesQuery::default(),
+                cursor: Some(&cursor),
+                expected_indexes: &["idx_issue_lifecycles_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "status=merged (default /issues)",
+                query: IssuesQuery {
+                    statuses: vec![IssueLifecycleStatus::Merged],
+                    ..Default::default()
+                },
+                cursor: None,
+                expected_indexes: &["idx_issue_lifecycles_status_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "status=merged + time bounds + cursor",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    statuses: vec![IssueLifecycleStatus::Merged],
+                    ..Default::default()
+                },
+                cursor: Some(&cursor),
+                expected_indexes: &["idx_issue_lifecycles_status_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "repo + status=merged",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/alpha".to_string()),
+                        ..Default::default()
+                    },
+                    statuses: vec![IssueLifecycleStatus::Merged],
+                    ..Default::default()
+                },
+                cursor: None,
+                expected_indexes: &["idx_issue_lifecycles_repo_status_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "repo + status=merged + time bounds + cursor",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/alpha".to_string()),
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    statuses: vec![IssueLifecycleStatus::Merged],
+                    ..Default::default()
+                },
+                cursor: Some(&cursor),
+                expected_indexes: &["idx_issue_lifecycles_repo_status_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "repo unfiltered (all statuses) + time bounds + cursor",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/alpha".to_string()),
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                cursor: Some(&cursor),
+                expected_indexes: &["idx_issue_lifecycles_repo_recency"],
+                allow_temp_sort: false,
+            },
+            PlanCase {
+                label: "multi-status (in_progress, awaiting_review) + time bounds",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    statuses: vec![
+                        IssueLifecycleStatus::InProgress,
+                        IssueLifecycleStatus::AwaitingReview,
+                    ],
+                    ..Default::default()
+                },
+                cursor: None,
+                expected_indexes: &[
+                    "idx_issue_lifecycles_recency",
+                    "idx_issue_lifecycles_status_recency",
+                ],
+                allow_temp_sort: true,
+            },
+            PlanCase {
+                label: "repo + multi-status (in_progress, awaiting_review) + time bounds",
+                query: IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/alpha".to_string()),
+                        from: Some(from),
+                        to: Some(to),
+                        ..Default::default()
+                    },
+                    statuses: vec![
+                        IssueLifecycleStatus::InProgress,
+                        IssueLifecycleStatus::AwaitingReview,
+                    ],
+                    ..Default::default()
+                },
+                cursor: None,
+                expected_indexes: &[
+                    "idx_issue_lifecycles_repo_recency",
+                    "idx_issue_lifecycles_repo_status_recency",
+                ],
+                allow_temp_sort: true,
+            },
+        ];
+
+        for case in cases {
+            let (sql, values) = build_list_issue_lifecycles_sql(&case.query, case.cursor, 51);
+            let plan = explain_plan(&conn, &sql, &values);
+            let joined = plan.join(" | ");
+            assert!(
+                case.expected_indexes.iter().any(|idx| joined.contains(idx)),
+                "case '{}' expected one of {:?}, got plan: {joined}",
+                case.label,
+                case.expected_indexes
+            );
+            if !case.allow_temp_sort {
+                assert!(
+                    !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                    "case '{}' unexpectedly sorted with temp B-tree: {joined}",
+                    case.label
+                );
+            }
+            if case.cursor.is_some()
+                || case.query.range.from.is_some()
+                || case.query.range.to.is_some()
+            {
+                assert!(
+                    joined.contains("SEARCH l USING INDEX"),
+                    "case '{}' expected SEARCH (index range seek), got plan: {joined}",
+                    case.label
+                );
+            }
+        }
+
+        // ADR 0018 §3.2 GET /v1/kpis/throughput access patterns (all-repo and repo-scoped)
+        let throughput_all_sql = "SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
+             FROM issue_lifecycles \
+             WHERE status = 'merged' \
+               AND COALESCE(merged_at, closed_at, updated_at) >= ?1 \
+               AND COALESCE(merged_at, closed_at, updated_at) <= ?2";
+        let throughput_all_plan = explain_plan(
+            &conn,
+            throughput_all_sql,
+            &[
+                SqlValue::Text(format_ts(from)),
+                SqlValue::Text(format_ts(to)),
+            ],
+        );
+        let throughput_all_joined = throughput_all_plan.join(" | ");
+        assert!(
+            throughput_all_joined.contains(
+                "SEARCH issue_lifecycles USING INDEX idx_issue_lifecycles_status_recency"
+            ),
+            "all-repo throughput query should range-seek idx_issue_lifecycles_status_recency, got: {throughput_all_joined}"
+        );
+
+        let throughput_repo_sql = "SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
+             FROM issue_lifecycles \
+             WHERE repo = ?1 \
+               AND status = 'merged' \
+               AND COALESCE(merged_at, closed_at, updated_at) >= ?2 \
+               AND COALESCE(merged_at, closed_at, updated_at) <= ?3";
+        let throughput_repo_plan = explain_plan(
+            &conn,
+            throughput_repo_sql,
+            &[
+                SqlValue::Text("octo/alpha".to_string()),
+                SqlValue::Text(format_ts(from)),
+                SqlValue::Text(format_ts(to)),
+            ],
+        );
+        let throughput_repo_joined = throughput_repo_plan.join(" | ");
+        assert!(
+            throughput_repo_joined.contains(
+                "SEARCH issue_lifecycles USING INDEX idx_issue_lifecycles_repo_status_recency"
+            ),
+            "repo-scoped throughput query should range-seek idx_issue_lifecycles_repo_status_recency, got: {throughput_repo_joined}"
         );
     }
 }

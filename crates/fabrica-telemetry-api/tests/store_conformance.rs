@@ -26,7 +26,7 @@ use fabrica_core::telemetry_api::{
 };
 use fabrica_telemetry::{
     BaselineProjectorService, CiBaselineFilter, CommandBaselineFilter, DEFAULT_MAX_RECENT_SAMPLES,
-    KpisQueryService, TelemetryIngestionService,
+    KpisQueryService, StreamNotification, TelemetryEventHub, TelemetryIngestionService,
 };
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION as PG_LATEST_SCHEMA_VERSION, PostgresTelemetryStore,
@@ -245,6 +245,8 @@ impl TelemetryStore for InMemoryBaselineStore {
                 },
                 accepted_event_ids,
                 accepted_event_seqs,
+                projections_applied: false,
+                updated_fleet_states: Vec::new(),
             })
         })
     }
@@ -3661,6 +3663,546 @@ async fn run_option_a_phase_rework_conformance_suite<S: TelemetryStore + 'static
     assert!((eight_bucket_mean_sum - summary.lead_time_ms.mean_ms.unwrap()).abs() < 1e-6);
 }
 
+struct ProjectionCountingStore<S> {
+    inner: Arc<S>,
+    get_fleet_state_calls: std::sync::atomic::AtomicUsize,
+    upsert_fleet_state_calls: std::sync::atomic::AtomicUsize,
+    insert_execution_baselines_calls: std::sync::atomic::AtomicUsize,
+    upsert_issue_participants_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl<S> ProjectionCountingStore<S> {
+    fn new(inner: Arc<S>) -> Self {
+        Self {
+            inner,
+            get_fleet_state_calls: std::sync::atomic::AtomicUsize::new(0),
+            upsert_fleet_state_calls: std::sync::atomic::AtomicUsize::new(0),
+            insert_execution_baselines_calls: std::sync::atomic::AtomicUsize::new(0),
+            upsert_issue_participants_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.get_fleet_state_calls.load(SeqCst),
+            self.upsert_fleet_state_calls.load(SeqCst),
+            self.insert_execution_baselines_calls.load(SeqCst),
+            self.upsert_issue_participants_calls.load(SeqCst),
+        )
+    }
+}
+
+impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+        self.inner.schema_version()
+    }
+
+    fn ingest_events<'a>(
+        &'a self,
+        events: &'a [LogRecord],
+    ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+        self.inner.ingest_events(events)
+    }
+
+    fn ingest_metrics<'a>(
+        &'a self,
+        metrics: &'a [MetricRecord],
+    ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+        self.inner.ingest_metrics(metrics)
+    }
+
+    fn upsert_github_timeline_events<'a>(
+        &'a self,
+        events: &'a [StoredGitHubTimelineEvent],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        self.inner.upsert_github_timeline_events(events)
+    }
+
+    fn get_fleet_state<'a>(
+        &'a self,
+        repo: &'a str,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+        self.get_fleet_state_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_fleet_state(repo, agent)
+    }
+
+    fn upsert_fleet_state<'a>(
+        &'a self,
+        state: &'a AgentFleetStateRecord,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        self.upsert_fleet_state_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.upsert_fleet_state(state)
+    }
+
+    fn list_fleet_agents<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>> {
+        self.inner.list_fleet_agents(repo, agent)
+    }
+
+    fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+        self.inner.latest_event_seq()
+    }
+
+    fn list_events_after_seq<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        after_seq: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        self.inner
+            .list_events_after_seq(repo, agent, after_seq, limit)
+    }
+
+    fn list_agent_events<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+        self.inner.list_agent_events(query, pagination)
+    }
+
+    fn list_events_by_names<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        self.inner.list_events_by_names(event_names, query)
+    }
+
+    fn list_events_for_work_items<'a>(
+        &'a self,
+        event_names: &'a [&'a str],
+        work_items: &'a [EventWorkItemFilter],
+        to: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        self.inner
+            .list_events_for_work_items(event_names, work_items, to)
+    }
+
+    fn get_issue_events<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_trace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        self.inner.get_issue_events(repo, issue_trace_id)
+    }
+
+    fn get_issue_github_timeline<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>> {
+        self.inner.get_issue_github_timeline(repo, issue_number)
+    }
+
+    fn get_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>> {
+        self.inner.get_issue_lifecycle(repo, issue_number)
+    }
+
+    fn get_issue_lifecycles_batch<'a>(
+        &'a self,
+        keys: &'a [IssueLifecycleKey],
+    ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+        self.inner.get_issue_lifecycles_batch(keys)
+    }
+
+    fn list_issue_lifecycles<'a>(
+        &'a self,
+        query: &'a IssuesQuery,
+        pagination: &'a PaginationQuery,
+    ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+        self.inner.list_issue_lifecycles(query, pagination)
+    }
+
+    fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+        self.inner.list_known_repos()
+    }
+
+    fn upsert_issue_lifecycle<'a>(
+        &'a self,
+        summary: &'a IssueLifecycleSummary,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        self.inner.upsert_issue_lifecycle(summary)
+    }
+
+    fn delete_issue_lifecycle<'a>(
+        &'a self,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+        self.inner.delete_issue_lifecycle(repo, issue_number)
+    }
+
+    fn upsert_issue_participants<'a>(
+        &'a self,
+        participants: &'a [IssueParticipantRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        self.upsert_issue_participants_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.upsert_issue_participants(participants)
+    }
+
+    fn list_issue_participants<'a>(
+        &'a self,
+        query: &'a TimeRangeQuery,
+        role: Option<AgentIssueRole>,
+    ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>> {
+        self.inner.list_issue_participants(query, role)
+    }
+
+    fn insert_execution_baselines<'a>(
+        &'a self,
+        baselines: &'a [ExecutionBaselineRecord],
+    ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+        self.insert_execution_baselines_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.insert_execution_baselines(baselines)
+    }
+
+    fn query_execution_baselines<'a>(
+        &'a self,
+        source: Option<BaselineSourceFilter<'a>>,
+        query: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>> {
+        self.inner.query_execution_baselines(source, query)
+    }
+}
+
+/// Multi-backend conformance suite verifying atomic `ingest_events` projection reporting,
+/// zero redundant post-ingest DB writes via `TelemetryIngestionService`, accurate SSE
+/// `fleet.updated` `seq` watermarks, and non-regression under interleaved same-timestamp
+/// heartbeat/stop and higher-`run_id` ingestion.
+async fn run_atomic_projection_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
+    let base_ts = dt("2026-12-14T13:00:00Z");
+    let repo = "octo/atomic-proj";
+
+    // 1. Direct store.ingest_events reports projections_applied == true and updated_fleet_states.
+    let direct_hb1 = make_fleet_heartbeat_record(
+        "ap-direct-hb1",
+        repo,
+        "agent-direct[bot]",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(346),
+        None,
+        1,
+        None,
+        base_ts,
+    );
+    let direct_hb2 = make_fleet_heartbeat_record(
+        "ap-direct-hb2",
+        repo,
+        "agent-direct[bot]",
+        "run-1",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(15),
+    );
+    let direct_outcome = store
+        .ingest_events(&[direct_hb1, direct_hb2])
+        .await
+        .unwrap();
+    assert!(direct_outcome.projections_applied);
+    let expected_direct_seq = direct_outcome
+        .accepted_event_seqs
+        .iter()
+        .map(|(_, seq)| *seq)
+        .max();
+    assert_eq!(direct_outcome.updated_fleet_states.len(), 1);
+    assert_eq!(
+        direct_outcome.updated_fleet_states[0].1,
+        expected_direct_seq
+    );
+    assert_eq!(
+        direct_outcome.updated_fleet_states[0].0.reported_state,
+        RunnerState::Idle
+    );
+
+    // Out-of-order stale heartbeat does not change fleet state -> empty updated_fleet_states.
+    let stale_direct = make_fleet_heartbeat_record(
+        "ap-direct-stale",
+        repo,
+        "agent-direct[bot]",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(346),
+        None,
+        1,
+        None,
+        base_ts + Duration::seconds(5),
+    );
+    let stale_outcome = store.ingest_events(&[stale_direct]).await.unwrap();
+    assert!(stale_outcome.projections_applied);
+    assert_eq!(stale_outcome.updated_fleet_states, Vec::new());
+
+    // 2. TelemetryIngestionService skips all redundant post-ingest projection DB calls and
+    //    publishes SSE fleet.updated directly from stored.updated_fleet_states.
+    let counted = Arc::new(ProjectionCountingStore::new(store.clone()));
+    let hub = TelemetryEventHub::new();
+    let mut rx = hub.subscribe();
+    let svc = TelemetryIngestionService::new(counted.clone()).with_event_hub(hub);
+
+    let sse_hb1 = make_fleet_heartbeat_record(
+        "ap-sse-hb1",
+        repo,
+        "agent-sse[bot]",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(base_ts),
+        Some(346),
+        None,
+        1,
+        None,
+        base_ts,
+    );
+    let sse_hb2 = make_fleet_heartbeat_record(
+        "ap-sse-hb2",
+        repo,
+        "agent-sse[bot]",
+        "run-1",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        base_ts + Duration::seconds(20),
+    );
+    let mut sse_cmd = make_event(
+        "ap-sse-cmd",
+        events::COMMAND_COMPLETED,
+        repo,
+        "agent-sse[bot]",
+        base_ts + Duration::seconds(10),
+        Some(346),
+        Some(Stage::Implementation),
+    );
+    sse_cmd
+        .fields
+        .insert("command_fingerprint".to_string(), json!("cmd:ap-sse"));
+    sse_cmd
+        .fields
+        .insert("cache_state".to_string(), json!("warm"));
+    sse_cmd
+        .fields
+        .insert("host_profile".to_string(), json!(sample_host_profile()));
+    sse_cmd
+        .fields
+        .insert("branch_context".to_string(), json!("pr"));
+    sse_cmd
+        .fields
+        .insert(event_fields::DURATION_MS.to_string(), json!(900u64));
+    sse_cmd.fields.insert("exit_code".to_string(), json!(0i32));
+
+    let sse_claim = make_event(
+        "ap-sse-claim",
+        events::WORK_CLAIMED,
+        repo,
+        "agent-sse[bot]",
+        base_ts + Duration::seconds(5),
+        Some(346),
+        Some(Stage::Implementation),
+    );
+
+    let svc_batch = vec![sse_hb1, sse_cmd, sse_claim, sse_hb2];
+    let resp = svc
+        .ingest_events(IngestEventsRequest {
+            events: svc_batch.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.accepted, 4);
+    assert_eq!(
+        counted.counts(),
+        (0, 0, 0, 0),
+        "atomic backend must not execute redundant post-ingest projection queries"
+    );
+
+    let mut last_hb_seq = None;
+    let mut fleet_updates = Vec::new();
+    while let Ok(notif) = rx.try_recv() {
+        match notif {
+            StreamNotification::TelemetryEvent(ev) => {
+                if ev.record.event_id == "ap-sse-hb2" {
+                    last_hb_seq = Some(ev.seq);
+                }
+            }
+            StreamNotification::FleetUpdated { seq, view } => {
+                fleet_updates.push((seq, view));
+            }
+            StreamNotification::LifecycleUpdated { .. } => {}
+        }
+    }
+    assert!(last_hb_seq.is_some());
+    assert_eq!(fleet_updates.len(), 1);
+    assert_eq!(fleet_updates[0].0, last_hb_seq);
+    assert_eq!(fleet_updates[0].1.agent, "agent-sse[bot]");
+    assert_eq!(fleet_updates[0].1.stage, None);
+    assert_eq!(fleet_updates[0].1.active_issue_count, 0);
+    assert_eq!(
+        fleet_updates[0].1.last_seen_at,
+        base_ts + Duration::seconds(20)
+    );
+
+    // Verify all three projections were persisted atomically by the backend.
+    let persisted_fleet = store
+        .get_fleet_state(repo, "agent-sse[bot]")
+        .await
+        .unwrap()
+        .expect("fleet state persisted atomically");
+    assert_eq!(persisted_fleet.reported_state, RunnerState::Idle);
+    let persisted_baselines = store
+        .query_execution_baselines(
+            Some(BaselineSourceFilter::Exact("command")),
+            &TimeRangeQuery {
+                repo: Some(repo.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_baselines.len(), 1);
+    let persisted_participants = store
+        .list_issue_participants(
+            &TimeRangeQuery {
+                repo: Some(repo.to_string()),
+                ..Default::default()
+            },
+            Some(AgentIssueRole::Author),
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted_participants.len(), 1);
+    assert_eq!(persisted_participants[0].issue_number, 346);
+
+    // 3. Interleaved same-timestamp heartbeat/stop and higher-run_id tie-breaks across
+    //    independent service instances (no shared agent_locks) do not regress or resurrect.
+    let svc_replica_a = TelemetryIngestionService::new(counted.clone());
+    let svc_replica_b = TelemetryIngestionService::new(counted.clone());
+    let same_ts = base_ts + Duration::seconds(60);
+
+    let race_hb = make_fleet_heartbeat_record(
+        "ap-race-hb",
+        repo,
+        "agent-race-stop[bot]",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(same_ts),
+        Some(346),
+        None,
+        2,
+        None,
+        same_ts,
+    );
+    let race_stop = make_fleet_stopped_record(
+        "ap-race-stop",
+        repo,
+        "agent-race-stop[bot]",
+        "run-1",
+        same_ts,
+    );
+    let (r1, r2) = tokio::join!(
+        svc_replica_a.ingest_events(IngestEventsRequest {
+            events: vec![race_hb],
+        }),
+        svc_replica_b.ingest_events(IngestEventsRequest {
+            events: vec![race_stop],
+        }),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    let stopped_row = store
+        .get_fleet_state(repo, "agent-race-stop[bot]")
+        .await
+        .unwrap()
+        .expect("race stop row");
+    assert_eq!(stopped_row.stopped_at, Some(same_ts));
+    assert_eq!(stopped_row.active_issue_count, 0);
+
+    let tie_hb1 = make_fleet_heartbeat_record(
+        "ap-tie-hb1",
+        repo,
+        "agent-race-tie[bot]",
+        "run-1",
+        RunnerState::Active,
+        Some(Stage::Implementation),
+        Some(same_ts),
+        Some(346),
+        None,
+        1,
+        None,
+        same_ts,
+    );
+    let tie_hb2 = make_fleet_heartbeat_record(
+        "ap-tie-hb2",
+        repo,
+        "agent-race-tie[bot]",
+        "run-2",
+        RunnerState::Idle,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        same_ts,
+    );
+    let (t1, t2) = tokio::join!(
+        svc_replica_a.ingest_events(IngestEventsRequest {
+            events: vec![tie_hb1],
+        }),
+        svc_replica_b.ingest_events(IngestEventsRequest {
+            events: vec![tie_hb2],
+        }),
+    );
+    t1.unwrap();
+    t2.unwrap();
+    let tie_row = store
+        .get_fleet_state(repo, "agent-race-tie[bot]")
+        .await
+        .unwrap()
+        .expect("race tie row");
+    assert_eq!(tie_row.run_id, "run-2");
+    assert_eq!(tie_row.reported_state, RunnerState::Idle);
+    assert_eq!(counted.counts(), (0, 0, 0, 0));
+
+    // 4. Crash-recovery reproject_events remains functional and idempotent on atomic backends.
+    svc.reproject_events(&svc_batch).await.unwrap();
+    let (get_calls, upsert_calls, baseline_calls, participant_calls) = counted.counts();
+    assert_eq!(get_calls, 1);
+    assert_eq!(upsert_calls, 1);
+    assert_eq!(baseline_calls, 1);
+    assert_eq!(participant_calls, 1);
+}
+
 #[tokio::test]
 async fn sqlite_store_conformance() {
     let store =
@@ -3676,6 +4218,12 @@ async fn sqlite_store_conformance() {
         SqliteTelemetryStore::open_in_memory().expect("open fresh sqlite store for option A suite"),
     );
     run_option_a_phase_rework_conformance_suite(option_a_store).await;
+
+    let atomic_store = Arc::new(
+        SqliteTelemetryStore::open_in_memory()
+            .expect("open fresh sqlite store for atomic projection suite"),
+    );
+    run_atomic_projection_conformance_suite(atomic_store).await;
 }
 
 struct IsolatedPostgresSchema {
@@ -3761,6 +4309,11 @@ async fn postgres_store_conformance() {
     if let Some(option_a_env) = IsolatedPostgresSchema::setup().await {
         run_option_a_phase_rework_conformance_suite(Arc::new(option_a_env.store.clone())).await;
         option_a_env.teardown().await;
+    }
+
+    if let Some(atomic_env) = IsolatedPostgresSchema::setup().await {
+        run_atomic_projection_conformance_suite(Arc::new(atomic_env.store.clone())).await;
+        atomic_env.teardown().await;
     }
 
     // PostgreSQL-specific commit-safe seq watermark visibility check:
