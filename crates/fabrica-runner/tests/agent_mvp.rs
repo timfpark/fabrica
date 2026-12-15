@@ -447,11 +447,19 @@ impl GhExecutor for MockGitHubApiExecutor {
                                     .get("state_reason")
                                     .and_then(Value::as_str)
                                     .map(str::to_ascii_uppercase);
-                                json!({
+                                let mut issue_obj = json!({
                                     "__typename": "Issue",
                                     "state": state,
                                     "stateReason": state_reason,
-                                })
+                                });
+                                if query.contains("blockedBy") {
+                                    issue_obj["blockedBy"] = json!({
+                                        "totalCount": 0,
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": []
+                                    });
+                                }
+                                issue_obj
                             }
                         } else {
                             Value::Null

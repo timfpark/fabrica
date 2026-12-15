@@ -918,7 +918,12 @@ impl IssueAgentRunner {
         let mut scan = match self
             .ports
             .backlog
-            .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
+            .scan_backlog(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                self.config.backlog.dependency_source,
+                &base_corr,
+            )
             .await?
         {
             BacklogScanResult::MarkdownSchemaError(_) | BacklogScanResult::BackendError { .. } => {
@@ -941,7 +946,12 @@ impl IssueAgentRunner {
                     scan = match self
                         .ports
                         .backlog
-                        .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
+                        .scan_backlog(
+                            &self.ctx.repo,
+                            &self.ctx.backlog_target,
+                            self.config.backlog.dependency_source,
+                            &base_corr,
+                        )
                         .await?
                     {
                         BacklogScanResult::MarkdownSchemaError(_)
@@ -4310,6 +4320,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             _target: &'a BacklogTarget,
+            _dependency_source: fabrica_core::backlog::DependencySource,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
@@ -17727,6 +17738,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             _target: &'a BacklogTarget,
+            _dependency_source: fabrica_core::backlog::DependencySource,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
