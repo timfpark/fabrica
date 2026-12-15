@@ -523,4 +523,384 @@ describe("AgentsPage (/agents)", () => {
     });
     expect(agentsBounds[1]).toEqual(agentsBounds[0]);
   });
+
+  it("clears previous-scope rows and counts while loading a new repo scope and renders scoped error on failure", async () => {
+    let resolveDemoAttempt1: ((response: Response) => void) | null = null;
+    let resolveDemoAttempt2: ((response: Response) => void) | null = null;
+    let demoAttempts = 0;
+
+    const allRepoRoster: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-alejandro[bot]",
+          overall_status: "active",
+          repos: ["timfpark/fabrica", "octo/demo"],
+        }),
+        makeRosterEntry({
+          agent: "octo-agent-beatriz[bot]",
+          overall_status: "stale",
+          repos: ["timfpark/fabrica"],
+        }),
+      ],
+    };
+
+    const demoRoster: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-diego[bot]",
+          overall_status: "idle",
+          repos: ["octo/demo"],
+        }),
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        const parsed = new URL(url);
+        const repo = parsed.searchParams.get("repo");
+        if (repo === "octo/demo") {
+          demoAttempts += 1;
+          if (demoAttempts === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveDemoAttempt1 = resolve;
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveDemoAttempt2 = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(allRepoRoster), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("agents-summary-stale")).toHaveTextContent("1");
+
+    // Click the octo/demo RepoBadge to switch filters.repo while /v1/agents stays pending.
+    const table = screen.getByRole("table");
+    fireEvent.click(within(table).getByRole("button", { name: "octo/demo" }));
+
+    expect(await screen.findByText("Loading agent roster")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "octo-agent-beatriz[bot]" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+    expect(screen.getByTestId("agents-summary-stale")).toHaveTextContent("0");
+
+    // Fail the new repo scope's /v1/agents request -> scoped error state, no stale rows or refresh banner.
+    expect(resolveDemoAttempt1).not.toBeNull();
+    await act(async () => {
+      resolveDemoAttempt1!(
+        new Response(JSON.stringify({ error: "internal" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText("Unable to load agent roster"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Unable to load agent roster \(HTTP 500\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Roster refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+
+    // Retrying a failed initial scope load returns immediately to the loading notice.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByText("Loading agent roster")).toBeInTheDocument();
+
+    expect(resolveDemoAttempt2).not.toBeNull();
+    await act(async () => {
+      resolveDemoAttempt2!(
+        new Response(JSON.stringify(demoRoster), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("link", { name: "octo-agent-diego[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-idle")).toHaveTextContent("1");
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+  });
+
+  it("clears previous-scope rows and counts on time-window change and renders scoped error if new window fails", async () => {
+    let resolve24hFetch: ((response: Response) => void) | null = null;
+    let agentsCalls = 0;
+
+    const sevenDayRoster: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-alejandro[bot]",
+          overall_status: "active",
+        }),
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        agentsCalls += 1;
+        if (agentsCalls === 1) {
+          return Promise.resolve(
+            new Response(JSON.stringify(sevenDayRoster), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolve24hFetch = resolve;
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+
+    // Switch time window preset from 7d -> 24h in FilterToolbar.
+    fireEvent.click(screen.getByRole("button", { name: "24h" }));
+
+    expect(await screen.findByText("Loading agent roster")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+
+    // Fail the 24h fetch -> scoped error notice, not stale 7d rows.
+    expect(resolve24hFetch).not.toBeNull();
+    await act(async () => {
+      resolve24hFetch!(
+        new Response(JSON.stringify({ error: "unavailable" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText("Unable to load agent roster"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Unable to load agent roster \(HTTP 503\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Roster refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("0");
+  });
+
+  it("preserves current rows with refresh error banner on same-scope background refresh failure and keeps rows visible during retry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let resolveRetryFetch: ((response: Response) => void) | null = null;
+    let agentsCalls = 0;
+
+    const initialRoster: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-alejandro[bot]",
+          overall_status: "active",
+          merged_prs: 4,
+        }),
+      ],
+    };
+
+    const refreshedRoster: AgentsSummaryResponse = {
+      agents: [
+        makeRosterEntry({
+          agent: "octo-agent-alejandro[bot]",
+          overall_status: "active",
+          merged_prs: 6,
+        }),
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (url.includes("/v1/health")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFreshHealth()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/fleet/agents")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ agents: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/v1/agents")) {
+        agentsCalls += 1;
+        if (agentsCalls === 1) {
+          return Promise.resolve(
+            new Response(JSON.stringify(initialRoster), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (agentsCalls === 2) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "transient" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRetryFetch = resolve;
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/agents?window=24h"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(
+      screen.getByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+
+    // Advance 60s to trigger same-scope background poll refresh, which fails with HTTP 503.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.getByText("Roster refresh failed")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Unable to load agent roster \(HTTP 503\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("agents-summary-active")).toHaveTextContent("1");
+
+    // Retrying a failed same-scope refresh keeps current rows visible while pending.
+    const refreshAlert = screen.getByRole("alert");
+    fireEvent.click(
+      within(refreshAlert).getByRole("button", { name: "Retry" }),
+    );
+    expect(screen.queryByText("Loading agent roster")).not.toBeInTheDocument();
+    expect(screen.queryByText("Roster refresh failed")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "octo-agent-alejandro[bot]" }),
+    ).toBeInTheDocument();
+
+    expect(resolveRetryFetch).not.toBeNull();
+    await act(async () => {
+      resolveRetryFetch!(
+        new Response(JSON.stringify(refreshedRoster), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("table")).toHaveTextContent("6");
+    expect(screen.queryByText("Roster refresh failed")).not.toBeInTheDocument();
+  });
 });
