@@ -4,9 +4,10 @@ use crate::agent::{
 };
 use crate::attempt::{
     AttemptType, AuthorAssociation, MarkerError, PrConversationComment, is_valid_marker_value,
-    is_valid_sha40, latest_author_feedback_marker_at, parse_attempt_markers,
-    strip_fenced_code_blocks,
+    is_valid_sha40, latest_author_attempt_marker_at, latest_author_feedback_marker_at,
+    parse_attempt_markers, strip_fenced_code_blocks,
 };
+use crate::diagnostics::is_bot_login;
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
     FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
@@ -606,6 +607,213 @@ pub fn active_changes_requested_reviews<'a>(
 /// Returns `true` if any non-author reviewer's latest decisive review is `CHANGES_REQUESTED`.
 pub fn has_active_changes_requested(pr_author: &str, reviews: &[PrReview]) -> bool {
     !active_changes_requested_reviews(pr_author, reviews).is_empty()
+}
+
+/// Returns active `CHANGES_REQUESTED` reviews authored by automated agent/bot reviewers
+/// (GitHub App `[bot]` identities per `is_bot_login`), ordered deterministically by
+/// `(submitted_at, id)`.
+///
+/// Human (non-bot) `CHANGES_REQUESTED` reviews are excluded so they continue to escalate
+/// cleanly via Stage 5a `changes_requested_awaiting_reviewer` rather than stalling in
+/// `needs-review`.
+pub fn active_agent_changes_requested_reviews<'a>(
+    pr_author: &str,
+    reviews: &'a [PrReview],
+) -> Vec<&'a PrReview> {
+    active_changes_requested_reviews(pr_author, reviews)
+        .into_iter()
+        .filter(|r| is_bot_login(&r.author))
+        .collect()
+}
+
+/// Returns `true` if any automated agent/bot reviewer other than `excluded_login` (when provided)
+/// currently holds an active `CHANGES_REQUESTED` review on the PR.
+///
+/// Passing `Some(&self_login)` after submitting `ReviewVerdict::Approve` in Stage 4 treats
+/// `@me`'s own prior `CHANGES_REQUESTED` review as superseded even under GitHub read lag.
+pub fn has_other_active_agent_changes_requested(
+    pr_author: &str,
+    excluded_login: Option<&str>,
+    reviews: &[PrReview],
+) -> bool {
+    let excluded = excluded_login.map(str::trim).filter(|s| !s.is_empty());
+    active_agent_changes_requested_reviews(pr_author, reviews)
+        .into_iter()
+        .any(|r| excluded.is_none_or(|ex| !r.author.trim().eq_ignore_ascii_case(ex)))
+}
+
+/// Result of evaluating Stage 1 Tier 2 reviewer eligibility for `agent_login` on a candidate PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tier2ReviewDecision {
+    /// `@me` should claim and review this PR (either to clear its own active `CHANGES_REQUESTED`
+    /// review or to fill an open independent peer approval slot).
+    Claim {
+        is_active_changes_requested_rereview: bool,
+    },
+    /// `@me` already approved `head_sha` and should skip claiming; remove stale `needs-review`
+    /// only when `reconcile_stale_needs_review` is `true` (required peer approvals are met and
+    /// no other automated agent/bot reviewer holds an active `CHANGES_REQUESTED` review).
+    SkipAlreadyApproved {
+        approvals_count: usize,
+        reconcile_stale_needs_review: bool,
+    },
+    /// `@me` is not an active `CHANGES_REQUESTED` reviewer, and existing approvals on `head_sha`
+    /// plus active `CHANGES_REQUESTED` automated agent/bot reviewers already cover
+    /// `required_approvals`, so `@me` defers to those blocking agent reviewer(s).
+    DeferToBlockingAgentReviewers { blocking_reviewers: Vec<String> },
+}
+
+/// Evaluates whether `agent_login` should claim a Stage 1 Tier 2 candidate peer PR, defer to
+/// active `CHANGES_REQUESTED` automated agent/bot reviewers, or skip (and optionally reconcile
+/// a stale `needs-review` label).
+pub fn evaluate_tier2_review_decision(
+    agent_login: &str,
+    pr_author: &str,
+    head_sha: &str,
+    required_approvals: u8,
+    reviews: &[PrReview],
+) -> Tier2ReviewDecision {
+    let required = usize::from(required_approvals);
+    let approvals = count_distinct_peer_approvals(pr_author, head_sha, reviews);
+    let approvals_count = approvals.len();
+    let agent_lower = agent_login.trim().to_ascii_lowercase();
+
+    let active_cr = active_changes_requested_reviews(pr_author, reviews);
+    let self_is_active_cr = !agent_lower.is_empty()
+        && active_cr
+            .iter()
+            .any(|r| r.author.trim().eq_ignore_ascii_case(&agent_lower));
+
+    if self_is_active_cr {
+        return Tier2ReviewDecision::Claim {
+            is_active_changes_requested_rereview: true,
+        };
+    }
+
+    let active_agent_cr: Vec<&PrReview> = active_cr
+        .into_iter()
+        .filter(|r| is_bot_login(&r.author))
+        .collect();
+
+    if !agent_lower.is_empty() && approvals.contains(&agent_lower) {
+        let reconcile_stale_needs_review =
+            required >= 1 && approvals_count >= required && active_agent_cr.is_empty();
+        return Tier2ReviewDecision::SkipAlreadyApproved {
+            approvals_count,
+            reconcile_stale_needs_review,
+        };
+    }
+
+    if !active_agent_cr.is_empty() {
+        let projected_approvals = approvals
+            .iter()
+            .cloned()
+            .chain(
+                active_agent_cr
+                    .iter()
+                    .map(|r| r.author.trim().to_ascii_lowercase()),
+            )
+            .collect::<BTreeSet<_>>()
+            .len();
+        if projected_approvals >= required {
+            let blocking_reviewers = active_agent_cr.iter().map(|r| r.author.clone()).collect();
+            return Tier2ReviewDecision::DeferToBlockingAgentReviewers { blocking_reviewers };
+        }
+    }
+
+    Tier2ReviewDecision::Claim {
+        is_active_changes_requested_rereview: false,
+    }
+}
+
+/// Diagnostic details emitted when an authored PR waiting in `needs-review` for active
+/// `CHANGES_REQUESTED` automated agent/bot reviewer(s) exceeds the bounded wait timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingAgentReviewerTimeout {
+    /// Active `CHANGES_REQUESTED` automated agent/bot reviewer logins still blocking the PR.
+    pub blocking_reviewers: Vec<String>,
+    /// All active `CHANGES_REQUESTED` `(author, review_id)` pairs for escalation diagnostics.
+    pub all_blocking_reviews: Vec<(String, u64)>,
+    /// Timestamp when the PR became ready for re-review.
+    pub waiting_since: DateTime<Utc>,
+    /// Elapsed wait duration in whole seconds.
+    pub waited_seconds: u64,
+}
+
+/// Evaluates whether an authored PR waiting in `needs-review` for active `CHANGES_REQUESTED`
+/// automated agent/bot reviewer(s) has exceeded `timeout` without an active review claim.
+///
+/// Returns `Some(BlockingAgentReviewerTimeout)` only when:
+/// 1. At least one automated agent/bot reviewer holds an active `CHANGES_REQUESTED` review,
+/// 2. No active (unreleased, non-expired) bot review claim currently exists on `head_sha`,
+/// 3. Every active automated agent/bot `CHANGES_REQUESTED` review was addressed by a PR-author
+///    `type=feedback` attempt comment (`latest_feedback_at > review.submitted_at`), and
+/// 4. Elapsed time since the PR became ready for re-review (`max(latest_author_attempt_at,
+///    ci_ready_at (when wait_for_ci), reset_at)`) is `>= timeout`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_blocking_agent_reviewer_timeout(
+    pr_author: &str,
+    head_sha: &str,
+    reviews: &[PrReview],
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+    checks: &[CheckRunInfo],
+    wait_for_ci: bool,
+    now: DateTime<Utc>,
+    timeout: Duration,
+) -> Option<BlockingAgentReviewerTimeout> {
+    let active_cr = active_changes_requested_reviews(pr_author, reviews);
+    let active_agent_cr: Vec<&PrReview> = active_cr
+        .iter()
+        .copied()
+        .filter(|r| is_bot_login(&r.author))
+        .collect();
+    if active_agent_cr.is_empty() {
+        return None;
+    }
+
+    if !active_review_claims(comments, head_sha, now, timeout).is_empty() {
+        return None;
+    }
+
+    let latest_feedback_at = latest_author_feedback_marker_at(pr_author, comments, None)?;
+    if !active_agent_cr.iter().all(|review| {
+        review
+            .submitted_at
+            .is_some_and(|submitted_at| latest_feedback_at > submitted_at)
+    }) {
+        return None;
+    }
+
+    let latest_attempt_at = latest_author_attempt_marker_at(pr_author, comments, None);
+    let ci_ready_at = if wait_for_ci {
+        checks.iter().filter_map(|c| c.completed_at).max()
+    } else {
+        None
+    };
+    let waiting_since = [
+        Some(latest_feedback_at),
+        latest_attempt_at,
+        ci_ready_at,
+        reset_at,
+    ]
+    .into_iter()
+    .flatten()
+    .max()?;
+
+    let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+    let elapsed_ms = now.signed_duration_since(waiting_since).num_milliseconds();
+    if elapsed_ms < timeout_ms {
+        return None;
+    }
+
+    let waited_seconds = u64::try_from(elapsed_ms / 1000).unwrap_or(0);
+    Some(BlockingAgentReviewerTimeout {
+        blocking_reviewers: active_agent_cr.iter().map(|r| r.author.clone()).collect(),
+        all_blocking_reviews: active_cr.iter().map(|r| (r.author.clone(), r.id)).collect(),
+        waiting_since,
+        waited_seconds,
+    })
 }
 
 /// Returns `true` when `active_changes_requested` is non-empty and every active
@@ -3126,5 +3334,371 @@ index 1111111..2222222 100644
         assert!(!entries[3].resolved);
         assert!(entries[4].body.contains("`review:501`"));
         assert!(entries[5].body.contains("`review:503`"));
+    }
+
+    #[test]
+    fn active_agent_changes_requested_reviews_and_exclusion_distinguish_bots_from_humans() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 5, 0).unwrap();
+
+        let reviews = vec![
+            // Active bot CHANGES_REQUESTED
+            PrReview {
+                id: 1,
+                author: "timfpark-agent-alejandro[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Fix issue".to_string(),
+                submitted_at: Some(t1),
+            },
+            // Active human CHANGES_REQUESTED (must NOT be classified as agent/bot)
+            PrReview {
+                id: 2,
+                author: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Human note".to_string(),
+                submitted_at: Some(t1),
+            },
+            // Superseded bot CHANGES_REQUESTED
+            PrReview {
+                id: 3,
+                author: "timfpark-agent-diego[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(SHA_1.to_string()),
+                body: "Old issue".to_string(),
+                submitted_at: Some(t1),
+            },
+            PrReview {
+                id: 4,
+                author: "timfpark-agent-diego[bot]".to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "APPROVED".to_string(),
+                commit_id: Some(SHA_2.to_string()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(t2),
+            },
+        ];
+
+        let agent_cr =
+            active_agent_changes_requested_reviews("timfpark-agent-beatriz[bot]", &reviews);
+        assert_eq!(agent_cr.len(), 1);
+        assert_eq!(agent_cr[0].id, 1);
+
+        // Excluding Alejandro treats Alejandro's own prior CR as superseded (read-lag safety).
+        assert!(!has_other_active_agent_changes_requested(
+            "timfpark-agent-beatriz[bot]",
+            Some("TIMFPARK-AGENT-ALEJANDRO[BOT]"),
+            &reviews,
+        ));
+        // Excluding Carlos still detects Alejandro as another active blocking agent.
+        assert!(has_other_active_agent_changes_requested(
+            "timfpark-agent-beatriz[bot]",
+            Some("timfpark-agent-carlos[bot]"),
+            &reviews,
+        ));
+        // When only a human has active CHANGES_REQUESTED, no active agent blocks.
+        let human_only = vec![reviews[1].clone()];
+        assert!(!has_other_active_agent_changes_requested(
+            "timfpark-agent-beatriz[bot]",
+            Some("timfpark-agent-carlos[bot]"),
+            &human_only,
+        ));
+    }
+
+    #[test]
+    fn evaluate_tier2_review_decision_routes_rereviews_and_guards_stale_reconciliation() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 10, 10, 10, 0).unwrap();
+        let author = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+        let diego = "timfpark-agent-diego[bot]";
+
+        let alejandro_cr = PrReview {
+            id: 10,
+            author: alejandro.to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Fix bug".to_string(),
+            submitted_at: Some(t1),
+        };
+        let carlos_approve_sha2 = PrReview {
+            id: 11,
+            author: carlos.to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "APPROVED".to_string(),
+            commit_id: Some(SHA_2.to_string()),
+            body: "LGTM".to_string(),
+            submitted_at: Some(t2),
+        };
+        let human_cr = PrReview {
+            id: 12,
+            author: "human-alice".to_string(),
+            author_association: AuthorAssociation::Owner,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Needs docs".to_string(),
+            submitted_at: Some(t1),
+        };
+
+        // required_approvals == 1, Alejandro has active CR, 0 approvals on SHA_2:
+        // Carlos defers to Alejandro; Alejandro claims as active CR re-review.
+        let reviews_cr_only = vec![alejandro_cr.clone()];
+        assert_eq!(
+            evaluate_tier2_review_decision(carlos, author, SHA_2, 1, &reviews_cr_only),
+            Tier2ReviewDecision::DeferToBlockingAgentReviewers {
+                blocking_reviewers: vec![alejandro.to_string()],
+            }
+        );
+        assert_eq!(
+            evaluate_tier2_review_decision(alejandro, author, SHA_2, 1, &reviews_cr_only),
+            Tier2ReviewDecision::Claim {
+                is_active_changes_requested_rereview: true,
+            }
+        );
+
+        // required_approvals == 1, Carlos already approved SHA_2 while Alejandro still has CR:
+        // Carlos skips WITHOUT stripping needs-review; Alejandro STILL claims despite 1/1 approval.
+        let reviews_race = vec![alejandro_cr.clone(), carlos_approve_sha2.clone()];
+        assert_eq!(
+            evaluate_tier2_review_decision(carlos, author, SHA_2, 1, &reviews_race),
+            Tier2ReviewDecision::SkipAlreadyApproved {
+                approvals_count: 1,
+                reconcile_stale_needs_review: false,
+            }
+        );
+        assert_eq!(
+            evaluate_tier2_review_decision(alejandro, author, SHA_2, 1, &reviews_race),
+            Tier2ReviewDecision::Claim {
+                is_active_changes_requested_rereview: true,
+            }
+        );
+
+        // required_approvals == 2, Alejandro has CR, 0 approvals:
+        // Carlos CAN claim the 2nd independent approval slot (0 + 1 < 2).
+        assert_eq!(
+            evaluate_tier2_review_decision(carlos, author, SHA_2, 2, &reviews_cr_only),
+            Tier2ReviewDecision::Claim {
+                is_active_changes_requested_rereview: false,
+            }
+        );
+        // Once Carlos approves (1/2) while Alejandro still has CR:
+        // Diego defers (1 + 1 >= 2), Carlos skips without stripping needs-review, Alejandro claims.
+        assert_eq!(
+            evaluate_tier2_review_decision(diego, author, SHA_2, 2, &reviews_race),
+            Tier2ReviewDecision::DeferToBlockingAgentReviewers {
+                blocking_reviewers: vec![alejandro.to_string()],
+            }
+        );
+        assert_eq!(
+            evaluate_tier2_review_decision(carlos, author, SHA_2, 2, &reviews_race),
+            Tier2ReviewDecision::SkipAlreadyApproved {
+                approvals_count: 1,
+                reconcile_stale_needs_review: false,
+            }
+        );
+
+        // Human CHANGES_REQUESTED only: Carlos claims when unapproved, and reconciles stale
+        // needs-review once required_approvals is satisfied so Stage 5a escalates to human.
+        assert_eq!(
+            evaluate_tier2_review_decision(
+                carlos,
+                author,
+                SHA_2,
+                1,
+                std::slice::from_ref(&human_cr)
+            ),
+            Tier2ReviewDecision::Claim {
+                is_active_changes_requested_rereview: false,
+            }
+        );
+        let reviews_human_and_carlos = vec![human_cr, carlos_approve_sha2];
+        assert_eq!(
+            evaluate_tier2_review_decision(carlos, author, SHA_2, 1, &reviews_human_and_carlos),
+            Tier2ReviewDecision::SkipAlreadyApproved {
+                approvals_count: 1,
+                reconcile_stale_needs_review: true,
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_blocking_agent_reviewer_timeout_bounds_offline_reviewers_and_respects_claims_and_resets()
+     {
+        let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let author = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let timeout = Duration::from_mins(15);
+
+        let reviews = vec![PrReview {
+            id: 6_341_762_152,
+            author: alejandro.to_string(),
+            author_association: AuthorAssociation::Contributor,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Fix three findings".to_string(),
+            submitted_at: Some(ts("2026-12-10T10:00:00Z")),
+        }];
+        let feedback_comment = PrConversationComment {
+            id: "fb-1".to_string(),
+            author_login: author.to_string(),
+            author_association: AuthorAssociation::Contributor,
+            created_at: ts("2026-12-10T10:05:00Z"),
+            body: format!(
+                "Addressed.\n<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_2} from={SHA_1} agent={author} -->"
+            ),
+        };
+        let checks = vec![CheckRunInfo {
+            id: 1,
+            name: "CI".to_string(),
+            workflow_name: None,
+            status: "completed".to_string(),
+            conclusion: Some("success".to_string()),
+            started_at: Some(ts("2026-12-10T10:05:30Z")),
+            completed_at: Some(ts("2026-12-10T10:07:00Z")),
+            run_id: Some(10),
+            run_attempt: 1,
+            runner_label: None,
+        }];
+
+        // Without any author type=feedback marker, do not time out.
+        assert_eq!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &reviews,
+                &[],
+                None,
+                &checks,
+                true,
+                ts("2026-12-10T10:30:00Z"),
+                timeout,
+            ),
+            None
+        );
+
+        // Before 15m from CI ready (10:07 + 900s = 10:22): not timed out at 10:21:59.
+        let comments = vec![feedback_comment.clone()];
+        assert_eq!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &reviews,
+                &comments,
+                None,
+                &checks,
+                true,
+                ts("2026-12-10T10:21:59Z"),
+                timeout,
+            ),
+            None
+        );
+
+        // At 10:22:00 (900s after CI ready): timed out!
+        let timed_out = evaluate_blocking_agent_reviewer_timeout(
+            author,
+            SHA_2,
+            &reviews,
+            &comments,
+            None,
+            &checks,
+            true,
+            ts("2026-12-10T10:22:00Z"),
+            timeout,
+        )
+        .expect("should time out at 900s");
+        assert_eq!(timed_out.blocking_reviewers, vec![alejandro.to_string()]);
+        assert_eq!(
+            timed_out.all_blocking_reviews,
+            vec![(alejandro.to_string(), 6_341_762_152)]
+        );
+        assert_eq!(timed_out.waiting_since, ts("2026-12-10T10:07:00Z"));
+        assert_eq!(timed_out.waited_seconds, 900);
+
+        // Active (non-expired) review claim suppresses timeout even after 10:22:00.
+        let mut comments_with_active_claim = comments.clone();
+        comments_with_active_claim.push(PrConversationComment {
+            id: "claim-1".to_string(),
+            author_login: alejandro.to_string(),
+            author_association: AuthorAssociation::Contributor,
+            created_at: ts("2026-12-10T10:20:00Z"),
+            body: format!(
+                "<!-- fabrica:review-claim v=1 agent={alejandro} sha={SHA_2} state=claimed -->"
+            ),
+        });
+        assert_eq!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &reviews,
+                &comments_with_active_claim,
+                None,
+                &checks,
+                true,
+                ts("2026-12-10T10:25:00Z"),
+                timeout,
+            ),
+            None
+        );
+
+        // Human needs-human reset at 10:20:00 restarts the wait window (expires at 10:35:00).
+        assert_eq!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &reviews,
+                &comments,
+                Some(ts("2026-12-10T10:20:00Z")),
+                &checks,
+                true,
+                ts("2026-12-10T10:34:59Z"),
+                timeout,
+            ),
+            None
+        );
+        assert!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &reviews,
+                &comments,
+                Some(ts("2026-12-10T10:20:00Z")),
+                &checks,
+                true,
+                ts("2026-12-10T10:35:00Z"),
+                timeout,
+            )
+            .is_some()
+        );
+
+        // Human-only CHANGES_REQUESTED never triggers automated agent timeout.
+        let human_reviews = vec![PrReview {
+            id: 99,
+            author: "human-alice".to_string(),
+            author_association: AuthorAssociation::Owner,
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(SHA_1.to_string()),
+            body: "Needs docs".to_string(),
+            submitted_at: Some(ts("2026-12-10T10:00:00Z")),
+        }];
+        assert_eq!(
+            evaluate_blocking_agent_reviewer_timeout(
+                author,
+                SHA_2,
+                &human_reviews,
+                &comments,
+                None,
+                &checks,
+                true,
+                ts("2026-12-10T12:00:00Z"),
+                timeout,
+            ),
+            None
+        );
     }
 }

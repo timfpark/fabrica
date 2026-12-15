@@ -13,7 +13,7 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     ReviewSubmissionOutcome, build_review_submission, build_stage4_review_context_entries,
     count_distinct_peer_approvals, format_review_escalation_comment, format_review_failure_comment,
-    parse_diff_commentable_lines,
+    has_other_active_agent_changes_requested, parse_diff_commentable_lines,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -380,7 +380,12 @@ impl IssueAgentRunner {
                     approvers.insert(self.ctx.agent_login.trim().to_ascii_lowercase());
                 }
                 let count = approvers.len();
-                let met = count >= usize::from(required_approvals);
+                let other_agent_blocking = has_other_active_agent_changes_requested(
+                    &pr_author,
+                    Some(&self.ctx.agent_login),
+                    &reviews,
+                );
+                let met = count >= usize::from(required_approvals) && !other_agent_blocking;
                 if met {
                     self.ports
                         .github

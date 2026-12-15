@@ -489,6 +489,36 @@ pub fn latest_author_feedback_marker_at(
     comments: &[PrConversationComment],
     reset_at: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
+    latest_author_attempt_marker_matching(pr_author, comments, reset_at, |t| {
+        t == AttemptType::Feedback
+    })
+}
+
+/// Returns the latest server-authored GitHub comment `created_at` timestamp among comments
+/// posted by `pr_author` containing any valid author-owned `AttemptMarker`
+/// (`feedback`, `ci_fix`, or `sync`) within the active `needs-human` reset window.
+pub fn latest_author_attempt_marker_at(
+    pr_author: &str,
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    latest_author_attempt_marker_matching(pr_author, comments, reset_at, |t| {
+        matches!(
+            t,
+            AttemptType::Feedback | AttemptType::CiFix | AttemptType::Sync
+        )
+    })
+}
+
+fn latest_author_attempt_marker_matching<F>(
+    pr_author: &str,
+    comments: &[PrConversationComment],
+    reset_at: Option<DateTime<Utc>>,
+    matches_type: F,
+) -> Option<DateTime<Utc>>
+where
+    F: Fn(AttemptType) -> bool,
+{
     let pr_author_trimmed = pr_author.trim();
     if pr_author_trimmed.is_empty() {
         return None;
@@ -506,7 +536,7 @@ pub fn latest_author_feedback_marker_at(
         .filter(|comment| {
             parse_attempt_markers(&comment.body)
                 .into_iter()
-                .any(|marker| marker.attempt_type == AttemptType::Feedback)
+                .any(|marker| matches_type(marker.attempt_type))
         })
         .map(|comment| comment.created_at)
         .max()

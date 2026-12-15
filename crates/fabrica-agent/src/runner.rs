@@ -1,24 +1,26 @@
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
-    AgentIssue, AgentPortError, AgentRuntimePort, BacklogMutationStatus, BacklogPort,
-    BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
-    LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
-    LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
-    StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
-    extract_decision_summary, extract_subsystems_from_issue_body, format_escalation_comment,
-    format_pr_body, format_readiness_already_resolved_comment,
-    format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
-    is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
-    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
+    AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
+    BacklogPort, BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort,
+    GitWorkspacePort, LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
+    LocalCheckRunnerPort, LocalGateCommandResult, OwnershipVerification, StageRunError,
+    StageRunRequest, StageRunResult, StageRunnerPort, TIER1_EXCLUDED_LABELS,
+    count_conwip_active_items, count_extra_conwip_pr_items, extract_decision_summary,
+    extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
+    format_readiness_already_resolved_comment, format_readiness_clarification_comment,
+    format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier3_claim,
+    is_issue_resumable_in_tier1, pr_links_issue, resolve_pr_title, select_relevant_adr_paths,
+    verify_sole_ownership,
 };
-use fabrica_core::attempt::AttemptMarker;
+use fabrica_core::attempt::{AttemptMarker, compute_pr_attempt_counts};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, ReviewClaimMarker, ReviewClaimState, active_review_claims,
-    count_distinct_peer_approvals, find_timed_out_pr_assignees, has_peer_active_approval,
-    is_authored_pr_actionable, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    summarize_check_runs, verify_bot_review_claim_winner,
+    CheckRunInfo, CiCheckStatus, CiChecksSummary, ReviewClaimMarker, ReviewClaimState,
+    Tier2ReviewDecision, active_agent_changes_requested_reviews, active_review_claims,
+    evaluate_blocking_agent_reviewer_timeout, evaluate_tier2_review_decision,
+    find_timed_out_pr_assignees, is_authored_pr_actionable, is_interrupted_peer_review,
+    is_peer_pr_candidate_for_tier2, summarize_check_runs, verify_bot_review_claim_winner,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -568,8 +570,22 @@ impl IssueAgentRunner {
                 .await?;
             let ci_summary = summarize_check_runs(&checks);
 
-            // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2.
+            // Skip authored PRs still awaiting CI completion or peer review so author can service
+            // Tier 2, unless an active `CHANGES_REQUESTED` automated agent/bot reviewer has timed
+            // out beyond `polling.review_claim_timeout_seconds`.
             if !is_authored_pr_actionable(linked_pr, &ci_summary) {
+                if let Some(escalated) = self
+                    .maybe_escalate_timed_out_blocking_agent_reviewer(
+                        issue_number,
+                        linked_pr,
+                        &checks,
+                        &ci_summary,
+                        claim_timeout,
+                    )
+                    .await?
+                {
+                    return Ok(escalated);
+                }
                 continue;
             }
 
@@ -679,25 +695,29 @@ impl IssueAgentRunner {
                 Vec::new()
             };
 
-            // Skip PRs `@me` already approved on `headRefOid` whenever peer approvals are required,
-            // and reconcile stale `needs-review` if required distinct peer approvals are already met.
+            // Route re-reviews to active `CHANGES_REQUESTED` automated agent/bot reviewers,
+            // skip PRs `@me` already approved on `headRefOid`, and reconcile stale `needs-review`
+            // only when required distinct peer approvals are met and no other agent/bot holds an
+            // active `CHANGES_REQUESTED` review.
             let pr_author = candidate_pr.author.as_deref().unwrap_or("");
-            if self.config.review.required_approvals >= 1 {
-                let reviews = self
-                    .ports
-                    .github
-                    .get_pr_reviews(&self.ctx.repo, candidate_pr.number)
-                    .await?;
-                if has_peer_active_approval(
-                    &self.ctx.agent_login,
-                    pr_author,
-                    &candidate_pr.head_sha,
-                    &reviews,
-                ) {
-                    let approvals_count =
-                        count_distinct_peer_approvals(pr_author, &candidate_pr.head_sha, &reviews)
-                            .len();
-                    if approvals_count >= usize::from(self.config.review.required_approvals)
+            let reviews = self
+                .ports
+                .github
+                .get_pr_reviews(&self.ctx.repo, candidate_pr.number)
+                .await?;
+            match evaluate_tier2_review_decision(
+                &self.ctx.agent_login,
+                pr_author,
+                &candidate_pr.head_sha,
+                self.config.review.required_approvals,
+                &reviews,
+            ) {
+                Tier2ReviewDecision::Claim { .. } => {}
+                Tier2ReviewDecision::SkipAlreadyApproved {
+                    approvals_count,
+                    reconcile_stale_needs_review,
+                } => {
+                    if reconcile_stale_needs_review
                         && let Err(err) = self
                             .ports
                             .github
@@ -727,6 +747,26 @@ impl IssueAgentRunner {
                             fields,
                         ));
                     }
+                    continue;
+                }
+                Tier2ReviewDecision::DeferToBlockingAgentReviewers { blocking_reviewers } => {
+                    let issue_num = Self::resolve_pr_issue_number(candidate_pr);
+                    let mut corr =
+                        self.pr_corr(issue_num, candidate_pr.number, Some(Stage::Review));
+                    corr.head_sha = Some(candidate_pr.head_sha.clone());
+                    let mut fields = Map::new();
+                    fields.insert("blocking_reviewers".to_string(), json!(blocking_reviewers));
+                    fields.insert(
+                        "required_approvals".to_string(),
+                        json!(self.config.review.required_approvals),
+                    );
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Debug,
+                        "review.deferred_to_blocking_reviewer",
+                        &corr,
+                        self.ports.runtime.now_utc(),
+                        fields,
+                    ));
                     continue;
                 }
             }
@@ -1213,6 +1253,215 @@ impl IssueAgentRunner {
             return Ok(Some(live));
         }
         Ok(self.ctx.gh_token.clone())
+    }
+
+    pub(crate) async fn maybe_escalate_timed_out_blocking_agent_reviewer(
+        &mut self,
+        issue_number: u64,
+        linked_pr: &AgentPullRequest,
+        checks: &[CheckRunInfo],
+        ci_summary: &CiChecksSummary,
+        claim_timeout: Duration,
+    ) -> Result<Option<CycleOutcome>, AgentError> {
+        if !has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_REVIEW])
+            || has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
+        {
+            return Ok(None);
+        }
+        if self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed {
+            return Ok(None);
+        }
+
+        let pr_author = linked_pr.author.as_deref().unwrap_or(&self.ctx.agent_login);
+        let reviews = self
+            .ports
+            .github
+            .get_pr_reviews(&self.ctx.repo, linked_pr.number)
+            .await?;
+        if active_agent_changes_requested_reviews(pr_author, &reviews).is_empty() {
+            return Ok(None);
+        }
+
+        let now = self.ports.runtime.now_utc();
+        if !linked_pr.assignees.is_empty() {
+            let timeline = self
+                .ports
+                .github
+                .get_issue_assignment_timeline(&self.ctx.repo, linked_pr.number)
+                .await?;
+            if find_timed_out_pr_assignees(&linked_pr.assignees, &timeline, now, claim_timeout)
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+
+        let comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, linked_pr.number)
+            .await?;
+        let unlabels = self
+            .ports
+            .github
+            .get_needs_human_unlabel_events(&self.ctx.repo, linked_pr.number)
+            .await?;
+        let counts =
+            compute_pr_attempt_counts(pr_author, &linked_pr.head_sha, &comments, &unlabels, &[]);
+
+        if evaluate_blocking_agent_reviewer_timeout(
+            pr_author,
+            &linked_pr.head_sha,
+            &reviews,
+            &comments,
+            counts.reset_at,
+            checks,
+            self.config.review.wait_for_ci,
+            now,
+            claim_timeout,
+        )
+        .is_none()
+        {
+            return Ok(None);
+        }
+
+        // Re-check live PR and review state before escalating to avoid racing with a
+        // blocking reviewer who just claimed or submitted an approval.
+        self.refresh_config_from_origin_main()?;
+        let live_detail = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, linked_pr.number)
+            .await?;
+        if !live_detail.pr.state.eq_ignore_ascii_case("open")
+            || has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_HUMAN])
+            || !has_any_label_ci(&live_detail.pr.labels, &[LABEL_NEEDS_REVIEW])
+            || !live_detail
+                .pr
+                .head_sha
+                .eq_ignore_ascii_case(&linked_pr.head_sha)
+        {
+            return Ok(None);
+        }
+
+        let live_now = self.ports.runtime.now_utc();
+        let live_timeout_budget =
+            Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+        if !live_detail.pr.assignees.is_empty() {
+            let live_timeline = self
+                .ports
+                .github
+                .get_issue_assignment_timeline(&self.ctx.repo, live_detail.pr.number)
+                .await?;
+            if find_timed_out_pr_assignees(
+                &live_detail.pr.assignees,
+                &live_timeline,
+                live_now,
+                live_timeout_budget,
+            )
+            .is_none()
+            {
+                return Ok(None);
+            }
+        }
+
+        let live_author = live_detail
+            .pr
+            .author
+            .as_deref()
+            .unwrap_or(&self.ctx.agent_login);
+        let live_reviews = self
+            .ports
+            .github
+            .get_pr_reviews(&self.ctx.repo, live_detail.pr.number)
+            .await?;
+        let live_comments = self
+            .ports
+            .github
+            .get_pr_conversation_comments(&self.ctx.repo, live_detail.pr.number)
+            .await?;
+        let live_unlabels = self
+            .ports
+            .github
+            .get_needs_human_unlabel_events(&self.ctx.repo, live_detail.pr.number)
+            .await?;
+        let live_counts = compute_pr_attempt_counts(
+            live_author,
+            &live_detail.pr.head_sha,
+            &live_comments,
+            &live_unlabels,
+            &[],
+        );
+
+        let Some(timeout_info) = evaluate_blocking_agent_reviewer_timeout(
+            live_author,
+            &live_detail.pr.head_sha,
+            &live_reviews,
+            &live_comments,
+            live_counts.reset_at,
+            checks,
+            self.config.review.wait_for_ci,
+            live_now,
+            live_timeout_budget,
+        ) else {
+            return Ok(None);
+        };
+
+        let mut corr = self.pr_corr(
+            Some(issue_number),
+            live_detail.pr.number,
+            Some(Stage::Feedback),
+        );
+        corr.head_sha = Some(live_detail.pr.head_sha.clone());
+        let mut fields = Map::new();
+        fields.insert(
+            "blocking_reviewers".to_string(),
+            json!(timeout_info.blocking_reviewers),
+        );
+        fields.insert(
+            "waited_seconds".to_string(),
+            json!(timeout_info.waited_seconds),
+        );
+        fields.insert(
+            "timeout_seconds".to_string(),
+            json!(self.config.polling.review_claim_timeout_seconds),
+        );
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Warn,
+            "review.blocking_reviewer_timeout",
+            &corr,
+            live_now,
+            fields,
+        ));
+
+        let reviewers = timeout_info
+            .all_blocking_reviews
+            .iter()
+            .map(|(author, id)| format!("@{author} (`review:{id}`)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = format!(
+            "PR #{} (`{}`) has waited {}s (exceeding polling.review_claim_timeout_seconds={}s) for active CHANGES_REQUESTED automated reviewer(s) ({reviewers}) to re-review after Stage 5a feedback was addressed. The blocking agent reviewer may be offline or removed from the pool; an operator must restore the reviewer, dismiss the stale CHANGES_REQUESTED review, or approve/merge manually.",
+            live_detail.pr.number,
+            live_detail.pr.head_sha,
+            timeout_info.waited_seconds,
+            self.config.polling.review_claim_timeout_seconds,
+        );
+        let issue_budget = IssueCreditBudget::new(
+            self.config.limits.max_credits_per_issue,
+            live_counts.cumulative_credits,
+        );
+        let outcome = self
+            .escalate_pr_to_human(
+                issue_number,
+                live_detail.pr.number,
+                Stage::Feedback,
+                "changes_requested_awaiting_reviewer",
+                &detail,
+                &issue_budget,
+            )
+            .await?;
+        Ok(Some(outcome))
     }
 
     pub(crate) async fn release_peer_review_claim(&self, pr_number: u64, head_sha: &str) {
@@ -15185,6 +15434,820 @@ mod tests {
                 verdict: ReviewVerdict::Approve,
                 needs_review_removed: true,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn tier2_routes_rereview_to_active_changes_requested_agent_under_required_approvals_one()
+    {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(363, base_issue(363, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            421,
+            363,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.pr_reviews.insert(
+            421,
+            vec![PrReview {
+                id: 6_341_762_152,
+                author: alejandro.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Please address three findings.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_conversation_comments.insert(
+            421,
+            vec![PrConversationComment {
+                id: "fb-1".to_string(),
+                author_login: beatriz.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 5, 0).unwrap(),
+                body: format!(
+                    "Addressed.\n<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_2} from={sha_1} agent={beatriz} -->"
+                ),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let empty_backlog = || {
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([363]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            )
+        };
+
+        // 1. Carlos polls Tier 2 first: MUST defer to Alejandro and leave needs-review intact.
+        github.0.lock().unwrap().comment_author = Some(carlos.to_string());
+        let carlos_telemetry = RecordingTelemetry::new();
+        let mut carlos_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                panic!("Carlos must not steal Stage 4 re-review from Alejandro")
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            carlos_telemetry.clone(),
+        );
+        carlos_runner.ctx.agent_login = carlos.to_string();
+
+        let carlos_outcome = carlos_runner.run_once().await.unwrap();
+        assert_eq!(carlos_outcome, CycleOutcome::Idle);
+        {
+            let guard = github.0.lock().unwrap();
+            assert_eq!(guard.submitted_reviews.len(), 0);
+            let pr = guard.open_prs.iter().find(|p| p.number == 421).unwrap();
+            assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        }
+        assert!(
+            carlos_telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "review.deferred_to_blocking_reviewer"),
+            "Carlos should emit review.deferred_to_blocking_reviewer telemetry"
+        );
+
+        // 2. Alejandro polls Tier 2: claims PR, approves sha_2, and clears needs-review
+        // (even under read lag where get_pr_reviews still returns Alejandro's prior CR).
+        github.0.lock().unwrap().comment_author = Some(alejandro.to_string());
+        let mut alejandro_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "All findings addressed.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        alejandro_runner.ctx.agent_login = alejandro.to_string();
+
+        let alejandro_outcome = alejandro_runner.run_once().await.unwrap();
+        assert_eq!(
+            alejandro_outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 421,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        assert_eq!(guard.submitted_reviews.len(), 1);
+        let pr = guard.open_prs.iter().find(|p| p.number == 421).unwrap();
+        assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+    }
+
+    #[tokio::test]
+    async fn tier2_preserves_needs_review_when_peer_approved_while_blocking_agent_active_and_allows_blocking_agent_rereview()
+     {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(363, base_issue(363, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            421,
+            363,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        // Existing approval race: Carlos already approved sha_2 while Alejandro still holds active CR.
+        gh_state.pr_reviews.insert(
+            421,
+            vec![
+                PrReview {
+                    id: 6_341_762_152,
+                    author: alejandro.to_string(),
+                    author_association: AuthorAssociation::Contributor,
+                    state: "CHANGES_REQUESTED".to_string(),
+                    commit_id: Some(sha_1),
+                    body: "Fix three findings.".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+                },
+                PrReview {
+                    id: 6_341_762_999,
+                    author: carlos.to_string(),
+                    author_association: AuthorAssociation::Contributor,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_2.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 10, 0).unwrap()),
+                },
+            ],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let empty_backlog = || {
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([363]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            )
+        };
+
+        // 1. Carlos polls Tier 2: already approved sha_2, MUST NOT strip needs-review as stale!
+        github.0.lock().unwrap().comment_author = Some(carlos.to_string());
+        let mut carlos_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                panic!("Carlos already approved sha_2 and must not run Stage 4")
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        carlos_runner.ctx.agent_login = carlos.to_string();
+
+        assert_eq!(carlos_runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        {
+            let guard = github.0.lock().unwrap();
+            let pr = guard.open_prs.iter().find(|p| p.number == 421).unwrap();
+            assert!(
+                pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW),
+                "Carlos must not strip needs-review while Alejandro still holds active CHANGES_REQUESTED"
+            );
+            assert!(
+                !guard
+                    .removed_labels
+                    .contains(&(421, LABEL_NEEDS_REVIEW.to_string()))
+            );
+        }
+
+        // 2. Alejandro polls Tier 2: eligible to claim and approve despite Carlos's 1/1 approval.
+        github.0.lock().unwrap().comment_author = Some(alejandro.to_string());
+        let mut alejandro_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Findings cleared.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        alejandro_runner.ctx.agent_login = alejandro.to_string();
+
+        assert_eq!(
+            alejandro_runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 421,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr = guard.open_prs.iter().find(|p| p.number == 421).unwrap();
+        assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+    }
+
+    #[tokio::test]
+    async fn tier2_and_stage4_required_approvals_two_preserve_needs_review_until_blocking_agent_approves()
+     {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+        let diego = "timfpark-agent-diego[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(363, base_issue(363, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            422,
+            363,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.pr_reviews.insert(
+            422,
+            vec![PrReview {
+                id: 7001,
+                author: alejandro.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1),
+                body: "Fix edge case.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let empty_backlog = || {
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([363]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            )
+        };
+        let mut cfg = FabricaConfig::default();
+        cfg.review.required_approvals = 2;
+
+        // 1. Carlos claims 2nd independent approval slot (0 + 1 < 2), approves (1/2), keeps needs-review.
+        github.0.lock().unwrap().comment_author = Some(carlos.to_string());
+        let mut carlos_runner = make_runner(
+            cfg.clone(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Looks good.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        carlos_runner.ctx.agent_login = carlos.to_string();
+
+        assert_eq!(
+            carlos_runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 422,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: false,
+            }
+        );
+        {
+            let mut guard = github.0.lock().unwrap();
+            let pr = guard.open_prs.iter().find(|p| p.number == 422).unwrap();
+            assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+            // Persist Carlos's approval into pr_reviews for subsequent peer cycles.
+            guard.pr_reviews.get_mut(&422).unwrap().push(PrReview {
+                id: 7002,
+                author: carlos.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_2.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap()),
+            });
+        }
+
+        // 2. Diego polls Tier 2: defers because Carlos (1) + Alejandro (1) >= 2.
+        github.0.lock().unwrap().comment_author = Some(diego.to_string());
+        let mut diego_runner = make_runner(
+            cfg.clone(),
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                panic!("Diego must defer to Alejandro once 1 approval + 1 blocking CR == 2")
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        diego_runner.ctx.agent_login = diego.to_string();
+        assert_eq!(diego_runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        // 3. Alejandro polls Tier 2: claims, approves (2/2), supersedes CR, removes needs-review!
+        github.0.lock().unwrap().comment_author = Some(alejandro.to_string());
+        let mut alejandro_runner = make_runner(
+            cfg,
+            github.clone(),
+            empty_backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Edge case fixed.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        alejandro_runner.ctx.agent_login = alejandro.to_string();
+
+        assert_eq!(
+            alejandro_runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 422,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr = guard.open_prs.iter().find(|p| p.number == 422).unwrap();
+        assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+    }
+
+    #[tokio::test]
+    async fn stage4_and_tier2_remove_needs_review_when_only_human_holds_active_changes_requested_so_stage5a_escalates()
+     {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(364, base_issue(364, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            423,
+            364,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.check_runs.insert(
+            sha_2.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.pr_reviews.insert(
+            423,
+            vec![PrReview {
+                id: 8001,
+                author: "human-reviewer".to_string(),
+                author_association: AuthorAssociation::Owner,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Please clarify README.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_conversation_comments.insert(
+            423,
+            vec![PrConversationComment {
+                id: "fb-1".to_string(),
+                author_login: beatriz.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 5, 0).unwrap(),
+                body: format!(
+                    "Clarified README.\n<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_2} from={sha_1} agent={beatriz} -->"
+                ),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let backlog = || {
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([364]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            )
+        };
+
+        // 1. Carlos claims Tier 2 and approves sha_2 -> MUST remove needs-review even though
+        // human-reviewer still holds active CHANGES_REQUESTED.
+        github.0.lock().unwrap().comment_author = Some(carlos.to_string());
+        let mut carlos_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Peer approval.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        carlos_runner.ctx.agent_login = carlos.to_string();
+
+        assert_eq!(
+            carlos_runner.run_once().await.unwrap(),
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 423,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: true,
+            }
+        );
+        {
+            let mut guard = github.0.lock().unwrap();
+            let pr = guard.open_prs.iter().find(|p| p.number == 423).unwrap();
+            assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+            guard.pr_reviews.get_mut(&423).unwrap().push(PrReview {
+                id: 8002,
+                author: carlos.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha_2.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 15, 0).unwrap()),
+            });
+        }
+
+        // 2. Beatriz resumes in Tier 1c -> Stage 5a escalates changes_requested_awaiting_reviewer to human.
+        github.0.lock().unwrap().comment_author = Some(beatriz.to_string());
+        let mut beatriz_runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            backlog(),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        beatriz_runner.ctx.agent_login = beatriz.to_string();
+
+        assert_eq!(
+            beatriz_runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 364,
+                reason_code: "changes_requested_awaiting_reviewer".to_string(),
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr = guard.open_prs.iter().find(|p| p.number == 423).unwrap();
+        assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn tier1c_escalates_authored_pr_when_blocking_agent_reviewer_is_offline_past_timeout() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(365, base_issue(365, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            424,
+            365,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        let mut ci_check = make_check(1, "CI", "completed", Some("success"), Some(10));
+        ci_check.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 7, 0).unwrap());
+        gh_state.check_runs.insert(sha_2.clone(), vec![ci_check]);
+        gh_state.pr_reviews.insert(
+            424,
+            vec![PrReview {
+                id: 9001,
+                author: alejandro.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1.clone()),
+                body: "Fix issue.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+        gh_state.pr_conversation_comments.insert(
+            424,
+            vec![PrConversationComment {
+                id: "fb-1".to_string(),
+                author_login: beatriz.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 5, 0).unwrap(),
+                body: format!(
+                    "Fixed.\n<!-- fabrica:attempt v=1 type=feedback count=1 head={sha_2} from={sha_1} agent={beatriz} -->"
+                ),
+            }],
+        );
+        gh_state.comment_author = Some(beatriz.to_string());
+
+        let github = FakeGitHub::new(gh_state);
+        let runtime = FakeRuntime::new();
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.review_claim_timeout_seconds = 900; // 15m
+
+        let mut beatriz_runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([365]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                }],
+            ),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            runtime.clone(),
+            telemetry.clone(),
+        );
+        beatriz_runner.ctx.agent_login = beatriz.to_string();
+
+        // A. Before timeout (14:20 < 14:07 + 15m = 14:22): must stay waiting in needs-review.
+        *runtime.now.lock().unwrap() = Utc.with_ymd_and_hms(2026, 12, 10, 14, 20, 0).unwrap();
+        assert_eq!(beatriz_runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert!(
+            github
+                .0
+                .lock()
+                .unwrap()
+                .open_prs
+                .iter()
+                .find(|p| p.number == 424)
+                .unwrap()
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_REVIEW)
+        );
+
+        // B. Past timeout (14:25), while Alejandro holds an active review claim from 14:20: must NOT escalate!
+        github
+            .0
+            .lock()
+            .unwrap()
+            .pr_conversation_comments
+            .get_mut(&424)
+            .unwrap()
+            .push(PrConversationComment {
+                id: "claim-1".to_string(),
+                author_login: alejandro.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 20, 0).unwrap(),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent={alejandro} sha={sha_2} state=claimed -->"
+                ),
+            });
+        *runtime.now.lock().unwrap() = Utc.with_ymd_and_hms(2026, 12, 10, 14, 25, 0).unwrap();
+        assert_eq!(beatriz_runner.run_once().await.unwrap(), CycleOutcome::Idle);
+
+        // C. Once claim expires (14:36 >= 14:20 + 15m) with Alejandro still offline: MUST escalate!
+        *runtime.now.lock().unwrap() = Utc.with_ymd_and_hms(2026, 12, 10, 14, 36, 0).unwrap();
+        assert_eq!(
+            beatriz_runner.run_once().await.unwrap(),
+            CycleOutcome::Escalated {
+                issue_number: 365,
+                reason_code: "changes_requested_awaiting_reviewer".to_string(),
+            }
+        );
+
+        let guard = github.0.lock().unwrap();
+        let pr = guard.open_prs.iter().find(|p| p.number == 424).unwrap();
+        assert!(!pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(pr.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            guard.posted_comments.iter().any(|(num, body)| {
+                *num == 424 && body.contains(alejandro) && body.contains("review:9001")
+            }),
+            "escalation comment must identify the offline blocking agent reviewer"
+        );
+        let evs = telemetry.events();
+        assert!(
+            evs.iter()
+                .any(|e| e.event == "review.blocking_reviewer_timeout" && e.level == LogLevel::Warn),
+            "expected review.blocking_reviewer_timeout warning telemetry"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage4_approve_preserves_needs_review_when_another_agent_holds_active_changes_requested()
+     {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let beatriz = "timfpark-agent-beatriz[bot]";
+        let alejandro = "timfpark-agent-alejandro[bot]";
+        let carlos = "timfpark-agent-carlos[bot]";
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(366, base_issue(366, &[], &[]));
+        gh_state.open_prs = vec![make_pr(
+            425,
+            366,
+            beatriz,
+            &sha_2,
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        )];
+        gh_state.pr_reviews.insert(
+            425,
+            vec![PrReview {
+                id: 9101,
+                author: alejandro.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_1),
+                body: "Fix blocking finding.".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 0, 0).unwrap()),
+            }],
+        );
+        // Carlos already holds an active Tier 1a interrupted review claim on sha_2.
+        gh_state.pr_conversation_comments.insert(
+            425,
+            vec![PrConversationComment {
+                id: "claim-carlos".to_string(),
+                author_login: carlos.to_string(),
+                author_association: AuthorAssociation::Contributor,
+                created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 58, 0).unwrap(),
+                body: format!(
+                    "<!-- fabrica:review-claim v=1 agent={carlos} sha={sha_2} state=claimed -->"
+                ),
+            }],
+        );
+        gh_state.comment_author = Some(carlos.to_string());
+
+        let github = FakeGitHub::new(gh_state);
+        let mut carlos_runner = make_runner(
+            FabricaConfig::default(), // required_approvals == 1
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([366]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Looks good.".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        );
+        carlos_runner.ctx.agent_login = carlos.to_string();
+
+        // Carlos approves (1/1 >= required_approvals), yet Alejandro still holds active
+        // CHANGES_REQUESTED -> Stage 4 MUST preserve needs-review!
+        let outcome = carlos_runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PeerReviewSubmitted {
+                pr_number: 425,
+                verdict: ReviewVerdict::Approve,
+                needs_review_removed: false,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr = guard.open_prs.iter().find(|p| p.number == 425).unwrap();
+        assert!(
+            pr.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW),
+            "Stage 4 must keep needs-review while another agent holds active CHANGES_REQUESTED"
         );
     }
 }
