@@ -17,6 +17,7 @@ use fabrica_core::http::{
     HttpParseError, RateLimitInfo, compute_rate_limit_backoff, link_header_has_next_rel,
     parse_gh_api_include_output, parse_next_link_endpoint, requested_per_page,
 };
+use fabrica_core::marker::ActorUserType;
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -321,10 +322,17 @@ pub struct GhCreatedPullRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct GhGitRefRepo {
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct GhGitRef {
     #[serde(rename = "ref")]
     pub ref_name: String,
     pub sha: String,
+    #[serde(default)]
+    pub repo: Option<GhGitRefRepo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2596,7 +2604,8 @@ mutation($threadId: ID!) {
         Ok(())
     }
 
-    /// Fetches top-level PR conversation comments with `authorAssociation` for ADR 0003 attempt counting.
+    /// Fetches top-level PR conversation comments with `user.type` and `authorAssociation` for
+    /// ADR 0003 / ADR 0016 marker evaluation.
     pub async fn get_pr_conversation_comments(
         &self,
         repo: &str,
@@ -2607,9 +2616,17 @@ mutation($threadId: ID!) {
             .into_iter()
             .filter_map(|c| {
                 let created_at = c.created_at?;
+                let (author_login, author_user_type) = match c.user {
+                    Some(u) => (
+                        u.login,
+                        u.user_type.as_deref().map(ActorUserType::from_github_str),
+                    ),
+                    None => ("unknown".to_string(), None),
+                };
                 Some(PrConversationComment {
                     id: c.id.to_string(),
-                    author_login: c.user.map_or_else(|| "unknown".to_string(), |u| u.login),
+                    author_login,
+                    author_user_type,
                     author_association: parse_author_association(c.author_association.as_deref()),
                     created_at,
                     body: c.body.unwrap_or_default(),
@@ -3893,6 +3910,7 @@ X-RateLimit-Remaining: 4990\r\n\
             PrConversationComment {
                 id: id.to_string(),
                 author_login: "agent-author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 created_at: DateTime::parse_from_rfc3339(ts)
                     .unwrap()
@@ -3910,8 +3928,16 @@ X-RateLimit-Remaining: 4990\r\n\
             make_comment("4", 4, "2026-12-13T18:30:00Z"),
         ];
 
-        let counts =
-            compute_pr_attempt_counts("agent-author", &head_sha, &comments, &unlabel_events, &[]);
+        let policy =
+            fabrica_core::marker::TrustedActorPolicy::new("agent-author", ["agent-author"]);
+        let counts = compute_pr_attempt_counts(
+            "agent-author",
+            &head_sha,
+            &comments,
+            &unlabel_events,
+            &[],
+            &policy,
+        );
         assert_eq!(
             counts.reset_at,
             Some(

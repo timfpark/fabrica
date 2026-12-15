@@ -4,11 +4,9 @@ use crate::runner::{
 };
 use fabrica_core::agent::{
     AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
-    extract_pr_linked_issues, extract_subsystems_from_issue_body, format_escalation_comment,
+    extract_subsystems_from_issue_body, format_escalation_comment,
 };
-use fabrica_core::attempt::{
-    AttemptMarker, AttemptType, compute_pr_attempt_counts, parse_trace_anchor,
-};
+use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     ReviewSubmissionOutcome, build_review_submission, build_stage4_review_context_entries,
@@ -47,13 +45,6 @@ impl IssueAgentRunner {
         }
     }
 
-    pub(crate) fn resolve_pr_issue_number(pr: &AgentPullRequest) -> Option<u64> {
-        if let Some(anchor) = parse_trace_anchor(&pr.body) {
-            return Some(anchor.issue);
-        }
-        extract_pr_linked_issues(pr).into_iter().next()
-    }
-
     /// Executes Stage 4 (Peer Code Review) per ADRs 0002 & 0003:
     /// - Detached temporary worktree at exact PR `headRefOid`
     /// - Fresh read-only Copilot CLI `review` session with `--no-custom-instructions` and
@@ -65,7 +56,7 @@ impl IssueAgentRunner {
         &self,
         pr: AgentPullRequest,
     ) -> Result<CycleOutcome, AgentError> {
-        let linked_issue_number = Self::resolve_pr_issue_number(&pr);
+        let linked_issue_number = self.resolve_pr_issue_number(&pr, Some(Stage::Review)).await;
         let reviewed_head_sha = pr.head_sha.clone();
         let pr_author = pr.author.clone().unwrap_or_default();
 
@@ -178,11 +169,22 @@ impl IssueAgentRunner {
             .get_pr_conversation_comments(&self.ctx.repo, pr.number)
             .await
             .unwrap_or_default();
+        let (_, comment_policy) = self
+            .evaluate_pr_attempt_counts_with_policy(
+                pr.number,
+                &pr_author,
+                &reviewed_head_sha,
+                &prior_comments,
+                &[],
+                &corr,
+            )
+            .await;
         let review_thread_entries = build_stage4_review_context_entries(
             &pr_author,
             &prior_threads,
             &prior_reviews,
             &prior_comments,
+            &comment_policy,
         );
 
         let prompt_ctx = PromptContext {
@@ -472,7 +474,11 @@ impl IssueAgentRunner {
             .get_needs_human_unlabel_events(&self.ctx.repo, pr.number)
             .await
             .unwrap_or_default();
-        let counts = compute_pr_attempt_counts(pr_author, head_sha, &comments, &unlabels, &[]);
+        let counts = self
+            .evaluate_pr_attempt_counts_verified(
+                pr.number, pr_author, head_sha, &comments, &unlabels, &corr,
+            )
+            .await;
         let next_failures = counts.review_failures.saturating_add(1);
         let limit = self.config.limits.max_review_failures;
         let now = self.ports.runtime.now_utc();
