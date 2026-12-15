@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -162,6 +163,12 @@ impl SpoolPaths {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EventPushOutcome {
+    evicted: bool,
+    evicted_index: Option<usize>,
+}
+
 /// Bounded in-memory event ring buffer that drops the oldest non-milestone event first
 /// on overflow per ADR 0007 Section 1.
 #[derive(Debug)]
@@ -185,28 +192,75 @@ impl BoundedEventBuffer {
 
     /// Pushes a record to the back of the buffer. Returns `true` if an entry was dropped/evicted.
     pub fn push(&mut self, record: LogRecord) -> bool {
-        let evicted = if self.items.len() >= self.capacity {
-            if let Some(pos) = self
+        self.push_inner(record).evicted
+    }
+
+    fn push_inner(&mut self, record: LogRecord) -> EventPushOutcome {
+        if self.items.len() >= self.capacity {
+            let evicted_index = if let Some(pos) = self
                 .items
                 .iter()
                 .position(|r| !is_milestone_event(&r.event))
             {
                 self.items.remove(pos);
+                Some(pos)
             } else if !is_milestone_event(&record.event) {
                 self.dropped_total = self.dropped_total.saturating_add(1);
                 self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
-                return true;
+                return EventPushOutcome {
+                    evicted: true,
+                    evicted_index: None,
+                };
             } else {
                 self.items.pop_front();
-            }
+                Some(0)
+            };
             self.dropped_total = self.dropped_total.saturating_add(1);
             self.dropped_since_warn = self.dropped_since_warn.saturating_add(1);
-            true
+            self.items.push_back(record);
+            EventPushOutcome {
+                evicted: true,
+                evicted_index,
+            }
         } else {
-            false
-        };
-        self.items.push_back(record);
-        evicted
+            self.items.push_back(record);
+            EventPushOutcome {
+                evicted: false,
+                evicted_index: None,
+            }
+        }
+    }
+
+    /// Merges older `spooled` records chronologically ahead of any live records already
+    /// buffered, applying the normal bounded `push` overflow policy (preserving milestone
+    /// priority and evicting oldest non-milestones first).
+    ///
+    /// Returns `(surviving_spooled, evicted_any)` where `surviving_spooled` is the exact
+    /// count of spooled records retained as a contiguous prefix of the buffer.
+    pub fn merge_spooled_front(&mut self, spooled: Vec<LogRecord>) -> (usize, bool) {
+        if spooled.is_empty() {
+            return (0, false);
+        }
+        let live: Vec<LogRecord> = self.items.drain(..).collect();
+        let mut evicted_any = false;
+        for record in spooled {
+            if self.push_inner(record).evicted {
+                evicted_any = true;
+            }
+        }
+        let mut surviving_spooled = self.items.len();
+        for record in live {
+            let outcome = self.push_inner(record);
+            if outcome.evicted {
+                evicted_any = true;
+            }
+            if let Some(idx) = outcome.evicted_index
+                && idx < surviving_spooled
+            {
+                surviving_spooled = surviving_spooled.saturating_sub(1);
+            }
+        }
+        (surviving_spooled, evicted_any)
     }
 
     /// Re-queues a failed batch at the front while enforcing capacity and milestone preservation.
@@ -298,6 +352,32 @@ impl BoundedMetricBuffer {
         evicted
     }
 
+    /// Merges older `spooled` metrics chronologically ahead of any live metrics already
+    /// buffered, applying the normal bounded `push` (oldest-first eviction) policy.
+    ///
+    /// Returns `(surviving_spooled, evicted_any)` where `surviving_spooled` is the exact
+    /// count of spooled metrics retained as a contiguous prefix of the buffer.
+    pub fn merge_spooled_front(&mut self, spooled: Vec<MetricRecord>) -> (usize, bool) {
+        if spooled.is_empty() {
+            return (0, false);
+        }
+        let live: Vec<MetricRecord> = self.items.drain(..).collect();
+        let mut evicted_any = false;
+        for metric in spooled {
+            if self.push(metric) {
+                evicted_any = true;
+            }
+        }
+        let mut surviving_spooled = self.items.len();
+        for metric in live {
+            if self.push(metric) {
+                evicted_any = true;
+                surviving_spooled = surviving_spooled.saturating_sub(1);
+            }
+        }
+        (surviving_spooled, evicted_any)
+    }
+
     pub fn requeue_front(&mut self, mut batch: Vec<MetricRecord>) -> u64 {
         let mut evicted_count = 0u64;
         while let Some(metric) = batch.pop() {
@@ -352,6 +432,8 @@ struct ShipperBuffers {
     metrics: BoundedMetricBuffer,
     events_spool_status: SpoolLoadStatus,
     metrics_spool_status: SpoolLoadStatus,
+    active_events_spool_path: Option<PathBuf>,
+    active_metrics_spool_path: Option<PathBuf>,
     spooled_events_remaining: usize,
     spooled_metrics_remaining: usize,
     last_drop_warn: Option<Instant>,
@@ -369,6 +451,19 @@ struct ShipperWarnSink {
 }
 
 impl ShipperWarnSink {
+    fn emit_drop_warning(&self, dropped_events: u64, dropped_metrics: u64) {
+        let mut fields = Map::new();
+        fields.insert("dropped_events".to_string(), json!(dropped_events));
+        fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
+        self.stderr_sink.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::TELEMETRY_SHIP_DROPPED,
+            &self.warn_corr,
+            Utc::now(),
+            fields,
+        ));
+    }
+
     fn redact_error_summary(&self, raw: &str) -> String {
         let truncated = truncate_error_for_heartbeat(raw);
         let guard = self
@@ -569,6 +664,8 @@ impl TelemetryShipper {
             metrics: BoundedMetricBuffer::new(config.buffer_capacity),
             events_spool_status: initial_spool_status,
             metrics_spool_status: initial_spool_status,
+            active_events_spool_path: None,
+            active_metrics_spool_path: None,
             spooled_events_remaining: 0,
             spooled_metrics_remaining: 0,
             last_drop_warn: None,
@@ -732,28 +829,43 @@ impl TelemetryShipper {
         had_worker: bool,
         spool_budget: Duration,
     ) {
-        let (remaining_events, remaining_metrics, events_status, metrics_status) = {
+        let (
+            remaining_events,
+            remaining_metrics,
+            events_status,
+            metrics_status,
+            retired_events_path,
+            retired_metrics_path,
+        ) = {
             let mut guard = self
                 .buffers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ev = guard.events.drain_all();
             let met = guard.metrics.drain_all();
-            let ev_status = if guard.events_spool_status == SpoolLoadStatus::LoadedComplete {
-                guard.events_spool_status = SpoolLoadStatus::NotPresent;
-                SpoolLoadStatus::LoadedComplete
-            } else {
-                guard.events_spool_status
-            };
-            let met_status = if guard.metrics_spool_status == SpoolLoadStatus::LoadedComplete {
-                guard.metrics_spool_status = SpoolLoadStatus::NotPresent;
-                SpoolLoadStatus::LoadedComplete
-            } else {
-                guard.metrics_spool_status
-            };
+            let (ev_status, ev_retired) =
+                if guard.events_spool_status == SpoolLoadStatus::LoadedComplete {
+                    guard.events_spool_status = SpoolLoadStatus::NotPresent;
+                    (
+                        SpoolLoadStatus::LoadedComplete,
+                        guard.active_events_spool_path.take(),
+                    )
+                } else {
+                    (guard.events_spool_status, None)
+                };
+            let (met_status, met_retired) =
+                if guard.metrics_spool_status == SpoolLoadStatus::LoadedComplete {
+                    guard.metrics_spool_status = SpoolLoadStatus::NotPresent;
+                    (
+                        SpoolLoadStatus::LoadedComplete,
+                        guard.active_metrics_spool_path.take(),
+                    )
+                } else {
+                    (guard.metrics_spool_status, None)
+                };
             guard.spooled_events_remaining = 0;
             guard.spooled_metrics_remaining = 0;
-            (ev, met, ev_status, met_status)
+            (ev, met, ev_status, met_status, ev_retired, met_retired)
         };
 
         if !had_worker
@@ -768,12 +880,14 @@ impl TelemetryShipper {
         let events_action = prepare_events_spool_action(
             &remaining_events,
             events_status,
+            retired_events_path,
             self.spool_max_bytes,
             &self.warn_sink,
         );
         let metrics_action = prepare_metrics_spool_action(
             &remaining_metrics,
             metrics_status,
+            retired_metrics_path,
             self.spool_max_bytes,
             &self.warn_sink,
         );
@@ -785,12 +899,16 @@ impl TelemetryShipper {
         }
 
         let events_pending_count = match &events_action {
-            SpoolShutdownAction::Write(lines) => u64::try_from(lines.len()).unwrap_or(u64::MAX),
-            SpoolShutdownAction::None | SpoolShutdownAction::Remove => 0,
+            SpoolShutdownAction::Write { lines, .. } => {
+                u64::try_from(lines.len()).unwrap_or(u64::MAX)
+            }
+            SpoolShutdownAction::None | SpoolShutdownAction::Remove(_) => 0,
         };
         let metrics_pending_count = match &metrics_action {
-            SpoolShutdownAction::Write(lines) => u64::try_from(lines.len()).unwrap_or(u64::MAX),
-            SpoolShutdownAction::None | SpoolShutdownAction::Remove => 0,
+            SpoolShutdownAction::Write { lines, .. } => {
+                u64::try_from(lines.len()).unwrap_or(u64::MAX)
+            }
+            SpoolShutdownAction::None | SpoolShutdownAction::Remove(_) => 0,
         };
 
         let spool_paths = spool.clone();
@@ -839,16 +957,8 @@ impl TelemetryShipper {
     }
 
     fn emit_drop_warning(&self, dropped_events: u64, dropped_metrics: u64) {
-        let mut fields = Map::new();
-        fields.insert("dropped_events".to_string(), json!(dropped_events));
-        fields.insert("dropped_metrics".to_string(), json!(dropped_metrics));
-        self.warn_sink.stderr_sink.emit(LogRecord::new(
-            LogLevel::Warn,
-            events::TELEMETRY_SHIP_DROPPED,
-            &self.warn_sink.warn_corr,
-            Utc::now(),
-            fields,
-        ));
+        self.warn_sink
+            .emit_drop_warning(dropped_events, dropped_metrics);
     }
 }
 
@@ -910,6 +1020,8 @@ trait SpoolIo: Send + Sync + 'static {
     fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError>;
     fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()>;
     fn remove_regular_file(&self, path: &Path) -> io::Result<()>;
+    fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf>;
     fn cleanup_stale_tmp_files(&self, path: &Path);
 }
 
@@ -963,6 +1075,38 @@ impl SpoolIo for OsSpoolIo {
         }
     }
 
+    fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        match fs::symlink_metadata(from) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing to rename non-regular spool path",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+        match fs::symlink_metadata(to) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing to overwrite non-regular spool target path",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::rename(from, to)
+    }
+
+    fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+        list_replaying_files_in_dir(path)
+    }
+
     fn cleanup_stale_tmp_files(&self, path: &Path) {
         cleanup_stale_tmp_files_in_dir(path);
     }
@@ -975,6 +1119,7 @@ enum SpoolReadOutcome<T> {
         records: Vec<T>,
         corrupt_lines: u64,
         empty_remove_error: Option<io::Error>,
+        active_path: Option<PathBuf>,
     },
     Incomplete {
         records: Vec<T>,
@@ -1046,6 +1191,7 @@ where
         records,
         corrupt_lines,
         empty_remove_error: None,
+        active_path: None,
     }
 }
 
@@ -1060,9 +1206,34 @@ where
     F: FnMut(T) -> T,
 {
     spool_io.cleanup_stale_tmp_files(path);
-    let reader = match spool_io.open_regular_file(path) {
-        Ok(r) => r,
-        Err(SpoolOpenError::NotFound) => return SpoolReadOutcome::NotFound,
+    let stale_replaying = spool_io.list_replaying_files(path);
+    let (source_path, reader) = match spool_io.open_regular_file(path) {
+        Ok(r) => (path.to_path_buf(), r),
+        Err(SpoolOpenError::NotFound) => {
+            let Some(recovered_path) = stale_replaying.first().cloned() else {
+                return SpoolReadOutcome::NotFound;
+            };
+            match spool_io.open_regular_file(&recovered_path) {
+                Ok(r) => (recovered_path, r),
+                Err(SpoolOpenError::NotFound) => return SpoolReadOutcome::NotFound,
+                Err(SpoolOpenError::NonRegularFile) => {
+                    return SpoolReadOutcome::Incomplete {
+                        records: Vec::new(),
+                        corrupt_lines: 0,
+                        reason: "spool_non_regular_file",
+                        error: "spool path is not a regular file".to_string(),
+                    };
+                }
+                Err(SpoolOpenError::Io(err)) => {
+                    return SpoolReadOutcome::Incomplete {
+                        records: Vec::new(),
+                        corrupt_lines: 0,
+                        reason: "spool_read_error",
+                        error: err.to_string(),
+                    };
+                }
+            }
+        }
         Err(SpoolOpenError::NonRegularFile) => {
             return SpoolReadOutcome::Incomplete {
                 records: Vec::new(),
@@ -1084,13 +1255,40 @@ where
     let mut outcome = read_spool_records_from_reader(reader, max_bytes, redact);
     if let SpoolReadOutcome::Complete {
         records,
+        corrupt_lines,
         empty_remove_error,
-        ..
+        active_path,
     } = &mut outcome
-        && records.is_empty()
-        && let Err(err) = spool_io.remove_regular_file(path)
     {
-        *empty_remove_error = Some(err);
+        if records.is_empty() {
+            if let Err(err) = spool_io.remove_regular_file(&source_path) {
+                *empty_remove_error = Some(err);
+            }
+            for stale in &stale_replaying {
+                if stale != &source_path {
+                    let _ = spool_io.remove_regular_file(stale);
+                }
+            }
+        } else {
+            // Isolate the loaded generation under a distinct pair-scoped `.replaying.*` path
+            // so a later stalled asynchronous cleanup thread can never remove a newer
+            // generation persisted to `path` during shutdown.
+            let isolated_path = next_spool_replaying_path(path);
+            if let Err(err) = spool_io.rename_regular_file(&source_path, &isolated_path) {
+                return SpoolReadOutcome::Incomplete {
+                    records: std::mem::take(records),
+                    corrupt_lines: *corrupt_lines,
+                    reason: "spool_isolate_error",
+                    error: err.to_string(),
+                };
+            }
+            *active_path = Some(isolated_path.clone());
+            for stale in &stale_replaying {
+                if stale != &source_path && stale != &isolated_path {
+                    let _ = spool_io.remove_regular_file(stale);
+                }
+            }
+        }
     }
     outcome
 }
@@ -1155,12 +1353,13 @@ async fn load_initial_spools(
         }
     };
 
-    let (ev_records, ev_status) = match ev_outcome {
-        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent),
+    let (ev_records, ev_status, ev_active_path) = match ev_outcome {
+        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent, None),
         SpoolReadOutcome::Complete {
             records,
             corrupt_lines,
             empty_remove_error,
+            active_path,
         } => {
             if corrupt_lines > 0 {
                 warn_sink.emit_spool_warning(
@@ -1187,7 +1386,7 @@ async fn load_initial_spools(
             } else {
                 SpoolLoadStatus::LoadedComplete
             };
-            (records, status)
+            (records, status, active_path)
         }
         SpoolReadOutcome::Incomplete {
             records,
@@ -1207,16 +1406,17 @@ async fn load_initial_spools(
                 },
                 Some(&error),
             );
-            (records, SpoolLoadStatus::PreservedIncomplete)
+            (records, SpoolLoadStatus::PreservedIncomplete, None)
         }
     };
 
-    let (met_records, met_status) = match met_outcome {
-        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent),
+    let (met_records, met_status, met_active_path) = match met_outcome {
+        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent, None),
         SpoolReadOutcome::Complete {
             records,
             corrupt_lines,
             empty_remove_error,
+            active_path,
         } => {
             if corrupt_lines > 0 {
                 warn_sink.emit_spool_warning(
@@ -1243,7 +1443,7 @@ async fn load_initial_spools(
             } else {
                 SpoolLoadStatus::LoadedComplete
             };
-            (records, status)
+            (records, status, active_path)
         }
         SpoolReadOutcome::Incomplete {
             records,
@@ -1263,42 +1463,65 @@ async fn load_initial_spools(
                 },
                 Some(&error),
             );
-            (records, SpoolLoadStatus::PreservedIncomplete)
+            (records, SpoolLoadStatus::PreservedIncomplete, None)
         }
     };
 
-    let mut guard = buffers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ev_loaded = ev_records.len();
-    if ev_loaded > 0 {
-        let _ = guard.events.requeue_front(ev_records);
-    }
-    guard.events_spool_status = ev_status;
-    guard.spooled_events_remaining = if ev_status == SpoolLoadStatus::LoadedComplete {
-        ev_loaded.min(guard.events.len())
-    } else {
-        0
+    let (has_records, warn_payload) = {
+        let mut guard = buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ev_surviving, ev_evicted) = guard.events.merge_spooled_front(ev_records);
+        guard.events_spool_status = ev_status;
+        guard.active_events_spool_path = if ev_status == SpoolLoadStatus::LoadedComplete {
+            ev_active_path
+        } else {
+            None
+        };
+        guard.spooled_events_remaining = if ev_status == SpoolLoadStatus::LoadedComplete {
+            ev_surviving
+        } else {
+            0
+        };
+
+        let (met_surviving, met_evicted) = guard.metrics.merge_spooled_front(met_records);
+        guard.metrics_spool_status = met_status;
+        guard.active_metrics_spool_path = if met_status == SpoolLoadStatus::LoadedComplete {
+            met_active_path
+        } else {
+            None
+        };
+        guard.spooled_metrics_remaining = if met_status == SpoolLoadStatus::LoadedComplete {
+            met_surviving
+        } else {
+            0
+        };
+
+        let warn_payload = if ev_evicted || met_evicted {
+            maybe_take_drop_warning(&mut guard, warn_sink.drop_warning_interval)
+        } else {
+            None
+        };
+        (
+            !guard.events.is_empty() || !guard.metrics.is_empty(),
+            warn_payload,
+        )
     };
 
-    let met_loaded = met_records.len();
-    if met_loaded > 0 {
-        let _ = guard.metrics.requeue_front(met_records);
+    if let Some((dropped_events, dropped_metrics)) = warn_payload {
+        warn_sink.emit_drop_warning(dropped_events, dropped_metrics);
     }
-    guard.metrics_spool_status = met_status;
-    guard.spooled_metrics_remaining = if met_status == SpoolLoadStatus::LoadedComplete {
-        met_loaded.min(guard.metrics.len())
-    } else {
-        0
-    };
 
-    !guard.events.is_empty() || !guard.metrics.is_empty()
+    has_records
 }
 
 enum SpoolShutdownAction {
     None,
-    Write(Vec<String>),
-    Remove,
+    Write {
+        lines: Vec<String>,
+        retired_path: Option<PathBuf>,
+    },
+    Remove(PathBuf),
 }
 
 enum SpoolShutdownIoError {
@@ -1313,14 +1536,23 @@ fn execute_spool_shutdown_action(
 ) -> Result<(), SpoolShutdownIoError> {
     match action {
         SpoolShutdownAction::None => Ok(()),
-        SpoolShutdownAction::Write(lines) => {
+        SpoolShutdownAction::Write {
+            lines,
+            retired_path,
+        } => {
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             spool_io
                 .write_atomic(path, &refs)
-                .map_err(SpoolShutdownIoError::Write)
+                .map_err(SpoolShutdownIoError::Write)?;
+            if let Some(rp) = retired_path {
+                spool_io
+                    .remove_regular_file(rp)
+                    .map_err(SpoolShutdownIoError::Remove)?;
+            }
+            Ok(())
         }
-        SpoolShutdownAction::Remove => spool_io
-            .remove_regular_file(path)
+        SpoolShutdownAction::Remove(rp) => spool_io
+            .remove_regular_file(rp)
             .map_err(SpoolShutdownIoError::Remove),
     }
 }
@@ -1366,6 +1598,7 @@ fn report_spool_shutdown_io_error(
 fn prepare_events_spool_action(
     records: &[LogRecord],
     status: SpoolLoadStatus,
+    active_spool_path: Option<PathBuf>,
     max_bytes: usize,
     warn_sink: &ShipperWarnSink,
 ) -> SpoolShutdownAction {
@@ -1387,13 +1620,13 @@ fn prepare_events_spool_action(
         return SpoolShutdownAction::None;
     }
 
-    let had_pending_spool = status == SpoolLoadStatus::LoadedComplete;
+    let retired_path = if status == SpoolLoadStatus::LoadedComplete {
+        active_spool_path
+    } else {
+        None
+    };
     if records.is_empty() {
-        return if had_pending_spool {
-            SpoolShutdownAction::Remove
-        } else {
-            SpoolShutdownAction::None
-        };
+        return retired_path.map_or(SpoolShutdownAction::None, SpoolShutdownAction::Remove);
     }
 
     let mut lines: Vec<(bool, String)> = Vec::with_capacity(records.len());
@@ -1425,19 +1658,19 @@ fn prepare_events_spool_action(
     }
 
     if lines.is_empty() {
-        return if had_pending_spool {
-            SpoolShutdownAction::Remove
-        } else {
-            SpoolShutdownAction::None
-        };
+        return retired_path.map_or(SpoolShutdownAction::None, SpoolShutdownAction::Remove);
     }
 
-    SpoolShutdownAction::Write(lines.into_iter().map(|(_, s)| s).collect())
+    SpoolShutdownAction::Write {
+        lines: lines.into_iter().map(|(_, s)| s).collect(),
+        retired_path,
+    }
 }
 
 fn prepare_metrics_spool_action(
     records: &[MetricRecord],
     status: SpoolLoadStatus,
+    active_spool_path: Option<PathBuf>,
     max_bytes: usize,
     warn_sink: &ShipperWarnSink,
 ) -> SpoolShutdownAction {
@@ -1459,13 +1692,13 @@ fn prepare_metrics_spool_action(
         return SpoolShutdownAction::None;
     }
 
-    let had_pending_spool = status == SpoolLoadStatus::LoadedComplete;
+    let retired_path = if status == SpoolLoadStatus::LoadedComplete {
+        active_spool_path
+    } else {
+        None
+    };
     if records.is_empty() {
-        return if had_pending_spool {
-            SpoolShutdownAction::Remove
-        } else {
-            SpoolShutdownAction::None
-        };
+        return retired_path.map_or(SpoolShutdownAction::None, SpoolShutdownAction::Remove);
     }
 
     let mut lines: Vec<String> = Vec::with_capacity(records.len());
@@ -1496,14 +1729,13 @@ fn prepare_metrics_spool_action(
     }
 
     if lines.is_empty() {
-        return if had_pending_spool {
-            SpoolShutdownAction::Remove
-        } else {
-            SpoolShutdownAction::None
-        };
+        return retired_path.map_or(SpoolShutdownAction::None, SpoolShutdownAction::Remove);
     }
 
-    SpoolShutdownAction::Write(lines)
+    SpoolShutdownAction::Write {
+        lines,
+        retired_path,
+    }
 }
 
 fn spool_tmp_name(path: &Path) -> String {
@@ -1518,6 +1750,56 @@ fn spool_tmp_path(path: &Path) -> PathBuf {
     let name = spool_tmp_name(path);
     path.parent()
         .map_or_else(|| PathBuf::from(&name), |p| p.join(&name))
+}
+
+fn spool_replaying_prefix(path: &Path) -> String {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("spool.ndjson");
+    format!(".{file_name}.replaying.")
+}
+
+fn next_spool_replaying_path(path: &Path) -> PathBuf {
+    static REPLAY_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = REPLAY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix = spool_replaying_prefix(path);
+    let name = format!("{prefix}{}.{seq}", std::process::id());
+    path.parent()
+        .map_or_else(|| PathBuf::from(&name), |p| p.join(&name))
+}
+
+/// Lists regular isolated `.replaying.*` files belonging exclusively to `path`, ordered
+/// newest first so crash recovery prefers the most recent generation.
+fn list_replaying_files_in_dir(path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let prefix = spool_replaying_prefix(path);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        // `DirEntry::file_type` does not follow symlinks; only inspect regular files.
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            found.push((mtime, name.to_string(), entry.path()));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// Reclaims any stale regular temporary files belonging exclusively to `path`
@@ -1729,12 +2011,11 @@ impl Drop for InFlightMetricsGuard {
 async fn mark_spooled_events_consumed(
     buffers: &Arc<Mutex<ShipperBuffers>>,
     batch_len: usize,
-    spool: Option<&SpoolPaths>,
     spool_io: &Arc<dyn SpoolIo>,
     io_timeout: Duration,
     warn_sink: &ShipperWarnSink,
 ) {
-    let should_clear = {
+    let target_to_remove = {
         let mut guard = buffers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1744,32 +2025,24 @@ async fn mark_spooled_events_consumed(
         {
             guard.events_spool_status = SpoolLoadStatus::NotPresent;
             guard.spooled_events_remaining = 0;
-            true
+            guard.active_events_spool_path.take()
         } else {
-            false
+            None
         }
     };
-    if should_clear && let Some(paths) = spool {
-        remove_spool_file_bounded(
-            spool_io,
-            &paths.events_path,
-            "events",
-            io_timeout,
-            warn_sink,
-        )
-        .await;
+    if let Some(target_path) = target_to_remove {
+        remove_spool_file_bounded(spool_io, &target_path, "events", io_timeout, warn_sink).await;
     }
 }
 
 async fn mark_spooled_metrics_consumed(
     buffers: &Arc<Mutex<ShipperBuffers>>,
     batch_len: usize,
-    spool: Option<&SpoolPaths>,
     spool_io: &Arc<dyn SpoolIo>,
     io_timeout: Duration,
     warn_sink: &ShipperWarnSink,
 ) {
-    let should_clear = {
+    let target_to_remove = {
         let mut guard = buffers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1779,20 +2052,13 @@ async fn mark_spooled_metrics_consumed(
         {
             guard.metrics_spool_status = SpoolLoadStatus::NotPresent;
             guard.spooled_metrics_remaining = 0;
-            true
+            guard.active_metrics_spool_path.take()
         } else {
-            false
+            None
         }
     };
-    if should_clear && let Some(paths) = spool {
-        remove_spool_file_bounded(
-            spool_io,
-            &paths.metrics_path,
-            "metrics",
-            io_timeout,
-            warn_sink,
-        )
-        .await;
+    if let Some(target_path) = target_to_remove {
+        remove_spool_file_bounded(spool_io, &target_path, "metrics", io_timeout, warn_sink).await;
     }
 }
 
@@ -1856,7 +2122,6 @@ async fn run_shipper_loop(
             &metrics_url,
             &buffers,
             &warn_sink,
-            spool.as_ref(),
             &spool_io,
         )
         .await;
@@ -1876,7 +2141,6 @@ async fn run_shipper_loop(
                     &metrics_url,
                     &buffers,
                     &warn_sink,
-                    spool.as_ref(),
                     &spool_io,
                 )
                 .await;
@@ -1892,7 +2156,6 @@ async fn run_shipper_loop(
                 &metrics_url,
                 &buffers,
                 &warn_sink,
-                spool.as_ref(),
                 &spool_io,
             )
             .await;
@@ -1906,7 +2169,6 @@ async fn run_shipper_loop(
             &metrics_url,
             &buffers,
             &warn_sink,
-            spool.as_ref(),
             &spool_io,
         )
         .await;
@@ -1926,7 +2188,6 @@ async fn run_shipper_loop(
                         &metrics_url,
                         &buffers,
                         &warn_sink,
-                        spool.as_ref(),
                         &spool_io,
                     )
                     .await;
@@ -1945,7 +2206,6 @@ async fn flush_once(
     metrics_url: &str,
     buffers: &Arc<Mutex<ShipperBuffers>>,
     warn_sink: &ShipperWarnSink,
-    spool: Option<&SpoolPaths>,
     spool_io: &Arc<dyn SpoolIo>,
 ) -> bool {
     let mut all_ok = true;
@@ -1975,7 +2235,6 @@ async fn flush_once(
                 mark_spooled_events_consumed(
                     buffers,
                     batch_len,
-                    spool,
                     spool_io,
                     config.spool_io_timeout,
                     warn_sink,
@@ -1997,7 +2256,6 @@ async fn flush_once(
                 mark_spooled_events_consumed(
                     buffers,
                     batch_len,
-                    spool,
                     spool_io,
                     config.spool_io_timeout,
                     warn_sink,
@@ -2041,7 +2299,6 @@ async fn flush_once(
                 mark_spooled_metrics_consumed(
                     buffers,
                     batch_len,
-                    spool,
                     spool_io,
                     config.spool_io_timeout,
                     warn_sink,
@@ -2063,7 +2320,6 @@ async fn flush_once(
                 mark_spooled_metrics_consumed(
                     buffers,
                     batch_len,
-                    spool,
                     spool_io,
                     config.spool_io_timeout,
                     warn_sink,
@@ -2188,7 +2444,7 @@ mod tests {
     use fabrica_core::telemetry::{METRIC_STAGE_DURATION_MS, NoopMetricsSinkPort};
     use std::collections::BTreeMap;
     use std::io::{self, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2962,9 +3218,13 @@ mod tests {
             .expect("restarted shipper should replay spooled events and metrics")
             .unwrap();
 
-        // Wait briefly for post-delivery spool cleanup before even calling shutdown.
+        // Wait briefly for post-delivery spool cleanup (both primary and isolated `.replaying.*`
+        // files) before even calling shutdown.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while (paths.events_path.exists() || paths.metrics_path.exists())
+        while (paths.events_path.exists()
+            || paths.metrics_path.exists()
+            || !list_replaying_files_in_dir(&paths.events_path).is_empty()
+            || !list_replaying_files_in_dir(&paths.metrics_path).is_empty())
             && Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2976,6 +3236,14 @@ mod tests {
         assert!(
             !paths.metrics_path.exists(),
             "metrics spool file should be removed once delivered"
+        );
+        assert!(
+            list_replaying_files_in_dir(&paths.events_path).is_empty(),
+            "isolated events replay spool should be removed once delivered"
+        );
+        assert!(
+            list_replaying_files_in_dir(&paths.metrics_path).is_empty(),
+            "isolated metrics replay spool should be removed once delivered"
         );
 
         shipper2.shutdown_and_flush(Duration::from_secs(1)).await;
@@ -3349,6 +3617,14 @@ mod tests {
             OsSpoolIo.remove_regular_file(path)
         }
 
+        fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsSpoolIo.rename_regular_file(from, to)
+        }
+
+        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+            OsSpoolIo.list_replaying_files(path)
+        }
+
         fn cleanup_stale_tmp_files(&self, path: &Path) {
             OsSpoolIo.cleanup_stale_tmp_files(path);
         }
@@ -3380,6 +3656,14 @@ mod tests {
 
         fn remove_regular_file(&self, _path: &Path) -> io::Result<()> {
             Ok(())
+        }
+
+        fn rename_regular_file(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn list_replaying_files(&self, _path: &Path) -> Vec<PathBuf> {
+            Vec::new()
         }
 
         fn cleanup_stale_tmp_files(&self, _path: &Path) {}
@@ -4042,5 +4326,723 @@ mod tests {
                 "symlink target must never be overwritten"
             );
         }
+    }
+
+    #[test]
+    fn merge_spooled_front_preserves_chronological_push_eviction_and_replay_counts() {
+        // Capacity 1: newer live non-milestone must replace older spooled non-milestone.
+        let mut ev_buf = BoundedEventBuffer::new(1);
+        let live_non = make_record(LogLevel::Info, events::PROMPT_RENDERED, "live-non");
+        let live_non_id = live_non.event_id.clone();
+        assert!(!ev_buf.push(live_non));
+        let spooled_non = make_record(LogLevel::Info, events::PROMPT_RENDERED, "spooled-non");
+        let (surviving, evicted) = ev_buf.merge_spooled_front(vec![spooled_non]);
+        assert_eq!(surviving, 0);
+        assert!(evicted);
+        let drained = ev_buf.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].event_id, live_non_id);
+
+        // Capacity 1: older spooled milestone must survive over newer live non-milestone.
+        let mut ms_buf = BoundedEventBuffer::new(1);
+        assert!(!ms_buf.push(make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "live-non"
+        )));
+        let spooled_ms = make_record(LogLevel::Info, events::PR_OPENED, "spooled-ms");
+        let spooled_ms_id = spooled_ms.event_id.clone();
+        let (surviving, evicted) = ms_buf.merge_spooled_front(vec![spooled_ms]);
+        assert_eq!(surviving, 1);
+        assert!(evicted);
+        let drained = ms_buf.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].event_id, spooled_ms_id);
+
+        // Capacity 1: newer live milestone replaces older spooled milestone.
+        let mut ms_vs_ms = BoundedEventBuffer::new(1);
+        let live_ms = make_record(LogLevel::Info, events::ISSUE_COMPLETED, "live-ms");
+        let live_ms_id = live_ms.event_id.clone();
+        assert!(!ms_vs_ms.push(live_ms));
+        let (surviving, evicted) = ms_vs_ms.merge_spooled_front(vec![make_record(
+            LogLevel::Info,
+            events::PR_OPENED,
+            "spooled-ms",
+        )]);
+        assert_eq!(surviving, 0);
+        assert!(evicted);
+        let drained = ms_vs_ms.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].event_id, live_ms_id);
+
+        // Capacity 3: chronological order + milestone priority + exact surviving count.
+        let mut multi = BoundedEventBuffer::new(3);
+        let l1 = make_record(LogLevel::Info, events::PROMPT_RENDERED, "live-non-1");
+        let l2 = make_record(LogLevel::Info, events::ISSUE_COMPLETED, "live-ms-1");
+        let l1_id = l1.event_id.clone();
+        let l2_id = l2.event_id.clone();
+        multi.push(l1);
+        multi.push(l2);
+        let s1 = make_record(LogLevel::Info, events::PROMPT_RENDERED, "spooled-non-1");
+        let s2 = make_record(LogLevel::Info, events::PR_OPENED, "spooled-ms-1");
+        let s3 = make_record(LogLevel::Info, events::PROMPT_RENDERED, "spooled-non-2");
+        let s2_id = s2.event_id.clone();
+        let (surviving, evicted) = multi.merge_spooled_front(vec![s1, s2, s3]);
+        assert_eq!(surviving, 1);
+        assert!(evicted);
+        let ids: Vec<String> = multi.drain_all().into_iter().map(|r| r.event_id).collect();
+        assert_eq!(ids, vec![s2_id, l1_id, l2_id]);
+
+        // Metrics capacity 1: newer live metric replaces older spooled metric.
+        let mut met_buf = BoundedMetricBuffer::new(1);
+        let mut live_labels = BTreeMap::new();
+        live_labels.insert("tag".to_string(), "live-metric".to_string());
+        let live_met =
+            MetricRecord::counter(METRIC_STAGE_DURATION_MS, 2.0, live_labels, Utc::now());
+        let live_met_id = live_met.event_id.clone();
+        assert!(!met_buf.push(live_met));
+
+        let mut spooled_labels = BTreeMap::new();
+        spooled_labels.insert("tag".to_string(), "spooled-metric".to_string());
+        let spooled_met =
+            MetricRecord::counter(METRIC_STAGE_DURATION_MS, 1.0, spooled_labels, Utc::now());
+        let (met_surviving, met_evicted) = met_buf.merge_spooled_front(vec![spooled_met]);
+        assert_eq!(met_surviving, 0);
+        assert!(met_evicted);
+        let drained_met = met_buf.drain_all();
+        assert_eq!(drained_met.len(), 1);
+        assert_eq!(drained_met[0].event_id, live_met_id);
+    }
+
+    struct GatedOpenSpoolIo {
+        gate_path: PathBuf,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SpoolIo for GatedOpenSpoolIo {
+        fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            if path == self.gate_path {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            OsSpoolIo.open_regular_file(path)
+        }
+
+        fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+            OsSpoolIo.write_atomic(path, lines)
+        }
+
+        fn remove_regular_file(&self, path: &Path) -> io::Result<()> {
+            OsSpoolIo.remove_regular_file(path)
+        }
+
+        fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsSpoolIo.rename_regular_file(from, to)
+        }
+
+        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+            OsSpoolIo.list_replaying_files(path)
+        }
+
+        fn cleanup_stale_tmp_files(&self, path: &Path) {
+            OsSpoolIo.cleanup_stale_tmp_files(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_delayed_startup_merge_preserves_normal_overflow_policy_and_replay_accounting() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Part A: buffer_capacity = 1 — live non-milestone & live metric arrive while startup
+        // spool load is paused; releasing the load must retain the newer live records (not the
+        // older spooled records) and still clean up the consumed spool files once delivered.
+        let corr_a = CorrelationContext {
+            agent: "octo-agent-karen[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-delayed-merge-cap1".to_string(),
+            ..Default::default()
+        };
+        let paths_a = SpoolPaths::new(tmp.path(), &corr_a.repo, &corr_a.agent);
+        let spooled_ev_a = make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "stale-spooled-non-milestone",
+        );
+        let spooled_ev_a_id = spooled_ev_a.event_id.clone();
+        fs::write(
+            &paths_a.events_path,
+            format!("{}\n", serde_json::to_string(&spooled_ev_a).unwrap()),
+        )
+        .unwrap();
+
+        let mut spooled_met_labels = BTreeMap::new();
+        spooled_met_labels.insert("tag".to_string(), "stale-spooled-metric".to_string());
+        let spooled_met_a = MetricRecord::counter(
+            METRIC_STAGE_DURATION_MS,
+            1.0,
+            spooled_met_labels,
+            Utc::now(),
+        );
+        let spooled_met_a_id = spooled_met_a.event_id.clone();
+        fs::write(
+            &paths_a.metrics_path,
+            format!("{}\n", serde_json::to_string(&spooled_met_a).unwrap()),
+        )
+        .unwrap();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let delivered_a = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_a_srv = delivered_a.clone();
+        let server_a = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener_a.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                delivered_a_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (gate_a_notify, gate_a_wait) = std::sync::mpsc::channel();
+        let (release_a_send, release_a_wait) = std::sync::mpsc::channel();
+        let gated_io_a = Arc::new(GatedOpenSpoolIo {
+            gate_path: paths_a.events_path.clone(),
+            entered_tx: Mutex::new(Some(gate_a_notify)),
+            release_rx: Mutex::new(Some(release_a_wait)),
+        });
+
+        let cfg_a = TelemetryShipperConfig {
+            api_url: format!("http://{addr_a}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 1,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: Duration::from_secs(5),
+        };
+        let shipper_a = TelemetryShipper::start_with_spool_io(
+            &cfg_a,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            corr_a,
+            gated_io_a,
+        )
+        .unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            gate_a_wait
+                .recv_timeout(Duration::from_secs(2))
+                .expect("startup spool loader should reach gate");
+        })
+        .await
+        .unwrap();
+
+        let live_ev_a = make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "fresh-live-non-milestone",
+        );
+        let live_ev_a_id = live_ev_a.event_id.clone();
+        shipper_a.enqueue_event(&live_ev_a);
+
+        let mut live_met_labels = BTreeMap::new();
+        live_met_labels.insert("tag".to_string(), "fresh-live-metric".to_string());
+        let live_met_a =
+            MetricRecord::counter(METRIC_STAGE_DURATION_MS, 2.0, live_met_labels, Utc::now());
+        let live_met_a_id = live_met_a.event_id.clone();
+        shipper_a.enqueue_metric(&live_met_a);
+
+        release_a_send.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), server_a)
+            .await
+            .expect("shipper should deliver retained live event and metric after merge")
+            .unwrap();
+
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while (!list_replaying_files_in_dir(&paths_a.events_path).is_empty()
+            || !list_replaying_files_in_dir(&paths_a.metrics_path).is_empty())
+            && Instant::now() < cleanup_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        shipper_a.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        {
+            let reqs = delivered_a.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            let ev_req = reqs
+                .iter()
+                .find(|r| r.starts_with("POST /v1/ingest/events "))
+                .expect("events request");
+            assert!(ev_req.contains(&live_ev_a_id));
+            assert!(!ev_req.contains(&spooled_ev_a_id));
+
+            let met_req = reqs
+                .iter()
+                .find(|r| r.starts_with("POST /v1/ingest/metrics "))
+                .expect("metrics request");
+            assert!(met_req.contains(&live_met_a_id));
+            assert!(!met_req.contains(&spooled_met_a_id));
+        }
+        assert!(!paths_a.events_path.exists());
+        assert!(!paths_a.metrics_path.exists());
+        assert_eq!(
+            list_replaying_files_in_dir(&paths_a.events_path),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            list_replaying_files_in_dir(&paths_a.metrics_path),
+            Vec::<PathBuf>::new()
+        );
+
+        // Part B: buffer_capacity = 2, batch_size = 1 — spooled [non-milestone, milestone]
+        // merged with buffered [live-non-milestone] must retain [spooled-milestone, live-non]
+        // in chronological order and set surviving spooled count = 1 so delivering batch 1
+        // clears the isolated spool even when batch 2 fails with HTTP 500.
+        let corr_b = CorrelationContext {
+            agent: "octo-agent-luis[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-delayed-merge-cap2".to_string(),
+            ..Default::default()
+        };
+        let paths_b = SpoolPaths::new(tmp.path(), &corr_b.repo, &corr_b.agent);
+        let spooled_non_b = make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "evicted-spooled-non-milestone",
+        );
+        let spooled_ms_b = make_record(LogLevel::Info, events::PR_OPENED, "retained-spooled-ms");
+        let spooled_ms_b_id = spooled_ms_b.event_id.clone();
+        fs::write(
+            &paths_b.events_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&spooled_non_b).unwrap(),
+                serde_json::to_string(&spooled_ms_b).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let requests_b = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_b_srv = requests_b.clone();
+        let batch2_seen = Arc::new(tokio::sync::Notify::new());
+        let batch2_seen_srv = batch2_seen.clone();
+        let server_b = tokio::spawn(async move {
+            // Batch 1 -> 200 OK (spooled milestone); Batch 2 -> 500 (live non-milestone).
+            for idx in 0..2 {
+                let (mut socket, _) = listener_b.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                requests_b_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                if idx == 0 {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    batch2_seen_srv.notify_one();
+                }
+            }
+        });
+
+        let (milestone_entered_notify, milestone_entered_wait) = std::sync::mpsc::channel();
+        let (milestone_release_send, milestone_release_wait) = std::sync::mpsc::channel();
+        let gated_io_b = Arc::new(GatedOpenSpoolIo {
+            gate_path: paths_b.events_path.clone(),
+            entered_tx: Mutex::new(Some(milestone_entered_notify)),
+            release_rx: Mutex::new(Some(milestone_release_wait)),
+        });
+
+        let cfg_b = TelemetryShipperConfig {
+            api_url: format!("http://{addr_b}"),
+            batch_size: 1,
+            buffer_capacity: 2,
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            ..cfg_a
+        };
+        let shipper_b = TelemetryShipper::start_with_spool_io(
+            &cfg_b,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            corr_b,
+            gated_io_b,
+        )
+        .unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            milestone_entered_wait
+                .recv_timeout(Duration::from_secs(2))
+                .expect("startup spool loader should reach gate");
+        })
+        .await
+        .unwrap();
+
+        let live_non_b = make_record(
+            LogLevel::Info,
+            events::PROMPT_RENDERED,
+            "retained-live-non-milestone",
+        );
+        let live_non_b_id = live_non_b.event_id.clone();
+        shipper_b.enqueue_event(&live_non_b);
+        milestone_release_send.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), batch2_seen.notified())
+            .await
+            .expect("server should observe both batches in chronological order");
+        tokio::time::timeout(Duration::from_secs(2), server_b)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Because surviving_spooled was accurately 1, delivering batch 1 must have already
+        // cleared the isolated `.replaying.*` spool file even though batch 2 failed with 500.
+        assert!(
+            list_replaying_files_in_dir(&paths_b.events_path).is_empty(),
+            "isolated spool should be cleared immediately after the 1 surviving spooled record is delivered"
+        );
+
+        // Shut down with server closed -> remaining unsent live record is persisted cleanly.
+        shipper_b.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        let reqs_b = requests_b.lock().unwrap();
+        assert_eq!(reqs_b.len(), 2);
+        assert!(
+            reqs_b[0].contains(&spooled_ms_b_id),
+            "batch 1 must be the retained spooled milestone in chronological order"
+        );
+        assert!(
+            reqs_b[1].contains(&live_non_b_id),
+            "batch 2 must be the retained live record"
+        );
+
+        let persisted_b = fs::read_to_string(&paths_b.events_path)
+            .expect("unsent live record should persist on shutdown");
+        assert!(persisted_b.contains(&live_non_b_id));
+        assert!(!persisted_b.contains(&spooled_ms_b_id));
+        assert!(!persisted_b.contains(&spooled_non_b.event_id));
+    }
+
+    struct StallingCleanupSpoolIo {
+        started_tx: std::sync::mpsc::Sender<PathBuf>,
+        release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        finished_tx: std::sync::mpsc::Sender<PathBuf>,
+    }
+
+    impl SpoolIo for StallingCleanupSpoolIo {
+        fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            OsSpoolIo.open_regular_file(path)
+        }
+
+        fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+            OsSpoolIo.write_atomic(path, lines)
+        }
+
+        fn remove_regular_file(&self, path: &Path) -> io::Result<()> {
+            let _ = self.started_tx.send(path.to_path_buf());
+            {
+                let rx = self.release_rx.lock().unwrap();
+                let _ = rx.recv();
+            }
+            let res = OsSpoolIo.remove_regular_file(path);
+            let _ = self.finished_tx.send(path.to_path_buf());
+            res
+        }
+
+        fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsSpoolIo.rename_regular_file(from, to)
+        }
+
+        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+            OsSpoolIo.list_replaying_files(path)
+        }
+
+        fn cleanup_stale_tmp_files(&self, path: &Path) {
+            OsSpoolIo.cleanup_stale_tmp_files(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_stalled_cleanup_cannot_remove_newer_shutdown_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-mateo[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-stalled-cleanup-race".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+
+        // Seed Generation 0 spool files on disk.
+        let ev_gen0 = make_record(LogLevel::Info, events::WORK_CLAIMED, "gen0-event");
+        let ev_gen0_id = ev_gen0.event_id.clone();
+        fs::write(
+            &paths.events_path,
+            format!("{}\n", serde_json::to_string(&ev_gen0).unwrap()),
+        )
+        .unwrap();
+
+        let mut met0_labels = BTreeMap::new();
+        met0_labels.insert("gen".to_string(), "gen0-metric".to_string());
+        let met_gen0 =
+            MetricRecord::counter(METRIC_STAGE_DURATION_MS, 10.0, met0_labels, Utc::now());
+        let met_gen0_id = met_gen0.event_id.clone();
+        fs::write(
+            &paths.metrics_path,
+            format!("{}\n", serde_json::to_string(&met_gen0).unwrap()),
+        )
+        .unwrap();
+
+        // Mock server accepts Generation 0 events and metrics, then closes so later sends fail.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let _ = socket.read(&mut buf).await;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(listener);
+        });
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let stalling_cleanup = Arc::new(StallingCleanupSpoolIo {
+            started_tx,
+            release_rx: Mutex::new(release_rx),
+            finished_tx,
+        });
+
+        let warns = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_secs(30),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_millis(500),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: Duration::from_millis(50),
+        };
+
+        let shipper = TelemetryShipper::start_with_spool_io(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            warns.clone(),
+            corr.clone(),
+            stalling_cleanup,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server should accept generation-0 replay")
+            .unwrap();
+
+        // Wait until BOTH detached cleanup threads (events and metrics) are stalled inside
+        // `remove_regular_file`, and confirm the bounded timeout warnings were emitted so
+        // the worker has resumed.
+        let stalled_paths = tokio::task::spawn_blocking(move || {
+            let p1 = started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("events cleanup thread should stall");
+            let p2 = started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("metrics cleanup thread should stall");
+            vec![p1, p2]
+        })
+        .await
+        .unwrap();
+
+        let warn_deadline = Instant::now() + Duration::from_secs(2);
+        while warns
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_io_timeout"))
+            })
+            .count()
+            < 2
+            && Instant::now() < warn_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let timeout_warn_count = warns
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_io_timeout"))
+            })
+            .count();
+        assert_eq!(
+            timeout_warn_count, 2,
+            "both stalled events and metrics cleanup calls should time out and warn"
+        );
+        assert!(
+            stalled_paths
+                .iter()
+                .all(|p| p != &paths.events_path && p != &paths.metrics_path),
+            "cleanup must target isolated .replaying.* paths, never the primary spool paths"
+        );
+
+        // While both cleanup threads are STILL stalled, enqueue Generation 1 records and
+        // persist them via shutdown_and_flush (API is now offline).
+        let ev_gen1 = make_record(LogLevel::Info, events::PR_OPENED, "gen1-event");
+        let ev_gen1_id = ev_gen1.event_id.clone();
+        shipper.enqueue_event(&ev_gen1);
+
+        let mut met1_labels = BTreeMap::new();
+        met1_labels.insert("gen".to_string(), "gen1-metric".to_string());
+        let met_gen1 =
+            MetricRecord::counter(METRIC_STAGE_DURATION_MS, 20.0, met1_labels, Utc::now());
+        let met_gen1_id = met_gen1.event_id.clone();
+        shipper.enqueue_metric(&met_gen1);
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            shipper.shutdown_and_flush(Duration::from_secs(1)),
+        )
+        .await
+        .expect("shutdown persistence must not block on stalled cleanup threads");
+
+        // Now release BOTH old cleanup threads and wait for them to execute actual deletions.
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            finished_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first cleanup thread should complete");
+            finished_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second cleanup thread should complete");
+        })
+        .await
+        .unwrap();
+
+        // Generation 1 spool files must remain intact on disk while Generation 0 retired
+        // files have been deleted.
+        let ev_disk = fs::read_to_string(&paths.events_path)
+            .expect("newer events generation must remain on disk after stalled cleanup finishes");
+        assert!(ev_disk.contains(&ev_gen1_id));
+        assert!(!ev_disk.contains(&ev_gen0_id));
+
+        let met_disk = fs::read_to_string(&paths.metrics_path)
+            .expect("newer metrics generation must remain on disk after stalled cleanup finishes");
+        assert!(met_disk.contains(&met_gen1_id));
+        assert!(!met_disk.contains(&met_gen0_id));
+
+        assert!(
+            list_replaying_files_in_dir(&paths.events_path).is_empty(),
+            "released cleanup should remove the retired generation-0 events file"
+        );
+        assert!(
+            list_replaying_files_in_dir(&paths.metrics_path).is_empty(),
+            "released cleanup should remove the retired generation-0 metrics file"
+        );
+
+        // Also verify crash-recovery when only an isolated `.replaying.*` file exists on disk
+        // (e.g., process crashed after startup isolation and before delivery/shutdown).
+        let isolated_events = next_spool_replaying_path(&paths.events_path);
+        fs::rename(&paths.events_path, &isolated_events).unwrap();
+        fs::remove_file(&paths.metrics_path).unwrap();
+
+        let recovery_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recovery_addr = recovery_listener.local_addr().unwrap();
+        let recovered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recovered_srv = recovered.clone();
+        let recovery_server = tokio::spawn(async move {
+            let (mut socket, _) = recovery_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            recovered_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let recovery_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{recovery_addr}"),
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+            ..cfg
+        };
+        let shipper_recovery = TelemetryShipper::start(
+            &recovery_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            corr,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), recovery_server)
+            .await
+            .expect("restarted shipper must recover and replay isolated .replaying.* spool")
+            .unwrap();
+        shipper_recovery
+            .shutdown_and_flush(Duration::from_secs(1))
+            .await;
+
+        let reqs = recovered.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains(&ev_gen1_id));
+        assert_eq!(
+            list_replaying_files_in_dir(&paths.events_path),
+            Vec::<PathBuf>::new()
+        );
     }
 }
