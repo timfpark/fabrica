@@ -2575,3 +2575,221 @@ fi
     assert!(pr.body.contains(&format!("trace_id={expected_trace}")));
     assert!(st.merged_prs.iter().any(|(num, _, _)| *num == 100));
 }
+
+#[tokio::test]
+async fn stage5c_skips_eager_sync_when_reserved_path_pr_has_sha_pinned_human_approval() {
+    let (repo_tmp, origin, clone_author, clone_peer) = seed_origin_and_two_clones();
+    let wt_tmp = tempdir().unwrap();
+    let bin_tmp = tempdir().unwrap();
+
+    let copilot_script = write_exec_script(
+        bin_tmp.path(),
+        "fake-copilot-human-approved-skip-sync",
+        r#"#!/bin/sh
+set -e
+WORKDIR=""
+USAGE_FILE=""
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) WORKDIR="$2"; shift 2 ;;
+    --usage-output-file) USAGE_FILE="$2"; shift 2 ;;
+    -p) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+printf '{"input_tokens":80,"output_tokens":30,"ai_credits":0.1}\n' > "$USAGE_FILE"
+PROMPT_FILE=$(printf '%s' "$PROMPT_ARG" | sed 's/.* in //; s/\.$//')
+
+if grep -q 'stage (`readiness`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"readiness\",\"summary\":\"Ready\",\"verdict\":\"ready\",\"questions\":[],\"resolution_evidence\":[],\"complexity_rationale\":null,\"suggested_subtasks\":[],\"acceptance_criteria_checked\":[\"Config\"],\"assumptions\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`implementation`)' "$PROMPT_FILE"; then
+  printf 'pub fn base() -> i32 { 1 }\npub fn feature() -> i32 { 99 }\n' > "$WORKDIR/src/lib.rs"
+  printf '\n# reserved change\n' >> "$WORKDIR/.fabrica/config.yml"
+  git -C "$WORKDIR" add src/lib.rs .fabrica/config.yml
+  git -C "$WORKDIR" commit -q -m "chore(config): update fabrica config"
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"implementation\",\"summary\":\"Updated config\",\"status\":\"completed\",\"commit_summary\":\"chore(config): update fabrica config\",\"pr_title\":\"chore(config): update fabrica config\",\"pr_summary_bullets\":[\"Update .fabrica/config.yml\"],\"tests_run\":[],\"blocking_reason\":null}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`review`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"review\",\"summary\":\"LGTM\",\"verdict\":\"approve\",\"review_body\":\"Looks good for human merge gate.\",\"findings\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+elif grep -q 'stage (`followup`)' "$PROMPT_FILE"; then
+  cat <<'EOF'
+{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n```json\n{\"schema_version\":1,\"stage\":\"followup\",\"summary\":\"No follow-ups needed.\",\"proposals\":[]}\n```\n<!-- fabrica:output:end -->"}}
+EOF
+else
+  exit 1
+fi
+"#,
+    );
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        60,
+        (
+            "Update reserved config".to_string(),
+            "## Subsystems\n\n`config`\n".to_string(),
+            vec![],
+            vec![],
+        ),
+    );
+    let gh_state = Arc::new(Mutex::new(SharedGitHubState {
+        origin_dir: origin.clone(),
+        backlog_body: "| # | Work item | Subsystems | Owner | Outcome | Prerequisite |\n|---|---|---|---|---|---|\n| 60 | #60 Update reserved config | `config` | | Ready | None |\n".to_string(),
+        lock_ref_sha: None,
+        lock_commits: HashMap::new(),
+        issues,
+        closed_issues: HashSet::new(),
+        timelines: HashMap::new(),
+        prs: vec![],
+        merged_prs: vec![],
+        deleted_remote_branches: vec![],
+        created_issues: vec![],
+        next_issue_number: 300,
+        reviews: HashMap::new(),
+        threads: HashMap::new(),
+        thread_replies: vec![],
+        resolved_threads: vec![],
+        comments: HashMap::new(),
+        check_runs_by_sha: HashMap::new(),
+        submitted_review_payloads: vec![],
+        tokens_seen: vec![],
+    }));
+
+    let (_tx, rx) = watch::channel(false);
+    let author_logs = SharedBuffer::default();
+    let peer_logs = SharedBuffer::default();
+    let mut author = build_agent_runner(
+        "agent-adam",
+        "gho_synthetic_author_token_77777",
+        &clone_author,
+        &wt_tmp.path().join("wt-author"),
+        &copilot_script,
+        gh_state.clone(),
+        author_logs.clone(),
+        rx.clone(),
+    );
+    let mut peer = build_agent_runner(
+        "agent-betty",
+        "gho_synthetic_peer_token_88888",
+        &clone_peer,
+        &wt_tmp.path().join("wt-peer"),
+        &copilot_script,
+        gh_state.clone(),
+        peer_logs,
+        rx,
+    );
+
+    // 1. Author opens PR #100 touching `.fabrica/config.yml`
+    let branch = match author.run_once().await.unwrap() {
+        CycleOutcome::PrOpened {
+            issue_number: 60,
+            pr_number: 100,
+            branch,
+            ..
+        } => branch,
+        other => panic!("expected PrOpened, got {other:?}"),
+    };
+    let head_sha = run_git_bare(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    gh_state.lock().unwrap().check_runs_by_sha.insert(
+        head_sha.clone(),
+        vec![json!({
+            "id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-14T10:00:00Z",
+            "completed_at": "2026-12-14T10:01:00Z"
+        })],
+    );
+
+    // 2. Peer approves PR #100
+    assert_eq!(
+        peer.run_once().await.unwrap(),
+        CycleOutcome::PeerReviewSubmitted {
+            pr_number: 100,
+            verdict: ReviewVerdict::Approve,
+            needs_review_removed: true,
+        }
+    );
+
+    // 3. Author hands off PR #100 at Stage 6a human merge gate.
+    assert!(matches!(
+        author.run_once().await.unwrap(),
+        CycleOutcome::HandedOffForHumanMerge {
+            issue_number: 60,
+            pr_number: 100,
+            ..
+        }
+    ));
+
+    // 4. Advance `origin/main` with an unrelated non-conflicting commit while waiting for human review.
+    let advancer = repo_tmp.path().join("advancer-unrelated");
+    run_git(
+        repo_tmp.path(),
+        &[
+            "clone",
+            &origin.display().to_string(),
+            &advancer.display().to_string(),
+        ],
+    );
+    run_git(&advancer, &["config", "user.name", "Synthetic Test Bot"]);
+    run_git(&advancer, &["config", "user.email", "bot@example.invalid"]);
+    std::fs::write(advancer.join("NOTES.md"), "# Unrelated PR merged to main\n").unwrap();
+    run_git(&advancer, &["add", "NOTES.md"]);
+    run_git(&advancer, &["commit", "-m", "docs: unrelated main merge"]);
+    run_git(&advancer, &["push", "origin", "main"]);
+
+    // 5. Maintainer approves exact `head_sha` and removes `needs-human` from PR #100 (Option 1).
+    {
+        let mut st = gh_state.lock().unwrap();
+        st.reviews.entry(100).or_default().push(json!({
+            "id": 99,
+            "user": { "login": "maintainer-alice" },
+            "author_association": "OWNER",
+            "state": "APPROVED",
+            "commit_id": head_sha,
+            "body": "Approved for automated merge.",
+            "submitted_at": "2026-12-14T10:05:00Z"
+        }));
+        if let Some(pr) = st.prs.iter_mut().find(|p| p.number == 100) {
+            pr.labels.retain(|l| l != LABEL_NEEDS_HUMAN);
+            pr.mergeable = Some(true);
+            pr.mergeable_state = "clean".to_string();
+        }
+        if let Some((_, _, labels, _)) = st.issues.get_mut(&60) {
+            labels.retain(|l| l != LABEL_NEEDS_HUMAN);
+        }
+    }
+
+    // 6. Author resumes PR #100: despite `origin/main` advancing, Stage 5c skips eager ancestry
+    // sync and merges `head_sha` directly in Stage 6b without invalidating the human's approval!
+    let merged = author.run_once().await.unwrap();
+    assert_eq!(
+        merged,
+        CycleOutcome::PrMergedAndCompleted {
+            issue_number: 60,
+            pr_number: 100,
+            merge_commit_sha: head_sha.clone(),
+            backlog_updated: true,
+            followup_issues_filed: 0,
+        }
+    );
+
+    let st = gh_state.lock().unwrap();
+    assert_eq!(st.merged_prs.len(), 1);
+    assert_eq!(st.merged_prs[0].0, 100);
+    assert_eq!(st.merged_prs[0].2, head_sha);
+    assert!(
+        !st.comments
+            .get(&100)
+            .into_iter()
+            .flatten()
+            .any(|c| c["body"].as_str().unwrap_or("").contains("type=sync")),
+        "must NOT push a sync commit or post a Stage 5c sync attempt marker"
+    );
+}
