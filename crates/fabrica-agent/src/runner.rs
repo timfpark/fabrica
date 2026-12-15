@@ -5,8 +5,8 @@ use fabrica_core::agent::{
     LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
     LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
     StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
-    extract_decision_summary, extract_subsystems_from_issue_body, format_escalation_comment,
-    format_pr_body, format_readiness_already_resolved_comment,
+    extract_decision_summary, extract_subsystems_from_issue_body, find_open_linked_pr,
+    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
     format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
     is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
     resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
@@ -941,6 +941,16 @@ impl IssueAgentRunner {
         for candidate in scan.eligible_items {
             if self.ports.runtime.is_shutdown() {
                 return Ok(CycleOutcome::Shutdown);
+            }
+
+            if let Some(existing_pr) = find_open_linked_pr(&open_prs, candidate.issue_number) {
+                self.emit_work_claim_skipped(
+                    candidate.issue_number,
+                    existing_pr.number,
+                    "open_pr_exists",
+                    existing_pr.author.as_deref(),
+                );
+                continue;
             }
 
             let live_issue = self
@@ -2531,6 +2541,28 @@ impl IssueAgentRunner {
             LogLevel::Info,
             events::WORK_CLAIM_LOST,
             &effective_corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
+    fn emit_work_claim_skipped(
+        &self,
+        issue_number: u64,
+        pr_number: u64,
+        reason: &str,
+        pr_author: Option<&str>,
+    ) {
+        let corr = self.pr_corr(Some(issue_number), pr_number, None);
+        let mut fields = Map::new();
+        fields.insert("reason".to_string(), json!(reason));
+        if let Some(author) = pr_author {
+            fields.insert("pr_author".to_string(), json!(author));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIM_SKIPPED,
+            &corr,
             self.ports.runtime.now_utc(),
             fields,
         ));
@@ -13275,22 +13307,27 @@ mod tests {
                     agent,
                 } = mutation
                 {
-                    let live = self
-                        .github
-                        .0
-                        .lock()
-                        .unwrap()
-                        .issues
-                        .get(issue_number)
-                        .cloned()
-                        .ok_or_else(|| {
+                    let (live, open_prs) = {
+                        let guard = self.github.0.lock().unwrap();
+                        let issue = guard.issues.get(issue_number).cloned().ok_or_else(|| {
                             AgentPortError::GitHub(format!("issue #{issue_number} not found"))
                         })?;
+                        (issue, guard.open_prs.clone())
+                    };
                     if let Err(reason) =
                         fabrica_core::agent::check_issue_eligible_for_in_lock_claim(&live, agent)
                     {
                         return Ok(BacklogMutationStatus::AbortedIneligible {
                             reason,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    if let Some(existing_pr) = find_open_linked_pr(&open_prs, *issue_number) {
+                        return Ok(BacklogMutationStatus::AbortedIneligible {
+                            reason: format!(
+                                "open pull request #{} already links to issue #{issue_number}",
+                                existing_pr.number
+                            ),
                             claim_rolled_back: true,
                         });
                     }
@@ -13832,6 +13869,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tier3_skips_candidates_with_open_linked_prs_and_advances_to_next_eligible_item() {
+        let sha = "7".repeat(40);
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.issues.insert(329, base_issue(329, &[], &[]));
+        gh_state.issues.insert(330, base_issue(330, &[], &[]));
+        gh_state.issues.insert(331, base_issue(331, &[], &[]));
+        gh_state.open_prs = vec![
+            // Linked via branch name `issue/328-...` with `needs-human` label and sibling bot author.
+            AgentPullRequest {
+                number: 402,
+                title: "feat: fix 328".to_string(),
+                body: "Body without closing footer".to_string(),
+                state: "open".to_string(),
+                head_ref: "issue/328-fix-race".to_string(),
+                head_sha: sha.clone(),
+                base_ref: "main".to_string(),
+                author: Some("fabrica-alejandro[bot]".to_string()),
+                labels: vec![LABEL_NEEDS_HUMAN.to_string()],
+                assignees: vec![],
+            },
+            // Linked via `Fixes #329`, opened by a human contributor.
+            AgentPullRequest {
+                number: 403,
+                title: "fix: human contribution".to_string(),
+                body: "Fixes #329".to_string(),
+                state: "open".to_string(),
+                head_ref: "feat/human-329".to_string(),
+                head_sha: sha.clone(),
+                base_ref: "main".to_string(),
+                author: Some("human-contributor".to_string()),
+                labels: vec![],
+                assignees: vec![],
+            },
+            // Linked via canonical `fabrica:trace` anchor.
+            AgentPullRequest {
+                number: 404,
+                title: "feat: traced work".to_string(),
+                body: "<!-- fabrica:trace v=1 issue=330 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->".to_string(),
+                state: "open".to_string(),
+                head_ref: "feat/traced-work".to_string(),
+                head_sha: sha,
+                base_ref: "main".to_string(),
+                author: Some("fabrica-beatriz[bot]".to_string()),
+                labels: vec![],
+                assignees: vec![],
+            },
+        ];
+        let gh = FakeGitHub::new(gh_state);
+
+        // Only one claim outcome is queued — proving #328/#329/#330 never reached the lock!
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![
+                    EligibleBacklogItem {
+                        issue_number: 328,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 329,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 330,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 331,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(), // non-bot actor "agent-alpha"
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 331,
+                    ..
+                }
+            ),
+            "expected PrOpened for #331, got {outcome:?}"
+        );
+
+        // Skipped issues must never have been assigned or mutated in Backlog.
+        {
+            let guard = gh.0.lock().unwrap();
+            for skipped in [328, 329, 330] {
+                assert!(
+                    guard.issues[&skipped].assignees.is_empty(),
+                    "skipped issue #{skipped} must not be assigned"
+                );
+                assert!(
+                    !guard.timelines.contains_key(&skipped),
+                    "skipped issue #{skipped} must not receive assignment mutations"
+                );
+            }
+        }
+        let mutations = backlog.recorded_mutations.lock().unwrap().clone();
+        assert!(
+            mutations
+                .iter()
+                .all(|m| !matches!(m.issue_number(), 328..=330)),
+            "skipped issues must not trigger backlog mutations: {mutations:?}"
+        );
+
+        // Structured diagnostic event identifies every skipped (issue_number, pr_number).
+        let events = telemetry.events();
+        for (issue_num, pr_num) in [(328, 402), (329, 403), (330, 404)] {
+            assert!(
+                events.iter().any(|e| {
+                    e.event == events::WORK_CLAIM_SKIPPED
+                        && e.issue_number == Some(issue_num)
+                        && e.pr_number == Some(pr_num)
+                        && e.fields["reason"] == json!("open_pr_exists")
+                }),
+                "expected work.claim_skipped for issue #{issue_num} / PR #{pr_num}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn scan_backlog_schema_and_backend_errors_return_idle() {
         for scan_result in [
             BacklogScanResult::MarkdownSchemaError(
@@ -13867,6 +14055,189 @@ mod tests {
             );
             assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         }
+    }
+
+    #[tokio::test]
+    async fn tier3_unblocked_escalated_pr_cannot_be_stolen_by_sibling_and_author_resumes_in_tier1()
+    {
+        let sha = "8".repeat(40);
+        // Issue #328 was escalated (clearing Owner in #1), then human removed `needs-human`.
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+| 329 | #329 Next item | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.issues.insert(329, base_issue(329, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        gh_state.open_prs = vec![make_pr(402, 328, "fabrica-alejandro[bot]", &sha, &[], &[])];
+        gh_state.check_runs.insert(
+            sha.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.pr_reviews.insert(
+            402,
+            vec![PrReview {
+                id: 901,
+                author: "fabrica-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        let gh = FakeGitHub::new(gh_state);
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            None,
+            Arc::new(Mutex::new(vec![])),
+        );
+
+        // Sibling Carlos polls first: must skip #328 and claim #329 instead.
+        let carlos_telemetry = RecordingTelemetry::new();
+        let mut carlos = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-carlos[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: carlos_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let carlos_outcome = carlos.run_once().await.unwrap();
+        assert!(matches!(
+            carlos_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 329,
+                ..
+            }
+        ));
+        assert!(
+            carlos_telemetry.events().iter().any(|e| {
+                e.event == events::WORK_CLAIM_SKIPPED
+                    && e.issue_number == Some(328)
+                    && e.pr_number == Some(402)
+            }),
+            "Carlos must emit work.claim_skipped for #328 / PR #402"
+        );
+        assert!(
+            !shared_backlog
+                .body()
+                .contains("| 328 | #328 Unblocked PR | `agent` | `@fabrica-carlos[bot]`"),
+            "Carlos must not claim #328 in Backlog"
+        );
+
+        // Original author Alejandro polls next: resumes PR #402 in Stage 1 Tier 1 and merges!
+        let alejandro_stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.5);
+            Ok(ok_stage_result(
+                StageOutput::Followup(fabrica_core::output::FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.5,
+            ))
+        })]);
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: alejandro_stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(
+            matches!(
+                alejandro_outcome,
+                CycleOutcome::PrMergedAndCompleted {
+                    issue_number: 328,
+                    pr_number: 402,
+                    ..
+                }
+            ),
+            "Alejandro must resume PR #402 in Tier 1 and merge it, got {alejandro_outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier3_allows_claim_when_only_closed_or_merged_linked_prs_exist() {
+        let sha = "9".repeat(40);
+        let mut closed_pr = make_pr(400, 328, "fabrica-alejandro[bot]", &sha, &[], &[]);
+        closed_pr.state = "closed".to_string();
+        let mut merged_pr = make_pr(401, 328, "fabrica-beatriz[bot]", &sha, &[], &[]);
+        merged_pr.state = "merged".to_string();
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.open_prs = vec![closed_pr, merged_pr];
+        let gh = FakeGitHub::new(gh_state);
+
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 328,
+                    subsystems: vec!["agent".to_string()],
+                }],
+                ..Default::default()
+            },
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-carlos[bot]"),
+            RunnerPorts {
+                github: gh,
+                backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 328,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

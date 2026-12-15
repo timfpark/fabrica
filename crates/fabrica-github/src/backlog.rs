@@ -3,7 +3,7 @@ use crate::backlog_lock::{
 };
 use crate::gh::{GhClient, GhError, GhExecutor};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
-use fabrica_core::agent::check_issue_eligible_for_in_lock_claim;
+use fabrica_core::agent::{check_issue_eligible_for_in_lock_claim, find_open_linked_pr};
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, ConflictPrecondition,
     RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition_with_conwip,
@@ -28,6 +28,16 @@ enum RetryPrecheck {
 pub enum BacklogCoordinatorError {
     #[error("GitHub API error: {0}")]
     Gh(#[from] GhError),
+
+    #[error(
+        "GitHub API error ({source}); failed to roll back provisional assignee on issue #{issue_number}: {rollback}"
+    )]
+    ClaimRollbackFailed {
+        issue_number: u64,
+        #[source]
+        source: GhError,
+        rollback: GhError,
+    },
 
     #[error("lock error: {0}")]
     Lock(#[from] LockError),
@@ -316,24 +326,20 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             };
 
             // Inside the lock and before pre-write fencing, re-verify live individual issue
-            // eligibility for Stage 1 Tier 3 `Claim` using the actor-aware assignee rule.
+            // eligibility and live open PRs for Stage 1 Tier 3 `Claim`.
             if let BacklogMutation::Claim {
                 issue_number,
                 agent,
             } = mutation
+                && let Err(reason) = self
+                    .verify_in_lock_claim_eligibility(*issue_number, agent)
+                    .await?
             {
-                let (live_issue, _) = self
-                    .gh
-                    .get_issue_uncached(&self.repo, *issue_number)
-                    .await?;
-                let agent_issue = crate::agent_adapter::map_issue(live_issue);
-                if let Err(reason) = check_issue_eligible_for_in_lock_claim(&agent_issue, agent) {
-                    let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
-                    return Ok(BacklogMutationOutcome::AbortedIneligible {
-                        reason,
-                        claim_rolled_back,
-                    });
-                }
+                let claim_rolled_back = self.rollback_claim_assignee_if_user(mutation).await?;
+                return Ok(BacklogMutationOutcome::AbortedIneligible {
+                    reason,
+                    claim_rolled_back,
+                });
             }
 
             if matches!(
@@ -449,7 +455,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 &fresh_body,
                                 mutation,
                                 verify_attempt,
-                                false,
                             )
                             .await?
                         {
@@ -459,10 +464,11 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                         let mut retry_body = fresh_body;
                         let mut already_verified = false;
 
-                        // Re-verify lock ownership & remaining TTL before retry. When the lease
-                        // must be re-acquired, re-fetch the Backlog Issue uncached under the new
-                        // lock and re-evaluate preconditions (including live issue eligibility
-                        // for `Claim`) before patching and writing.
+                        // Re-verify lock ownership & remaining TTL immediately before retry write.
+                        // When the lease must be re-acquired (including if it expired during live
+                        // claim/prerequisite checks), re-fetch the Backlog Issue uncached under the
+                        // new lock, re-evaluate preconditions (including live issue eligibility and
+                        // open PRs for `Claim`), and fence again immediately before writing.
                         loop {
                             let lease_ref = active_lease
                                 .as_ref()
@@ -551,7 +557,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                             &retry_body,
                                             mutation,
                                             verify_attempt,
-                                            true,
                                         )
                                         .await?
                                     {
@@ -606,7 +611,6 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         body: &str,
         mutation: &BacklogMutation,
         verify_attempt: u32,
-        recheck_live_claim_eligibility: bool,
     ) -> Result<RetryPrecheck, BacklogCoordinatorError> {
         match check_conflict_retry_precondition_with_conwip(
             body,
@@ -641,8 +645,9 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 ))
             }
             ConflictPrecondition::CanRetry { prerequisites } => {
-                // For Stage 1 claim, ensure no new unsatisfied prerequisites were added and,
-                // after lock re-acquisition, re-verify live individual issue eligibility.
+                // For Stage 1 claim, ensure no new unsatisfied prerequisites were added and
+                // re-verify live individual issue eligibility and open PRs before pre-write
+                // fencing so any lease expiry during those lookups is caught before writing.
                 if let BacklogMutation::Claim {
                     issue_number,
                     agent,
@@ -673,29 +678,86 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                         }
                     }
 
-                    if recheck_live_claim_eligibility {
-                        let (live_issue, _) = self
-                            .gh
-                            .get_issue_uncached(&self.repo, *issue_number)
-                            .await?;
-                        let agent_issue = crate::agent_adapter::map_issue(live_issue);
-                        if let Err(reason) =
-                            check_issue_eligible_for_in_lock_claim(&agent_issue, agent)
-                        {
-                            let claim_rolled_back =
-                                self.rollback_claim_assignee_if_user(mutation).await?;
-                            return Ok(RetryPrecheck::Return(
-                                BacklogMutationOutcome::AbortedIneligible {
-                                    reason,
-                                    claim_rolled_back,
-                                },
-                            ));
-                        }
+                    if let Err(reason) = self
+                        .verify_in_lock_claim_eligibility(*issue_number, agent)
+                        .await?
+                    {
+                        let claim_rolled_back =
+                            self.rollback_claim_assignee_if_user(mutation).await?;
+                        return Ok(RetryPrecheck::Return(
+                            BacklogMutationOutcome::AbortedIneligible {
+                                reason,
+                                claim_rolled_back,
+                            },
+                        ));
                     }
                 }
                 Ok(RetryPrecheck::CanRetry)
             }
         }
+    }
+
+    async fn verify_in_lock_claim_eligibility(
+        &self,
+        issue_number: u64,
+        agent: &str,
+    ) -> Result<Result<(), String>, BacklogCoordinatorError> {
+        let live_issue = match self.gh.get_issue_uncached(&self.repo, issue_number).await {
+            Ok((issue, _)) => issue,
+            Err(err) => {
+                return Err(self
+                    .rollback_claim_assignee_on_error(issue_number, agent, err)
+                    .await);
+            }
+        };
+        let agent_issue = crate::agent_adapter::map_issue(live_issue);
+        if let Err(reason) = check_issue_eligible_for_in_lock_claim(&agent_issue, agent) {
+            return Ok(Err(reason));
+        }
+
+        let open_prs = match self.gh.list_open_pull_requests(&self.repo).await {
+            Ok((prs, _)) => prs,
+            Err(err) => {
+                return Err(self
+                    .rollback_claim_assignee_on_error(issue_number, agent, err)
+                    .await);
+            }
+        };
+        let agent_prs: Vec<_> = open_prs
+            .into_iter()
+            .map(crate::agent_adapter::map_pr)
+            .collect();
+        if let Some(existing_pr) = find_open_linked_pr(&agent_prs, issue_number) {
+            return Ok(Err(format!(
+                "open pull request #{} already links to issue #{issue_number}",
+                existing_pr.number
+            )));
+        }
+
+        Ok(Ok(()))
+    }
+
+    async fn rollback_claim_assignee_on_error(
+        &self,
+        issue_number: u64,
+        agent: &str,
+        source: GhError,
+    ) -> BacklogCoordinatorError {
+        if !fabrica_core::diagnostics::is_bot_login(agent) {
+            let agent_owned = agent.to_string();
+            if let Err(rollback) = self
+                .gh
+                .remove_assignees(&self.repo, issue_number, std::slice::from_ref(&agent_owned))
+                .await
+            {
+                return BacklogCoordinatorError::ClaimRollbackFailed {
+                    issue_number,
+                    source,
+                    rollback,
+                };
+            }
+        }
+        BacklogCoordinatorError::Gh(source)
     }
 
     async fn handle_acquire_exhausted_fallback(
@@ -1149,6 +1211,32 @@ mod tests {
         http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
     }
 
+    fn open_prs_resp(prs: &[serde_json::Value]) -> GhCommandOutput {
+        let json_body = serde_json::Value::Array(prs.to_vec()).to_string();
+        http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", &json_body)
+    }
+
+    fn pr_json(
+        number: u64,
+        state: &str,
+        head_ref: &str,
+        body: &str,
+        author: &str,
+        labels: &[&str],
+    ) -> serde_json::Value {
+        json!({
+            "number": number,
+            "title": format!("PR #{number}"),
+            "body": body,
+            "state": state,
+            "user": { "login": author },
+            "head": { "ref": head_ref, "sha": "a".repeat(40) },
+            "base": { "ref": "main", "sha": "b".repeat(40) },
+            "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+            "assignees": []
+        })
+    }
+
     fn acquire_sequence(sha: &str) -> Vec<GhCommandOutput> {
         vec![
             http_resp(
@@ -1214,8 +1302,9 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         // Initial read
         responses.push(issue_resp(1, initial_body));
-        // In-lock live individual issue re-check (non-bot actor self-assigned before lock)
+        // In-lock live individual issue & open-PR re-check (non-bot actor self-assigned before lock)
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Pre-write fencing OK
         responses.push(http_resp(
             200,
@@ -1227,7 +1316,10 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification GET #1 -> sees human overwrite (row #9 still unclaimed, row #10 added)
         responses.push(issue_resp(1, overwritten_by_human));
-        // Retry pre-write fencing OK
+        // Retry in-lock live issue & open-PR re-check before pre-write fencing
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        // Retry pre-write fencing OK immediately before PATCH #2
         responses.push(http_resp(
             200,
             "OK",
@@ -1318,6 +1410,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, initial_body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -1657,6 +1750,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Pre-write fencing detects another agent's SHA -> MUST abort PATCH, release (skipping DELETE), and re-acquire!
         responses.push(http_resp(
             200,
@@ -1687,6 +1781,7 @@ mod tests {
         // Re-read Backlog Issue
         responses.push(issue_resp(1, body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Pre-write fencing passes on lock-sha-2
         responses.push(http_resp(
             200,
@@ -1754,6 +1849,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, unclaimed));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -1763,7 +1859,9 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification #1 overwritten
         responses.push(issue_resp(1, unclaimed));
-        // Retry fencing OK + PATCH #2
+        // Retry live re-check + fencing OK + PATCH #2
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -2585,9 +2683,10 @@ mod tests {
 ";
 
         let mut responses = acquire_sequence("lock-sha-1");
-        // Initial read + live issue eligibility + pre-write fencing + PATCH #1
+        // Initial read + live issue & open-PR eligibility + pre-write fencing + PATCH #1
         responses.push(issue_resp(1, initial_body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -2597,6 +2696,9 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification GET #1 -> sees unclaimed row
         responses.push(issue_resp(1, overwritten_unclaimed));
+        // Retry live issue & open-PR checks run before pre-write fencing
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Conflict retry pre-write fencing -> OwnershipLost (other-sha)
         responses.push(http_resp(
             200,
@@ -2724,6 +2826,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, initial_body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -2733,6 +2836,9 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification GET #1 sees overwritten row
         responses.push(issue_resp(1, overwritten_before_reacquire));
+        // Retry live issue & open-PR checks run before pre-write fencing
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Conflict retry pre-write fencing -> InsufficientTtl (5s remaining < 10s min)
         responses.push(http_resp(
             200,
@@ -2757,8 +2863,9 @@ mod tests {
         ));
         // Re-fetch Backlog Issue uncached under new lock -> includes intervening row #10
         responses.push(issue_resp(1, body_after_reacquire));
-        // Re-check live individual issue eligibility for Claim
+        // Re-check live individual issue & open-PR eligibility for Claim
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Pre-write fencing on lock-sha-2 succeeds
         responses.push(http_resp(
             200,
@@ -2830,6 +2937,7 @@ mod tests {
         let mut responses = acquire_sequence("lock-sha-1");
         responses.push(issue_resp(1, initial_body));
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         responses.push(http_resp(
             200,
             "OK",
@@ -2839,6 +2947,9 @@ mod tests {
         responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
         // Verification GET #1 sees overwritten row
         responses.push(issue_resp(1, initial_body));
+        // Retry live issue & open-PR checks run before pre-write fencing
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
         // Conflict retry pre-write fencing -> OwnershipLost
         responses.push(http_resp(
             200,
@@ -2911,6 +3022,652 @@ mod tests {
             calls.iter().filter(|c| c.method == "PATCH").count(),
             1,
             "must not send a second PATCH when live issue became ineligible"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_claim_aborts_ineligible_inside_lock_when_open_linked_pr_exists() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        responses.push(live_issue_resp(328, &[], &[]));
+        // Live open PR #402 already links to #328 (e.g. caller had a stale `open_prs` snapshot).
+        responses.push(open_prs_resp(&[pr_json(
+            402,
+            "open",
+            "issue/328-fix-race",
+            "Closes #328",
+            "agent-alejandro[bot]",
+            &[],
+        )]));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-carlos[bot]",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-carlos[bot]"))
+            .await
+            .unwrap();
+        match outcome {
+            BacklogMutationOutcome::AbortedIneligible {
+                reason,
+                claim_rolled_back,
+            } => {
+                assert!(claim_rolled_back);
+                assert!(
+                    reason.contains("#402") && reason.contains("#328"),
+                    "reason should name open PR and issue: {reason}"
+                );
+            }
+            other => panic!("expected AbortedIneligible, got {other:?}"),
+        }
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.method != "PATCH"));
+        assert!(
+            calls
+                .iter()
+                .all(|c| !(c.method == "DELETE" && c.endpoint.contains("/assignees"))),
+            "bot actor must not call DELETE /assignees"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_aborts_ineligible_on_open_linked_pr_and_rolls_back_assignee() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Human PR | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        responses.push(live_issue_resp(328, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[pr_json(
+            405,
+            "open",
+            "feat/human-fix",
+            "Fixes #328",
+            "human-contributor",
+            &["needs-human"],
+        )]));
+        // Rollback assignee DELETE /repos/.../issues/328/assignees
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:11 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedIneligible {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.method != "PATCH"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/328/assignees"))
+                .count(),
+            1,
+            "non-bot actor assignee must be rolled back exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_succeeds_when_only_closed_or_unrelated_prs_exist() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Eligible | `agent` | | Ready for implementation | None |
+";
+        let claimed_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Eligible | `agent` | `@agent-carlos[bot]` | In progress | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(328, &[], &[]));
+        responses.push(open_prs_resp(&[
+            pr_json(
+                400,
+                "closed",
+                "issue/328-abandoned",
+                "Closes #328",
+                "agent-alejandro[bot]",
+                &[],
+            ),
+            pr_json(
+                401,
+                "open",
+                "issue/999-other",
+                "Closes #999",
+                "agent-beatriz[bot]",
+                &[],
+            ),
+        ]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, claimed_body));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-carlos[bot]",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-carlos[bot]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 0,
+                no_op: false
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_retry_aborts_ineligible_when_open_linked_pr_appears_before_retry_patch() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 sees overwritten unclaimed row
+        responses.push(issue_resp(1, initial_body));
+        // Live re-check before retry fencing discovers a newly opened linked PR #50!
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[pr_json(
+            50,
+            "open",
+            "feat/pr-for-9",
+            "<!-- fabrica:trace v=1 issue=9 trace_id=0123456789abcdef0123456789abcdef claimed_at=2026-12-10T18:30:00Z -->",
+            "agent-beatriz[bot]",
+            &[],
+        )]));
+        // Rollback non-bot assignee
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BacklogMutationOutcome::AbortedIneligible {
+                claim_rolled_back: true,
+                ..
+            }
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must not send a second PATCH when an open linked PR appeared before retry"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/9/assignees"))
+                .count(),
+            1,
+            "must roll back non-bot assignee when conflict retry aborts on open linked PR"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_retry_lease_lost_during_live_checks_prevents_stale_patch() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        // While our live checks ran slowly, our lease expired and another agent added #10.
+        let body_after_reacquire = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+| 10 | #10 Peer added during live check | `agent` | | Ready for implementation | None |
+";
+        let verified_after_retry = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-alpha` | In progress | None |
+| 10 | #10 Peer added during live check | `agent` | | Ready for implementation | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 sees overwritten unclaimed row
+        responses.push(issue_resp(1, initial_body));
+        // Live claim checks run BEFORE pre-write fencing and succeed, but take long enough
+        // for the lease to be lost to `other-sha` before the retry fence runs.
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        // Pre-write fencing detects OwnershipLost (`other-sha`) — must NOT PATCH stale body!
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:55 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Safe release check on old lease sees other-sha (skips DELETE)
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:55 GMT",
+            r#"{"object":{"sha":"other-sha"}}"#,
+        ));
+        // Re-acquire fresh lock (`lock-sha-2`)
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:56Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            "{}",
+        ));
+        // Re-fetch Backlog Issue uncached under new lock -> sees peer's #10 row
+        responses.push(issue_resp(1, body_after_reacquire));
+        // Re-check live issue & open PRs under new lock before final fence
+        responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        // Final pre-write fencing on `lock-sha-2` immediately before PATCH #2
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:57 GMT",
+            r#"{"object":{"sha":"lock-sha-2"}}"#,
+        ));
+        // PATCH #2
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:57 GMT", "{}"));
+        // Verification GET #2 succeeds
+        responses.push(issue_resp(1, verified_after_retry));
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 1,
+                no_op: false
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        let patches: Vec<(usize, &_)> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 2);
+        let (second_patch_idx, second_patch) = patches[1];
+        assert!(
+            second_patch
+                .body
+                .as_deref()
+                .unwrap()
+                .contains("#10 Peer added during live check"),
+            "retry PATCH must use re-fetched body after lease loss during live checks"
+        );
+        assert_eq!(
+            calls[second_patch_idx - 1].method,
+            "GET",
+            "pre-write fencing GET must immediately precede retry PATCH"
+        );
+        assert!(
+            calls[second_patch_idx - 1]
+                .endpoint
+                .ends_with("/git/ref/fabrica/locks/backlog"),
+            "final call before retry PATCH must be lock fencing GET, got {}",
+            calls[second_patch_idx - 1].endpoint
+        );
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_rolls_back_assignee_when_open_pr_lookup_fails() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        responses.push(live_issue_resp(328, &[], &["agent-alpha"]));
+        // Live open-PR lookup fails with a non-retryable API error.
+        responses.push(http_resp(
+            403,
+            "Forbidden",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ));
+        // Provisional self-assignment must be rolled back before propagating the error.
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let err = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-alpha"))
+            .await
+            .expect_err("failed PR lookup must return an error");
+        assert!(
+            matches!(
+                err,
+                BacklogCoordinatorError::Gh(GhError::ApiStatus {
+                    status_code: 403,
+                    ..
+                })
+            ),
+            "expected Gh(ApiStatus 403), got {err:?}"
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(
+            calls.iter().all(|c| c.method != "PATCH"),
+            "must not PATCH backlog when live PR lookup fails"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/328/assignees"))
+                .count(),
+            1,
+            "must roll back non-bot provisional assignee on failed PR lookup"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| {
+                    c.method == "DELETE" && c.endpoint.ends_with("/git/refs/fabrica/locks/backlog")
+                })
+                .count(),
+            1,
+            "must still release the backlog lock on error"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_claim_propagates_error_without_removing_assignees_when_open_pr_lookup_fails() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        responses.push(live_issue_resp(328, &[], &[]));
+        responses.push(http_resp(
+            403,
+            "Forbidden",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-carlos[bot]",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let err = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-carlos[bot]"))
+            .await
+            .expect_err("failed PR lookup must return an error");
+        assert!(matches!(
+            err,
+            BacklogCoordinatorError::Gh(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            })
+        ));
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.method != "PATCH"));
+        assert!(
+            calls
+                .iter()
+                .all(|c| !(c.method == "DELETE" && c.endpoint.contains("/assignees"))),
+            "bot actor must not call DELETE /assignees on failed PR lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_bot_claim_surfaces_rollback_failure_when_open_pr_lookup_and_cleanup_fail() {
+        let unowned = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, unowned));
+        responses.push(live_issue_resp(328, &[], &["agent-alpha"]));
+        // Live open-PR lookup fails.
+        responses.push(http_resp(
+            403,
+            "Forbidden",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"message":"PR lookup denied"}"#,
+        ));
+        // Assignee rollback DELETE also fails.
+        responses.push(http_resp(
+            422,
+            "Unprocessable Entity",
+            "Thu, 10 Dec 2026 18:30:12 GMT",
+            r#"{"message":"assignee cleanup failed"}"#,
+        ));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        );
+
+        let err = coord
+            .apply_mutation(&BacklogMutation::claim(328, "agent-alpha"))
+            .await
+            .expect_err("failed PR lookup and rollback must return an error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("PR lookup denied") && msg.contains("assignee cleanup failed"),
+            "error must surface both the PR lookup failure and assignee rollback failure: {msg}"
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.method != "PATCH"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/328/assignees"))
+                .count(),
+            1
         );
     }
 }

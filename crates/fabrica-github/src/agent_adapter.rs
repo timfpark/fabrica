@@ -45,7 +45,7 @@ pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
     }
 }
 
-fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
+pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
     AgentPullRequest {
         number: raw.number,
         title: raw.title,
