@@ -918,7 +918,12 @@ impl IssueAgentRunner {
         let mut scan = match self
             .ports
             .backlog
-            .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
+            .scan_backlog(
+                &self.ctx.repo,
+                &self.ctx.backlog_target,
+                self.config.backlog.dependency_source,
+                &base_corr,
+            )
             .await?
         {
             BacklogScanResult::MarkdownSchemaError(_) | BacklogScanResult::BackendError { .. } => {
@@ -941,7 +946,12 @@ impl IssueAgentRunner {
                     scan = match self
                         .ports
                         .backlog
-                        .scan_backlog(&self.ctx.repo, &self.ctx.backlog_target, &base_corr)
+                        .scan_backlog(
+                            &self.ctx.repo,
+                            &self.ctx.backlog_target,
+                            self.config.backlog.dependency_source,
+                            &base_corr,
+                        )
                         .await?
                     {
                         BacklogScanResult::MarkdownSchemaError(_)
@@ -1500,15 +1510,20 @@ impl IssueAgentRunner {
         ) else {
             return Ok(None);
         };
+        let blocking_timeout =
+            Duration::from_secs(self.config.polling.blocking_reviewer_timeout_seconds);
         let timeout_chrono =
-            chrono::Duration::from_std(claim_timeout).unwrap_or(chrono::Duration::MAX);
+            chrono::Duration::from_std(blocking_timeout).unwrap_or(chrono::Duration::MAX);
         if now.signed_duration_since(wait_since) < timeout_chrono {
             return Ok(None);
         }
 
         // Re-verify uncached live PR, CI, review, claim, and reset-window state before escalating.
         self.refresh_config_from_origin_main()?;
-        let live_timeout = Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+        let live_claim_timeout =
+            Duration::from_secs(self.config.polling.review_claim_timeout_seconds);
+        let live_blocking_timeout =
+            Duration::from_secs(self.config.polling.blocking_reviewer_timeout_seconds);
         let live_detail = self
             .ports
             .github
@@ -1562,7 +1577,7 @@ impl IssueAgentRunner {
             &live_comments,
             &live_detail.pr.head_sha,
             live_now,
-            live_timeout,
+            live_claim_timeout,
         )
         .is_empty()
         {
@@ -1578,7 +1593,7 @@ impl IssueAgentRunner {
                 &live_detail.pr.assignees,
                 &live_timeline,
                 live_now,
-                live_timeout,
+                live_claim_timeout,
             )
             .is_none()
             {
@@ -1614,7 +1629,7 @@ impl IssueAgentRunner {
             return Ok(None);
         };
         let live_timeout_chrono =
-            chrono::Duration::from_std(live_timeout).unwrap_or(chrono::Duration::MAX);
+            chrono::Duration::from_std(live_blocking_timeout).unwrap_or(chrono::Duration::MAX);
         if live_now.signed_duration_since(live_wait_since) < live_timeout_chrono {
             return Ok(None);
         }
@@ -1638,11 +1653,11 @@ impl IssueAgentRunner {
             .num_seconds()
             .max(0);
         let detail = format!(
-            "PR #{} (`{}`) waited {}s (exceeding polling.review_claim_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED bot reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
+            "PR #{} (`{}`) waited {}s (exceeding polling.blocking_reviewer_timeout_seconds={}s) in `needs-review` for active CHANGES_REQUESTED bot reviewer(s) ({reviewers}) to claim and re-review without an active review claim. The blocking reviewer(s) may be offline or removed from the pool; please bring them back online, dismiss their review, or complete the review manually.",
             live_detail.pr.number,
             live_detail.pr.head_sha,
             elapsed_secs,
-            self.config.polling.review_claim_timeout_seconds,
+            self.config.polling.blocking_reviewer_timeout_seconds,
         );
         let outcome = self
             .escalate_pr_to_human(
@@ -4305,6 +4320,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             _target: &'a BacklogTarget,
+            _dependency_source: fabrica_core::backlog::DependencySource,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
@@ -8841,10 +8857,12 @@ mod tests {
     {
         let sha_1 = "a".repeat(40);
         let sha_2 = "b".repeat(40);
-        // Default FakeRuntime::now_utc() is 2026-12-10 15:00:00Z; review_claim_timeout_seconds = 900s (15m).
-        let t_old_rev = Utc.with_ymd_and_hms(2026, 12, 10, 14, 20, 0).unwrap();
-        let t_old_fb = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
-        let t_old_ci = Utc.with_ymd_and_hms(2026, 12, 10, 14, 32, 0).unwrap();
+        // Default FakeRuntime::now_utc() is 2026-12-10 15:00:00Z;
+        // review_claim_timeout_seconds = 900s (15m), blocking_reviewer_timeout_seconds = 3600s (60m).
+        let t_old_rev = Utc.with_ymd_and_hms(2026, 12, 10, 13, 30, 0).unwrap();
+        let t_old_fb = Utc.with_ymd_and_hms(2026, 12, 10, 13, 45, 0).unwrap();
+        let t_old_ci = Utc.with_ymd_and_hms(2026, 12, 10, 13, 47, 0).unwrap();
+        let t_busy_reviewer = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
         let t_recent = Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap();
 
         let make_old_ci_check = || CheckRunInfo {
@@ -9058,8 +9076,9 @@ mod tests {
             assert!(
                 guard.posted_comments.iter().any(|(n, b)| *n == 85
                     && b.contains("agent-alejandro[bot]")
-                    && b.contains("review:8501")),
-                "escalation comment must name offline blocking reviewer"
+                    && b.contains("review:8501")
+                    && b.contains("polling.blocking_reviewer_timeout_seconds=3600s")),
+                "escalation comment must name offline blocking reviewer and blocking_reviewer_timeout_seconds"
             );
             assert_eq!(
                 *backlog.recorded_mutations.lock().unwrap(),
@@ -9074,6 +9093,36 @@ mod tests {
                     .iter()
                     .any(|e| e.event == events::ESCALATION_TRIGGERED)
             );
+        }
+
+        // Case D2: Elapsed wait above review_claim_timeout_seconds (900s) but below
+        // blocking_reviewer_timeout_seconds (3600s) must NOT escalate (reviewer busy on Tier 1).
+        {
+            let mut gh_state = make_base_state(true);
+            gh_state.pr_conversation_comments.get_mut(&85).unwrap()[0].created_at = t_busy_reviewer;
+            gh_state.check_runs.get_mut(&sha_2).unwrap()[0].completed_at = Some(t_busy_reviewer);
+            let github = FakeGitHub::new(gh_state);
+            let mut beatriz = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([45]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            beatriz.ctx.agent_login = "agent-beatriz[bot]".to_string();
+            assert_eq!(beatriz.run_once().await.unwrap(), CycleOutcome::Idle);
         }
 
         // Case E: Author type=feedback marker past timeout escalates cleanly.
@@ -17689,6 +17738,7 @@ mod tests {
             &'a self,
             _repo: &'a str,
             _target: &'a BacklogTarget,
+            _dependency_source: fabrica_core::backlog::DependencySource,
             _corr: &'a CorrelationContext,
         ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
             Box::pin(async move {
