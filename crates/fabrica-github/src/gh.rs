@@ -328,6 +328,12 @@ struct CheckRunsEnvelope {
 }
 
 #[derive(Debug, Deserialize)]
+struct WorkflowRunAttemptResponse {
+    #[serde(default)]
+    run_attempt: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawPrReview {
     id: u64,
     #[serde(default)]
@@ -2112,6 +2118,21 @@ mutation($threadId: ID!) {
         Ok(self.redact(&output.stdout))
     }
 
+    /// Fetches the authoritative 1-based Actions workflow `run_attempt` count via
+    /// `GET /repos/{repo}/actions/runs/{run_id}` (uncached so post-rerun attempts are never stale).
+    pub async fn get_workflow_run_attempt(&self, repo: &str, run_id: u64) -> Result<u32, GhError> {
+        let endpoint = format!("/repos/{repo}/actions/runs/{run_id}");
+        let resp = self.api_request("GET", &endpoint, None, false).await?;
+        let parsed: WorkflowRunAttemptResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        match parsed.run_attempt {
+            Some(attempt) if attempt >= 1 => Ok(attempt),
+            _ => Err(GhError::Json(self.redact(&format!(
+                "workflow run {run_id} response missing positive run_attempt"
+            )))),
+        }
+    }
+
     /// Re-runs failed jobs in a workflow run via `gh run rerun <run_id> --repo <repo> --failed`.
     pub async fn rerun_failed_workflow(&self, repo: &str, run_id: u64) -> Result<(), GhError> {
         let args = vec![
@@ -2672,6 +2693,105 @@ X-RateLimit-Remaining: 4990\r\n\
         let calls = client.executor.calls.lock().unwrap();
         assert!(calls[1].args.contains(&"--log-failed".to_string()));
         assert!(calls[2].args.contains(&"--failed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn workflow_run_attempt_reads_actions_endpoint_uncached_and_fails_closed() {
+        // Realistic check-run payload from GitHub's `/commits/{sha}/check-runs` omits `run_attempt`.
+        let check_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:00 GMT\r\n\r\n\
+{\"check_runs\":[{\"id\":99,\"name\":\"Rust CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\
+\"details_url\":\"https://github.com/example-org/example-repo/actions/runs/555123/job/99\"}]}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let attempt_1_resp = GhCommandOutput {
+            status_code: 0,
+            stdout:
+                "HTTP/2.0 200 OK\r\nETag: \"etag-1\"\r\nDate: Thu, 10 Dec 2026 21:00:01 GMT\r\n\r\n\
+{\"id\":555123,\"run_attempt\":1}"
+                    .to_string(),
+            stderr: String::new(),
+        };
+        let attempt_2_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:05 GMT\r\n\r\n\
+{\"id\":555123,\"run_attempt\":2}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let missing_attempt_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:06 GMT\r\n\r\n{\"id\":555123}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let zero_attempt_resp = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Thu, 10 Dec 2026 21:00:07 GMT\r\n\r\n\
+{\"id\":555123,\"run_attempt\":0}"
+                .to_string(),
+            stderr: String::new(),
+        };
+
+        let mock = MockGhExecutor::new(vec![
+            check_resp,
+            attempt_1_resp,
+            attempt_2_resp,
+            missing_attempt_resp,
+            zero_attempt_resp,
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let checks = client
+            .get_check_runs_info("example-org/example-repo", &"a".repeat(40))
+            .await
+            .unwrap();
+        assert_eq!(checks[0].run_id, Some(555_123));
+        assert_eq!(checks[0].run_attempt, 1);
+
+        let a1 = client
+            .get_workflow_run_attempt("example-org/example-repo", 555_123)
+            .await
+            .unwrap();
+        assert_eq!(a1, 1);
+
+        let a2 = client
+            .get_workflow_run_attempt("example-org/example-repo", 555_123)
+            .await
+            .unwrap();
+        assert_eq!(a2, 2);
+
+        // Missing or zero `run_attempt` must fail closed instead of defaulting to 1.
+        assert!(matches!(
+            client
+                .get_workflow_run_attempt("example-org/example-repo", 555_123)
+                .await,
+            Err(GhError::Json(_))
+        ));
+        assert!(matches!(
+            client
+                .get_workflow_run_attempt("example-org/example-repo", 555_123)
+                .await,
+            Err(GhError::Json(_))
+        ));
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert!(
+            calls[1]
+                .args
+                .iter()
+                .any(|a| a == "/repos/example-org/example-repo/actions/runs/555123")
+        );
+        // Second call must NOT send `If-None-Match` (must stay uncached).
+        assert!(
+            !calls[2]
+                .args
+                .iter()
+                .any(|a| a.starts_with("If-None-Match:")),
+            "get_workflow_run_attempt must stay uncached across reruns"
+        );
     }
 
     #[tokio::test]

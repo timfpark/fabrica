@@ -78,6 +78,13 @@ static ISSUE_BRANCH_PREFIX_RE: LazyLock<Regex> =
 static ADR_MD_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[[^\]]+\]\(([^)]+\.md)\)").expect("valid adr link regex"));
 
+static LOCAL_GATE_CRASH_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:sigbus|sigsegv|sigabrt|sigill)\b|\bbus\s+error\b|\bsegmentation\s+fault\b|\b(?:worker|fork|child\s+process)\b[^\n]{0,80}\b(?:exited\s+unexpectedly|terminated\s+by\s+signal|killed\s+(?:by|with)\s+signal|exited\s+with\s+signal)\b)",
+    )
+    .expect("valid local gate crash signature regex")
+});
+
 // ---------- Core DTOs for Issue Agent orchestration ----------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +289,28 @@ pub struct LocalGateCommandResult {
     pub output_tail: String,
 }
 
+/// Returns `true` when a failed pre-push local gate result exhibits transient host/runtime
+/// crash indicators (OS signal termination, POSIX signal exit code `129..=192`, or known
+/// runtime/worker crash signatures in `output_tail`).
+pub fn is_transient_local_gate_crash(res: &LocalGateCommandResult) -> bool {
+    if res.passed || res.cancelled || res.timed_out {
+        return false;
+    }
+
+    if res.exit_code.is_none() {
+        return true;
+    }
+
+    if res
+        .exit_code
+        .is_some_and(|code| (129..=192).contains(&code))
+    {
+        return true;
+    }
+
+    LOCAL_GATE_CRASH_SIGNATURE_RE.is_match(&res.output_tail)
+}
+
 /// Request passed across [`StageRunnerPort`] to invoke a single Copilot CLI stage.
 #[derive(Debug, Clone)]
 pub struct StageRunRequest {
@@ -428,6 +457,18 @@ pub fn pr_links_issue(pr: &AgentPullRequest, issue_number: u64) -> bool {
     extract_pr_linked_issues(pr).contains(&issue_number)
 }
 
+/// Returns the first open pull request in `open_prs` linking to `issue_number` via
+/// [`pr_links_issue`], regardless of PR author, draft status, or labels.
+#[must_use]
+pub fn find_open_linked_pr(
+    open_prs: &[AgentPullRequest],
+    issue_number: u64,
+) -> Option<&AgentPullRequest> {
+    open_prs
+        .iter()
+        .find(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue_number))
+}
+
 /// Returns `true` when `body` contains an authoritative closing-issue linkage for
 /// `(repo, issue_number)`: either a GitHub closing keyword (`Closes`/`Fixes`/`Resolves`
 /// followed by `#<n>` or `<repo>#<n>`) or a canonical `<!-- fabrica:trace ... issue=<n> ... -->`
@@ -480,9 +521,7 @@ pub fn is_issue_resumable_in_tier1(
         return false;
     }
 
-    !open_prs
-        .iter()
-        .any(|pr| pr.state.eq_ignore_ascii_case("open") && pr_links_issue(pr, issue.number))
+    find_open_linked_pr(open_prs, issue.number).is_none()
 }
 
 /// Counts open agent-authored `issue/<n>-...` PRs whose linked issue is not already counted in
@@ -1283,6 +1322,12 @@ pub trait GitHubAgentPort: Send + Sync {
         run_id: u64,
     ) -> BoxFuture<'a, Result<String, AgentPortError>>;
 
+    fn get_workflow_run_attempt<'a>(
+        &'a self,
+        repo: &'a str,
+        run_id: u64,
+    ) -> BoxFuture<'a, Result<u32, AgentPortError>>;
+
     fn rerun_failed_workflow<'a>(
         &'a self,
         repo: &'a str,
@@ -1955,6 +2000,49 @@ mod tests {
     }
 
     #[test]
+    fn find_open_linked_pr_matches_open_prs_across_link_forms_and_ignores_closed() {
+        let mut closed_pr = make_pr(400, "issue/328-old-attempt", "Closes #328");
+        closed_pr.state = "closed".to_string();
+
+        let mut merged_pr = make_pr(401, "feat/merged", "Fixes #328");
+        merged_pr.state = "merged".to_string();
+
+        let mut branch_pr = make_pr(402, "issue/328-fix-bug", "Summary without footer");
+        branch_pr.author = Some("timfpark-agent-alejandro[bot]".to_string());
+        branch_pr.labels = vec!["needs-human".to_string()];
+
+        let mut keyword_pr = make_pr(403, "feat/human-fix", "Resolves #329");
+        keyword_pr.author = Some("human-contributor".to_string());
+        keyword_pr.labels = vec![];
+
+        let mut trace_pr = make_pr(
+            404,
+            "feat/traced-fix",
+            "<!-- fabrica:trace v=1 issue=330 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->",
+        );
+        trace_pr.author = None;
+        trace_pr.state = "OPEN".to_string();
+
+        let prs = vec![closed_pr, merged_pr, branch_pr, keyword_pr, trace_pr];
+
+        // Skips closed and merged PRs, returning the open branch-linked PR even with `needs-human`.
+        let matched_328 = find_open_linked_pr(&prs, 328).expect("open PR #402 links #328");
+        assert_eq!(matched_328.number, 402);
+
+        // Matches human-authored PR via closing keyword.
+        let matched_329 = find_open_linked_pr(&prs, 329).expect("open PR #403 links #329");
+        assert_eq!(matched_329.number, 403);
+
+        // Matches case-insensitive OPEN state via `fabrica:trace` anchor even without author.
+        let matched_330 = find_open_linked_pr(&prs, 330).expect("open PR #404 links #330");
+        assert_eq!(matched_330.number, 404);
+
+        // Unlinked issue or issue with only closed/merged PRs returns None.
+        assert!(find_open_linked_pr(&prs, 331).is_none());
+        assert!(find_open_linked_pr(&prs[..2], 328).is_none());
+    }
+
+    #[test]
     fn refresh_pr_body_summary_replaces_summary_and_preserves_runner_managed_sections() {
         let impl_out = ImplementationOutput {
             schema_version: 1,
@@ -2183,5 +2271,94 @@ Closes #42
             resolve_pr_title(&impl_out, 316, "Issue\ntitle"),
             "fix(core): primary title"
         );
+    }
+
+    #[test]
+    fn is_transient_local_gate_crash_classifies_signals_and_crash_signatures_precisely() {
+        let make = |passed: bool,
+                    cancelled: bool,
+                    timed_out: bool,
+                    exit_code: Option<i32>,
+                    output_tail: &str| LocalGateCommandResult {
+            command: "./tools/check".to_string(),
+            category: CommandCategory::Check,
+            command_fingerprint: "cmd:tools_check".to_string(),
+            cache_state: CacheState::Cold,
+            exit_code,
+            passed,
+            timed_out,
+            cancelled,
+            duration_ms: 100,
+            output_tail: output_tail.to_string(),
+        };
+
+        // Passed, cancelled, and timed-out results are never classified as transient crashes.
+        assert!(!is_transient_local_gate_crash(&make(
+            true,
+            false,
+            false,
+            Some(0),
+            "SIGBUS"
+        )));
+        assert!(!is_transient_local_gate_crash(&make(
+            false, true, false, None, "SIGBUS"
+        )));
+        assert!(!is_transient_local_gate_crash(&make(
+            false, false, true, None, "SIGSEGV"
+        )));
+
+        // Direct OS signal termination (exit_code: None) -> transient crash.
+        assert!(is_transient_local_gate_crash(&make(
+            false, false, false, None, ""
+        )));
+
+        // POSIX shell signal exit codes 129..=192 -> transient crash.
+        for sig_exit in [129, 134, 135, 137, 138, 139, 192] {
+            assert!(
+                is_transient_local_gate_crash(&make(false, false, false, Some(sig_exit), "")),
+                "expected exit code {sig_exit} to classify as transient crash"
+            );
+        }
+
+        // Non-signal exit codes without crash signatures -> NOT a transient crash.
+        for normal_exit in [1, 2, 126, 127, 128, 193] {
+            assert!(
+                !is_transient_local_gate_crash(&make(
+                    false,
+                    false,
+                    false,
+                    Some(normal_exit),
+                    "error[E0308]: mismatched types"
+                )),
+                "expected exit code {normal_exit} to NOT classify as transient crash"
+            );
+        }
+
+        // Crash signatures in output_tail even when wrapped by a parent script returning exit 1.
+        for tail in [
+            "Process terminated with SIGBUS while running webapp tests",
+            "fatal: received sigsegv in worker",
+            "Abort trap: 6 (SIGABRT)",
+            "Illegal instruction: SIGILL",
+            "zsh: bus error  npx vitest run",
+            "Segmentation fault (core dumped)",
+            "Error: Worker exited unexpectedly",
+            "Vitest worker fork exited with signal 10",
+            "Child process killed by signal 11",
+        ] {
+            assert!(
+                is_transient_local_gate_crash(&make(false, false, false, Some(1), tail)),
+                "expected output tail `{tail}` to classify as transient crash"
+            );
+        }
+
+        // Word-boundary check: normal identifiers containing signal substrings must not match.
+        assert!(!is_transient_local_gate_crash(&make(
+            false,
+            false,
+            false,
+            Some(1),
+            "test my_sigbus_handler ... FAILED\nassertion `left == right` failed"
+        )));
     }
 }

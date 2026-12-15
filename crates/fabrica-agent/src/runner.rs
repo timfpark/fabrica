@@ -5,11 +5,11 @@ use fabrica_core::agent::{
     LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LocalCheckRunnerPort,
     LocalGateCommandResult, OwnershipVerification, StageRunError, StageRunRequest, StageRunResult,
     StageRunnerPort, TIER1_EXCLUDED_LABELS, count_conwip_active_items, count_extra_conwip_pr_items,
-    extract_decision_summary, extract_subsystems_from_issue_body, format_escalation_comment,
-    format_pr_body, format_readiness_already_resolved_comment,
+    extract_decision_summary, extract_subsystems_from_issue_body, find_open_linked_pr,
+    format_escalation_comment, format_pr_body, format_readiness_already_resolved_comment,
     format_readiness_clarification_comment, format_readiness_too_complex_comment, has_any_label_ci,
-    is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, pr_links_issue,
-    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
+    is_issue_eligible_for_tier3_claim, is_issue_resumable_in_tier1, is_transient_local_gate_crash,
+    pr_links_issue, resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::attempt::AttemptMarker;
 use fabrica_core::backlog::BacklogMutation;
@@ -943,6 +943,16 @@ impl IssueAgentRunner {
                 return Ok(CycleOutcome::Shutdown);
             }
 
+            if let Some(existing_pr) = find_open_linked_pr(&open_prs, candidate.issue_number) {
+                self.emit_work_claim_skipped(
+                    candidate.issue_number,
+                    existing_pr.number,
+                    "open_pr_exists",
+                    existing_pr.author.as_deref(),
+                );
+                continue;
+            }
+
             let live_issue = self
                 .ports
                 .github
@@ -1848,6 +1858,7 @@ impl IssueAgentRunner {
         issue_budget: &mut IssueCreditBudget,
     ) -> Result<LocalGateOutcome, AgentError> {
         let mut local_fix_attempts: u32 = 0;
+        let mut local_flake_retries: u32 = 0;
         let mut last_gate_result: Option<LocalGateCommandResult> = None;
         let mut observed_commands: Vec<ObservedCommandEvent> = Vec::new();
 
@@ -1861,6 +1872,18 @@ impl IssueAgentRunner {
 
         let local_timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
         let mut prev_stage = initial_stage;
+        let mut expected_head = match self.ports.git.current_head_sha(workdir) {
+            Ok(sha) => sha,
+            Err(err) => {
+                return Ok(LocalGateOutcome::Escalated {
+                    stage: prev_stage,
+                    reason_code: "local_check_error".to_string(),
+                    detail: format!(
+                        "Failed to read HEAD before local verification gate `{local_cmd}`: {err}"
+                    ),
+                });
+            }
+        };
 
         loop {
             if self.ports.runtime.is_shutdown() {
@@ -1899,16 +1922,36 @@ impl IssueAgentRunner {
                 return Ok(LocalGateOutcome::Cancelled);
             }
 
-            let gate_head = self
-                .ports
-                .git
-                .current_head_sha(workdir)
-                .unwrap_or_else(|_| base_sha.to_string());
+            let observed_head = match self.ports.git.current_head_sha(workdir) {
+                Ok(sha) => sha,
+                Err(err) => {
+                    return Ok(LocalGateOutcome::Escalated {
+                        stage: prev_stage,
+                        reason_code: "local_check_error".to_string(),
+                        detail: format!(
+                            "Failed to read HEAD after local verification gate `{local_cmd}`: {err}"
+                        ),
+                    });
+                }
+            };
             let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
             gate_corr.pr_number = pr_number;
             gate_corr.base_sha = Some(base_sha.to_string());
-            gate_corr.head_sha = Some(gate_head.clone());
+            gate_corr.head_sha = Some(observed_head.clone());
             self.emit_runner_gate_completed(&gate_corr, &gate_res);
+
+            // Reject unexpected HEAD drift caused during the local check so a check command
+            // cannot mutate HEAD (e.g., to obtain unbounded flake retries or pass on a different
+            // commit than was pinned before the check ran).
+            if !observed_head.eq_ignore_ascii_case(&expected_head) {
+                return Ok(LocalGateOutcome::Escalated {
+                    stage: prev_stage,
+                    reason_code: "local_check_head_drift".to_string(),
+                    detail: format!(
+                        "Pre-push local verification gate `{local_cmd}` unexpectedly moved HEAD from `{expected_head}` to `{observed_head}`."
+                    ),
+                });
+            }
 
             last_gate_result = Some(gate_res.clone());
             if gate_res.passed {
@@ -1917,6 +1960,22 @@ impl IssueAgentRunner {
                     last_gate_result,
                     observed_commands,
                 });
+            }
+
+            if is_transient_local_gate_crash(&gate_res) {
+                let flake_limit = self.config.limits.max_local_flake_retries;
+                let flake_exceeded = local_flake_retries >= flake_limit;
+                self.emit_retry_checked(
+                    &gate_corr,
+                    "local_flake_retries",
+                    local_flake_retries,
+                    flake_limit,
+                    flake_exceeded,
+                );
+                if !flake_exceeded {
+                    local_flake_retries = local_flake_retries.saturating_add(1);
+                    continue;
+                }
             }
 
             let limit = self.config.limits.max_local_fix_attempts;
@@ -1958,7 +2017,7 @@ impl IssueAgentRunner {
                 agents_guide: agents_guide.to_string(),
                 pr_number,
                 head_branch: Some(branch.to_string()),
-                head_sha: Some(gate_head.clone()),
+                head_sha: Some(expected_head.clone()),
                 failed_checks: vec![local_cmd.clone()],
                 failed_ci_logs: vec![FailedJobLog {
                     job_name: local_cmd.clone(),
@@ -1974,13 +2033,13 @@ impl IssueAgentRunner {
 
             let mut stage_fix_corr = fix_corr.clone();
             stage_fix_corr.base_sha = Some(base_sha.to_string());
-            stage_fix_corr.head_sha = Some(gate_head.clone());
+            stage_fix_corr.head_sha = Some(expected_head.clone());
 
             let ci_fix_req = StageRunRequest {
                 stage: Stage::CiFix,
                 workdir: workdir.to_path_buf(),
-                // Require at least 1 new commit beyond the failing head_sha.
-                base_sha: gate_head,
+                // Base SHA for post-exit Git checks (new commit for fixed; unchanged HEAD for transient_flake).
+                base_sha: expected_head.clone(),
                 rendered_prompt: ci_fix_rendered,
                 correlation: stage_fix_corr,
                 validation_ctx: OutputValidationContext::default(),
@@ -2014,15 +2073,62 @@ impl IssueAgentRunner {
                 StageAttemptOutcome::Completed(res) => {
                     observed_commands.extend(res.observed_commands);
                     if let Some(StageOutput::CiFix(out)) = res.parsed_output.map(|p| p.output) {
-                        if out.status == CiFixStatus::Unfixable {
-                            let detail = out.blocking_reason.unwrap_or_else(|| {
-                                "Local ci_fix reported status=unfixable.".to_string()
-                            });
-                            return Ok(LocalGateOutcome::Escalated {
-                                stage: Stage::CiFix,
-                                reason_code: "ci_fix_unfixable".to_string(),
-                                detail,
-                            });
+                        match out.status {
+                            CiFixStatus::Fixed => {
+                                let post_fix_head = match self.ports.git.current_head_sha(workdir) {
+                                    Ok(sha) => sha,
+                                    Err(err) => {
+                                        return Ok(LocalGateOutcome::Escalated {
+                                            stage: Stage::CiFix,
+                                            reason_code: "local_check_error".to_string(),
+                                            detail: format!(
+                                                "Failed to read HEAD after local ci_fix: {err}"
+                                            ),
+                                        });
+                                    }
+                                };
+                                // Reset the per-HEAD flake retry budget only after a verified
+                                // `ci_fix` (`status: "fixed"`) advances HEAD.
+                                if !post_fix_head.eq_ignore_ascii_case(&expected_head) {
+                                    expected_head = post_fix_head;
+                                    local_flake_retries = 0;
+                                }
+                            }
+                            CiFixStatus::TransientFlake => {
+                                let post_fix_head = match self.ports.git.current_head_sha(workdir) {
+                                    Ok(sha) => sha,
+                                    Err(err) => {
+                                        return Ok(LocalGateOutcome::Escalated {
+                                            stage: Stage::CiFix,
+                                            reason_code: "local_check_error".to_string(),
+                                            detail: format!(
+                                                "Failed to read HEAD after local ci_fix transient_flake: {err}"
+                                            ),
+                                        });
+                                    }
+                                };
+                                if !post_fix_head.eq_ignore_ascii_case(&expected_head) {
+                                    return Ok(LocalGateOutcome::Escalated {
+                                        stage: Stage::CiFix,
+                                        reason_code: "local_check_head_drift".to_string(),
+                                        detail: format!(
+                                            "Local ci_fix reported transient_flake, but HEAD moved from `{expected_head}` to `{post_fix_head}`."
+                                        ),
+                                    });
+                                }
+                                // Loop to independently re-run `checks.local_command` on the
+                                // unchanged `expected_head` without resetting `local_flake_retries`.
+                            }
+                            CiFixStatus::Unfixable => {
+                                let detail = out.blocking_reason.unwrap_or_else(|| {
+                                    "Local ci_fix reported status=unfixable.".to_string()
+                                });
+                                return Ok(LocalGateOutcome::Escalated {
+                                    stage: Stage::CiFix,
+                                    reason_code: "ci_fix_unfixable".to_string(),
+                                    detail,
+                                });
+                            }
                         }
                     } else {
                         return Ok(LocalGateOutcome::Escalated {
@@ -2536,6 +2642,28 @@ impl IssueAgentRunner {
         ));
     }
 
+    fn emit_work_claim_skipped(
+        &self,
+        issue_number: u64,
+        pr_number: u64,
+        reason: &str,
+        pr_author: Option<&str>,
+    ) {
+        let corr = self.pr_corr(Some(issue_number), pr_number, None);
+        let mut fields = Map::new();
+        fields.insert("reason".to_string(), json!(reason));
+        if let Some(author) = pr_author {
+            fields.insert("pr_author".to_string(), json!(author));
+        }
+        self.ports.telemetry.emit(LogRecord::new(
+            LogLevel::Info,
+            events::WORK_CLAIM_SKIPPED,
+            &corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
     fn emit_runner_gate_completed(&self, corr: &CorrelationContext, gate: &LocalGateCommandResult) {
         let now = self.ports.runtime.now_utc();
         let level = if gate.passed {
@@ -2887,6 +3015,8 @@ mod tests {
         check_runs_error: HashMap<String, String>,
         check_runs_calls: Vec<String>,
         failed_run_logs: HashMap<u64, String>,
+        workflow_run_attempts: HashMap<u64, u32>,
+        workflow_run_attempt_errors: HashMap<u64, String>,
         rerun_workflows: Vec<u64>,
         rerun_workflow_error: HashMap<u64, String>,
         submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
@@ -3467,6 +3597,24 @@ mod tests {
             })
         }
 
+        fn get_workflow_run_attempt<'a>(
+            &'a self,
+            _repo: &'a str,
+            run_id: u64,
+        ) -> BoxFuture<'a, Result<u32, AgentPortError>> {
+            Box::pin(async move {
+                let guard = self.0.lock().unwrap();
+                if let Some(err) = guard.workflow_run_attempt_errors.get(&run_id).cloned() {
+                    return Err(AgentPortError::GitHub(err));
+                }
+                Ok(guard
+                    .workflow_run_attempts
+                    .get(&run_id)
+                    .copied()
+                    .unwrap_or(1))
+            })
+        }
+
         fn rerun_failed_workflow<'a>(
             &'a self,
             _repo: &'a str,
@@ -3478,6 +3626,11 @@ mod tests {
                 if let Some(err) = guard.rerun_workflow_error.get(&run_id).cloned() {
                     return Err(AgentPortError::GitHub(err));
                 }
+                guard
+                    .workflow_run_attempts
+                    .entry(run_id)
+                    .and_modify(|attempt| *attempt = attempt.saturating_add(1))
+                    .or_insert(2);
                 Ok(())
             })
         }
@@ -4919,6 +5072,13 @@ mod tests {
             id: u64,
         ) -> BoxFuture<'a, Result<String, AgentPortError>> {
             self.inner.get_failed_run_logs(r, id)
+        }
+        fn get_workflow_run_attempt<'a>(
+            &'a self,
+            r: &'a str,
+            id: u64,
+        ) -> BoxFuture<'a, Result<u32, AgentPortError>> {
+            self.inner.get_workflow_run_attempt(r, id)
         }
         fn rerun_failed_workflow<'a>(
             &'a self,
@@ -6920,6 +7080,7 @@ mod tests {
             sha_new.clone(),
             sha_new.clone(),
             sha_new.clone(),
+            sha_new.clone(),
         ]);
         let telemetry = RecordingTelemetry::new();
         let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
@@ -7680,8 +7841,13 @@ mod tests {
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
-        *git.head_shas.lock().unwrap() =
-            VecDeque::from([sha_2.clone(), sha_3.clone(), sha_3.clone(), sha_3.clone()]);
+        *git.head_shas.lock().unwrap() = VecDeque::from([
+            sha_2.clone(),
+            sha_3.clone(),
+            sha_3.clone(),
+            sha_3.clone(),
+            sha_3.clone(),
+        ]);
         let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
             assert_eq!(req.stage, Stage::Feedback);
             assert_eq!(
@@ -8558,8 +8724,12 @@ mod tests {
 
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let telemetry = RecordingTelemetry::new();
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
@@ -8920,8 +9090,12 @@ mod tests {
 
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let telemetry = RecordingTelemetry::new();
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
@@ -9098,8 +9272,12 @@ mod tests {
             );
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
                 Ok(ok_stage_result(
@@ -11032,7 +11210,7 @@ mod tests {
                     conflict_files: vec!["docs/adrs/README.md".to_string()],
                 }]);
             *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone()]);
+                VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), sha_2.clone()]);
 
             let gh_for_cb = github.clone();
             let sha_2_cb = sha_2.clone();
@@ -14032,22 +14210,27 @@ mod tests {
                     agent,
                 } = mutation
                 {
-                    let live = self
-                        .github
-                        .0
-                        .lock()
-                        .unwrap()
-                        .issues
-                        .get(issue_number)
-                        .cloned()
-                        .ok_or_else(|| {
+                    let (live, open_prs) = {
+                        let guard = self.github.0.lock().unwrap();
+                        let issue = guard.issues.get(issue_number).cloned().ok_or_else(|| {
                             AgentPortError::GitHub(format!("issue #{issue_number} not found"))
                         })?;
+                        (issue, guard.open_prs.clone())
+                    };
                     if let Err(reason) =
                         fabrica_core::agent::check_issue_eligible_for_in_lock_claim(&live, agent)
                     {
                         return Ok(BacklogMutationStatus::AbortedIneligible {
                             reason,
+                            claim_rolled_back: true,
+                        });
+                    }
+                    if let Some(existing_pr) = find_open_linked_pr(&open_prs, *issue_number) {
+                        return Ok(BacklogMutationStatus::AbortedIneligible {
+                            reason: format!(
+                                "open pull request #{} already links to issue #{issue_number}",
+                                existing_pr.number
+                            ),
                             claim_rolled_back: true,
                         });
                     }
@@ -14589,6 +14772,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tier3_skips_candidates_with_open_linked_prs_and_advances_to_next_eligible_item() {
+        let sha = "7".repeat(40);
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.issues.insert(329, base_issue(329, &[], &[]));
+        gh_state.issues.insert(330, base_issue(330, &[], &[]));
+        gh_state.issues.insert(331, base_issue(331, &[], &[]));
+        gh_state.open_prs = vec![
+            // Linked via branch name `issue/328-...` with `needs-human` label and sibling bot author.
+            AgentPullRequest {
+                number: 402,
+                title: "feat: fix 328".to_string(),
+                body: "Body without closing footer".to_string(),
+                state: "open".to_string(),
+                head_ref: "issue/328-fix-race".to_string(),
+                head_sha: sha.clone(),
+                base_ref: "main".to_string(),
+                author: Some("fabrica-alejandro[bot]".to_string()),
+                labels: vec![LABEL_NEEDS_HUMAN.to_string()],
+                assignees: vec![],
+            },
+            // Linked via `Fixes #329`, opened by a human contributor.
+            AgentPullRequest {
+                number: 403,
+                title: "fix: human contribution".to_string(),
+                body: "Fixes #329".to_string(),
+                state: "open".to_string(),
+                head_ref: "feat/human-329".to_string(),
+                head_sha: sha.clone(),
+                base_ref: "main".to_string(),
+                author: Some("human-contributor".to_string()),
+                labels: vec![],
+                assignees: vec![],
+            },
+            // Linked via canonical `fabrica:trace` anchor.
+            AgentPullRequest {
+                number: 404,
+                title: "feat: traced work".to_string(),
+                body: "<!-- fabrica:trace v=1 issue=330 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-10T18:30:00Z -->".to_string(),
+                state: "open".to_string(),
+                head_ref: "feat/traced-work".to_string(),
+                head_sha: sha,
+                base_ref: "main".to_string(),
+                author: Some("fabrica-beatriz[bot]".to_string()),
+                labels: vec![],
+                assignees: vec![],
+            },
+        ];
+        let gh = FakeGitHub::new(gh_state);
+
+        // Only one claim outcome is queued — proving #328/#329/#330 never reached the lock!
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![
+                    EligibleBacklogItem {
+                        issue_number: 328,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 329,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 330,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                    EligibleBacklogItem {
+                        issue_number: 331,
+                        subsystems: vec!["agent".to_string()],
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            test_ctx(), // non-bot actor "agent-alpha"
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 331,
+                    ..
+                }
+            ),
+            "expected PrOpened for #331, got {outcome:?}"
+        );
+
+        // Skipped issues must never have been assigned or mutated in Backlog.
+        {
+            let guard = gh.0.lock().unwrap();
+            for skipped in [328, 329, 330] {
+                assert!(
+                    guard.issues[&skipped].assignees.is_empty(),
+                    "skipped issue #{skipped} must not be assigned"
+                );
+                assert!(
+                    !guard.timelines.contains_key(&skipped),
+                    "skipped issue #{skipped} must not receive assignment mutations"
+                );
+            }
+        }
+        let mutations = backlog.recorded_mutations.lock().unwrap().clone();
+        assert!(
+            mutations
+                .iter()
+                .all(|m| !matches!(m.issue_number(), 328..=330)),
+            "skipped issues must not trigger backlog mutations: {mutations:?}"
+        );
+
+        // Structured diagnostic event identifies every skipped (issue_number, pr_number).
+        let events = telemetry.events();
+        for (issue_num, pr_num) in [(328, 402), (329, 403), (330, 404)] {
+            assert!(
+                events.iter().any(|e| {
+                    e.event == events::WORK_CLAIM_SKIPPED
+                        && e.issue_number == Some(issue_num)
+                        && e.pr_number == Some(pr_num)
+                        && e.fields["reason"] == json!("open_pr_exists")
+                }),
+                "expected work.claim_skipped for issue #{issue_num} / PR #{pr_num}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn scan_backlog_schema_and_backend_errors_return_idle() {
         for scan_result in [
             BacklogScanResult::MarkdownSchemaError(
@@ -14624,6 +14958,189 @@ mod tests {
             );
             assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         }
+    }
+
+    #[tokio::test]
+    async fn tier3_unblocked_escalated_pr_cannot_be_stolen_by_sibling_and_author_resumes_in_tier1()
+    {
+        let sha = "8".repeat(40);
+        // Issue #328 was escalated (clearing Owner in #1), then human removed `needs-human`.
+        let initial_backlog = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 328 | #328 Unblocked PR | `agent` | | Ready for implementation | None |
+| 329 | #329 Next item | `agent` | | Ready for implementation | None |
+";
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.issues.insert(329, base_issue(329, &[], &[]));
+        gh_state.human_owner = Some("maintainer-tim".to_string());
+        gh_state.open_prs = vec![make_pr(402, 328, "fabrica-alejandro[bot]", &sha, &[], &[])];
+        gh_state.check_runs.insert(
+            sha.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(10))],
+        );
+        gh_state.pr_reviews.insert(
+            402,
+            vec![PrReview {
+                id: 901,
+                author: "fabrica-beatriz[bot]".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha),
+                body: "LGTM".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+            }],
+        );
+        let gh = FakeGitHub::new(gh_state);
+        let shared_backlog = SharedAtomicBacklog::new(
+            initial_backlog,
+            gh.clone(),
+            None,
+            Arc::new(Mutex::new(vec![])),
+        );
+
+        // Sibling Carlos polls first: must skip #328 and claim #329 instead.
+        let carlos_telemetry = RecordingTelemetry::new();
+        let mut carlos = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-carlos[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: carlos_telemetry.clone(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let carlos_outcome = carlos.run_once().await.unwrap();
+        assert!(matches!(
+            carlos_outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 329,
+                ..
+            }
+        ));
+        assert!(
+            carlos_telemetry.events().iter().any(|e| {
+                e.event == events::WORK_CLAIM_SKIPPED
+                    && e.issue_number == Some(328)
+                    && e.pr_number == Some(402)
+            }),
+            "Carlos must emit work.claim_skipped for #328 / PR #402"
+        );
+        assert!(
+            !shared_backlog
+                .body()
+                .contains("| 328 | #328 Unblocked PR | `agent` | `@fabrica-carlos[bot]`"),
+            "Carlos must not claim #328 in Backlog"
+        );
+
+        // Original author Alejandro polls next: resumes PR #402 in Stage 1 Tier 1 and merges!
+        let alejandro_stages = FakeStageRunner::new(vec![Box::new(|_, req, budget| {
+            assert_eq!(req.stage, Stage::Followup);
+            budget.record_spend(0.5);
+            Ok(ok_stage_result(
+                StageOutput::Followup(fabrica_core::output::FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.5,
+            ))
+        })]);
+        let mut alejandro = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-alejandro[bot]"),
+            RunnerPorts {
+                github: gh.clone(),
+                backlog: shared_backlog.clone(),
+                git: FakeGitWorkspace::new(),
+                stage_runner: alejandro_stages,
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let alejandro_outcome = alejandro.run_once().await.unwrap();
+        assert!(
+            matches!(
+                alejandro_outcome,
+                CycleOutcome::PrMergedAndCompleted {
+                    issue_number: 328,
+                    pr_number: 402,
+                    ..
+                }
+            ),
+            "Alejandro must resume PR #402 in Tier 1 and merge it, got {alejandro_outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier3_allows_claim_when_only_closed_or_merged_linked_prs_exist() {
+        let sha = "9".repeat(40);
+        let mut closed_pr = make_pr(400, 328, "fabrica-alejandro[bot]", &sha, &[], &[]);
+        closed_pr.state = "closed".to_string();
+        let mut merged_pr = make_pr(401, 328, "fabrica-beatriz[bot]", &sha, &[], &[]);
+        merged_pr.state = "merged".to_string();
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(328, base_issue(328, &[], &[]));
+        gh_state.open_prs = vec![closed_pr, merged_pr];
+        let gh = FakeGitHub::new(gh_state);
+
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                eligible_items: vec![EligibleBacklogItem {
+                    issue_number: 328,
+                    subsystems: vec!["agent".to_string()],
+                }],
+                ..Default::default()
+            },
+            vec![
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+                BacklogMutationStatus::Updated {
+                    verify_retries: 0,
+                    no_op: false,
+                },
+            ],
+        );
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            bot_ctx("fabrica-carlos[bot]"),
+            RunnerPorts {
+                github: gh,
+                backlog,
+                git: FakeGitWorkspace::new(),
+                stage_runner: ready_and_impl_stage_runner(),
+                local_checks: FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: Arc::new(NoopMetricsSinkPort),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::PrOpened {
+                issue_number: 328,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -15222,7 +15739,7 @@ mod tests {
             conflict_files: vec!["docs/adrs/README.md".to_string()],
         }]);
         *git.head_shas.lock().unwrap() =
-            VecDeque::from([sha_1.clone(), sha_2.clone(), invalid_sha]);
+            VecDeque::from([sha_1.clone(), sha_2.clone(), sha_2.clone(), invalid_sha]);
 
         let telemetry = RecordingTelemetry::new();
         let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
@@ -15943,5 +16460,1514 @@ mod tests {
                 needs_review_removed: true,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn local_check_gate_retries_transient_crashes_bounded_per_head_without_invoking_ci_fix() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+
+        // Case 1: Single transient SIGBUS crash passes on deterministic retry -> zero ci_fix calls,
+        // local_fix_attempts == 0, retry.checked emitted with counter == "local_flake_retries".
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(41, base_issue(41, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_1.clone(), sha_1.clone(), sha_1.clone()]);
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 138, "zsh: bus error  npx vitest run"),
+                gate_result(true, 0, "ok"),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([41]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                ready_and_impl_stage_runner(),
+                checks.clone(),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 41,
+                    pr_number: 100,
+                    branch: "issue/41-implement-feature-41".to_string(),
+                    local_fix_attempts: 0,
+                }
+            );
+            assert_eq!(checks.calls.lock().unwrap().len(), 2);
+            let retry_evs: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| e.event == events::RETRY_CHECKED)
+                .collect();
+            assert_eq!(retry_evs.len(), 1);
+            assert_eq!(retry_evs[0].fields["counter"], json!("local_flake_retries"));
+            assert_eq!(retry_evs[0].fields["current"], json!(0));
+            assert_eq!(retry_evs[0].fields["limit"], json!(1));
+            assert_eq!(retry_evs[0].fields["exceeded"], json!(false));
+        }
+
+        // Case 2: Repeated crash exhausts max_local_flake_retries=1 on sha_1, falls through to
+        // Stage::CiFix which advances HEAD to sha_2; a fresh crash on sha_2 gets its own retry
+        // budget and succeeds on retry.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(42, base_issue(42, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_1.clone(), // pre-loop pinned HEAD
+                sha_1.clone(), // run 1 post-check (crash -> retry #1)
+                sha_1.clone(), // run 2 post-check (crash -> exhausted -> ci_fix)
+                sha_2.clone(), // post-ci_fix HEAD (advances -> resets flake budget)
+                sha_2.clone(), // run 3 post-check on new HEAD (crash -> fresh retry #1)
+                sha_2.clone(), // run 4 post-check (pass)
+                sha_2.clone(), // Stage 3 post-gate head read
+            ]);
+            let stages = FakeStageRunner::new(vec![
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Ready".to_string(),
+                            verdict: ReadinessVerdict::Ready,
+                            questions: vec![],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Implementation(ImplementationOutput {
+                            schema_version: 1,
+                            stage: Stage::Implementation,
+                            summary: "Implemented".to_string(),
+                            status: ImplementationStatus::Completed,
+                            commit_summary: None,
+                            pr_title: Some("feat: add feature".to_string()),
+                            pr_summary_bullets: vec![],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.5,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::CiFix);
+                    Ok(ok_stage_result(
+                        StageOutput::CiFix(CiFixOutput {
+                            schema_version: 1,
+                            stage: Stage::CiFix,
+                            summary: "Adjusted worker memory usage".to_string(),
+                            status: CiFixStatus::Fixed,
+                            root_cause: Some("Memory pressure".to_string()),
+                            failing_checks: vec!["./tools/check".to_string()],
+                            changes_summary: Some("Reduced parallelism".to_string()),
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.4,
+                    ))
+                }),
+            ]);
+            let mut signal_none_crash = gate_result(false, 1, "");
+            signal_none_crash.exit_code = None;
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 1, "Process terminated with SIGBUS"),
+                signal_none_crash,
+                gate_result(false, 139, "Segmentation fault"),
+                gate_result(true, 0, "ok"),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([42]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                checks.clone(),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 42,
+                    pr_number: 100,
+                    branch: "issue/42-implement-feature-42".to_string(),
+                    local_fix_attempts: 1,
+                }
+            );
+            assert_eq!(checks.calls.lock().unwrap().len(), 4);
+            let flake_evs: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::RETRY_CHECKED
+                        && e.fields["counter"] == json!("local_flake_retries")
+                })
+                .collect();
+            assert_eq!(flake_evs.len(), 3);
+            assert_eq!(flake_evs[0].fields["exceeded"], json!(false));
+            assert_eq!(flake_evs[1].fields["exceeded"], json!(true));
+            assert_eq!(flake_evs[2].fields["current"], json!(0));
+            assert_eq!(flake_evs[2].fields["exceeded"], json!(false));
+        }
+
+        // Case 3: max_local_flake_retries == 0 disables deterministic crash retries and invokes
+        // Stage::CiFix directly on the first crash.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(43, base_issue(43, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let stages = FakeStageRunner::new(vec![
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Ready".to_string(),
+                            verdict: ReadinessVerdict::Ready,
+                            questions: vec![],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Implementation(ImplementationOutput {
+                            schema_version: 1,
+                            stage: Stage::Implementation,
+                            summary: "Implemented".to_string(),
+                            status: ImplementationStatus::Completed,
+                            commit_summary: None,
+                            pr_title: Some("feat: add feature".to_string()),
+                            pr_summary_bullets: vec![],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.5,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::CiFix);
+                    Ok(ok_stage_result(
+                        StageOutput::CiFix(CiFixOutput {
+                            schema_version: 1,
+                            stage: Stage::CiFix,
+                            summary: "Confirmed non-reproducible SIGBUS".to_string(),
+                            status: CiFixStatus::TransientFlake,
+                            root_cause: Some(
+                                "SIGBUS in Vitest worker did not reproduce on rerun.".to_string(),
+                            ),
+                            failing_checks: vec!["./tools/check".to_string()],
+                            changes_summary: None,
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.3,
+                    ))
+                }),
+            ]);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_local_flake_retries = 0;
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 138, "Bus error"),
+                gate_result(true, 0, "ok"),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                cfg,
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([43]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                stages,
+                checks.clone(),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 43,
+                    pr_number: 100,
+                    branch: "issue/43-implement-feature-43".to_string(),
+                    local_fix_attempts: 1,
+                }
+            );
+            let flake_ev = telemetry
+                .events()
+                .into_iter()
+                .find(|e| {
+                    e.event == events::RETRY_CHECKED
+                        && e.fields["counter"] == json!("local_flake_retries")
+                })
+                .expect("expected local_flake_retries event");
+            assert_eq!(flake_ev.fields["limit"], json!(0));
+            assert_eq!(flake_ev.fields["exceeded"], json!(true));
+        }
+
+        // Case 4: Normal non-crash failure (exit 1) does NOT emit local_flake_retries and goes
+        // straight to Stage::CiFix.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(44, base_issue(44, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let stages = FakeStageRunner::new(vec![
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Ready".to_string(),
+                            verdict: ReadinessVerdict::Ready,
+                            questions: vec![],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Implementation(ImplementationOutput {
+                            schema_version: 1,
+                            stage: Stage::Implementation,
+                            summary: "Implemented".to_string(),
+                            status: ImplementationStatus::Completed,
+                            commit_summary: None,
+                            pr_title: Some("feat: add feature".to_string()),
+                            pr_summary_bullets: vec![],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.5,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::CiFix);
+                    Ok(ok_stage_result(
+                        StageOutput::CiFix(CiFixOutput {
+                            schema_version: 1,
+                            stage: Stage::CiFix,
+                            summary: "Fixed clippy error".to_string(),
+                            status: CiFixStatus::Fixed,
+                            root_cause: Some("Unused import".to_string()),
+                            failing_checks: vec!["./tools/check".to_string()],
+                            changes_summary: Some("Removed import".to_string()),
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.3,
+                    ))
+                }),
+            ]);
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 1, "error: unused import `std::fmt`"),
+                gate_result(true, 0, "ok"),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([44]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                stages,
+                checks,
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 44,
+                    local_fix_attempts: 1,
+                    ..
+                }
+            ));
+            assert!(
+                !telemetry.events().iter().any(|e| {
+                    e.event == events::RETRY_CHECKED
+                        && e.fields["counter"] == json!("local_flake_retries")
+                }),
+                "normal non-crash failures must not consume or emit local_flake_retries"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_check_gate_handles_ci_fix_transient_flake_with_runner_rerun_and_bounds() {
+        let sha = "a".repeat(40);
+
+        // Case 1: ci_fix reports TransientFlake -> runner independently re-runs checks.local_command
+        // on unchanged HEAD -> passes -> PrOpened with local_fix_attempts == 1.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(45, base_issue(45, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha.clone(), // pre-loop pinned HEAD
+                sha.clone(), // run 1 post-check
+                sha.clone(), // post-ci_fix transient_flake check
+                sha.clone(), // run 2 post-check
+                sha.clone(), // Stage 3 post-gate head read
+            ]);
+            let stages = FakeStageRunner::new(vec![
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Ready".to_string(),
+                            verdict: ReadinessVerdict::Ready,
+                            questions: vec![],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Implementation(ImplementationOutput {
+                            schema_version: 1,
+                            stage: Stage::Implementation,
+                            summary: "Implemented".to_string(),
+                            status: ImplementationStatus::Completed,
+                            commit_summary: None,
+                            pr_title: Some("feat: add feature".to_string()),
+                            pr_summary_bullets: vec![],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.5,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::CiFix);
+                    Ok(ok_stage_result(
+                        StageOutput::CiFix(CiFixOutput {
+                            schema_version: 1,
+                            stage: Stage::CiFix,
+                            summary: "Transient local flake did not reproduce".to_string(),
+                            status: CiFixStatus::TransientFlake,
+                            root_cause: Some(
+                                "Temporary socket contention; ./tools/check passed cleanly on unchanged HEAD."
+                                    .to_string(),
+                            ),
+                            failing_checks: vec!["./tools/check".to_string()],
+                            changes_summary: None,
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.3,
+                    ))
+                }),
+            ]);
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 1, "temporary socket bind error"),
+                gate_result(true, 0, "ok"),
+            ]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([45]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                checks.clone(),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrOpened {
+                    issue_number: 45,
+                    pr_number: 100,
+                    branch: "issue/45-implement-feature-45".to_string(),
+                    local_fix_attempts: 1,
+                }
+            );
+            assert_eq!(checks.calls.lock().unwrap().len(), 2);
+        }
+
+        // Case 2: ci_fix reports TransientFlake, but runner's independent re-run still fails ->
+        // bounded by max_local_fix_attempts=1 and escalates local_check_failed without pushing.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(46, base_issue(46, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            let stages = FakeStageRunner::new(vec![
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Readiness(ReadinessOutput {
+                            schema_version: 1,
+                            stage: Stage::Readiness,
+                            summary: "Ready".to_string(),
+                            verdict: ReadinessVerdict::Ready,
+                            questions: vec![],
+                            resolution_evidence: vec![],
+                            complexity_rationale: None,
+                            suggested_subtasks: vec![],
+                            acceptance_criteria_checked: vec![],
+                            assumptions: vec![],
+                        }),
+                        0.2,
+                    ))
+                }),
+                Box::new(|_, _, _| {
+                    Ok(ok_stage_result(
+                        StageOutput::Implementation(ImplementationOutput {
+                            schema_version: 1,
+                            stage: Stage::Implementation,
+                            summary: "Implemented".to_string(),
+                            status: ImplementationStatus::Completed,
+                            commit_summary: None,
+                            pr_title: Some("feat: add feature".to_string()),
+                            pr_summary_bullets: vec![],
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.5,
+                    ))
+                }),
+                Box::new(|_, req, _| {
+                    assert_eq!(req.stage, Stage::CiFix);
+                    Ok(ok_stage_result(
+                        StageOutput::CiFix(CiFixOutput {
+                            schema_version: 1,
+                            stage: Stage::CiFix,
+                            summary: "Claimed transient flake".to_string(),
+                            status: CiFixStatus::TransientFlake,
+                            root_cause: Some("Could not reproduce locally.".to_string()),
+                            failing_checks: vec!["./tools/check".to_string()],
+                            changes_summary: None,
+                            tests_run: vec![],
+                            blocking_reason: None,
+                        }),
+                        0.3,
+                    ))
+                }),
+            ]);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_local_fix_attempts = 1;
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 1, "still broken"),
+                gate_result(false, 1, "still broken on rerun"),
+            ]);
+            let mut runner = make_runner(
+                cfg,
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([46]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                checks,
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 46,
+                    reason_code: "local_check_failed".to_string(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_ci_fix_transient_flake_reruns_workflow_bounded_without_push_or_attempt_marker()
+    {
+        let sha = "e".repeat(40);
+
+        // Case 1: Remote CI fails (pr_regression) -> ci_fix reports TransientFlake -> runner calls
+        // rerun_failed_workflow(981) without pushing or posting a type=ci_fix marker, waits for
+        // post-rerun green CI, and returns PrAwaitingReview cleanly.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(47, base_issue(47, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                147,
+                47,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            let fail_check = make_check(201, "Rust CI", "completed", Some("failure"), Some(981));
+            let mut rerun_pass =
+                make_check(202, "Rust CI", "completed", Some("success"), Some(981));
+            rerun_pass.run_attempt = 2;
+            gh_state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![fail_check.clone()], // Stage 1 Tier 1 resume check
+                    vec![fail_check.clone()], // Stage 5b initial poll -> pr_regression -> ci_fix
+                    vec![fail_check],         // Stale pre-rerun snapshot ignored
+                    vec![rerun_pass],         // Post-rerun green check
+                ]),
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    200,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(980),
+                )],
+            );
+            gh_state
+                .failed_run_logs
+                .insert(981, "flaky timing assertion".to_string());
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Non-reproducible timing flake in CI".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some(
+                            "Timer flake on shared runner; ./tools/check passed on unchanged HEAD."
+                                .to_string(),
+                        ),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.4,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_ci_infra_reruns = 1;
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([47]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 47,
+                    pr_number: 147,
+                    head_sha: sha.clone(),
+                }
+            );
+            assert!(
+                git.pushed_branches.lock().unwrap().is_empty(),
+                "must not git push on unchanged HEAD for transient_flake"
+            );
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.rerun_workflows, vec![981]);
+            assert!(
+                !g.posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix")),
+                "must not post a type=ci_fix attempt marker on unchanged HEAD"
+            );
+        }
+
+        // Case 2: max_ci_infra_reruns already reached (run_attempt == 2 with limit 1) -> escalates
+        // max_ci_infra_reruns_exceeded without pushing or posting type=ci_fix marker.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(48, base_issue(48, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(148, 48, "agent-alpha", &sha, &[], &[])];
+            let mut fail_check =
+                make_check(211, "Rust CI", "completed", Some("failure"), Some(982));
+            fail_check.run_attempt = 2;
+            gh_state.check_runs.insert(sha.clone(), vec![fail_check]);
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    210,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(980),
+                )],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Still appears transient".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("Could not reproduce locally.".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_ci_infra_reruns = 1;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([48]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 48,
+                    reason_code: "max_ci_infra_reruns_exceeded".to_string(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.rerun_workflows, Vec::<u64>::new());
+            assert!(
+                !g.posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix"))
+            );
+        }
+
+        // Case 3: Workflow run_id is unavailable (None) -> escalates ci_infra_rerun_unavailable
+        // without pushing or posting type=ci_fix marker.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(49, base_issue(49, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(149, 49, "agent-alpha", &sha, &[], &[])];
+            gh_state.check_runs.insert(
+                sha.clone(),
+                vec![make_check(
+                    221,
+                    "External Check",
+                    "completed",
+                    Some("failure"),
+                    None,
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    220,
+                    "External Check",
+                    "completed",
+                    Some("success"),
+                    None,
+                )],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "External check transient flake".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("External CI runner hiccup.".to_string()),
+                        failing_checks: vec!["External Check".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([49]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 49,
+                    reason_code: "ci_infra_rerun_unavailable".to_string(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            let g = github.0.lock().unwrap();
+            assert_eq!(g.rerun_workflows, Vec::<u64>::new());
+            assert!(
+                !g.posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_check_gate_rejects_head_drift_without_resetting_flake_budget_or_pushing() {
+        let sha_1 = "1".repeat(40);
+        let sha_2 = "2".repeat(40);
+        let sha_3 = "3".repeat(40);
+
+        // Case 1: Successive crashing checks report different HEADs without an intervening ci_fix
+        // (HEAD advances during check 1) -> must reject drift immediately and terminate bounded
+        // without pushing or granting unbounded flake retries.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(50, base_issue(50, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_1.clone(), // pinned before check 1
+                sha_2.clone(), // drifted during check 1
+                sha_3.clone(), // would have continued drifting if unguarded
+            ]);
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 138, "Bus error"),
+                gate_result(false, 138, "Bus error"),
+                gate_result(false, 138, "Bus error"),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([50]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                ready_and_impl_stage_runner(), // MUST NOT invoke Stage::CiFix!
+                checks.clone(),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 50,
+                    reason_code: "local_check_head_drift".to_string(),
+                }
+            );
+            assert_eq!(checks.calls.lock().unwrap().len(), 1);
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert!(
+                !telemetry.events().iter().any(|e| {
+                    e.event == events::RETRY_CHECKED
+                        && e.fields["counter"] == json!("local_flake_retries")
+                }),
+                "drifted HEAD must not consume or reset local_flake_retries"
+            );
+        }
+
+        // Case 2: Check 1 crashes on pinned sha_1 (consumes flake retry #1), then Check 2 crashes
+        // while moving HEAD to sha_2 -> rejected as local_check_head_drift without pushing.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(51, base_issue(51, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_1.clone(), // pinned before check 1
+                sha_1.clone(), // check 1 post-check matches -> deterministic retry
+                sha_2.clone(), // check 2 post-check drifted!
+            ]);
+            let checks = FakeLocalChecks::new(vec![
+                gate_result(false, 138, "Bus error"),
+                gate_result(false, 138, "Bus error"),
+                gate_result(false, 138, "Bus error"),
+            ]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([51]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                ready_and_impl_stage_runner(),
+                checks.clone(),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 51,
+                    reason_code: "local_check_head_drift".to_string(),
+                }
+            );
+            assert_eq!(checks.calls.lock().unwrap().len(), 2);
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+        }
+
+        // Case 3: Passing check (exit 0) that unexpectedly advanced HEAD is also rejected.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(52, base_issue(52, &["agent-alpha"], &[]));
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha_1.clone(), sha_2.clone()]);
+            let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "ok")]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github,
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([52]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                ready_and_impl_stage_runner(),
+                checks,
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 52,
+                    reason_code: "local_check_head_drift".to_string(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_ci_fix_verifies_worktree_head_matches_failing_pr_sha_and_reconstructs_on_drift()
+     {
+        let sha_old = "a".repeat(40);
+        let sha_new = "f".repeat(40);
+
+        // Case 1: Local worktree HEAD is stale (`sha_old`) while live PR HEAD is `sha_new`.
+        // Runner must reconstruct the worktree to `sha_new` BEFORE invoking `Stage::CiFix` so
+        // `transient_flake` re-verification runs against the exact failing PR SHA.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(53, base_issue(53, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                153,
+                53,
+                "agent-alpha",
+                &sha_new,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            let fail_check = make_check(301, "Rust CI", "completed", Some("failure"), Some(991));
+            let pass_check = make_check(302, "Rust CI", "completed", Some("success"), Some(991));
+            gh_state.check_runs_sequence.insert(
+                sha_new.clone(),
+                VecDeque::from([
+                    vec![fail_check.clone()], // Stage 1 Tier 1 resume check
+                    vec![fail_check.clone()], // Stage 5b initial poll -> pr_regression
+                    vec![fail_check],         // Stale pre-rerun snapshot ignored
+                    vec![pass_check], // Post-rerun green check (new check ID, run_attempt=1)
+                ]),
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    300,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(990),
+                )],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_old.clone(), // stale local worktree before ci_fix -> triggers reconstruction
+                sha_new.clone(), // reconstructed worktree matches failing PR HEAD
+                sha_new.clone(), // post-ci_fix transient_flake HEAD check matches failing PR HEAD
+            ]);
+            let sha_new_expected = sha_new.clone();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                assert_eq!(
+                    req.base_sha, sha_new_expected,
+                    "ci_fix must verify transient_flake against the failing PR SHA"
+                );
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Verified non-reproducible on failing PR SHA".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("Transient network reset on runner.".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_ci_infra_reruns = 1;
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([53]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 53,
+                    pr_number: 153,
+                    head_sha: sha_new.clone(),
+                }
+            );
+            assert_eq!(
+                git.reconstructed_worktree_count.load(Ordering::SeqCst),
+                2,
+                "initial Stage 5 worktree + drift reconstruction before ci_fix"
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![991]);
+        }
+
+        // Case 2: Worktree HEAD still mismatches `current_head_sha` after reconstruction ->
+        // escalate `worktree_head_mismatch` WITHOUT invoking `ci_fix` or rerunning workflows.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(54, base_issue(54, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(154, 54, "agent-alpha", &sha_new, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_new.clone(),
+                vec![make_check(
+                    311,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(992),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    310,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(990),
+                )],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha_old.clone(), sha_old.clone()]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([54]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]), // MUST NOT invoke ci_fix!
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 54,
+                    reason_code: "worktree_head_mismatch".to_string(),
+                }
+            );
+            assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 2);
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, Vec::<u64>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_ci_flake_rerun_enforces_limit_across_runner_restart_with_realistic_check_runs()
+    {
+        let sha = "c".repeat(40);
+
+        // Case 1: Runner 1 triggers 1 rerun (limit = 1) and shuts down. A fresh Runner 2 restarts
+        // with empty in-memory `infra_reruns_by_head` and receives a realistic GitHub `/check-runs`
+        // payload whose `run_attempt` defaults to 1. Runner 2 queries the authoritative workflow
+        // `run_attempt` (2) and escalates `max_ci_infra_reruns_exceeded` without rerunning again.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(55, base_issue(55, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(155, 55, "agent-alpha", &sha, &[], &[])];
+
+            // Realistic check-run payloads from `/commits/{sha}/check-runs`: `run_attempt` is 1.
+            let initial_fail = make_check(401, "Rust CI", "completed", Some("failure"), Some(995));
+            let post_rerun_fail =
+                make_check(402, "Rust CI", "completed", Some("failure"), Some(995));
+            assert_eq!(initial_fail.run_attempt, 1);
+            assert_eq!(post_rerun_fail.run_attempt, 1);
+
+            gh_state.check_runs_sequence.insert(
+                sha.clone(),
+                VecDeque::from([
+                    vec![initial_fail.clone()],    // Runner 1: Stage 1 Tier 1 resume
+                    vec![initial_fail.clone()],    // Runner 1: Stage 5b poll -> ci_fix -> rerun #1
+                    vec![initial_fail], // Runner 1: stale post-rerun poll -> sleep -> shutdown
+                    vec![post_rerun_fail.clone()], // Runner 2 (fresh): Stage 1 Tier 1 resume
+                    vec![post_rerun_fail], // Runner 2 (fresh): Stage 5b poll -> exhausted!
+                ]),
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    400,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(990),
+                )],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let mut cfg = FabricaConfig::default();
+            cfg.limits.max_ci_infra_reruns = 1;
+            cfg.polling.ci_timeout_seconds = 300;
+            cfg.polling.ci_poll_interval_seconds = 30;
+
+            // --- Runner 1: triggers first (and only allowed) rerun, then shuts down ---
+            let git_1 = FakeGitWorkspace::new();
+            *git_1.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages_1 = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Transient runner flake".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("Non-reproducible CI runner crash.".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let runtime_1 = FakeRuntime::shutting_down_after(1);
+            let mut runner_1 = make_runner(
+                cfg.clone(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([55]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git_1.clone(),
+                stages_1,
+                FakeLocalChecks::new(vec![]),
+                runtime_1,
+                RecordingTelemetry::new(),
+            );
+            let outcome_1 = runner_1.run_once().await.unwrap();
+            assert_eq!(outcome_1, CycleOutcome::Shutdown);
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, vec![995]);
+            assert_eq!(github.0.lock().unwrap().workflow_run_attempts[&995], 2);
+
+            // --- Runner 2 (fresh restart, empty in-memory rerun map) ---
+            let git_2 = FakeGitWorkspace::new();
+            *git_2.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages_2 = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Still looks transient after restart".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("Still did not reproduce locally.".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let telemetry_2 = RecordingTelemetry::new();
+            let mut runner_2 = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([55]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git_2.clone(),
+                stages_2,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry_2.clone(),
+            );
+            let outcome_2 = runner_2.run_once().await.unwrap();
+            assert_eq!(
+                outcome_2,
+                CycleOutcome::Escalated {
+                    issue_number: 55,
+                    reason_code: "max_ci_infra_reruns_exceeded".to_string(),
+                }
+            );
+            assert!(git_1.pushed_branches.lock().unwrap().is_empty());
+            assert!(git_2.pushed_branches.lock().unwrap().is_empty());
+            let g = github.0.lock().unwrap();
+            assert_eq!(
+                g.rerun_workflows,
+                vec![995],
+                "fresh runner must NOT rerun workflow 995 a second time after restart"
+            );
+            assert!(
+                !g.posted_comments
+                    .iter()
+                    .any(|(_, c)| c.contains("type=ci_fix")),
+                "must not post a type=ci_fix attempt marker"
+            );
+            let retry_ev = telemetry_2
+                .events()
+                .into_iter()
+                .find(|e| {
+                    e.event == events::RETRY_CHECKED
+                        && e.fields["counter"] == json!("ci_infra_reruns")
+                })
+                .expect("expected ci_infra_reruns retry.checked event");
+            assert_eq!(retry_ev.fields["current"], json!(1));
+            assert_eq!(retry_ev.fields["limit"], json!(1));
+            assert_eq!(retry_ev.fields["exceeded"], json!(true));
+        }
+
+        // Case 2: Workflow attempt lookup error fails closed (`ci_infra_rerun_unavailable`) instead
+        // of defaulting to attempt 1 and bypassing `limits.max_ci_infra_reruns`.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(56, base_issue(56, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(156, 56, "agent-alpha", &sha, &[], &[])];
+            gh_state.check_runs.insert(
+                sha.clone(),
+                vec![make_check(
+                    411,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(996),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    410,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(990),
+                )],
+            );
+            gh_state
+                .workflow_run_attempt_errors
+                .insert(996, "HTTP 500 Internal Server Error".to_string());
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([sha.clone(), sha.clone()]);
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Transient flake".to_string(),
+                        status: CiFixStatus::TransientFlake,
+                        root_cause: Some("Did not reproduce locally.".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: None,
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([56]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 56,
+                    reason_code: "ci_infra_rerun_unavailable".to_string(),
+                }
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            assert_eq!(github.0.lock().unwrap().rerun_workflows, Vec::<u64>::new());
+        }
     }
 }
