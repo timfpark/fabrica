@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -20,11 +19,11 @@ use tokio::task::JoinHandle;
 
 /// Default maximum byte size per on-disk NDJSON spool file (4 MiB).
 pub const DEFAULT_SPOOL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum duration allowed for bounded spool filesystem I/O operations.
+pub const DEFAULT_SPOOL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MAX_SPOOL_SEGMENT_LEN: usize = 64;
 const MIN_SPOOL_READ_CAP_BYTES: usize = 1024 * 1024;
-
-static SPOOL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryShipperError {
@@ -49,6 +48,9 @@ pub struct TelemetryShipperConfig {
     pub spool_dir: Option<PathBuf>,
     /// Maximum byte size enforced per spool file (events and metrics independently).
     pub spool_max_bytes: usize,
+    /// Maximum duration allowed for bounded spool filesystem I/O (startup load, cleanup,
+    /// and shutdown persistence) before degrading gracefully.
+    pub spool_io_timeout: Duration,
 }
 
 impl TelemetryShipperConfig {
@@ -72,12 +74,19 @@ impl TelemetryShipperConfig {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         })
     }
 
     #[must_use]
     pub fn with_spool_dir(mut self, spool_dir: Option<PathBuf>) -> Self {
         self.spool_dir = spool_dir;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spool_io_timeout(mut self, spool_io_timeout: Duration) -> Self {
+        self.spool_io_timeout = spool_io_timeout;
         self
     }
 }
@@ -325,11 +334,24 @@ impl BoundedMetricBuffer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpoolLoadStatus {
+    /// Spool loading has not completed yet (still running or aborted before completion).
+    Pending,
+    /// No spool file existed on disk at startup (or an empty/consumed file was already removed).
+    NotPresent,
+    /// Spool file existed and was read completely to EOF.
+    LoadedComplete,
+    /// Spool file could not be safely read completely (I/O error, timeout, or non-regular file);
+    /// the original file on disk must be preserved rather than deleted or overwritten.
+    PreservedIncomplete,
+}
+
 struct ShipperBuffers {
     events: BoundedEventBuffer,
     metrics: BoundedMetricBuffer,
-    events_spool_pending: bool,
-    metrics_spool_pending: bool,
+    events_spool_status: SpoolLoadStatus,
+    metrics_spool_status: SpoolLoadStatus,
     spooled_events_remaining: usize,
     spooled_metrics_remaining: usize,
     last_drop_warn: Option<Instant>,
@@ -482,7 +504,9 @@ pub struct TelemetryShipper {
     redactor: Arc<RwLock<SecretRedactor>>,
     warn_sink: ShipperWarnSink,
     spool: Option<SpoolPaths>,
+    spool_io: Arc<dyn SpoolIo>,
     spool_max_bytes: usize,
+    spool_io_timeout: Duration,
     batch_size: usize,
     drop_warning_interval: Duration,
     notify: Arc<Notify>,
@@ -496,6 +520,22 @@ impl TelemetryShipper {
         redactor: Arc<RwLock<SecretRedactor>>,
         stderr_sink: Arc<dyn TelemetrySink>,
         warn_corr: CorrelationContext,
+    ) -> Result<Arc<Self>, TelemetryShipperError> {
+        Self::start_with_spool_io(
+            config,
+            redactor,
+            stderr_sink,
+            warn_corr,
+            Arc::new(OsSpoolIo),
+        )
+    }
+
+    fn start_with_spool_io(
+        config: &TelemetryShipperConfig,
+        redactor: Arc<RwLock<SecretRedactor>>,
+        stderr_sink: Arc<dyn TelemetrySink>,
+        warn_corr: CorrelationContext,
+        spool_io: Arc<dyn SpoolIo>,
     ) -> Result<Arc<Self>, TelemetryShipperError> {
         let client = reqwest::Client::builder()
             .timeout(config.http_timeout)
@@ -517,79 +557,20 @@ impl TelemetryShipper {
             drop_warning_interval: config.drop_warning_interval,
         };
         let spool_max_bytes = config.spool_max_bytes;
-
-        let mut events_buf = BoundedEventBuffer::new(config.buffer_capacity);
-        let mut metrics_buf = BoundedMetricBuffer::new(config.buffer_capacity);
-        let mut events_spool_pending = false;
-        let mut metrics_spool_pending = false;
-
-        if let Some(spool_paths) = &spool {
-            let loaded_events = load_spool_file::<LogRecord, _>(
-                &spool_paths.events_path,
-                "events",
-                spool_max_bytes,
-                |rec| {
-                    let guard = redactor
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    redact_log_record(&rec, &guard)
-                },
-                &warn_sink,
-            );
-            for rec in loaded_events.records {
-                events_buf.push(rec);
-            }
-            if loaded_events.file_existed {
-                if events_buf.is_empty() {
-                    remove_spool_file_best_effort(&spool_paths.events_path, "events", &warn_sink);
-                } else {
-                    events_spool_pending = true;
-                }
-            }
-
-            let loaded_metrics = load_spool_file::<MetricRecord, _>(
-                &spool_paths.metrics_path,
-                "metrics",
-                spool_max_bytes,
-                |rec| {
-                    let guard = redactor
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    redact_metric_record(&rec, &guard)
-                },
-                &warn_sink,
-            );
-            for rec in loaded_metrics.records {
-                metrics_buf.push(rec);
-            }
-            if loaded_metrics.file_existed {
-                if metrics_buf.is_empty() {
-                    remove_spool_file_best_effort(&spool_paths.metrics_path, "metrics", &warn_sink);
-                } else {
-                    metrics_spool_pending = true;
-                }
-            }
-        }
-
-        let spooled_events_remaining = if events_spool_pending {
-            events_buf.len()
+        let spool_io_timeout = config.spool_io_timeout;
+        let initial_spool_status = if spool.is_some() {
+            SpoolLoadStatus::Pending
         } else {
-            0
+            SpoolLoadStatus::NotPresent
         };
-        let spooled_metrics_remaining = if metrics_spool_pending {
-            metrics_buf.len()
-        } else {
-            0
-        };
-        let has_initial_records = !events_buf.is_empty() || !metrics_buf.is_empty();
 
         let buffers = Arc::new(Mutex::new(ShipperBuffers {
-            events: events_buf,
-            metrics: metrics_buf,
-            events_spool_pending,
-            metrics_spool_pending,
-            spooled_events_remaining,
-            spooled_metrics_remaining,
+            events: BoundedEventBuffer::new(config.buffer_capacity),
+            metrics: BoundedMetricBuffer::new(config.buffer_capacity),
+            events_spool_status: initial_spool_status,
+            metrics_spool_status: initial_spool_status,
+            spooled_events_remaining: 0,
+            spooled_metrics_remaining: 0,
             last_drop_warn: None,
             last_reject_warn: None,
             rejected_events_since_warn: 0,
@@ -599,34 +580,36 @@ impl TelemetryShipper {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let worker_buffers = buffers.clone();
+        let worker_redactor = redactor.clone();
         let worker_notify = notify.clone();
         let worker_config = config.clone();
         let worker_warn_sink = warn_sink.clone();
         let worker_spool = spool.clone();
+        let worker_spool_io = spool_io.clone();
 
         let handle = tokio::spawn(async move {
             run_shipper_loop(
                 client,
                 worker_config,
                 worker_buffers,
+                worker_redactor,
                 worker_warn_sink,
                 worker_spool,
+                worker_spool_io,
                 worker_notify,
                 shutdown_rx,
             )
             .await;
         });
 
-        if has_initial_records {
-            notify.notify_one();
-        }
-
         Ok(Arc::new(Self {
             buffers,
             redactor,
             warn_sink,
             spool,
+            spool_io,
             spool_max_bytes,
+            spool_io_timeout,
             batch_size: config.batch_size.max(1),
             drop_warning_interval: config.drop_warning_interval,
             notify,
@@ -706,8 +689,9 @@ impl TelemetryShipper {
     /// Signals the background worker to perform a bounded best-effort final flush and stop.
     /// When `spool_dir` is configured, any unsent redacted events or metrics remaining after
     /// the final flush (including batches interrupted by `timeout`) are atomically persisted
-    /// to bounded per-`(repo, agent)` NDJSON spool files.
+    /// to bounded per-`(repo, agent)` NDJSON spool files within a bounded I/O budget.
     pub async fn shutdown_and_flush(&self, timeout: Duration) {
+        let started = Instant::now();
         let _ = self.shutdown_tx.send(true);
         self.notify.notify_one();
         let handle = self
@@ -716,56 +700,142 @@ impl TelemetryShipper {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let had_worker = handle.is_some();
+
+        let http_budget = if self.spool.is_some() && timeout > self.spool_io_timeout {
+            timeout.saturating_sub(self.spool_io_timeout)
+        } else {
+            timeout
+        };
         if let Some(mut h) = handle
-            && tokio::time::timeout(timeout, &mut h).await.is_err()
+            && tokio::time::timeout(http_budget, &mut h).await.is_err()
         {
             h.abort();
             let _ = h.await;
         }
 
         if let Some(spool) = &self.spool {
-            self.persist_spool_on_shutdown(spool, had_worker);
+            let spool_budget = if timeout > self.spool_io_timeout {
+                timeout
+                    .saturating_sub(started.elapsed())
+                    .min(self.spool_io_timeout)
+            } else {
+                self.spool_io_timeout
+            };
+            self.persist_spool_on_shutdown(spool, had_worker, spool_budget)
+                .await;
         }
     }
 
-    fn persist_spool_on_shutdown(&self, spool: &SpoolPaths, had_worker: bool) {
-        let (remaining_events, remaining_metrics, had_events_spool, had_metrics_spool) = {
+    async fn persist_spool_on_shutdown(
+        &self,
+        spool: &SpoolPaths,
+        had_worker: bool,
+        spool_budget: Duration,
+    ) {
+        let (remaining_events, remaining_metrics, events_status, metrics_status) = {
             let mut guard = self
                 .buffers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ev = guard.events.drain_all();
             let met = guard.metrics.drain_all();
-            let had_ev = std::mem::take(&mut guard.events_spool_pending);
-            let had_met = std::mem::take(&mut guard.metrics_spool_pending);
+            let ev_status = if guard.events_spool_status == SpoolLoadStatus::LoadedComplete {
+                guard.events_spool_status = SpoolLoadStatus::NotPresent;
+                SpoolLoadStatus::LoadedComplete
+            } else {
+                guard.events_spool_status
+            };
+            let met_status = if guard.metrics_spool_status == SpoolLoadStatus::LoadedComplete {
+                guard.metrics_spool_status = SpoolLoadStatus::NotPresent;
+                SpoolLoadStatus::LoadedComplete
+            } else {
+                guard.metrics_spool_status
+            };
             guard.spooled_events_remaining = 0;
             guard.spooled_metrics_remaining = 0;
-            (ev, met, had_ev, had_met)
+            (ev, met, ev_status, met_status)
         };
 
         if !had_worker
             && remaining_events.is_empty()
             && remaining_metrics.is_empty()
-            && !had_events_spool
-            && !had_metrics_spool
+            && events_status != SpoolLoadStatus::LoadedComplete
+            && metrics_status != SpoolLoadStatus::LoadedComplete
         {
             return;
         }
 
-        persist_events_spool(
-            &spool.events_path,
+        let events_action = prepare_events_spool_action(
             &remaining_events,
-            had_events_spool,
+            events_status,
             self.spool_max_bytes,
             &self.warn_sink,
         );
-        persist_metrics_spool(
-            &spool.metrics_path,
+        let metrics_action = prepare_metrics_spool_action(
             &remaining_metrics,
-            had_metrics_spool,
+            metrics_status,
             self.spool_max_bytes,
             &self.warn_sink,
         );
+
+        if matches!(events_action, SpoolShutdownAction::None)
+            && matches!(metrics_action, SpoolShutdownAction::None)
+        {
+            return;
+        }
+
+        let events_pending_count = match &events_action {
+            SpoolShutdownAction::Write(lines) => u64::try_from(lines.len()).unwrap_or(u64::MAX),
+            SpoolShutdownAction::None | SpoolShutdownAction::Remove => 0,
+        };
+        let metrics_pending_count = match &metrics_action {
+            SpoolShutdownAction::Write(lines) => u64::try_from(lines.len()).unwrap_or(u64::MAX),
+            SpoolShutdownAction::None | SpoolShutdownAction::Remove => 0,
+        };
+
+        let spool_paths = spool.clone();
+        let spool_io = self.spool_io.clone();
+        let io_result = run_bounded_blocking_io(spool_budget, move || {
+            let ev_res = execute_spool_shutdown_action(
+                spool_io.as_ref(),
+                &spool_paths.events_path,
+                &events_action,
+            );
+            let met_res = execute_spool_shutdown_action(
+                spool_io.as_ref(),
+                &spool_paths.metrics_path,
+                &metrics_action,
+            );
+            (ev_res, met_res)
+        })
+        .await;
+
+        match io_result {
+            Ok((ev_res, met_res)) => {
+                report_spool_shutdown_io_error(
+                    "events",
+                    events_pending_count,
+                    ev_res,
+                    &self.warn_sink,
+                );
+                report_spool_shutdown_io_error(
+                    "metrics",
+                    metrics_pending_count,
+                    met_res,
+                    &self.warn_sink,
+                );
+            }
+            Err(err) => {
+                self.warn_sink.emit_spool_warning(
+                    err.reason(),
+                    "spool",
+                    events_pending_count,
+                    metrics_pending_count,
+                    None,
+                    Some(&err.message("shutdown spool persistence")),
+                );
+            }
+        }
     }
 
     fn emit_drop_warning(&self, dropped_events: u64, dropped_metrics: u64) {
@@ -782,58 +852,170 @@ impl TelemetryShipper {
     }
 }
 
-struct SpoolLoadResult<T> {
-    records: Vec<T>,
-    file_existed: bool,
+#[derive(Debug)]
+enum BoundedIoError {
+    TimedOut,
+    SpawnFailed(io::Error),
+    Panicked,
 }
 
-fn load_spool_file<T, F>(
-    path: &Path,
-    endpoint: &str,
+impl BoundedIoError {
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::TimedOut => "spool_io_timeout",
+            Self::SpawnFailed(_) | Self::Panicked => "spool_io_error",
+        }
+    }
+
+    fn message(&self, op: &str) -> String {
+        match self {
+            Self::TimedOut => format!("{op} timed out"),
+            Self::SpawnFailed(err) => format!("failed to spawn thread for {op}: {err}"),
+            Self::Panicked => format!("{op} worker exited unexpectedly"),
+        }
+    }
+}
+
+/// Runs blocking filesystem I/O on a detached OS thread bounded by `timeout` so a stalled
+/// filesystem neither blocks the Tokio runtime nor prevents process/runtime shutdown.
+async fn run_bounded_blocking_io<T, F>(timeout: Duration, op: F) -> Result<T, BoundedIoError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("fabrica-spool-io".to_string())
+        .spawn(move || {
+            let value = op();
+            let _ = tx.send(value);
+        })
+        .map_err(BoundedIoError::SpawnFailed)?;
+
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(BoundedIoError::Panicked),
+        Err(_) => Err(BoundedIoError::TimedOut),
+    }
+}
+
+#[derive(Debug)]
+enum SpoolOpenError {
+    NotFound,
+    NonRegularFile,
+    Io(io::Error),
+}
+
+trait SpoolIo: Send + Sync + 'static {
+    fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError>;
+    fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()>;
+    fn remove_regular_file(&self, path: &Path) -> io::Result<()>;
+    fn cleanup_stale_tmp_files(&self, path: &Path);
+}
+
+struct OsSpoolIo;
+
+impl SpoolIo for OsSpoolIo {
+    fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(SpoolOpenError::NotFound);
+            }
+            Err(err) => return Err(SpoolOpenError::Io(err)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(SpoolOpenError::NonRegularFile);
+        }
+
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(SpoolOpenError::NotFound);
+            }
+            Err(err) => return Err(SpoolOpenError::Io(err)),
+        };
+        let opened_meta = file.metadata().map_err(SpoolOpenError::Io)?;
+        if !opened_meta.file_type().is_file() {
+            return Err(SpoolOpenError::NonRegularFile);
+        }
+        Ok(Box::new(file))
+    }
+
+    fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+        write_spool_file_atomic(path, lines)
+    }
+
+    fn remove_regular_file(&self, path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => fs::remove_file(path),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to remove non-regular spool path",
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn cleanup_stale_tmp_files(&self, path: &Path) {
+        cleanup_stale_tmp_files_in_dir(path);
+    }
+}
+
+#[derive(Debug)]
+enum SpoolReadOutcome<T> {
+    NotFound,
+    Complete {
+        records: Vec<T>,
+        corrupt_lines: u64,
+        empty_remove_error: Option<io::Error>,
+    },
+    Incomplete {
+        records: Vec<T>,
+        corrupt_lines: u64,
+        reason: &'static str,
+        error: String,
+    },
+}
+
+fn read_spool_records_from_reader<T, R, F>(
+    reader: R,
     max_bytes: usize,
     mut redact: F,
-    warn_sink: &ShipperWarnSink,
-) -> SpoolLoadResult<T>
+) -> SpoolReadOutcome<T>
 where
     T: DeserializeOwned,
+    R: Read,
     F: FnMut(T) -> T,
 {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return SpoolLoadResult {
-                records: Vec::new(),
-                file_existed: false,
-            };
-        }
-        Err(err) => {
-            warn_sink.emit_spool_warning(
-                "spool_read_error",
-                endpoint,
-                0,
-                0,
-                None,
-                Some(&err.to_string()),
-            );
-            return SpoolLoadResult {
-                records: Vec::new(),
-                file_existed: false,
-            };
-        }
-    };
-
     let read_cap = max_bytes.saturating_mul(2).max(MIN_SPOOL_READ_CAP_BYTES);
     let read_cap_u64 = u64::try_from(read_cap).unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(file.take(read_cap_u64));
+    let mut buf_reader = BufReader::new(reader.take(read_cap_u64.saturating_add(1)));
     let mut raw_line = Vec::new();
     let mut records = Vec::new();
     let mut corrupt_lines = 0u64;
+    let mut bytes_read = 0u64;
 
     loop {
         raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
+        match buf_reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
-            Ok(_) => {
+            Ok(n) => {
+                bytes_read = bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if bytes_read > read_cap_u64 {
+                    return SpoolReadOutcome::Incomplete {
+                        records,
+                        corrupt_lines,
+                        reason: "spool_read_error",
+                        error: format!("spool file exceeded read cap of {read_cap_u64} bytes"),
+                    };
+                }
                 let Ok(text) = std::str::from_utf8(&raw_line) else {
                     corrupt_lines = corrupt_lines.saturating_add(1);
                     continue;
@@ -850,55 +1032,368 @@ where
                 }
             }
             Err(err) => {
-                warn_sink.emit_spool_warning(
-                    "spool_read_error",
-                    endpoint,
-                    0,
-                    0,
-                    if corrupt_lines > 0 {
-                        Some(corrupt_lines)
-                    } else {
-                        None
-                    },
-                    Some(&err.to_string()),
-                );
-                return SpoolLoadResult {
+                return SpoolReadOutcome::Incomplete {
                     records,
-                    file_existed: true,
+                    corrupt_lines,
+                    reason: "spool_read_error",
+                    error: err.to_string(),
                 };
             }
         }
     }
 
-    if corrupt_lines > 0 {
-        warn_sink.emit_spool_warning(
-            "spool_corrupt_lines",
-            endpoint,
-            0,
-            0,
-            Some(corrupt_lines),
-            None,
-        );
-    }
-
-    SpoolLoadResult {
+    SpoolReadOutcome::Complete {
         records,
-        file_existed: true,
+        corrupt_lines,
+        empty_remove_error: None,
     }
 }
 
-fn persist_events_spool(
+fn load_spool_file<T, F>(
+    spool_io: &dyn SpoolIo,
     path: &Path,
-    records: &[LogRecord],
-    had_pending_spool: bool,
     max_bytes: usize,
+    redact: F,
+) -> SpoolReadOutcome<T>
+where
+    T: DeserializeOwned,
+    F: FnMut(T) -> T,
+{
+    spool_io.cleanup_stale_tmp_files(path);
+    let reader = match spool_io.open_regular_file(path) {
+        Ok(r) => r,
+        Err(SpoolOpenError::NotFound) => return SpoolReadOutcome::NotFound,
+        Err(SpoolOpenError::NonRegularFile) => {
+            return SpoolReadOutcome::Incomplete {
+                records: Vec::new(),
+                corrupt_lines: 0,
+                reason: "spool_non_regular_file",
+                error: "spool path is not a regular file".to_string(),
+            };
+        }
+        Err(SpoolOpenError::Io(err)) => {
+            return SpoolReadOutcome::Incomplete {
+                records: Vec::new(),
+                corrupt_lines: 0,
+                reason: "spool_read_error",
+                error: err.to_string(),
+            };
+        }
+    };
+
+    let mut outcome = read_spool_records_from_reader(reader, max_bytes, redact);
+    if let SpoolReadOutcome::Complete {
+        records,
+        empty_remove_error,
+        ..
+    } = &mut outcome
+        && records.is_empty()
+        && let Err(err) = spool_io.remove_regular_file(path)
+    {
+        *empty_remove_error = Some(err);
+    }
+    outcome
+}
+
+async fn load_initial_spools(
+    spool: &SpoolPaths,
+    spool_io: &Arc<dyn SpoolIo>,
+    max_bytes: usize,
+    io_timeout: Duration,
+    redactor: &Arc<RwLock<SecretRedactor>>,
+    buffers: &Arc<Mutex<ShipperBuffers>>,
+    warn_sink: &ShipperWarnSink,
+) -> bool {
+    let paths = spool.clone();
+    let io_handle = spool_io.clone();
+    let redactor_handle = redactor.clone();
+
+    let load_result = run_bounded_blocking_io(io_timeout, move || {
+        let ev_outcome = load_spool_file::<LogRecord, _>(
+            io_handle.as_ref(),
+            &paths.events_path,
+            max_bytes,
+            |rec| {
+                let guard = redactor_handle
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                redact_log_record(&rec, &guard)
+            },
+        );
+        let met_outcome = load_spool_file::<MetricRecord, _>(
+            io_handle.as_ref(),
+            &paths.metrics_path,
+            max_bytes,
+            |rec| {
+                let guard = redactor_handle
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                redact_metric_record(&rec, &guard)
+            },
+        );
+        (ev_outcome, met_outcome)
+    })
+    .await;
+
+    let (ev_outcome, met_outcome) = match load_result {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            warn_sink.emit_spool_warning(
+                err.reason(),
+                "spool",
+                0,
+                0,
+                None,
+                Some(&err.message("startup spool load")),
+            );
+            let mut guard = buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.events_spool_status = SpoolLoadStatus::PreservedIncomplete;
+            guard.metrics_spool_status = SpoolLoadStatus::PreservedIncomplete;
+            return !guard.events.is_empty() || !guard.metrics.is_empty();
+        }
+    };
+
+    let (ev_records, ev_status) = match ev_outcome {
+        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent),
+        SpoolReadOutcome::Complete {
+            records,
+            corrupt_lines,
+            empty_remove_error,
+        } => {
+            if corrupt_lines > 0 {
+                warn_sink.emit_spool_warning(
+                    "spool_corrupt_lines",
+                    "events",
+                    0,
+                    0,
+                    Some(corrupt_lines),
+                    None,
+                );
+            }
+            if let Some(err) = empty_remove_error {
+                warn_sink.emit_spool_warning(
+                    "spool_remove_error",
+                    "events",
+                    0,
+                    0,
+                    None,
+                    Some(&err.to_string()),
+                );
+            }
+            let status = if records.is_empty() {
+                SpoolLoadStatus::NotPresent
+            } else {
+                SpoolLoadStatus::LoadedComplete
+            };
+            (records, status)
+        }
+        SpoolReadOutcome::Incomplete {
+            records,
+            corrupt_lines,
+            reason,
+            error,
+        } => {
+            warn_sink.emit_spool_warning(
+                reason,
+                "events",
+                0,
+                0,
+                if corrupt_lines > 0 {
+                    Some(corrupt_lines)
+                } else {
+                    None
+                },
+                Some(&error),
+            );
+            (records, SpoolLoadStatus::PreservedIncomplete)
+        }
+    };
+
+    let (met_records, met_status) = match met_outcome {
+        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent),
+        SpoolReadOutcome::Complete {
+            records,
+            corrupt_lines,
+            empty_remove_error,
+        } => {
+            if corrupt_lines > 0 {
+                warn_sink.emit_spool_warning(
+                    "spool_corrupt_lines",
+                    "metrics",
+                    0,
+                    0,
+                    Some(corrupt_lines),
+                    None,
+                );
+            }
+            if let Some(err) = empty_remove_error {
+                warn_sink.emit_spool_warning(
+                    "spool_remove_error",
+                    "metrics",
+                    0,
+                    0,
+                    None,
+                    Some(&err.to_string()),
+                );
+            }
+            let status = if records.is_empty() {
+                SpoolLoadStatus::NotPresent
+            } else {
+                SpoolLoadStatus::LoadedComplete
+            };
+            (records, status)
+        }
+        SpoolReadOutcome::Incomplete {
+            records,
+            corrupt_lines,
+            reason,
+            error,
+        } => {
+            warn_sink.emit_spool_warning(
+                reason,
+                "metrics",
+                0,
+                0,
+                if corrupt_lines > 0 {
+                    Some(corrupt_lines)
+                } else {
+                    None
+                },
+                Some(&error),
+            );
+            (records, SpoolLoadStatus::PreservedIncomplete)
+        }
+    };
+
+    let mut guard = buffers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ev_loaded = ev_records.len();
+    if ev_loaded > 0 {
+        let _ = guard.events.requeue_front(ev_records);
+    }
+    guard.events_spool_status = ev_status;
+    guard.spooled_events_remaining = if ev_status == SpoolLoadStatus::LoadedComplete {
+        ev_loaded.min(guard.events.len())
+    } else {
+        0
+    };
+
+    let met_loaded = met_records.len();
+    if met_loaded > 0 {
+        let _ = guard.metrics.requeue_front(met_records);
+    }
+    guard.metrics_spool_status = met_status;
+    guard.spooled_metrics_remaining = if met_status == SpoolLoadStatus::LoadedComplete {
+        met_loaded.min(guard.metrics.len())
+    } else {
+        0
+    };
+
+    !guard.events.is_empty() || !guard.metrics.is_empty()
+}
+
+enum SpoolShutdownAction {
+    None,
+    Write(Vec<String>),
+    Remove,
+}
+
+enum SpoolShutdownIoError {
+    Write(io::Error),
+    Remove(io::Error),
+}
+
+fn execute_spool_shutdown_action(
+    spool_io: &dyn SpoolIo,
+    path: &Path,
+    action: &SpoolShutdownAction,
+) -> Result<(), SpoolShutdownIoError> {
+    match action {
+        SpoolShutdownAction::None => Ok(()),
+        SpoolShutdownAction::Write(lines) => {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            spool_io
+                .write_atomic(path, &refs)
+                .map_err(SpoolShutdownIoError::Write)
+        }
+        SpoolShutdownAction::Remove => spool_io
+            .remove_regular_file(path)
+            .map_err(SpoolShutdownIoError::Remove),
+    }
+}
+
+fn report_spool_shutdown_io_error(
+    endpoint: &str,
+    pending_count: u64,
+    result: Result<(), SpoolShutdownIoError>,
     warn_sink: &ShipperWarnSink,
 ) {
-    if records.is_empty() {
-        if had_pending_spool {
-            remove_spool_file_best_effort(path, "events", warn_sink);
-        }
+    let Err(err) = result else {
         return;
+    };
+    let (dropped_events, dropped_metrics) = if endpoint == "events" {
+        (pending_count, 0)
+    } else {
+        (0, pending_count)
+    };
+    match err {
+        SpoolShutdownIoError::Write(io_err) => {
+            warn_sink.emit_spool_warning(
+                "spool_write_error",
+                endpoint,
+                dropped_events,
+                dropped_metrics,
+                None,
+                Some(&io_err.to_string()),
+            );
+        }
+        SpoolShutdownIoError::Remove(io_err) => {
+            warn_sink.emit_spool_warning(
+                "spool_remove_error",
+                endpoint,
+                0,
+                0,
+                None,
+                Some(&io_err.to_string()),
+            );
+        }
+    }
+}
+
+fn prepare_events_spool_action(
+    records: &[LogRecord],
+    status: SpoolLoadStatus,
+    max_bytes: usize,
+    warn_sink: &ShipperWarnSink,
+) -> SpoolShutdownAction {
+    if matches!(
+        status,
+        SpoolLoadStatus::PreservedIncomplete | SpoolLoadStatus::Pending
+    ) {
+        if !records.is_empty() {
+            let dropped = u64::try_from(records.len()).unwrap_or(u64::MAX);
+            warn_sink.emit_spool_warning(
+                "spool_write_skipped",
+                "events",
+                dropped,
+                0,
+                None,
+                Some("preserving existing spool file after incomplete startup read"),
+            );
+        }
+        return SpoolShutdownAction::None;
+    }
+
+    let had_pending_spool = status == SpoolLoadStatus::LoadedComplete;
+    if records.is_empty() {
+        return if had_pending_spool {
+            SpoolShutdownAction::Remove
+        } else {
+            SpoolShutdownAction::None
+        };
     }
 
     let mut lines: Vec<(bool, String)> = Vec::with_capacity(records.len());
@@ -930,38 +1425,47 @@ fn persist_events_spool(
     }
 
     if lines.is_empty() {
-        if had_pending_spool {
-            remove_spool_file_best_effort(path, "events", warn_sink);
-        }
-        return;
+        return if had_pending_spool {
+            SpoolShutdownAction::Remove
+        } else {
+            SpoolShutdownAction::None
+        };
     }
 
-    let payload_lines: Vec<&str> = lines.iter().map(|(_, s)| s.as_str()).collect();
-    if let Err(err) = write_spool_file_atomic(path, &payload_lines) {
-        let dropped = u64::try_from(payload_lines.len()).unwrap_or(u64::MAX);
-        warn_sink.emit_spool_warning(
-            "spool_write_error",
-            "events",
-            dropped,
-            0,
-            None,
-            Some(&err.to_string()),
-        );
-    }
+    SpoolShutdownAction::Write(lines.into_iter().map(|(_, s)| s).collect())
 }
 
-fn persist_metrics_spool(
-    path: &Path,
+fn prepare_metrics_spool_action(
     records: &[MetricRecord],
-    had_pending_spool: bool,
+    status: SpoolLoadStatus,
     max_bytes: usize,
     warn_sink: &ShipperWarnSink,
-) {
-    if records.is_empty() {
-        if had_pending_spool {
-            remove_spool_file_best_effort(path, "metrics", warn_sink);
+) -> SpoolShutdownAction {
+    if matches!(
+        status,
+        SpoolLoadStatus::PreservedIncomplete | SpoolLoadStatus::Pending
+    ) {
+        if !records.is_empty() {
+            let dropped = u64::try_from(records.len()).unwrap_or(u64::MAX);
+            warn_sink.emit_spool_warning(
+                "spool_write_skipped",
+                "metrics",
+                0,
+                dropped,
+                None,
+                Some("preserving existing spool file after incomplete startup read"),
+            );
         }
-        return;
+        return SpoolShutdownAction::None;
+    }
+
+    let had_pending_spool = status == SpoolLoadStatus::LoadedComplete;
+    if records.is_empty() {
+        return if had_pending_spool {
+            SpoolShutdownAction::Remove
+        } else {
+            SpoolShutdownAction::None
+        };
     }
 
     let mut lines: Vec<String> = Vec::with_capacity(records.len());
@@ -992,23 +1496,53 @@ fn persist_metrics_spool(
     }
 
     if lines.is_empty() {
-        if had_pending_spool {
-            remove_spool_file_best_effort(path, "metrics", warn_sink);
-        }
-        return;
+        return if had_pending_spool {
+            SpoolShutdownAction::Remove
+        } else {
+            SpoolShutdownAction::None
+        };
     }
 
-    let payload_lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    if let Err(err) = write_spool_file_atomic(path, &payload_lines) {
-        let dropped = u64::try_from(payload_lines.len()).unwrap_or(u64::MAX);
-        warn_sink.emit_spool_warning(
-            "spool_write_error",
-            "metrics",
-            0,
-            dropped,
-            None,
-            Some(&err.to_string()),
-        );
+    SpoolShutdownAction::Write(lines)
+}
+
+fn spool_tmp_name(path: &Path) -> String {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("spool.ndjson");
+    format!(".{file_name}.tmp")
+}
+
+fn spool_tmp_path(path: &Path) -> PathBuf {
+    let name = spool_tmp_name(path);
+    path.parent()
+        .map_or_else(|| PathBuf::from(&name), |p| p.join(&name))
+}
+
+/// Reclaims any stale regular temporary files belonging exclusively to `path`
+/// (both the deterministic `.tmp` slot and any legacy `.tmp.<pid>.<seq>` files).
+fn cleanup_stale_tmp_files_in_dir(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let exact_tmp = spool_tmp_name(path);
+    let legacy_prefix = format!("{exact_tmp}.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name != exact_tmp && !name.starts_with(&legacy_prefix) {
+            continue;
+        }
+        // `DirEntry::file_type` does not follow symlinks; only remove regular files.
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1018,12 +1552,34 @@ fn write_spool_file_atomic(path: &Path, lines: &[&str]) -> io::Result<()> {
     })?;
     fs::create_dir_all(parent)?;
 
-    let seq = SPOOL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("spool.ndjson");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "spool destination path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    cleanup_stale_tmp_files_in_dir(path);
+
+    let tmp_path = spool_tmp_path(path);
+    match fs::symlink_metadata(&tmp_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            fs::remove_file(&tmp_path)?;
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to use non-regular spool temp path",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1059,11 +1615,19 @@ fn write_spool_file_atomic(path: &Path, lines: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_spool_file_best_effort(path: &Path, endpoint: &str, warn_sink: &ShipperWarnSink) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
+async fn remove_spool_file_bounded(
+    spool_io: &Arc<dyn SpoolIo>,
+    path: &Path,
+    endpoint: &str,
+    io_timeout: Duration,
+    warn_sink: &ShipperWarnSink,
+) {
+    let io_handle = spool_io.clone();
+    let target = path.to_path_buf();
+    match run_bounded_blocking_io(io_timeout, move || io_handle.remove_regular_file(&target)).await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
             warn_sink.emit_spool_warning(
                 "spool_remove_error",
                 endpoint,
@@ -1071,6 +1635,16 @@ fn remove_spool_file_best_effort(path: &Path, endpoint: &str, warn_sink: &Shippe
                 0,
                 None,
                 Some(&err.to_string()),
+            );
+        }
+        Err(err) => {
+            warn_sink.emit_spool_warning(
+                err.reason(),
+                endpoint,
+                0,
+                0,
+                None,
+                Some(&err.message("spool file cleanup")),
             );
         }
     }
@@ -1152,10 +1726,12 @@ impl Drop for InFlightMetricsGuard {
     }
 }
 
-fn mark_spooled_events_consumed(
+async fn mark_spooled_events_consumed(
     buffers: &Arc<Mutex<ShipperBuffers>>,
     batch_len: usize,
     spool: Option<&SpoolPaths>,
+    spool_io: &Arc<dyn SpoolIo>,
+    io_timeout: Duration,
     warn_sink: &ShipperWarnSink,
 ) {
     let should_clear = {
@@ -1163,10 +1739,10 @@ fn mark_spooled_events_consumed(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.spooled_events_remaining = guard.spooled_events_remaining.saturating_sub(batch_len);
-        if guard.events_spool_pending
+        if guard.events_spool_status == SpoolLoadStatus::LoadedComplete
             && (guard.spooled_events_remaining == 0 || guard.events.is_empty())
         {
-            guard.events_spool_pending = false;
+            guard.events_spool_status = SpoolLoadStatus::NotPresent;
             guard.spooled_events_remaining = 0;
             true
         } else {
@@ -1174,14 +1750,23 @@ fn mark_spooled_events_consumed(
         }
     };
     if should_clear && let Some(paths) = spool {
-        remove_spool_file_best_effort(&paths.events_path, "events", warn_sink);
+        remove_spool_file_bounded(
+            spool_io,
+            &paths.events_path,
+            "events",
+            io_timeout,
+            warn_sink,
+        )
+        .await;
     }
 }
 
-fn mark_spooled_metrics_consumed(
+async fn mark_spooled_metrics_consumed(
     buffers: &Arc<Mutex<ShipperBuffers>>,
     batch_len: usize,
     spool: Option<&SpoolPaths>,
+    spool_io: &Arc<dyn SpoolIo>,
+    io_timeout: Duration,
     warn_sink: &ShipperWarnSink,
 ) {
     let should_clear = {
@@ -1189,10 +1774,10 @@ fn mark_spooled_metrics_consumed(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.spooled_metrics_remaining = guard.spooled_metrics_remaining.saturating_sub(batch_len);
-        if guard.metrics_spool_pending
+        if guard.metrics_spool_status == SpoolLoadStatus::LoadedComplete
             && (guard.spooled_metrics_remaining == 0 || guard.metrics.is_empty())
         {
-            guard.metrics_spool_pending = false;
+            guard.metrics_spool_status = SpoolLoadStatus::NotPresent;
             guard.spooled_metrics_remaining = 0;
             true
         } else {
@@ -1200,7 +1785,14 @@ fn mark_spooled_metrics_consumed(
         }
     };
     if should_clear && let Some(paths) = spool {
-        remove_spool_file_best_effort(&paths.metrics_path, "metrics", warn_sink);
+        remove_spool_file_bounded(
+            spool_io,
+            &paths.metrics_path,
+            "metrics",
+            io_timeout,
+            warn_sink,
+        )
+        .await;
     }
 }
 
@@ -1224,18 +1816,52 @@ fn maybe_take_drop_warning(
     Some((ev, met))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_shipper_loop(
     client: reqwest::Client,
     config: TelemetryShipperConfig,
     buffers: Arc<Mutex<ShipperBuffers>>,
+    redactor: Arc<RwLock<SecretRedactor>>,
     warn_sink: ShipperWarnSink,
     spool: Option<SpoolPaths>,
+    spool_io: Arc<dyn SpoolIo>,
     notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let events_url = format!("{}/v1/ingest/events", config.api_url.trim_end_matches('/'));
     let metrics_url = format!("{}/v1/ingest/metrics", config.api_url.trim_end_matches('/'));
     let mut backoff = config.initial_backoff;
+
+    if let Some(spool_paths) = &spool {
+        let has_initial_records = load_initial_spools(
+            spool_paths,
+            &spool_io,
+            config.spool_max_bytes,
+            config.spool_io_timeout,
+            &redactor,
+            &buffers,
+            &warn_sink,
+        )
+        .await;
+        if has_initial_records {
+            notify.notify_one();
+        }
+    }
+
+    if *shutdown_rx.borrow() {
+        let _ = flush_once(
+            &client,
+            &config,
+            &events_url,
+            &metrics_url,
+            &buffers,
+            &warn_sink,
+            spool.as_ref(),
+            &spool_io,
+        )
+        .await;
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -1251,6 +1877,7 @@ async fn run_shipper_loop(
                     &buffers,
                     &warn_sink,
                     spool.as_ref(),
+                    &spool_io,
                 )
                 .await;
                 return;
@@ -1266,6 +1893,7 @@ async fn run_shipper_loop(
                 &buffers,
                 &warn_sink,
                 spool.as_ref(),
+                &spool_io,
             )
             .await;
             return;
@@ -1279,6 +1907,7 @@ async fn run_shipper_loop(
             &buffers,
             &warn_sink,
             spool.as_ref(),
+            &spool_io,
         )
         .await;
         if succeeded {
@@ -1298,6 +1927,7 @@ async fn run_shipper_loop(
                         &buffers,
                         &warn_sink,
                         spool.as_ref(),
+                        &spool_io,
                     )
                     .await;
                     return;
@@ -1307,6 +1937,7 @@ async fn run_shipper_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_once(
     client: &reqwest::Client,
     config: &TelemetryShipperConfig,
@@ -1315,6 +1946,7 @@ async fn flush_once(
     buffers: &Arc<Mutex<ShipperBuffers>>,
     warn_sink: &ShipperWarnSink,
     spool: Option<&SpoolPaths>,
+    spool_io: &Arc<dyn SpoolIo>,
 ) -> bool {
     let mut all_ok = true;
 
@@ -1340,7 +1972,15 @@ async fn flush_once(
         match outcome {
             PostOutcome::Delivered => {
                 in_flight.disarm();
-                mark_spooled_events_consumed(buffers, batch_len, spool, warn_sink);
+                mark_spooled_events_consumed(
+                    buffers,
+                    batch_len,
+                    spool,
+                    spool_io,
+                    config.spool_io_timeout,
+                    warn_sink,
+                )
+                .await;
             }
             PostOutcome::PermanentClientError {
                 status,
@@ -1354,7 +1994,15 @@ async fn flush_once(
                     status,
                     &error_summary,
                 );
-                mark_spooled_events_consumed(buffers, batch_len, spool, warn_sink);
+                mark_spooled_events_consumed(
+                    buffers,
+                    batch_len,
+                    spool,
+                    spool_io,
+                    config.spool_io_timeout,
+                    warn_sink,
+                )
+                .await;
             }
             PostOutcome::Retryable => {
                 in_flight.requeue_now();
@@ -1390,7 +2038,15 @@ async fn flush_once(
         match outcome {
             PostOutcome::Delivered => {
                 in_flight.disarm();
-                mark_spooled_metrics_consumed(buffers, batch_len, spool, warn_sink);
+                mark_spooled_metrics_consumed(
+                    buffers,
+                    batch_len,
+                    spool,
+                    spool_io,
+                    config.spool_io_timeout,
+                    warn_sink,
+                )
+                .await;
             }
             PostOutcome::PermanentClientError {
                 status,
@@ -1404,7 +2060,15 @@ async fn flush_once(
                     status,
                     &error_summary,
                 );
-                mark_spooled_metrics_consumed(buffers, batch_len, spool, warn_sink);
+                mark_spooled_metrics_consumed(
+                    buffers,
+                    batch_len,
+                    spool,
+                    spool_io,
+                    config.spool_io_timeout,
+                    warn_sink,
+                )
+                .await;
             }
             PostOutcome::Retryable => {
                 in_flight.requeue_now();
@@ -1634,6 +2298,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -1742,6 +2407,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -1821,6 +2487,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -1977,6 +2644,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -2116,6 +2784,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: None,
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -2206,6 +2875,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: Some(tmp.path().to_path_buf()),
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
 
         let shipper1 = TelemetryShipper::start(
@@ -2365,6 +3035,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: Some(tmp.path().to_path_buf()),
             spool_max_bytes: byte_cap,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
 
         // Outage 1: enqueue 1 milestone + 2 non-milestones; byte cap drops non-milestone first.
@@ -2499,6 +3170,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: Some(tmp.path().to_path_buf()),
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -2603,6 +3275,7 @@ mod tests {
             drop_warning_interval: Duration::from_secs(60),
             spool_dir: Some(tmp.path().to_path_buf()),
             spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
         };
         let shipper = TelemetryShipper::start(
             &cfg,
@@ -2629,5 +3302,745 @@ mod tests {
             .expect("in-flight batch must be restored and persisted to spool on timeout");
         assert!(disk.contains(&rec_id));
         assert!(disk.contains("in-flight-record"));
+    }
+
+    struct FailingReader {
+        prefix: Vec<u8>,
+        offset: usize,
+        error_msg: String,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.offset < self.prefix.len() {
+                let remaining = &self.prefix[self.offset..];
+                let n = remaining.len().min(buf.len());
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.offset += n;
+                return Ok(n);
+            }
+            Err(io::Error::other(self.error_msg.clone()))
+        }
+    }
+
+    struct InjectedReadErrorSpoolIo {
+        events_path: PathBuf,
+        prefix: Vec<u8>,
+        error_msg: String,
+    }
+
+    impl SpoolIo for InjectedReadErrorSpoolIo {
+        fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            if path == self.events_path {
+                return Ok(Box::new(FailingReader {
+                    prefix: self.prefix.clone(),
+                    offset: 0,
+                    error_msg: self.error_msg.clone(),
+                }));
+            }
+            OsSpoolIo.open_regular_file(path)
+        }
+
+        fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+            OsSpoolIo.write_atomic(path, lines)
+        }
+
+        fn remove_regular_file(&self, path: &Path) -> io::Result<()> {
+            OsSpoolIo.remove_regular_file(path)
+        }
+
+        fn cleanup_stale_tmp_files(&self, path: &Path) {
+            OsSpoolIo.cleanup_stale_tmp_files(path);
+        }
+    }
+
+    struct StallingSpoolIo {
+        stall_open: Option<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        stall_write: Option<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl SpoolIo for StallingSpoolIo {
+        fn open_regular_file(&self, _path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            if let Some(rx_lock) = &self.stall_open
+                && let Some(rx) = rx_lock.lock().unwrap().take()
+            {
+                let _ = rx.recv();
+            }
+            Err(SpoolOpenError::NotFound)
+        }
+
+        fn write_atomic(&self, _path: &Path, _lines: &[&str]) -> io::Result<()> {
+            if let Some(rx_lock) = &self.stall_write
+                && let Some(rx) = rx_lock.lock().unwrap().take()
+            {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+
+        fn remove_regular_file(&self, _path: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn cleanup_stale_tmp_files(&self, _path: &Path) {}
+    }
+
+    #[tokio::test]
+    async fn spool_rejects_non_regular_inputs_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-elena[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-non-regular".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+
+        // Place a directory at the metrics spool path (cross-platform non-regular input).
+        fs::create_dir(&paths.metrics_path).unwrap();
+
+        // On Unix, also place a real FIFO (named pipe) with no writer at the events spool path.
+        // A naive `File::open` would block forever here.
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("mkfifo")
+                .arg(&paths.events_path)
+                .status()
+                .expect("mkfifo should execute");
+            assert!(status.success(), "mkfifo should create test FIFO");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            delivered_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let warns = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: Duration::from_millis(250),
+        };
+
+        let start_at = Instant::now();
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            warns.clone(),
+            corr,
+        )
+        .unwrap();
+        assert!(
+            start_at.elapsed() < Duration::from_millis(200),
+            "TelemetryShipper::start must never block on non-regular spool inputs"
+        );
+
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "live-after-non-regular",
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("shipper must deliver live events without blocking on FIFO/directory")
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        let reqs = delivered.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("live-after-non-regular"));
+
+        let captured = warns.0.lock().unwrap();
+        assert!(
+            captured.iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_non_regular_file"))
+            }),
+            "expected spool_non_regular_file warning"
+        );
+
+        // Non-regular paths must be preserved untouched (neither removed nor clobbered).
+        assert!(fs::symlink_metadata(&paths.metrics_path).unwrap().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            assert!(
+                fs::symlink_metadata(&paths.events_path)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "FIFO at events spool path must remain untouched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_bounds_stalled_startup_and_shutdown_io() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-felipe[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-stalled-io".to_string(),
+            ..Default::default()
+        };
+
+        // Part A: stalled startup spool load times out cleanly and shipper still delivers live events.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            delivered_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let (open_release_tx, open_release_rx) = std::sync::mpsc::channel::<()>();
+        let stalling_open = Arc::new(StallingSpoolIo {
+            stall_open: Some(Mutex::new(Some(open_release_rx))),
+            stall_write: None,
+        });
+        let startup_warns = Arc::new(CaptureSink::default());
+        let startup_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: Duration::from_millis(50),
+        };
+
+        let start_at = Instant::now();
+        let shipper_startup = TelemetryShipper::start_with_spool_io(
+            &startup_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            startup_warns.clone(),
+            corr.clone(),
+            stalling_open,
+        )
+        .unwrap();
+        assert!(
+            start_at.elapsed() < Duration::from_millis(200),
+            "TelemetryShipper::start must return immediately even when storage stalls"
+        );
+
+        shipper_startup.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::PR_OPENED,
+            "live-after-startup-stall",
+        ));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("shipper must proceed after startup spool I/O timeout")
+            .unwrap();
+        shipper_startup
+            .shutdown_and_flush(Duration::from_millis(500))
+            .await;
+        let _ = open_release_tx.send(());
+
+        {
+            let reqs = delivered.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(reqs[0].contains("live-after-startup-stall"));
+            let warns = startup_warns.0.lock().unwrap();
+            assert!(
+                warns.iter().any(|r| {
+                    r.event == events::TELEMETRY_SHIP_DROPPED
+                        && r.fields.get("reason") == Some(&json!("spool_io_timeout"))
+                }),
+                "expected spool_io_timeout warning on stalled startup load"
+            );
+        }
+
+        // Part B: stalled shutdown persistence returns within bounded timeout without hanging.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let (write_release_tx, write_release_rx) = std::sync::mpsc::channel::<()>();
+        let stalling_write = Arc::new(StallingSpoolIo {
+            stall_open: None,
+            stall_write: Some(Mutex::new(Some(write_release_rx))),
+        });
+        let shutdown_warns = Arc::new(CaptureSink::default());
+        let shutdown_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            spool_io_timeout: Duration::from_millis(50),
+            ..startup_cfg
+        };
+        let shipper_shutdown = TelemetryShipper::start_with_spool_io(
+            &shutdown_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            shutdown_warns.clone(),
+            corr,
+            stalling_write,
+        )
+        .unwrap();
+        shipper_shutdown.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "stalled-shutdown-event",
+        ));
+
+        let shutdown_at = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            shipper_shutdown.shutdown_and_flush(Duration::from_millis(250)),
+        )
+        .await
+        .expect("shutdown_and_flush must return within bounded I/O budget when storage stalls");
+        assert!(
+            shutdown_at.elapsed() < Duration::from_millis(800),
+            "shutdown_and_flush took too long ({:?})",
+            shutdown_at.elapsed()
+        );
+        let _ = write_release_tx.send(());
+
+        let warns = shutdown_warns.0.lock().unwrap();
+        let timeout_warn = warns
+            .iter()
+            .find(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_io_timeout"))
+            })
+            .expect("expected spool_io_timeout warning on stalled shutdown write");
+        assert_eq!(timeout_warn.fields.get("dropped_events"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn spool_preserves_original_file_on_read_error_before_first_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-gabriela[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-eio-first".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+        let original = make_record(LogLevel::Info, events::PR_OPENED, "unread-original");
+        let original_disk = format!("{}\n", serde_json::to_string(&original).unwrap());
+        fs::write(&paths.events_path, &original_disk).unwrap();
+
+        // Case 1: API online — startup read fails before first record; original file must NOT be removed.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let warns = Arc::new(CaptureSink::default());
+        let io_fail_first = Arc::new(InjectedReadErrorSpoolIo {
+            events_path: paths.events_path.clone(),
+            prefix: Vec::new(),
+            error_msg: "injected EIO before first record".to_string(),
+        });
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 1,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+        };
+
+        let shipper = TelemetryShipper::start_with_spool_io(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            warns.clone(),
+            corr.clone(),
+            io_fail_first,
+        )
+        .unwrap();
+        shipper.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "live-event",
+        ));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            fs::read_to_string(&paths.events_path).unwrap(),
+            original_disk,
+            "original spool file must not be removed when read fails before first record"
+        );
+        assert!(
+            warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_read_error"))
+            }),
+            "expected spool_read_error warning"
+        );
+
+        // Case 2: API offline — failed shutdown must NOT overwrite original spool file.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let offline_warns = Arc::new(CaptureSink::default());
+        let io_fail_first_offline = Arc::new(InjectedReadErrorSpoolIo {
+            events_path: paths.events_path.clone(),
+            prefix: Vec::new(),
+            error_msg: "injected EIO before first record".to_string(),
+        });
+        let offline_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            ..cfg
+        };
+        let shipper_offline = TelemetryShipper::start_with_spool_io(
+            &offline_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            offline_warns.clone(),
+            corr,
+            io_fail_first_offline,
+        )
+        .unwrap();
+        shipper_offline.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::ISSUE_COMPLETED,
+            "unsent-new-event",
+        ));
+        shipper_offline
+            .shutdown_and_flush(Duration::from_secs(1))
+            .await;
+
+        assert_eq!(
+            fs::read_to_string(&paths.events_path).unwrap(),
+            original_disk,
+            "failed shutdown must preserve original spool file instead of overwriting it"
+        );
+        assert!(
+            offline_warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_write_skipped"))
+            }),
+            "expected spool_write_skipped warning when preserving incomplete spool"
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_preserves_original_file_on_read_error_after_valid_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-hector[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-eio-prefix".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+        let rec1 = make_record(LogLevel::Info, events::WORK_CLAIMED, "prefix-record-1");
+        let rec2 = make_record(LogLevel::Info, events::PR_OPENED, "unread-suffix-record-2");
+        let rec1_line = format!("{}\n", serde_json::to_string(&rec1).unwrap());
+        let rec2_line = format!("{}\n", serde_json::to_string(&rec2).unwrap());
+        let full_disk = format!("{rec1_line}{rec2_line}");
+        fs::write(&paths.events_path, &full_disk).unwrap();
+
+        // Case 1: API online — valid prefix is delivered, yet original file containing suffix is preserved.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            delivered_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let warns = Arc::new(CaptureSink::default());
+        let io_fail_after_prefix = Arc::new(InjectedReadErrorSpoolIo {
+            events_path: paths.events_path.clone(),
+            prefix: rec1_line.as_bytes().to_vec(),
+            error_msg: "injected EIO after valid prefix".to_string(),
+        });
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_millis(20),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+        };
+
+        let shipper = TelemetryShipper::start_with_spool_io(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            warns.clone(),
+            corr.clone(),
+            io_fail_after_prefix,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("valid prefix before read error should still be delivered")
+            .unwrap();
+        shipper.shutdown_and_flush(Duration::from_secs(1)).await;
+
+        {
+            let reqs = delivered.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(reqs[0].contains(&rec1.event_id));
+            assert!(!reqs[0].contains(&rec2.event_id));
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.events_path).unwrap(),
+            full_disk,
+            "delivering valid prefix must NOT delete original spool file containing unread suffix"
+        );
+        assert!(
+            warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_read_error"))
+            }),
+            "expected spool_read_error warning"
+        );
+
+        // Case 2: API offline — failed shutdown must NOT replace original spool file with only prefix.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let offline_warns = Arc::new(CaptureSink::default());
+        let io_fail_after_prefix_offline = Arc::new(InjectedReadErrorSpoolIo {
+            events_path: paths.events_path.clone(),
+            prefix: rec1_line.as_bytes().to_vec(),
+            error_msg: "injected EIO after valid prefix".to_string(),
+        });
+        let offline_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            ..cfg
+        };
+        let shipper_offline = TelemetryShipper::start_with_spool_io(
+            &offline_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            offline_warns.clone(),
+            corr,
+            io_fail_after_prefix_offline,
+        )
+        .unwrap();
+        shipper_offline.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::ISSUE_COMPLETED,
+            "new-record-3",
+        ));
+        shipper_offline
+            .shutdown_and_flush(Duration::from_secs(1))
+            .await;
+
+        assert_eq!(
+            fs::read_to_string(&paths.events_path).unwrap(),
+            full_disk,
+            "failed shutdown after incomplete read must preserve original spool file with unread suffix"
+        );
+        assert!(
+            offline_warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_write_skipped"))
+            }),
+            "expected spool_write_skipped warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_reclaims_interrupted_temp_files_and_keeps_total_storage_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-isabel[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-stale-tmp".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+        let other_paths = SpoolPaths::new(tmp.path(), &corr.repo, "octo-agent-javier[bot]");
+
+        let sample_len = serde_json::to_string(&make_record(
+            LogLevel::Info,
+            events::PR_OPENED,
+            "surviving-record",
+        ))
+        .unwrap()
+        .len()
+            + 1;
+        let byte_cap = sample_len * 2 + 40;
+
+        // Seed interrupted-write temp files: both the deterministic `.tmp` slot (simulating a
+        // container PID-1 restart collision) and legacy `.tmp.<pid>.<seq>` orphans.
+        let exact_tmp = spool_tmp_path(&paths.events_path);
+        let events_file_name = paths
+            .events_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap();
+        let legacy_tmp_1 = tmp.path().join(format!(".{events_file_name}.tmp.1.0"));
+        let legacy_tmp_2 = tmp.path().join(format!(".{events_file_name}.tmp.4242.7"));
+        let other_pair_tmp = spool_tmp_path(&other_paths.events_path);
+
+        fs::write(&exact_tmp, vec![b'x'; byte_cap]).unwrap();
+        fs::write(&legacy_tmp_1, vec![b'y'; byte_cap]).unwrap();
+        fs::write(&legacy_tmp_2, vec![b'z'; byte_cap]).unwrap();
+        fs::write(&other_pair_tmp, b"unrelated-pair-tmp").unwrap();
+
+        let warns = Arc::new(CaptureSink::default());
+        let cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_secs(30),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_millis(500),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: byte_cap,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+        };
+
+        let shipper = TelemetryShipper::start(
+            &cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            warns.clone(),
+            corr.clone(),
+        )
+        .unwrap();
+        let rec = make_record(LogLevel::Info, events::PR_OPENED, "surviving-record");
+        let rec_id = rec.event_id.clone();
+        shipper.enqueue_event(&rec);
+        shipper.shutdown_and_flush(Duration::from_secs(2)).await;
+
+        // Persistence must succeed without AlreadyExists errors.
+        assert!(
+            !warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_write_error"))
+            }),
+            "stale temp files must not block subsequent persistence"
+        );
+        let persisted = fs::read_to_string(&paths.events_path).unwrap();
+        assert!(persisted.contains(&rec_id));
+
+        // All stale temp files for this pair must be reclaimed; total pair storage stays <= byte_cap.
+        assert!(!exact_tmp.exists(), "deterministic .tmp slot must be gone");
+        assert!(!legacy_tmp_1.exists(), "legacy .tmp.1.0 must be reclaimed");
+        assert!(
+            !legacy_tmp_2.exists(),
+            "legacy .tmp.4242.7 must be reclaimed"
+        );
+        assert!(
+            other_pair_tmp.exists(),
+            "temp file for an unrelated (repo, agent) pair must not be touched"
+        );
+
+        let pair_stem = spool_file_stem(&corr.repo, &corr.agent);
+        let pair_total_bytes: u64 = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.contains(&pair_stem))
+            })
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+        assert!(
+            pair_total_bytes <= u64::try_from(byte_cap).unwrap(),
+            "total spool storage for this pair ({pair_total_bytes}) must stay <= byte_cap ({byte_cap})"
+        );
+
+        // On Unix, a symlink planted at the deterministic `.tmp` slot must be refused safely.
+        #[cfg(unix)]
+        {
+            let target_file = tmp.path().join("protected-target.txt");
+            fs::write(&target_file, b"do-not-clobber").unwrap();
+            std::os::unix::fs::symlink(&target_file, &exact_tmp).unwrap();
+
+            let err = write_spool_file_atomic(&paths.events_path, &["{\"line\":1}\n"])
+                .expect_err("symlink at temp slot must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                fs::read_to_string(&target_file).unwrap(),
+                "do-not-clobber",
+                "symlink target must never be overwritten"
+            );
+        }
     }
 }
