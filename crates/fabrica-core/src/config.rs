@@ -1299,11 +1299,35 @@ pub enum ConfigError {
     RunnerVersionTooOld { current: Version, required: Version },
 }
 
+/// Controls whether YAML-level `agents.trusted_logins` may contribute trusted peers (ADR 0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigTrustSource {
+    /// YAML originates from a trusted source (`origin/<default>` or an explicit operator `--config` file).
+    /// `agents.trusted_logins` from YAML is normalized and applied before env/CLI overrides.
+    #[default]
+    TrustedYaml,
+    /// YAML originates from an implicit local worktree fallback (`LocalFile`).
+    /// `agents.trusted_logins` in YAML is ignored so an untrusted PR worktree cannot expand the
+    /// peer allowlist, while `FABRICA_TRUSTED_AGENT_LOGINS` and `--trusted-agent-login` remain honored.
+    UntrustedLocalFallback,
+}
+
 impl FabricaConfig {
     /// Parses `.fabrica/config.yml` YAML and merges overrides in strict ADR 0002/0003/0005 precedence:
     /// `CLI flags > environment variables > .fabrica/config.yml > built-in defaults`.
     pub fn load_from_yaml_str(
         yaml: Option<&str>,
+        env: &EnvOverrides,
+        cli: &CliOverrides,
+    ) -> Result<Self, ConfigError> {
+        Self::load_from_yaml_str_with_trust_source(yaml, ConfigTrustSource::TrustedYaml, env, cli)
+    }
+
+    /// Parses `.fabrica/config.yml` YAML with explicit ADR 0016 trust-source isolation for
+    /// `agents.trusted_logins`, then applies `env` and `cli` overrides in strict precedence order.
+    pub fn load_from_yaml_str_with_trust_source(
+        yaml: Option<&str>,
+        trust_source: ConfigTrustSource,
         env: &EnvOverrides,
         cli: &CliOverrides,
     ) -> Result<Self, ConfigError> {
@@ -1316,7 +1340,7 @@ impl FabricaConfig {
                 return Err(ConfigError::UnsupportedVersion { found: version });
             }
             config.version = version;
-            config.apply_raw(raw)?;
+            config.apply_raw(raw, trust_source)?;
         }
 
         config.apply_env(env)?;
@@ -1325,7 +1349,11 @@ impl FabricaConfig {
         Ok(config)
     }
 
-    fn apply_raw(&mut self, raw: RawFabricaConfig) -> Result<(), ConfigError> {
+    fn apply_raw(
+        &mut self,
+        raw: RawFabricaConfig,
+        trust_source: ConfigTrustSource,
+    ) -> Result<(), ConfigError> {
         raw.repo.apply_with(&mut self.repo, |s| non_empty(Some(s)));
 
         if let Some(runner) = raw.runner {
@@ -1348,7 +1376,8 @@ impl FabricaConfig {
             }
         }
 
-        if let Some(agents) = raw.agents
+        if trust_source == ConfigTrustSource::TrustedYaml
+            && let Some(agents) = raw.agents
             && let Some(trusted_logins) = agents.trusted_logins
         {
             self.agents.trusted_logins =
@@ -3146,5 +3175,52 @@ agents:
             manual.validate(),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "agents.trusted_logins"
         ));
+    }
+
+    #[test]
+    fn agents_trusted_logins_ignores_untrusted_local_fallback_yaml_while_honoring_env_and_cli() {
+        let local_yaml = "
+version: 1
+limits:
+  max_review_rounds: 6
+agents:
+  trusted_logins:
+    - attacker-bot[bot]
+";
+        let fallback_cfg = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(local_yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback_cfg.limits.max_review_rounds, 6);
+        assert_eq!(fallback_cfg.agents.trusted_logins, Vec::<String>::new());
+
+        let env = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_TRUSTED_AGENT_LOGINS").then(|| "Env-Peer[BOT]".to_string())
+        })
+        .unwrap();
+        let fallback_env = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(local_yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &env,
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback_env.agents.trusted_logins, vec!["env-peer[bot]"]);
+
+        let cli = CliOverrides {
+            trusted_agent_logins: Some(vec!["Cli-Peer[BOT]".to_string()]),
+            ..Default::default()
+        };
+        let fallback_cli = FabricaConfig::load_from_yaml_str_with_trust_source(
+            Some(local_yaml),
+            ConfigTrustSource::UntrustedLocalFallback,
+            &env,
+            &cli,
+        )
+        .unwrap();
+        assert_eq!(fallback_cli.agents.trusted_logins, vec!["cli-peer[bot]"]);
     }
 }

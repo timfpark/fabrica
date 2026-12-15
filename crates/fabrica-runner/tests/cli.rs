@@ -269,6 +269,7 @@ fn doctor_validates_trusted_agent_login_cli_and_env_overrides() {
             "bad--login[bot]",
             "--json",
         ])
+        .env_remove("FABRICA_TRUSTED_AGENT_LOGINS")
         .output()
         .expect("run fabrica doctor with invalid --trusted-agent-login");
     assert!(!bad_cli.status.success());
@@ -314,6 +315,7 @@ fn doctor_validates_trusted_agent_login_cli_and_env_overrides() {
             "octo-agent-beatriz[bot]",
             "--json",
         ])
+        .env_remove("FABRICA_TRUSTED_AGENT_LOGINS")
         .output()
         .expect("run fabrica doctor with valid --trusted-agent-login");
     let good_json: Value = serde_json::from_slice(&good_cli.stdout).expect("valid doctor JSON");

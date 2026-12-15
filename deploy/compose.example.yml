@@ -1,4 +1,4 @@
-# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006, 0008).
+# Reference 1:1 container-per-identity local pool template (ADRs 0002, 0003, 0005, 0006, 0008, 0016).
 #
 # Pool sizing guidance:
 # - Minimum distinct actor identities: review.required_approvals + 1 (2 when required_approvals=1).
@@ -46,6 +46,8 @@ x-fabrica-agent: &fabrica-agent
     FABRICA_REPO: ${FABRICA_REPO:?Set FABRICA_REPO=owner/repo}
     COPILOT_GITHUB_TOKEN: ${FABRICA_COPILOT_GITHUB_TOKEN:?Set decoupled COPILOT_GITHUB_TOKEN}
     FABRICA_AGENT_APP_KEY_FILE: /run/secrets/agent-app.pem
+    # Trusted peer logins for cross-agent [bot] Tier 1 markers (ADR 0016; emitted by `fabrica pool env --format dotenv`):
+    FABRICA_TRUSTED_AGENT_LOGINS: ${FABRICA_TRUSTED_AGENT_LOGINS:-}
     # Optional cross-model diversity overrides (defaults come from .fabrica/config.yml):
     # FABRICA_MODEL_IMPLEMENTATION: gemini-4-neon
     # FABRICA_MODEL_REVIEW: gpt-6.3-astra

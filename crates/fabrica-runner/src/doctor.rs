@@ -1,4 +1,4 @@
-use crate::config_loader::{LoadedConfig, load_config};
+use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::config::{
     BacklogBackend, CliOverrides, DependencySource, FabricaConfig, LogFormat, ModelDiversityWarning,
@@ -220,7 +220,7 @@ where
     let mut diversity_warning: Option<ModelDiversityWarning> = None;
 
     // 1. Load and validate .fabrica/config.yml with strict precedence
-    match load_config(
+    match load_config_with_env(
         repo_root.as_deref(),
         opts.explicit_config.as_deref(),
         Some(&initial_default_branch),
@@ -228,6 +228,7 @@ where
         opts.refresh_remote,
         &opts.cli_overrides,
         git_token_provider.as_ref(),
+        &env_lookup,
     ) {
         Ok(loaded) => {
             if let Ok(mut guard) = shared_redactor.write() {
@@ -448,7 +449,7 @@ where
         if opts.prefer_origin_main
             && opts.explicit_config.is_none()
             && gh_branch != initial_default_branch
-            && let Ok(reloaded) = load_config(
+            && let Ok(reloaded) = load_config_with_env(
                 repo_root.as_deref(),
                 None,
                 Some(&gh_branch),
@@ -456,6 +457,7 @@ where
                 opts.refresh_remote,
                 &opts.cli_overrides,
                 git_token_provider.as_ref(),
+                &env_lookup,
             )
         {
             if let Ok(mut guard) = shared_redactor.write() {

@@ -660,6 +660,41 @@ fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_c
 }
 
 #[test]
+fn compose_example_forwards_trusted_agent_logins_from_dotenv_with_empty_default() {
+    let compose_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/compose.example.yml");
+    let compose_yaml = std::fs::read_to_string(&compose_path)
+        .expect("deploy/compose.example.yml should be readable");
+
+    assert!(
+        compose_yaml.contains("environment: &fabrica-common-env"),
+        "expected shared &fabrica-common-env anchor in deploy/compose.example.yml"
+    );
+    assert!(
+        compose_yaml.contains("FABRICA_TRUSTED_AGENT_LOGINS: ${FABRICA_TRUSTED_AGENT_LOGINS:-}"),
+        "deploy/compose.example.yml must forward FABRICA_TRUSTED_AGENT_LOGINS with an empty default"
+    );
+    let lines: Vec<&str> = compose_yaml.lines().collect();
+    for agent_service in ["  agent-alejandro:", "  agent-beatriz:", "  agent-carlos:"] {
+        let start = lines
+            .iter()
+            .position(|line| line.trim_end() == agent_service)
+            .unwrap_or_else(|| panic!("missing {agent_service} in deploy/compose.example.yml"));
+        let service_block: Vec<&str> = lines[start + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+            .collect();
+        assert!(
+            service_block
+                .iter()
+                .any(|line| line.trim() == "<<: *fabrica-common-env"),
+            "{agent_service} must inherit *fabrica-common-env so FABRICA_TRUSTED_AGENT_LOGINS reaches the container"
+        );
+    }
+}
+
+#[test]
 fn tools_agent_pool_delegates_to_fabrica_pool_with_deprecation_notice() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
