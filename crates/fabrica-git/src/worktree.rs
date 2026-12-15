@@ -1092,15 +1092,18 @@ impl WorktreeManager {
             match current_checkout {
                 Some(entry)
                     if !entry.prunable
-                        && is_linked_worktree_of_repo(&self.repo_root, &meta.worktree_path) =>
+                        && is_linked_worktree_of_repo(&self.repo_root, &meta.worktree_path)
+                        && read_worktree_holder(&meta.worktree_path).is_some_and(|holder| {
+                            worktree_holder_matches_record(&holder, meta)
+                        }) =>
                 {
                     if worktree_checkout_conflicts_with_record(entry, expected_local_branch) {
-                        ReapDirectoryDisposition::ConflictingRegisteredWorktree
+                        ReapDirectoryDisposition::ConflictingOwnedWorktree
                     } else {
                         ReapDirectoryDisposition::ConfirmedOwnedWorktree
                     }
                 }
-                _ => ReapDirectoryDisposition::UnregisteredExistingPath,
+                _ => ReapDirectoryDisposition::UnconfirmedExistingPath,
             }
         } else {
             ReapDirectoryDisposition::AlreadyMissing
@@ -1124,23 +1127,30 @@ impl WorktreeManager {
                 }
                 let _ = run_git(&self.repo_root, &["worktree", "prune"]);
             }
-            ReapDirectoryDisposition::ConflictingRegisteredWorktree => {
+            ReapDirectoryDisposition::ConflictingOwnedWorktree => {
                 preserved_unowned_path = true;
                 if let Ok(git_dir) = resolve_worktree_git_dir(&meta.worktree_path) {
-                    // Preserve a registered worktree whose current checkout conflicts with its
-                    // ownership record, removing only stale Fabrica holder metadata so future
-                    // fallback scans ignore it.
+                    // Preserve a corroborated worktree whose current checkout conflicts with its
+                    // ownership record, removing only its matching stale Fabrica holder metadata
+                    // so future fallback scans ignore it.
                     let _ = std::fs::remove_file(git_dir.join(HOLDER_METADATA_FILE));
                 }
             }
-            ReapDirectoryDisposition::UnregisteredExistingPath => {
+            ReapDirectoryDisposition::UnconfirmedExistingPath => {
                 // Preserve any existing path that is not positively confirmed as a registered
-                // linked worktree of this clone without modifying its files or Git metadata.
+                // linked worktree of this clone owned by the recorded runner identity without
+                // modifying its files or Git metadata.
                 preserved_unowned_path = true;
             }
         }
 
-        if let Some(local_branch) = expected_local_branch
+        let branch_to_delete = match disposition {
+            ReapDirectoryDisposition::UnconfirmedExistingPath => meta.local_branch.as_deref(),
+            ReapDirectoryDisposition::AlreadyMissing
+            | ReapDirectoryDisposition::ConfirmedOwnedWorktree
+            | ReapDirectoryDisposition::ConflictingOwnedWorktree => expected_local_branch,
+        };
+        if let Some(local_branch) = branch_to_delete
             && find_worktree_for_branch(&self.repo_root, local_branch).is_none()
             && local_branch_exists(&self.repo_root, local_branch)
         {
@@ -1150,9 +1160,12 @@ impl WorktreeManager {
         if let Some(path) = meta_file {
             let _ = std::fs::remove_file(path);
         }
-        // Also remove any duplicate metadata files referencing the same worktree path.
+        // Also remove any duplicate metadata files referencing the same worktree path and
+        // runner identity so another runner's metadata for a reused path is never deleted.
         for (other_path, other_meta) in self.load_all_owner_metadata() {
-            if paths_equivalent(&other_meta.worktree_path, &meta.worktree_path) {
+            if paths_equivalent(&other_meta.worktree_path, &meta.worktree_path)
+                && worktree_holder_matches_record(&other_meta.to_holder(), meta)
+            {
                 let _ = std::fs::remove_file(other_path);
             }
         }
@@ -1474,6 +1487,12 @@ fn read_worktree_holder(worktree_path: &Path) -> Option<WorktreeHolder> {
     WorktreeHolder::parse_metadata(&raw)
 }
 
+fn worktree_holder_matches_record(holder: &WorktreeHolder, meta: &WorktreeOwnerMetadata) -> bool {
+    agent_logins_match(&holder.agent_login, &meta.agent)
+        && holder.pid == meta.pid
+        && holder.run_id.trim() == meta.run_id.trim()
+}
+
 fn local_branch_exists(repo_root: &Path, branch: &str) -> bool {
     let ref_name = format!("refs/heads/{branch}");
     scrubbed_git_command(repo_root)
@@ -1486,8 +1505,8 @@ fn local_branch_exists(repo_root: &Path, branch: &str) -> bool {
 enum ReapDirectoryDisposition {
     AlreadyMissing,
     ConfirmedOwnedWorktree,
-    ConflictingRegisteredWorktree,
-    UnregisteredExistingPath,
+    ConflictingOwnedWorktree,
+    UnconfirmedExistingPath,
 }
 
 /// Returns `true` only when `worktree_path` is a real linked worktree belonging to `repo_root`
@@ -3163,12 +3182,23 @@ mod tests {
                 "origin/main",
             ],
         );
+        let legacy_holder = WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "legacy-run-422".to_string(),
+            pid: dead_pid,
+        };
+        let legacy_git_dir = resolve_worktree_git_dir(&legacy_wt_path).unwrap();
+        std::fs::write(
+            legacy_git_dir.join(HOLDER_METADATA_FILE),
+            legacy_holder.format_metadata(),
+        )
+        .unwrap();
         let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
         std::fs::create_dir_all(&meta_dir).unwrap();
         let legacy_meta = WorktreeOwnerMetadata {
-            agent: "agent-alpha[bot]".to_string(),
+            agent: legacy_holder.agent_login,
             pid: dead_pid,
-            run_id: "legacy-run-422".to_string(),
+            run_id: legacy_holder.run_id,
             worktree_path: canonicalize_best_effort(&legacy_wt_path),
             branch: Some(branch_b.clone()),
             local_branch: None,
@@ -3802,5 +3832,281 @@ mod tests {
             "plain human directory\n"
         );
         assert!(!plain_meta_path.exists());
+    }
+
+    #[test]
+    fn stale_owner_metadata_preserves_same_clone_replacement_worktrees() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let live_pid = 92_001u32;
+        let dead_pid = 92_999u32;
+
+        let dead_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "dead-run-replacement".to_string(),
+            pid: dead_pid,
+        });
+
+        let live_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "live-run-replacement".to_string(),
+            pid: live_pid,
+        })
+        .with_pid_liveness_check(move |pid| pid == live_pid);
+
+        // Case 1: Crashed detached Fabrica worktree removed via `git worktree remove` (leaving
+        // stale JSON behind), then developer creates `git worktree add --detach` at the same path
+        // in the same clone with uncommitted WIP. Startup reaping must preserve it.
+        let dead_detached = dead_mgr
+            .create_detached_at_origin_main("detached-reuse")
+            .unwrap();
+        let detached_path = dead_detached.path().to_path_buf();
+        let detached_meta_path = dead_detached.metadata_path.clone().unwrap();
+        std::mem::forget(dead_detached);
+
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &detached_path.display().to_string(),
+            ],
+        );
+        assert!(!detached_path.exists());
+        assert!(detached_meta_path.exists());
+
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &detached_path.display().to_string(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(detached_path.join("human_wip.txt"), "detached human wip\n").unwrap();
+        let detached_head = git(&detached_path, &["rev-parse", "HEAD"]);
+
+        let startup_reaped = live_mgr.reap_stale_own_worktrees().unwrap();
+        assert_eq!(
+            startup_reaped,
+            Vec::new(),
+            "replacement detached human worktree must not be reported as reaped"
+        );
+        assert!(
+            detached_path.exists(),
+            "replacement detached human worktree must survive startup reaping"
+        );
+        assert_eq!(
+            std::fs::read_to_string(detached_path.join("human_wip.txt")).unwrap(),
+            "detached human wip\n"
+        );
+        assert_eq!(git(&detached_path, &["rev-parse", "HEAD"]), detached_head);
+        assert!(
+            !detached_meta_path.exists(),
+            "stale JSON metadata for replaced detached path should be cleaned up"
+        );
+
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &detached_path.display().to_string(),
+            ],
+        );
+
+        // Case 2: Crashed legacy-branch Fabrica worktree removed via `git worktree remove`
+        // (leaving stale JSON without `local_branch`), then developer creates a replacement
+        // worktree in the same clone on that legacy branch with committed + uncommitted WIP.
+        let legacy_branch = issue_branch_name(427, "legacy replacement checkout");
+        let legacy_path = wt_root.path().join("legacy-wt-427");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &legacy_branch,
+                &legacy_path.display().to_string(),
+                "origin/main",
+            ],
+        );
+        let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let legacy_meta_path = meta_dir.join("legacy-427.json");
+        let legacy_meta = WorktreeOwnerMetadata {
+            agent: "agent-alpha[bot]".to_string(),
+            pid: dead_pid,
+            run_id: "legacy-run-427".to_string(),
+            worktree_path: canonicalize_best_effort(&legacy_path),
+            branch: Some(legacy_branch.clone()),
+            local_branch: None,
+            issue_number: Some(427),
+            created_at: Utc::now(),
+        };
+        std::fs::write(&legacy_meta_path, legacy_meta.to_json().unwrap()).unwrap();
+
+        // Remove the old Fabrica worktree, then create an unmanaged human replacement on the same branch.
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &legacy_path.display().to_string(),
+            ],
+        );
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                &legacy_path.display().to_string(),
+                &legacy_branch,
+            ],
+        );
+        std::fs::write(legacy_path.join("human_legacy.txt"), "legacy commit\n").unwrap();
+        git(&legacy_path, &["add", "human_legacy.txt"]);
+        git(
+            &legacy_path,
+            &["commit", "-m", "feat: human commit on legacy branch"],
+        );
+        let human_legacy_sha = git(&legacy_path, &["rev-parse", "HEAD"]);
+        std::fs::write(legacy_path.join("human_wip.txt"), "legacy wip\n").unwrap();
+
+        let fresh_427 = live_mgr
+            .create_feature_worktree(427, "legacy replacement checkout")
+            .unwrap();
+        assert_eq!(fresh_427.reaped_worktrees(), []);
+        assert!(
+            legacy_path.exists(),
+            "replacement worktree on recorded legacy branch must survive reaping"
+        );
+        assert_eq!(
+            std::fs::read_to_string(legacy_path.join("human_wip.txt")).unwrap(),
+            "legacy wip\n"
+        );
+        assert_eq!(
+            git(
+                &clone,
+                &["rev-parse", &format!("refs/heads/{legacy_branch}")]
+            ),
+            human_legacy_sha,
+            "recorded legacy branch checked out in replacement worktree must remain untouched"
+        );
+        assert!(!legacy_meta_path.exists());
+        fresh_427.cleanup().unwrap();
+
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &legacy_path.display().to_string(),
+            ],
+        );
+        git(&clone, &["branch", "-D", &legacy_branch]);
+
+        // Case 3: Replacement linked worktree at the same path carries a DIFFERENT Fabrica
+        // runner identity (`fabrica-holder` + JSON). Reaping the older dead record must preserve
+        // the replacement worktree, its `fabrica-holder`, and its own JSON metadata.
+        let old_detached = dead_mgr
+            .create_detached_at_origin_main("runner-reuse")
+            .unwrap();
+        let shared_path = old_detached.path().to_path_buf();
+        let old_meta_path = old_detached.metadata_path.clone().unwrap();
+        std::mem::forget(old_detached);
+
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &shared_path.display().to_string(),
+            ],
+        );
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &shared_path.display().to_string(),
+                "HEAD",
+            ],
+        );
+        let new_holder = WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "live-run-replacement".to_string(),
+            pid: live_pid,
+        };
+        let new_git_dir = resolve_worktree_git_dir(&shared_path).unwrap();
+        let new_holder_path = new_git_dir.join(HOLDER_METADATA_FILE);
+        let new_holder_raw = new_holder.format_metadata();
+        std::fs::write(&new_holder_path, &new_holder_raw).unwrap();
+        let new_meta_path = meta_dir.join("live-replacement.json");
+        let new_meta = WorktreeOwnerMetadata {
+            agent: new_holder.agent_login,
+            pid: new_holder.pid,
+            run_id: new_holder.run_id,
+            worktree_path: canonicalize_best_effort(&shared_path),
+            branch: None,
+            local_branch: None,
+            issue_number: None,
+            created_at: Utc::now(),
+        };
+        std::fs::write(&new_meta_path, new_meta.to_json().unwrap()).unwrap();
+        std::fs::write(shared_path.join("live_wip.txt"), "live runner wip\n").unwrap();
+
+        let reaped_mismatched = live_mgr.reap_stale_own_worktrees().unwrap();
+        assert_eq!(reaped_mismatched, Vec::new());
+        assert!(shared_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(shared_path.join("live_wip.txt")).unwrap(),
+            "live runner wip\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&new_holder_path).unwrap(),
+            new_holder_raw,
+            "replacement worktree's own fabrica-holder must remain untouched"
+        );
+        assert!(
+            new_meta_path.exists(),
+            "replacement runner's own JSON metadata must remain untouched"
+        );
+        assert!(
+            !old_meta_path.exists(),
+            "stale JSON metadata for dead runner should be removed"
+        );
+
+        let _ = std::fs::remove_file(&new_meta_path);
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &shared_path.display().to_string(),
+            ],
+        );
     }
 }
