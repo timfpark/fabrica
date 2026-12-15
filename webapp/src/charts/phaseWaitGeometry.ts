@@ -174,11 +174,14 @@ export interface PhaseWaitBarLayoutOptions {
   readonly minSegmentWidth?: number;
 }
 
+export type PhaseWaitAttributionStatus = "ready" | "empty" | "incomplete";
+
 export interface PhaseWaitBarLayout {
   readonly viewBoxWidth: number;
   readonly viewBoxHeight: number;
   readonly barY: number;
   readonly barHeight: number;
+  readonly attributionStatus: PhaseWaitAttributionStatus;
   readonly totalMeanMs: number;
   readonly totalCumulativeMs: number;
   readonly sampledCount: number;
@@ -212,6 +215,22 @@ function sanitizeMeanMs(value: number | null | undefined): number {
   return value;
 }
 
+function meansReconcile(actual: number, expected: number): boolean {
+  const tolerance = Math.max(
+    1e-3,
+    Math.max(Math.abs(actual), Math.abs(expected)) * 1e-6,
+  );
+  return Math.abs(actual - expected) <= tolerance;
+}
+
+function totalsReconcile(actual: number, expected: number): boolean {
+  const tolerance = Math.max(
+    2,
+    Math.max(Math.abs(actual), Math.abs(expected)) * 1e-6,
+  );
+  return Math.abs(actual - expected) <= tolerance;
+}
+
 function resolveBucketDistribution(
   breakdown: PhaseBreakdownSummary,
   spec: PhaseWaitBucketSpec,
@@ -225,6 +244,99 @@ function resolveBucketDistribution(
     return breakdown[spec.fallbackKey];
   }
   return EMPTY_DISTRIBUTION;
+}
+
+function isOptionAAttributionReconciled(
+  breakdown: PhaseBreakdownSummary,
+  hasPositiveRework: boolean,
+): boolean {
+  const hasAllFirstPassFields =
+    breakdown.first_pass_active_agent_execution_ms !== undefined &&
+    breakdown.first_pass_remote_ci_wait_ms !== undefined &&
+    breakdown.first_pass_peer_review_queue_wait_ms !== undefined;
+  const hasAllReworkSubFields =
+    breakdown.rework_active_agent_execution_ms !== undefined &&
+    breakdown.rework_remote_ci_wait_ms !== undefined &&
+    breakdown.rework_peer_review_queue_wait_ms !== undefined;
+
+  if (hasPositiveRework && (!hasAllFirstPassFields || !hasAllReworkSubFields)) {
+    return false;
+  }
+
+  const reworkMean = sanitizeMeanMs(breakdown.rework_ms.mean_ms);
+  const reworkTotal = computeDistributionTotalMs(breakdown.rework_ms) ?? 0;
+
+  const rwExecDist =
+    breakdown.rework_active_agent_execution_ms ?? EMPTY_DISTRIBUTION;
+  const rwCiDist = breakdown.rework_remote_ci_wait_ms ?? EMPTY_DISTRIBUTION;
+  const rwReviewDist =
+    breakdown.rework_peer_review_queue_wait_ms ?? EMPTY_DISTRIBUTION;
+
+  const rwExecMean = sanitizeMeanMs(rwExecDist.mean_ms);
+  const rwCiMean = sanitizeMeanMs(rwCiDist.mean_ms);
+  const rwReviewMean = sanitizeMeanMs(rwReviewDist.mean_ms);
+
+  if (!meansReconcile(rwExecMean + rwCiMean + rwReviewMean, reworkMean)) {
+    return false;
+  }
+
+  const rwSubTotal =
+    (computeDistributionTotalMs(rwExecDist) ?? 0) +
+    (computeDistributionTotalMs(rwCiDist) ?? 0) +
+    (computeDistributionTotalMs(rwReviewDist) ?? 0);
+  if (!totalsReconcile(rwSubTotal, reworkTotal)) {
+    return false;
+  }
+
+  const splitPairs: ReadonlyArray<{
+    readonly raw: DurationDistribution;
+    readonly firstPass: DurationDistribution;
+    readonly reworkSub: DurationDistribution;
+  }> = [
+    {
+      raw: breakdown.active_agent_execution_ms,
+      firstPass:
+        breakdown.first_pass_active_agent_execution_ms ??
+        (hasPositiveRework
+          ? EMPTY_DISTRIBUTION
+          : breakdown.active_agent_execution_ms),
+      reworkSub: rwExecDist,
+    },
+    {
+      raw: breakdown.remote_ci_wait_ms,
+      firstPass:
+        breakdown.first_pass_remote_ci_wait_ms ??
+        (hasPositiveRework ? EMPTY_DISTRIBUTION : breakdown.remote_ci_wait_ms),
+      reworkSub: rwCiDist,
+    },
+    {
+      raw: breakdown.peer_review_queue_wait_ms,
+      firstPass:
+        breakdown.first_pass_peer_review_queue_wait_ms ??
+        (hasPositiveRework
+          ? EMPTY_DISTRIBUTION
+          : breakdown.peer_review_queue_wait_ms),
+      reworkSub: rwReviewDist,
+    },
+  ];
+
+  for (const pair of splitPairs) {
+    const rawMean = sanitizeMeanMs(pair.raw.mean_ms);
+    const fpMean = sanitizeMeanMs(pair.firstPass.mean_ms);
+    const rwMean = sanitizeMeanMs(pair.reworkSub.mean_ms);
+    if (!meansReconcile(fpMean + rwMean, rawMean)) {
+      return false;
+    }
+
+    const rawTotal = computeDistributionTotalMs(pair.raw) ?? 0;
+    const fpTotal = computeDistributionTotalMs(pair.firstPass) ?? 0;
+    const rwTotal = computeDistributionTotalMs(pair.reworkSub) ?? 0;
+    if (!totalsReconcile(fpTotal + rwTotal, rawTotal)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -249,9 +361,10 @@ export function computeDistributionTotalMs(
 
 /**
  * Pure-math layout for the Option A 8-bucket stacked phase-wait SVG bar.
- * Allocates horizontal widths from additive `mean_ms` proportions while
- * clamping very small positive buckets to `minSegmentWidth` without overlapping
- * adjacent segments or overflowing `viewBoxWidth`.
+ * Validates that first-pass and rework sub-attribution distributions reconcile
+ * against the raw phase totals before allocating horizontal widths, returning
+ * `attributionStatus: "incomplete"` when historical or partial telemetry cannot
+ * be decomposed additively without double-counting.
  */
 export function computePhaseWaitBarLayout(
   breakdown: PhaseBreakdownSummary,
@@ -283,6 +396,54 @@ export function computePhaseWaitBarLayout(
       breakdown.rework_peer_review_queue_wait_ms ?? EMPTY_DISTRIBUTION,
   };
 
+  const rawDistributions: ReadonlyArray<DurationDistribution> = [
+    breakdown.pre_claim_triage_wait_ms,
+    breakdown.pre_claim_backlog_wait_ms,
+    breakdown.active_agent_execution_ms,
+    breakdown.remote_ci_wait_ms,
+    breakdown.peer_review_queue_wait_ms,
+    breakdown.human_wait_ms,
+    breakdown.unattributed_gap_ms,
+    breakdown.rework_ms,
+  ];
+
+  const rawSampledCount = rawDistributions.reduce(
+    (max, distribution) =>
+      Number.isFinite(distribution.count) && distribution.count > max
+        ? distribution.count
+        : max,
+    0,
+  );
+
+  if (!isOptionAAttributionReconciled(breakdown, hasPositiveRework)) {
+    const emptyBuckets: PhaseWaitBucketEntry[] = PHASE_WAIT_BUCKETS.map(
+      (spec) => ({
+        bucket: spec.bucket,
+        key: spec.key,
+        label: spec.label,
+        shortLabel: spec.shortLabel,
+        meanMs: 0,
+        totalMs: null,
+        share: 0,
+        distribution: EMPTY_DISTRIBUTION,
+      }),
+    );
+
+    return {
+      viewBoxWidth,
+      viewBoxHeight,
+      barY,
+      barHeight,
+      attributionStatus: "incomplete",
+      totalMeanMs: 0,
+      totalCumulativeMs: 0,
+      sampledCount: rawSampledCount,
+      buckets: emptyBuckets,
+      segments: [],
+      reworkSubAttribution,
+    };
+  }
+
   const rawMeans = PHASE_WAIT_BUCKETS.map((spec) => {
     const distribution = resolveBucketDistribution(
       breakdown,
@@ -307,7 +468,7 @@ export function computePhaseWaitBarLayout(
       Number.isFinite(item.distribution.count) && item.distribution.count > max
         ? item.distribution.count
         : max,
-    0,
+    rawSampledCount,
   );
 
   const buckets: PhaseWaitBucketEntry[] = rawMeans.map((item) => ({
@@ -327,6 +488,7 @@ export function computePhaseWaitBarLayout(
       viewBoxHeight,
       barY,
       barHeight,
+      attributionStatus: "empty",
       totalMeanMs: 0,
       totalCumulativeMs: 0,
       sampledCount,
@@ -344,6 +506,7 @@ export function computePhaseWaitBarLayout(
       viewBoxHeight,
       barY,
       barHeight,
+      attributionStatus: "ready",
       totalMeanMs,
       totalCumulativeMs,
       sampledCount,
@@ -432,6 +595,7 @@ export function computePhaseWaitBarLayout(
     viewBoxHeight,
     barY,
     barHeight,
+    attributionStatus: "ready",
     totalMeanMs,
     totalCumulativeMs,
     sampledCount,

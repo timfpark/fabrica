@@ -82,247 +82,263 @@ export function PhaseWaitStackedBar({
 
   return (
     <div className={styles["container"]}>
-      {layout.sampledCount > 0 ? (
-        <p className={styles["scopeBanner"]} data-testid="phase-wait-scope">
-          {excludedUntrackedCount > 0 && mergedPrs !== undefined
-            ? `Per-issue means over ${formatCount(layout.sampledCount)} of ${formatCount(mergedPrs)} merged issues with reconciled phase telemetry (${formatCount(excludedUntrackedCount)} pre-telemetry excluded to prevent zero-dilution). Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`
-            : `Per-issue means over ${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} with reconciled phase telemetry. Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`}
-        </p>
-      ) : null}
-
-      {layout.totalMeanMs <= 0 ? (
-        <StateNotice
-          kind="empty"
-          title="No phase-wait breakdown recorded"
-          description={
-            excludedUntrackedCount > 0 && mergedPrs !== undefined
-              ? `None of the ${formatCount(mergedPrs)} merged ${mergedPrs === 1 ? "issue" : "issues"} in this scope and time window have reconciled post-claim phase telemetry (pre-telemetry issues are excluded to prevent zero-dilution).`
-              : "No reconciled merged issue lifecycles with positive phase durations exist for this scope and time window."
-          }
-        />
+      {layout.attributionStatus === "incomplete" ? (
+        <div data-testid="phase-wait-incomplete-attribution">
+          <StateNotice
+            kind="empty"
+            title="Additive phase-wait attribution unavailable"
+            description={
+              layout.sampledCount > 0
+                ? `${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} in this scope have unresolved rework sub-attribution in historical phase telemetry, so the 8-bucket additive breakdown is hidden to prevent double-counting.`
+                : "Phase telemetry in this scope has unresolved rework sub-attribution, so the 8-bucket additive breakdown is hidden to prevent double-counting."
+            }
+          />
+        </div>
       ) : (
-        <div className={styles["chartWrap"]}>
-          <svg
-            className={styles["svg"]}
-            viewBox={`0 0 ${layout.viewBoxWidth} ${layout.viewBoxHeight}`}
-            preserveAspectRatio="none"
-            role="img"
-            aria-label={svgAriaLabel}
-          >
-            <rect
-              x={0}
-              y={layout.barY}
-              width={layout.viewBoxWidth}
-              height={layout.barHeight}
-              rx={4}
-              ry={4}
-              className={styles["track"]}
-            />
-            {layout.segments.map((segment) => {
-              const isSelected = activeBucket === segment.bucket;
-              const isDimmed =
-                activeBucket !== null && activeBucket !== segment.bucket;
-              return (
-                <rect
-                  key={segment.bucket}
-                  x={segment.x}
-                  y={layout.barY}
-                  width={segment.width}
-                  height={layout.barHeight}
-                  className={cx(
-                    styles["segment"],
-                    BUCKET_CLASS_MAP[segment.bucket],
-                    isDimmed && styles["segmentDimmed"],
-                    isSelected && styles["segmentActive"],
-                  )}
-                  onMouseEnter={() => setHoveredBucket(segment.bucket)}
-                  onMouseLeave={() => setHoveredBucket(null)}
-                  onClick={() => handleTogglePin(segment.bucket)}
-                >
-                  <title>
-                    {`${segment.label}: ${formatDurationMs(segment.meanMs)}/issue (${formatPercent(segment.share)}, total ${formatDurationMs(segment.totalMs)})`}
-                  </title>
-                </rect>
-              );
-            })}
-            {layout.segments.slice(1).map((segment) => (
-              <line
-                key={`divider-${segment.bucket}`}
-                x1={segment.x}
-                y1={layout.barY}
-                x2={segment.x}
-                y2={layout.barY + layout.barHeight}
-                className={styles["divider"]}
-              />
-            ))}
-          </svg>
+        <>
+          {layout.sampledCount > 0 ? (
+            <p className={styles["scopeBanner"]} data-testid="phase-wait-scope">
+              {excludedUntrackedCount > 0 && mergedPrs !== undefined
+                ? `Per-issue means over ${formatCount(layout.sampledCount)} of ${formatCount(mergedPrs)} merged issues with reconciled phase telemetry (${formatCount(excludedUntrackedCount)} pre-telemetry excluded to prevent zero-dilution). Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`
+                : `Per-issue means over ${formatCount(layout.sampledCount)} merged ${layout.sampledCount === 1 ? "issue" : "issues"} with reconciled phase telemetry. Cumulative tracked time: ${formatDurationMs(layout.totalCumulativeMs)}.`}
+            </p>
+          ) : null}
 
-          <div
-            className={styles["inspector"]}
-            aria-live="polite"
-            data-testid="phase-wait-inspector"
-          >
-            {activeEntry !== null ? (
-              <>
-                <div className={styles["inspectorMain"]}>
-                  <span className={styles["inspectorTitle"]}>
-                    <span
+          {layout.totalMeanMs <= 0 ? (
+            <StateNotice
+              kind="empty"
+              title="No phase-wait breakdown recorded"
+              description={
+                excludedUntrackedCount > 0 && mergedPrs !== undefined
+                  ? `None of the ${formatCount(mergedPrs)} merged ${mergedPrs === 1 ? "issue" : "issues"} in this scope and time window have reconciled post-claim phase telemetry (pre-telemetry issues are excluded to prevent zero-dilution).`
+                  : "No reconciled merged issue lifecycles with positive phase durations exist for this scope and time window."
+              }
+            />
+          ) : (
+            <div className={styles["chartWrap"]}>
+              <svg
+                className={styles["svg"]}
+                viewBox={`0 0 ${layout.viewBoxWidth} ${layout.viewBoxHeight}`}
+                preserveAspectRatio="none"
+                role="img"
+                aria-label={svgAriaLabel}
+              >
+                <rect
+                  x={0}
+                  y={layout.barY}
+                  width={layout.viewBoxWidth}
+                  height={layout.barHeight}
+                  rx={4}
+                  ry={4}
+                  className={styles["track"]}
+                />
+                {layout.segments.map((segment) => {
+                  const isSelected = activeBucket === segment.bucket;
+                  const isDimmed =
+                    activeBucket !== null && activeBucket !== segment.bucket;
+                  return (
+                    <rect
+                      key={segment.bucket}
+                      x={segment.x}
+                      y={layout.barY}
+                      width={segment.width}
+                      height={layout.barHeight}
                       className={cx(
-                        styles["swatch"],
-                        BUCKET_CLASS_MAP[activeEntry.bucket],
+                        styles["segment"],
+                        BUCKET_CLASS_MAP[segment.bucket],
+                        isDimmed && styles["segmentDimmed"],
+                        isSelected && styles["segmentActive"],
                       )}
-                      aria-hidden="true"
-                    />
-                    {activeEntry.label}
-                  </span>
-                  <div className={styles["inspectorMetrics"]}>
-                    <span>{`Mean ${formatDurationMs(activeEntry.meanMs)} (${formatPercent(activeEntry.share)})`}</span>
-                    <span>{`Total ${formatDurationMs(activeEntry.totalMs)}`}</span>
-                    <span>{`p50 ${formatDurationMs(activeEntry.distribution.p50_ms)}`}</span>
-                    <span>{`p90 ${formatDurationMs(activeEntry.distribution.p90_ms)}`}</span>
-                    <span>{`p95 ${formatDurationMs(activeEntry.distribution.p95_ms)}`}</span>
-                    <span>{`n=${activeEntry.distribution.count}`}</span>
-                  </div>
-                </div>
-                {activeEntry.bucket === "rework" ? (
-                  <div
-                    className={styles["reworkSubAttribution"]}
-                    data-testid="phase-wait-rework-subattribution"
-                  >
-                    <span className={styles["reworkSubLabel"]}>
-                      Rework sub-attribution (mean / issue):
+                      onMouseEnter={() => setHoveredBucket(segment.bucket)}
+                      onMouseLeave={() => setHoveredBucket(null)}
+                      onClick={() => handleTogglePin(segment.bucket)}
+                    >
+                      <title>
+                        {`${segment.label}: ${formatDurationMs(segment.meanMs)}/issue (${formatPercent(segment.share)}, total ${formatDurationMs(segment.totalMs)})`}
+                      </title>
+                    </rect>
+                  );
+                })}
+                {layout.segments.slice(1).map((segment) => (
+                  <line
+                    key={`divider-${segment.bucket}`}
+                    x1={segment.x}
+                    y1={layout.barY}
+                    x2={segment.x}
+                    y2={layout.barY + layout.barHeight}
+                    className={styles["divider"]}
+                  />
+                ))}
+              </svg>
+
+              <div
+                className={styles["inspector"]}
+                aria-live="polite"
+                data-testid="phase-wait-inspector"
+              >
+                {activeEntry !== null ? (
+                  <>
+                    <div className={styles["inspectorMain"]}>
+                      <span className={styles["inspectorTitle"]}>
+                        <span
+                          className={cx(
+                            styles["swatch"],
+                            BUCKET_CLASS_MAP[activeEntry.bucket],
+                          )}
+                          aria-hidden="true"
+                        />
+                        {activeEntry.label}
+                      </span>
+                      <div className={styles["inspectorMetrics"]}>
+                        <span>{`Mean ${formatDurationMs(activeEntry.meanMs)} (${formatPercent(activeEntry.share)})`}</span>
+                        <span>{`Total ${formatDurationMs(activeEntry.totalMs)}`}</span>
+                        <span>{`p50 ${formatDurationMs(activeEntry.distribution.p50_ms)}`}</span>
+                        <span>{`p90 ${formatDurationMs(activeEntry.distribution.p90_ms)}`}</span>
+                        <span>{`p95 ${formatDurationMs(activeEntry.distribution.p95_ms)}`}</span>
+                        <span>{`n=${activeEntry.distribution.count}`}</span>
+                      </div>
+                    </div>
+                    {activeEntry.bucket === "rework" ? (
+                      <div
+                        className={styles["reworkSubAttribution"]}
+                        data-testid="phase-wait-rework-subattribution"
+                      >
+                        <span className={styles["reworkSubLabel"]}>
+                          Rework sub-attribution (mean / issue):
+                        </span>
+                        <div className={styles["inspectorMetrics"]}>
+                          <span>{`Execution ${formatDurationMs(layout.reworkSubAttribution.execution.mean_ms)}`}</span>
+                          <span>{`CI ${formatDurationMs(layout.reworkSubAttribution.ci.mean_ms)}`}</span>
+                          <span>{`Review queue ${formatDurationMs(layout.reworkSubAttribution.reviewQueue.mean_ms)}`}</span>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className={styles["inspectorMain"]}>
+                    <span className={styles["inspectorTitle"]}>
+                      Per-issue additive mean across 8 phase buckets
                     </span>
                     <div className={styles["inspectorMetrics"]}>
-                      <span>{`Execution ${formatDurationMs(layout.reworkSubAttribution.execution.mean_ms)}`}</span>
-                      <span>{`CI ${formatDurationMs(layout.reworkSubAttribution.ci.mean_ms)}`}</span>
-                      <span>{`Review queue ${formatDurationMs(layout.reworkSubAttribution.reviewQueue.mean_ms)}`}</span>
+                      <span>{`Mean ${formatDurationMs(layout.totalMeanMs)}`}</span>
+                      <span>{`Total ${formatDurationMs(layout.totalCumulativeMs)}`}</span>
+                      <span>Select or hover a phase bucket to inspect</span>
                     </div>
                   </div>
-                ) : null}
-              </>
-            ) : (
-              <div className={styles["inspectorMain"]}>
-                <span className={styles["inspectorTitle"]}>
-                  Per-issue additive mean across 8 phase buckets
-                </span>
-                <div className={styles["inspectorMetrics"]}>
-                  <span>{`Mean ${formatDurationMs(layout.totalMeanMs)}`}</span>
-                  <span>{`Total ${formatDurationMs(layout.totalCumulativeMs)}`}</span>
-                  <span>Select or hover a phase bucket to inspect</span>
-                </div>
+                )}
               </div>
-            )}
-          </div>
 
-          <ul className={styles["legend"]} aria-label="Phase-wait legend">
-            {layout.buckets.map((entry) => {
-              const isSelected = activeBucket === entry.bucket;
-              return (
-                <li key={entry.bucket}>
-                  <button
-                    type="button"
-                    className={cx(
-                      styles["legendButton"],
-                      isSelected && styles["legendButtonActive"],
-                    )}
-                    aria-pressed={pinnedBucket === entry.bucket}
-                    onMouseEnter={() => setHoveredBucket(entry.bucket)}
-                    onMouseLeave={() => setHoveredBucket(null)}
-                    onFocus={() => setHoveredBucket(entry.bucket)}
-                    onBlur={() => setHoveredBucket(null)}
-                    onClick={() => handleTogglePin(entry.bucket)}
-                  >
-                    <span
-                      className={cx(
-                        styles["swatch"],
-                        BUCKET_CLASS_MAP[entry.bucket],
-                      )}
-                      aria-hidden="true"
-                    />
-                    <span>{entry.shortLabel}</span>
-                    <span className={styles["legendValue"]}>
-                      {formatPercent(entry.share)}
+              <ul className={styles["legend"]} aria-label="Phase-wait legend">
+                {layout.buckets.map((entry) => {
+                  const isSelected = activeBucket === entry.bucket;
+                  return (
+                    <li key={entry.bucket}>
+                      <button
+                        type="button"
+                        className={cx(
+                          styles["legendButton"],
+                          isSelected && styles["legendButtonActive"],
+                        )}
+                        aria-pressed={pinnedBucket === entry.bucket}
+                        onMouseEnter={() => setHoveredBucket(entry.bucket)}
+                        onMouseLeave={() => setHoveredBucket(null)}
+                        onFocus={() => setHoveredBucket(entry.bucket)}
+                        onBlur={() => setHoveredBucket(null)}
+                        onClick={() => handleTogglePin(entry.bucket)}
+                      >
+                        <span
+                          className={cx(
+                            styles["swatch"],
+                            BUCKET_CLASS_MAP[entry.bucket],
+                          )}
+                          aria-hidden="true"
+                        />
+                        <span>{entry.shortLabel}</span>
+                        <span className={styles["legendValue"]}>
+                          {formatPercent(entry.share)}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          <DataTable caption="8-bucket wall-clock phase-wait distributions">
+            <thead>
+              <tr>
+                <th scope="col">Phase bucket</th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  Mean / issue
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  Total
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  Share
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  p50
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  p90
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  p95
+                </th>
+                <th scope="col" className={dataTableClasses.numeric}>
+                  Samples
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {layout.buckets.map((entry) => (
+                <tr
+                  key={entry.bucket}
+                  className={cx(
+                    activeBucket === entry.bucket && styles["rowActive"],
+                  )}
+                >
+                  <td>
+                    <span className={styles["bucketCell"]}>
+                      <span
+                        className={cx(
+                          styles["swatch"],
+                          BUCKET_CLASS_MAP[entry.bucket],
+                        )}
+                        aria-hidden="true"
+                      />
+                      {entry.label}
                     </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(entry.distribution.mean_ms)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(entry.totalMs)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {layout.totalMeanMs > 0 ? formatPercent(entry.share) : "—"}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(entry.distribution.p50_ms)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(entry.distribution.p90_ms)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(entry.distribution.p95_ms)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {entry.distribution.count}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </DataTable>
+        </>
       )}
-
-      <DataTable caption="8-bucket wall-clock phase-wait distributions">
-        <thead>
-          <tr>
-            <th scope="col">Phase bucket</th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Mean / issue
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Total
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Share
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              p50
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              p90
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              p95
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Samples
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {layout.buckets.map((entry) => (
-            <tr
-              key={entry.bucket}
-              className={cx(
-                activeBucket === entry.bucket && styles["rowActive"],
-              )}
-            >
-              <td>
-                <span className={styles["bucketCell"]}>
-                  <span
-                    className={cx(
-                      styles["swatch"],
-                      BUCKET_CLASS_MAP[entry.bucket],
-                    )}
-                    aria-hidden="true"
-                  />
-                  {entry.label}
-                </span>
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {formatDurationMs(entry.distribution.mean_ms)}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {formatDurationMs(entry.totalMs)}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {layout.totalMeanMs > 0 ? formatPercent(entry.share) : "—"}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {formatDurationMs(entry.distribution.p50_ms)}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {formatDurationMs(entry.distribution.p90_ms)}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {formatDurationMs(entry.distribution.p95_ms)}
-              </td>
-              <td className={dataTableClasses.numeric}>
-                {entry.distribution.count}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </DataTable>
     </div>
   );
 }

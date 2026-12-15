@@ -1747,4 +1747,98 @@ describe("KpisPage (/kpis)", () => {
       "14.0 PRs / week",
     );
   });
+
+  it("clears previously loaded throughput series when a same-scope refresh returns HTTP 404", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let throughputAttempt = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/throughput") {
+        throughputAttempt += 1;
+        if (throughputAttempt === 2) {
+          return new Response("{}", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              bucket: "day",
+              rate_per_bucket: throughputAttempt >= 3 ? 6.2 : 4.3,
+              total_merged_prs: throughputAttempt >= 3 ? 18 : 12,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/kpis/summary") {
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "4.3 PRs / day",
+    );
+    expect(screen.getByTestId("throughput-bar-chart")).toBeInTheDocument();
+
+    // Same-scope 60s poll returns HTTP 404 -> prior throughput chart must be cleared immediately.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(
+      screen.queryByTestId("throughput-bar-chart"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Delivery throughput refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load delivery throughput"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/HTTP 404/)).toBeInTheDocument();
+
+    // Next poll succeeds -> throughput chart recovers cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "6.2 PRs / day",
+    );
+    expect(
+      screen.queryByText("Unable to load delivery throughput"),
+    ).not.toBeInTheDocument();
+  });
 });

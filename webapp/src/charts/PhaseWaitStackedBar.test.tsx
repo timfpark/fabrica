@@ -112,6 +112,7 @@ describe("computePhaseWaitBarLayout", () => {
   it("handles zero-total breakdown cleanly with no segments", () => {
     const layout = computePhaseWaitBarLayout(makeEmptyBreakdown());
 
+    expect(layout.attributionStatus).toBe("empty");
     expect(layout.totalMeanMs).toBe(0);
     expect(layout.segments).toHaveLength(0);
     expect(layout.buckets).toHaveLength(8);
@@ -123,10 +124,12 @@ describe("computePhaseWaitBarLayout", () => {
   it("handles single-bucket breakdown by spanning full viewBoxWidth", () => {
     const breakdown: PhaseBreakdownSummary = {
       ...makeEmptyBreakdown(),
+      active_agent_execution_ms: dist(240_000),
       first_pass_active_agent_execution_ms: dist(240_000),
     };
     const layout = computePhaseWaitBarLayout(breakdown);
 
+    expect(layout.attributionStatus).toBe("ready");
     expect(layout.totalMeanMs).toBe(240_000);
     expect(layout.segments).toHaveLength(1);
     expect(layout.segments[0]!.bucket).toBe(
@@ -141,6 +144,7 @@ describe("computePhaseWaitBarLayout", () => {
     const breakdown: PhaseBreakdownSummary = {
       ...makeEmptyBreakdown(),
       pre_claim_triage_wait_ms: dist(1),
+      active_agent_execution_ms: dist(10_000_000),
       first_pass_active_agent_execution_ms: dist(10_000_000),
       unattributed_gap_ms: dist(2),
     };
@@ -149,6 +153,7 @@ describe("computePhaseWaitBarLayout", () => {
       minSegmentWidth: 10,
     });
 
+    expect(layout.attributionStatus).toBe("ready");
     expect(layout.segments).toHaveLength(3);
     expect(layout.segments[0]!.width).toBeGreaterThanOrEqual(10);
     expect(layout.segments[2]!.width).toBeGreaterThanOrEqual(10);
@@ -163,6 +168,55 @@ describe("computePhaseWaitBarLayout", () => {
       layout.segments[1]!.x + layout.segments[1]!.width,
       6,
     );
+  });
+
+  it("marks historical unresolved rework attribution and missing first-pass fields as incomplete instead of double-counting", () => {
+    // Historical pre-migration rows: 2 merged issues with 12,600,000ms combined Lead Time
+    // and 300,000ms unresolved rework (zero rework_*_ms subtotals, un-subtracted first-pass fields).
+    const historicalUnresolved: PhaseBreakdownSummary = {
+      pre_claim_triage_wait_ms: dist(750_000, { count: 2 }),
+      pre_claim_backlog_wait_ms: dist(1_050_000, { count: 2 }),
+      active_agent_execution_ms: dist(1_170_000, { count: 2 }),
+      remote_ci_wait_ms: dist(570_000, { count: 2 }),
+      peer_review_queue_wait_ms: dist(450_000, { count: 2 }),
+      first_pass_active_agent_execution_ms: dist(1_170_000, { count: 2 }),
+      first_pass_remote_ci_wait_ms: dist(570_000, { count: 2 }),
+      first_pass_peer_review_queue_wait_ms: dist(450_000, { count: 2 }),
+      rework_ms: dist(150_000, { count: 2 }),
+      rework_active_agent_execution_ms: dist(0, { count: 2 }),
+      rework_remote_ci_wait_ms: dist(0, { count: 2 }),
+      rework_peer_review_queue_wait_ms: dist(0, { count: 2 }),
+      human_wait_ms: dist(1_500_000, { count: 2 }),
+      unattributed_gap_ms: dist(810_000, { count: 2 }),
+    };
+
+    const unresolvedLayout = computePhaseWaitBarLayout(historicalUnresolved);
+    expect(unresolvedLayout.attributionStatus).toBe("incomplete");
+    expect(unresolvedLayout.totalMeanMs).toBe(0);
+    expect(unresolvedLayout.totalCumulativeMs).toBe(0);
+    expect(unresolvedLayout.sampledCount).toBe(2);
+    expect(unresolvedLayout.segments).toHaveLength(0);
+
+    // Positive rework with omitted optional first_pass_* fields must also be rejected
+    // rather than silently discarding execution/wait time.
+    const missingFirstPass: PhaseBreakdownSummary = {
+      pre_claim_triage_wait_ms: dist(60_000),
+      pre_claim_backlog_wait_ms: dist(120_000),
+      active_agent_execution_ms: dist(300_000),
+      remote_ci_wait_ms: dist(180_000),
+      peer_review_queue_wait_ms: dist(240_000),
+      rework_ms: dist(200_000),
+      rework_active_agent_execution_ms: dist(100_000),
+      rework_remote_ci_wait_ms: dist(50_000),
+      rework_peer_review_queue_wait_ms: dist(50_000),
+      human_wait_ms: dist(90_000),
+      unattributed_gap_ms: dist(10_000),
+    };
+
+    const missingLayout = computePhaseWaitBarLayout(missingFirstPass);
+    expect(missingLayout.attributionStatus).toBe("incomplete");
+    expect(missingLayout.totalMeanMs).toBe(0);
+    expect(missingLayout.segments).toHaveLength(0);
   });
 });
 
@@ -332,6 +386,45 @@ describe("PhaseWaitStackedBar component", () => {
     );
     expect(scopeBanner).toHaveTextContent(/Cumulative tracked time: 1h 23m/);
     expect(screen.queryByTestId("active-work-callout")).not.toBeInTheDocument();
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("renders an explicit unavailable notice instead of inflated totals for unresolved historical rework attribution", () => {
+    const historicalUnresolved: PhaseBreakdownSummary = {
+      pre_claim_triage_wait_ms: dist(750_000, { count: 2 }),
+      pre_claim_backlog_wait_ms: dist(1_050_000, { count: 2 }),
+      active_agent_execution_ms: dist(1_170_000, { count: 2 }),
+      remote_ci_wait_ms: dist(570_000, { count: 2 }),
+      peer_review_queue_wait_ms: dist(450_000, { count: 2 }),
+      first_pass_active_agent_execution_ms: dist(1_170_000, { count: 2 }),
+      first_pass_remote_ci_wait_ms: dist(570_000, { count: 2 }),
+      first_pass_peer_review_queue_wait_ms: dist(450_000, { count: 2 }),
+      rework_ms: dist(150_000, { count: 2 }),
+      rework_active_agent_execution_ms: dist(0, { count: 2 }),
+      rework_remote_ci_wait_ms: dist(0, { count: 2 }),
+      rework_peer_review_queue_wait_ms: dist(0, { count: 2 }),
+      human_wait_ms: dist(1_500_000, { count: 2 }),
+      unattributed_gap_ms: dist(810_000, { count: 2 }),
+    };
+
+    const { container } = render(
+      <PhaseWaitStackedBar breakdown={historicalUnresolved} mergedPrs={2} />,
+    );
+
+    expect(
+      screen.getByTestId("phase-wait-incomplete-attribution"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Additive phase-wait attribution unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /2 merged issues in this scope have unresolved rework sub-attribution/,
+      ),
+    ).toBeInTheDocument();
+    expect(container.querySelector("svg")).toBeNull();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("phase-wait-scope")).not.toBeInTheDocument();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
   });
 

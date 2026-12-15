@@ -406,7 +406,9 @@ export function computeThroughputBarLayout(
     0,
   );
   const yAxisMax = maxCount;
-  const yAxisMid = yAxisMax >= 2 ? Math.round(yAxisMax / 2) : null;
+  // Omit the midpoint tick for odd maxima so the 50% grid line and HTML label
+  // always represent an exact integer count without inline positioning styles.
+  const yAxisMid = yAxisMax >= 2 && yAxisMax % 2 === 0 ? yAxisMax / 2 : null;
 
   const gridLines: ThroughputGridLine[] = [{ y: paddingTop, value: yAxisMax }];
   if (yAxisMid !== null) {

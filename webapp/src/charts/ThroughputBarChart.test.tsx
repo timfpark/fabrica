@@ -260,6 +260,54 @@ describe("throughputGeometry helpers", () => {
       6,
     );
   });
+
+  it("omits the midpoint grid line and tick for odd Y-axis maxima so bars never exceed a mislabeled midpoint line", () => {
+    const oddBuckets: ThroughputBucket[] = [
+      makeBucket("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", 2, 0),
+      makeBucket("2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z", 2, 1),
+      makeBucket("2026-12-12T00:00:00Z", "2026-12-13T00:00:00Z", 1, 0),
+    ];
+
+    const oddLayout = computeThroughputBarLayout(oddBuckets, "day");
+    expect(oddLayout.maxCount).toBe(3);
+    expect(oddLayout.yAxisMax).toBe(3);
+    expect(oddLayout.yAxisMid).toBeNull();
+    expect(oddLayout.gridLines).toEqual([
+      { y: oddLayout.paddingTop, value: 3 },
+      { y: oddLayout.baselineY, value: 0 },
+    ]);
+
+    // 2-PR bar occupies exact 2/3 of plotHeight while 3-PR bar reaches paddingTop.
+    expect(oddLayout.bars[0]!.autonomousHeight).toBeCloseTo(
+      (2 / 3) * oddLayout.plotHeight,
+      6,
+    );
+    expect(oddLayout.bars[1]!.humanY).toBeCloseTo(oddLayout.paddingTop, 6);
+
+    // Peak of 1 also omits midpoint; even peak of 4 includes exact midpoint 2 at 50%.
+    const peakOneLayout = computeThroughputBarLayout([oddBuckets[2]!], "day");
+    expect(peakOneLayout.yAxisMax).toBe(1);
+    expect(peakOneLayout.yAxisMid).toBeNull();
+    expect(peakOneLayout.gridLines).toHaveLength(2);
+
+    const evenBuckets: ThroughputBucket[] = [
+      makeBucket("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", 2, 0),
+      makeBucket("2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z", 3, 1),
+    ];
+    const evenLayout = computeThroughputBarLayout(evenBuckets, "day");
+    expect(evenLayout.yAxisMax).toBe(4);
+    expect(evenLayout.yAxisMid).toBe(2);
+    expect(evenLayout.gridLines).toEqual([
+      { y: evenLayout.paddingTop, value: 4 },
+      { y: evenLayout.paddingTop + evenLayout.plotHeight / 2, value: 2 },
+      { y: evenLayout.baselineY, value: 0 },
+    ]);
+    // 2-PR bar top aligns exactly with the 50% midpoint grid line labeled 2.
+    expect(evenLayout.bars[0]!.autonomousY).toBeCloseTo(
+      evenLayout.paddingTop + evenLayout.plotHeight / 2,
+      6,
+    );
+  });
 });
 
 describe("ThroughputBarChart component", () => {
@@ -362,6 +410,120 @@ describe("ThroughputBarChart component", () => {
     expect(document.activeElement).toBe(
       screen.getByTestId("throughput-bucket-1"),
     );
+  });
+
+  it("omits the HTML Y-axis midpoint label and SVG midpoint line when peak count is odd", () => {
+    const oddSeries = makeDailySeries({
+      total_merged_prs: 5,
+      total_autonomous_merged_prs: 4,
+      total_human_merged_prs: 1,
+      rate_per_bucket: 1.7,
+      buckets: [
+        makeBucket("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z", 2, 0),
+        makeBucket("2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z", 2, 1),
+      ],
+    });
+    const { container } = render(<ThroughputBarChart series={oddSeries} />);
+
+    const yAxisSpans = screen
+      .getByTestId("throughput-y-axis")
+      .querySelectorAll("span");
+    expect(Array.from(yAxisSpans).map((s) => s.textContent)).toEqual([
+      "3",
+      "0",
+    ]);
+
+    const svg = screen.getByRole("group", {
+      name: /Merged PR throughput stacked bar chart by day/,
+    });
+    expect(svg.querySelectorAll("line")).toHaveLength(2);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("keeps the pinned UTC bucket identity across rolling series shifts and clears selection when the bucket expires", () => {
+    const initialSeries: ThroughputSeriesResponse = {
+      bucket: "hour",
+      from: "2026-12-12T09:00:00Z",
+      to: "2026-12-12T13:00:00Z",
+      total_merged_prs: 10,
+      total_autonomous_merged_prs: 7,
+      total_human_merged_prs: 3,
+      rate_per_bucket: 2.5,
+      autonomous_rate_per_bucket: 1.8,
+      human_rate_per_bucket: 0.7,
+      buckets: [
+        makeBucket("2026-12-12T09:00:00Z", "2026-12-12T10:00:00Z", 1, 0),
+        makeBucket("2026-12-12T10:00:00Z", "2026-12-12T11:00:00Z", 3, 1),
+        makeBucket("2026-12-12T11:00:00Z", "2026-12-12T12:00:00Z", 2, 1),
+        makeBucket("2026-12-12T12:00:00Z", "2026-12-12T13:00:00Z", 1, 1),
+      ],
+    };
+
+    const { rerender } = render(<ThroughputBarChart series={initialSeries} />);
+    const inspector = screen.getByTestId("throughput-inspector");
+
+    // Pin 10:00-11:00 UTC (currently at index 1).
+    const bucket10Initial = screen.getByTestId("throughput-bucket-1");
+    fireEvent.click(bucket10Initial);
+    expect(bucket10Initial).toHaveAttribute("aria-pressed", "true");
+    expect(inspector).toHaveTextContent("2026-12-12 10:00–11:00 UTC");
+    expect(inspector).toHaveTextContent("Total 4");
+
+    // Rolling refresh crosses an hour boundary: 09:00 drops out, 10:00 shifts to index 0.
+    const shiftedSeries: ThroughputSeriesResponse = {
+      ...initialSeries,
+      from: "2026-12-12T10:00:00Z",
+      to: "2026-12-12T14:00:00Z",
+      buckets: [
+        makeBucket("2026-12-12T10:00:00Z", "2026-12-12T11:00:00Z", 3, 1),
+        makeBucket("2026-12-12T11:00:00Z", "2026-12-12T12:00:00Z", 2, 1),
+        makeBucket("2026-12-12T12:00:00Z", "2026-12-12T13:00:00Z", 1, 1),
+        makeBucket("2026-12-12T13:00:00Z", "2026-12-12T14:00:00Z", 2, 0),
+      ],
+    };
+    rerender(<ThroughputBarChart series={shiftedSeries} />);
+
+    // 10:00-11:00 UTC (now index 0) stays pinned; 11:00-12:00 UTC (now index 1) is NOT pinned.
+    expect(screen.getByTestId("throughput-bucket-0")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("throughput-bucket-1")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(inspector).toHaveTextContent("2026-12-12 10:00–11:00 UTC");
+    expect(inspector).toHaveTextContent("Total 4");
+
+    // Next rolling refresh drops 10:00-11:00 UTC entirely -> pin clears back to summary.
+    const expiredSeries: ThroughputSeriesResponse = {
+      ...initialSeries,
+      from: "2026-12-12T11:00:00Z",
+      to: "2026-12-12T15:00:00Z",
+      buckets: [
+        makeBucket("2026-12-12T11:00:00Z", "2026-12-12T12:00:00Z", 2, 1),
+        makeBucket("2026-12-12T12:00:00Z", "2026-12-12T13:00:00Z", 1, 1),
+        makeBucket("2026-12-12T13:00:00Z", "2026-12-12T14:00:00Z", 2, 0),
+        makeBucket("2026-12-12T14:00:00Z", "2026-12-12T15:00:00Z", 1, 0),
+      ],
+    };
+    rerender(<ThroughputBarChart series={expiredSeries} />);
+
+    for (let i = 0; i < 4; i += 1) {
+      expect(screen.getByTestId(`throughput-bucket-${i}`)).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(inspector).toHaveTextContent("4 UTC hour buckets");
+
+    // Even if 10:00 reappears later, the expired pin stays cleared.
+    rerender(<ThroughputBarChart series={initialSeries} />);
+    expect(screen.getByTestId("throughput-bucket-1")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(inspector).toHaveTextContent("4 UTC hour buckets");
   });
 
   it("renders headline 0.0 rate and an accessible empty notice when total merged PRs is zero", () => {

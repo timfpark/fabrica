@@ -32,6 +32,7 @@ async function fetchThroughputSeries(
   bucket: ThroughputBucketUnit,
 ): Promise<{
   readonly data: ThroughputSeriesResponse | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }> {
   const query: {
@@ -57,15 +58,17 @@ async function fetchThroughputSeries(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, error: null };
+      return { data: result.data, notFound: false, error: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       error: `Unable to load delivery throughput (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       error: "Unable to reach /v1/kpis/throughput telemetry endpoint",
     };
   }
@@ -140,10 +143,11 @@ export function ThroughputPanel() {
             error: null,
           };
         }
-        const isSameKey = prev !== null && prev.key === targetKey;
+        const retainPrevious =
+          !result.notFound && prev !== null && prev.key === targetKey;
         return {
           key: targetKey,
-          series: isSameKey ? prev.series : null,
+          series: retainPrevious ? prev.series : null,
           error: result.error,
         };
       });

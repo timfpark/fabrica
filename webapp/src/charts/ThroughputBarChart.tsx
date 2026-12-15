@@ -6,7 +6,10 @@ import {
   computeThroughputBarLayout,
   formatThroughputRate,
 } from "./throughputGeometry";
-import type { ThroughputSeriesResponse } from "./throughputGeometry";
+import type {
+  ThroughputBarGeometry,
+  ThroughputSeriesResponse,
+} from "./throughputGeometry";
 import styles from "./ThroughputBarChart.module.css";
 
 export interface ThroughputBarChartProps {
@@ -30,23 +33,59 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
     [series.buckets, series.bucket],
   );
 
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
-  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
-  const [pinnedIndex, setPinnedIndex] = useState<number | null>(null);
+  const [hoveredBucketStart, setHoveredBucketStart] = useState<string | null>(
+    null,
+  );
+  const [focusedBucketStart, setFocusedBucketStart] = useState<string | null>(
+    null,
+  );
+  const [pinnedBucketStart, setPinnedBucketStart] = useState<string | null>(
+    null,
+  );
 
-  const hitTargetRefs = useRef<Array<SVGRectElement | null>>([]);
+  const hitTargetRefs = useRef<Map<string, SVGRectElement>>(new Map());
 
-  const maxIdx = layout.bars.length - 1;
-  const clampedHovered =
-    hoveredIndex !== null && hoveredIndex <= maxIdx ? hoveredIndex : null;
-  const clampedFocused =
-    focusedIndex !== null && focusedIndex <= maxIdx ? focusedIndex : null;
-  const clampedPinned =
-    pinnedIndex !== null && pinnedIndex <= maxIdx ? pinnedIndex : null;
+  const barsByStart = useMemo(() => {
+    const map = new Map<string, ThroughputBarGeometry>();
+    for (const bar of layout.bars) {
+      map.set(bar.bucket.bucket_start, bar);
+    }
+    return map;
+  }, [layout.bars]);
 
-  const activeIndex = clampedHovered ?? clampedFocused ?? clampedPinned;
+  const [prevBuckets, setPrevBuckets] = useState(series.buckets);
+  if (prevBuckets !== series.buckets) {
+    setPrevBuckets(series.buckets);
+    if (hoveredBucketStart !== null && !barsByStart.has(hoveredBucketStart)) {
+      setHoveredBucketStart(null);
+    }
+    if (focusedBucketStart !== null && !barsByStart.has(focusedBucketStart)) {
+      setFocusedBucketStart(null);
+    }
+    if (pinnedBucketStart !== null && !barsByStart.has(pinnedBucketStart)) {
+      setPinnedBucketStart(null);
+    }
+  }
+
+  const resolvedHoveredStart =
+    hoveredBucketStart !== null && barsByStart.has(hoveredBucketStart)
+      ? hoveredBucketStart
+      : null;
+  const resolvedFocusedStart =
+    focusedBucketStart !== null && barsByStart.has(focusedBucketStart)
+      ? focusedBucketStart
+      : null;
+  const resolvedPinnedStart =
+    pinnedBucketStart !== null && barsByStart.has(pinnedBucketStart)
+      ? pinnedBucketStart
+      : null;
+
+  const activeBucketStart =
+    resolvedHoveredStart ?? resolvedFocusedStart ?? resolvedPinnedStart;
   const activeBar =
-    activeIndex !== null ? (layout.bars[activeIndex] ?? null) : null;
+    activeBucketStart !== null
+      ? (barsByStart.get(activeBucketStart) ?? null)
+      : null;
 
   const headlineRate = formatThroughputRate(
     series.rate_per_bucket,
@@ -60,29 +99,36 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
     return `Merged PR throughput stacked bar chart by ${series.bucket}: ${formatCount(series.total_merged_prs)} total merged PRs (${formatCount(series.total_autonomous_merged_prs)} autonomous, ${formatCount(series.total_human_merged_prs)} human-merged) across ${layout.bars.length} UTC ${series.bucket} buckets at ${headlineRate}`;
   }, [layout.bars.length, series, headlineRate]);
 
-  function handleTogglePin(index: number): void {
-    setPinnedIndex((current) => (current === index ? null : index));
+  function handleTogglePin(bucketStart: string): void {
+    setPinnedBucketStart((current) =>
+      current === bucketStart ? null : bucketStart,
+    );
   }
 
   function handleBucketKeyDown(
     event: KeyboardEvent<SVGRectElement>,
-    index: number,
+    bar: ThroughputBarGeometry,
   ): void {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      handleTogglePin(index);
+      handleTogglePin(bar.bucket.bucket_start);
       return;
     }
     if (event.key === "ArrowLeft") {
       event.preventDefault();
-      const prevIdx = Math.max(0, index - 1);
-      hitTargetRefs.current[prevIdx]?.focus();
+      const prevBar = layout.bars[Math.max(0, bar.index - 1)];
+      if (prevBar !== undefined) {
+        hitTargetRefs.current.get(prevBar.bucket.bucket_start)?.focus();
+      }
       return;
     }
     if (event.key === "ArrowRight") {
       event.preventDefault();
-      const nextIdx = Math.min(layout.bars.length - 1, index + 1);
-      hitTargetRefs.current[nextIdx]?.focus();
+      const nextBar =
+        layout.bars[Math.min(layout.bars.length - 1, bar.index + 1)];
+      if (nextBar !== undefined) {
+        hitTargetRefs.current.get(nextBar.bucket.bucket_start)?.focus();
+      }
     }
   }
 
@@ -174,14 +220,16 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
                 ))}
 
                 {layout.bars.map((bar) => {
-                  const isActive = activeIndex === bar.index;
+                  const bucketStart = bar.bucket.bucket_start;
+                  const isActive = activeBucketStart === bucketStart;
                   const isDimmed =
-                    activeIndex !== null && activeIndex !== bar.index;
-                  const isPinned = clampedPinned === bar.index;
+                    activeBucketStart !== null &&
+                    activeBucketStart !== bucketStart;
+                  const isPinned = resolvedPinnedStart === bucketStart;
                   const bucketSummary = `${bar.intervalLabel}: ${formatCount(bar.total)} merged (${formatCount(bar.autonomous)} autonomous, ${formatCount(bar.human)} human-merged)${bar.bucket.is_partial ? ", partial bucket clipped by window bounds" : ""}`;
 
                   return (
-                    <g key={bar.bucket.bucket_start}>
+                    <g key={bucketStart}>
                       {isActive ? (
                         <rect
                           x={bar.slotX}
@@ -224,7 +272,11 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
 
                       <rect
                         ref={(el) => {
-                          hitTargetRefs.current[bar.index] = el;
+                          if (el !== null) {
+                            hitTargetRefs.current.set(bucketStart, el);
+                          } else {
+                            hitTargetRefs.current.delete(bucketStart);
+                          }
                         }}
                         x={bar.slotX}
                         y={0}
@@ -237,14 +289,20 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
                         aria-pressed={isPinned}
                         data-testid={`throughput-bucket-${bar.index}`}
                         className={styles["hitTarget"]}
-                        onMouseEnter={() => setHoveredIndex(bar.index)}
-                        onMouseLeave={() => setHoveredIndex(null)}
-                        onFocus={() => setFocusedIndex(bar.index)}
-                        onBlur={() => setFocusedIndex(null)}
-                        onClick={() => handleTogglePin(bar.index)}
-                        onKeyDown={(event) =>
-                          handleBucketKeyDown(event, bar.index)
+                        onMouseEnter={() => setHoveredBucketStart(bucketStart)}
+                        onMouseLeave={() =>
+                          setHoveredBucketStart((current) =>
+                            current === bucketStart ? null : current,
+                          )
                         }
+                        onFocus={() => setFocusedBucketStart(bucketStart)}
+                        onBlur={() =>
+                          setFocusedBucketStart((current) =>
+                            current === bucketStart ? null : current,
+                          )
+                        }
+                        onClick={() => handleTogglePin(bucketStart)}
+                        onKeyDown={(event) => handleBucketKeyDown(event, bar)}
                       >
                         <title>{bucketSummary}</title>
                       </rect>
@@ -338,7 +396,8 @@ export function ThroughputBarChart({ series }: ThroughputBarChartProps) {
                     <tr
                       key={bar.bucket.bucket_start}
                       className={cx(
-                        activeIndex === bar.index && styles["rowActive"],
+                        activeBucketStart === bar.bucket.bucket_start &&
+                          styles["rowActive"],
                       )}
                     >
                       <td className={dataTableClasses.mono}>
