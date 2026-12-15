@@ -65,6 +65,7 @@ export interface EscalationEntry {
 export interface ReviewDispositionMetrics {
   readonly totalFindings: number;
   readonly dispositionTotal: number;
+  readonly noFindingsToDisposition: boolean;
   readonly fixedRate: number | null;
   readonly disputedRate: number | null;
   readonly deferredRate: number | null;
@@ -169,10 +170,13 @@ export function computeReviewDispositions(
   const disputed = Math.max(0, group.disputed_count);
   const deferred = Math.max(0, group.deferred_count);
   const dispositionTotal = fixed + disputed + deferred;
+  const noFindingsToDisposition =
+    group.review_count > 0 && totalFindings === 0 && dispositionTotal === 0;
 
   return {
     totalFindings,
     dispositionTotal,
+    noFindingsToDisposition,
     fixedRate: dispositionTotal > 0 ? fixed / dispositionTotal : null,
     disputedRate: dispositionTotal > 0 ? disputed / dispositionTotal : null,
     deferredRate: dispositionTotal > 0 ? deferred / dispositionTotal : null,
