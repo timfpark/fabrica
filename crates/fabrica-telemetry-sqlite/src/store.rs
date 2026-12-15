@@ -28,7 +28,7 @@ use serde_json::{Map, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 500;
@@ -45,15 +45,65 @@ const AGENT_FLEET_STATE_SELECT: &str = "SELECT repo, agent, run_id, runner_versi
     heartbeat_interval_seconds, max_active_backlog_items, last_error, last_seen_at, stopped_at \
     FROM agent_fleet_state";
 
-const ISSUE_LIFECYCLE_SELECT: &str = "SELECT repo, issue_number, issue_trace_id, status, \
-    owner_agent, pr_number, issue_created_at, triage_completed_at, first_claimed_at, \
-    pr_opened_at, handoff_at, merged_at, closed_at, merged_by, lead_time_ms, cycle_time_ms, \
-    pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms, active_agent_execution_ms, \
-    remote_ci_wait_ms, peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms, \
-    rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms, \
-    rework_peer_review_queue_wait_ms, rework_rounds, review_rounds, escalation_count, \
-    total_ai_credits, total_input_tokens, total_output_tokens, updated_at \
-    FROM issue_lifecycles";
+const ISSUE_LIFECYCLE_COLUMNS: &[&str] = &[
+    "repo",
+    "issue_number",
+    "issue_trace_id",
+    "status",
+    "owner_agent",
+    "pr_number",
+    "issue_created_at",
+    "triage_completed_at",
+    "first_claimed_at",
+    "pr_opened_at",
+    "handoff_at",
+    "merged_at",
+    "closed_at",
+    "merged_by",
+    "lead_time_ms",
+    "cycle_time_ms",
+    "pre_claim_triage_wait_ms",
+    "pre_claim_backlog_wait_ms",
+    "active_agent_execution_ms",
+    "remote_ci_wait_ms",
+    "peer_review_queue_wait_ms",
+    "human_wait_ms",
+    "unattributed_gap_ms",
+    "rework_ms",
+    "rework_active_agent_execution_ms",
+    "rework_remote_ci_wait_ms",
+    "rework_peer_review_queue_wait_ms",
+    "rework_rounds",
+    "review_rounds",
+    "escalation_count",
+    "total_ai_credits",
+    "total_input_tokens",
+    "total_output_tokens",
+    "updated_at",
+];
+
+static ISSUE_LIFECYCLE_SELECT: LazyLock<String> =
+    LazyLock::new(|| issue_lifecycle_select_sql(None));
+
+fn issue_lifecycle_select_sql(alias: Option<&str>) -> String {
+    let mut sql = String::from("SELECT ");
+    for (idx, col) in ISSUE_LIFECYCLE_COLUMNS.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        if let Some(table_alias) = alias {
+            sql.push_str(table_alias);
+            sql.push('.');
+        }
+        sql.push_str(col);
+    }
+    sql.push_str(" FROM issue_lifecycles");
+    if let Some(table_alias) = alias {
+        sql.push(' ');
+        sql.push_str(table_alias);
+    }
+    sql
+}
 
 /// Configuration for opening a [`SqliteTelemetryStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,93 +542,57 @@ fn decode_github_timeline_row(
 }
 
 fn decode_issue_lifecycle_row(row: &Row<'_>) -> Result<IssueLifecycleSummary, TelemetryStoreError> {
-    let get_str = |idx: usize, name: &str| -> Result<String, TelemetryStoreError> {
-        row.get(idx)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    let get_u64 = |col: &str| -> Result<u64, TelemetryStoreError> {
+        i64_to_u64(get_col::<i64>(row, col)?, col)
     };
-    let get_opt_str = |idx: usize, name: &str| -> Result<Option<String>, TelemetryStoreError> {
-        row.get(idx)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    let get_opt_u64 = |col: &str| -> Result<Option<u64>, TelemetryStoreError> {
+        opt_i64_to_u64(get_col::<Option<i64>>(row, col)?, col)
     };
-    let get_i64 = |idx: usize, name: &str| -> Result<i64, TelemetryStoreError> {
-        row.get(idx)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    let get_u32 = |col: &str| -> Result<u32, TelemetryStoreError> {
+        i64_to_u32(get_col::<i64>(row, col)?, col)
     };
-    let get_opt_i64 = |idx: usize, name: &str| -> Result<Option<i64>, TelemetryStoreError> {
-        row.get(idx)
-            .map_err(|err| TelemetryStoreError::Query(format!("failed reading {name}: {err}")))
+    let get_opt_ts = |col: &str| -> Result<Option<DateTime<Utc>>, TelemetryStoreError> {
+        parse_opt_ts(get_col::<Option<String>>(row, col)?, col)
     };
 
-    let status_raw = get_str(3, "status")?;
-    let total_ai_credits: f64 = row.get(30).map_err(|err| {
-        TelemetryStoreError::Query(format!("failed reading total_ai_credits: {err}"))
-    })?;
+    let status_raw: String = get_col(row, "status")?;
+    let updated_at_raw: String = get_col(row, "updated_at")?;
 
     Ok(IssueLifecycleSummary {
-        repo: get_str(0, "repo")?,
-        issue_number: i64_to_u64(get_i64(1, "issue_number")?, "issue_number")?,
-        issue_trace_id: get_str(2, "issue_trace_id")?,
+        repo: get_col(row, "repo")?,
+        issue_number: get_u64("issue_number")?,
+        issue_trace_id: get_col(row, "issue_trace_id")?,
         status: str_to_lifecycle_status(&status_raw)?,
-        owner_agent: get_opt_str(4, "owner_agent")?,
-        pr_number: opt_i64_to_u64(get_opt_i64(5, "pr_number")?, "pr_number")?,
-        issue_created_at: parse_opt_ts(get_opt_str(6, "issue_created_at")?, "issue_created_at")?,
-        triage_completed_at: parse_opt_ts(
-            get_opt_str(7, "triage_completed_at")?,
-            "triage_completed_at",
-        )?,
-        first_claimed_at: parse_opt_ts(get_opt_str(8, "first_claimed_at")?, "first_claimed_at")?,
-        pr_opened_at: parse_opt_ts(get_opt_str(9, "pr_opened_at")?, "pr_opened_at")?,
-        handoff_at: parse_opt_ts(get_opt_str(10, "handoff_at")?, "handoff_at")?,
-        merged_at: parse_opt_ts(get_opt_str(11, "merged_at")?, "merged_at")?,
-        closed_at: parse_opt_ts(get_opt_str(12, "closed_at")?, "closed_at")?,
-        merged_by: get_opt_str(13, "merged_by")?,
-        lead_time_ms: opt_i64_to_u64(get_opt_i64(14, "lead_time_ms")?, "lead_time_ms")?,
-        cycle_time_ms: opt_i64_to_u64(get_opt_i64(15, "cycle_time_ms")?, "cycle_time_ms")?,
-        pre_claim_triage_wait_ms: i64_to_u64(
-            get_i64(16, "pre_claim_triage_wait_ms")?,
-            "pre_claim_triage_wait_ms",
-        )?,
-        pre_claim_backlog_wait_ms: i64_to_u64(
-            get_i64(17, "pre_claim_backlog_wait_ms")?,
-            "pre_claim_backlog_wait_ms",
-        )?,
-        active_agent_execution_ms: i64_to_u64(
-            get_i64(18, "active_agent_execution_ms")?,
-            "active_agent_execution_ms",
-        )?,
-        remote_ci_wait_ms: i64_to_u64(get_i64(19, "remote_ci_wait_ms")?, "remote_ci_wait_ms")?,
-        peer_review_queue_wait_ms: i64_to_u64(
-            get_i64(20, "peer_review_queue_wait_ms")?,
-            "peer_review_queue_wait_ms",
-        )?,
-        human_wait_ms: i64_to_u64(get_i64(21, "human_wait_ms")?, "human_wait_ms")?,
-        unattributed_gap_ms: i64_to_u64(
-            get_i64(22, "unattributed_gap_ms")?,
-            "unattributed_gap_ms",
-        )?,
-        rework_ms: i64_to_u64(get_i64(23, "rework_ms")?, "rework_ms")?,
-        rework_active_agent_execution_ms: i64_to_u64(
-            get_i64(24, "rework_active_agent_execution_ms")?,
-            "rework_active_agent_execution_ms",
-        )?,
-        rework_remote_ci_wait_ms: i64_to_u64(
-            get_i64(25, "rework_remote_ci_wait_ms")?,
-            "rework_remote_ci_wait_ms",
-        )?,
-        rework_peer_review_queue_wait_ms: i64_to_u64(
-            get_i64(26, "rework_peer_review_queue_wait_ms")?,
-            "rework_peer_review_queue_wait_ms",
-        )?,
-        rework_rounds: i64_to_u32(get_i64(27, "rework_rounds")?, "rework_rounds")?,
-        review_rounds: i64_to_u32(get_i64(28, "review_rounds")?, "review_rounds")?,
-        escalation_count: i64_to_u32(get_i64(29, "escalation_count")?, "escalation_count")?,
-        total_ai_credits,
-        total_input_tokens: i64_to_u64(get_i64(31, "total_input_tokens")?, "total_input_tokens")?,
-        total_output_tokens: i64_to_u64(
-            get_i64(32, "total_output_tokens")?,
-            "total_output_tokens",
-        )?,
-        updated_at: parse_ts(&get_str(33, "updated_at")?, "updated_at")?,
+        owner_agent: get_col(row, "owner_agent")?,
+        pr_number: get_opt_u64("pr_number")?,
+        issue_created_at: get_opt_ts("issue_created_at")?,
+        triage_completed_at: get_opt_ts("triage_completed_at")?,
+        first_claimed_at: get_opt_ts("first_claimed_at")?,
+        pr_opened_at: get_opt_ts("pr_opened_at")?,
+        handoff_at: get_opt_ts("handoff_at")?,
+        merged_at: get_opt_ts("merged_at")?,
+        closed_at: get_opt_ts("closed_at")?,
+        merged_by: get_col(row, "merged_by")?,
+        lead_time_ms: get_opt_u64("lead_time_ms")?,
+        cycle_time_ms: get_opt_u64("cycle_time_ms")?,
+        pre_claim_triage_wait_ms: get_u64("pre_claim_triage_wait_ms")?,
+        pre_claim_backlog_wait_ms: get_u64("pre_claim_backlog_wait_ms")?,
+        active_agent_execution_ms: get_u64("active_agent_execution_ms")?,
+        remote_ci_wait_ms: get_u64("remote_ci_wait_ms")?,
+        peer_review_queue_wait_ms: get_u64("peer_review_queue_wait_ms")?,
+        human_wait_ms: get_u64("human_wait_ms")?,
+        unattributed_gap_ms: get_u64("unattributed_gap_ms")?,
+        rework_ms: get_u64("rework_ms")?,
+        rework_active_agent_execution_ms: get_u64("rework_active_agent_execution_ms")?,
+        rework_remote_ci_wait_ms: get_u64("rework_remote_ci_wait_ms")?,
+        rework_peer_review_queue_wait_ms: get_u64("rework_peer_review_queue_wait_ms")?,
+        rework_rounds: get_u32("rework_rounds")?,
+        review_rounds: get_u32("review_rounds")?,
+        escalation_count: get_u32("escalation_count")?,
+        total_ai_credits: get_col(row, "total_ai_credits")?,
+        total_input_tokens: get_u64("total_input_tokens")?,
+        total_output_tokens: get_u64("total_output_tokens")?,
+        updated_at: parse_ts(&updated_at_raw, "updated_at")?,
     })
 }
 
@@ -695,22 +709,8 @@ fn build_list_issue_lifecycles_sql(
     cursor: Option<&(String, String, i64)>,
     fetch_limit: i64,
 ) -> (String, Vec<SqlValue>) {
-    let mut sql = String::from(
-        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.status, l.owner_agent,
-                l.pr_number, l.issue_created_at, l.triage_completed_at,
-                l.first_claimed_at, l.pr_opened_at, l.handoff_at, l.merged_at,
-                l.closed_at, l.merged_by, l.lead_time_ms, l.cycle_time_ms,
-                l.pre_claim_triage_wait_ms, l.pre_claim_backlog_wait_ms,
-                l.active_agent_execution_ms, l.remote_ci_wait_ms,
-                l.peer_review_queue_wait_ms, l.human_wait_ms,
-                l.unattributed_gap_ms, l.rework_ms,
-                l.rework_active_agent_execution_ms, l.rework_remote_ci_wait_ms,
-                l.rework_peer_review_queue_wait_ms, l.rework_rounds,
-                l.review_rounds, l.escalation_count, l.total_ai_credits,
-                l.total_input_tokens, l.total_output_tokens, l.updated_at
-         FROM issue_lifecycles l
-         WHERE 1 = 1",
-    );
+    let mut sql = issue_lifecycle_select_sql(Some("l"));
+    sql.push_str(" WHERE 1 = 1");
     let mut values: Vec<SqlValue> = Vec::new();
 
     if let Some(r) = query.range.repo.as_deref() {
@@ -2216,7 +2216,8 @@ impl TelemetryStore for SqliteTelemetryStore {
         Box::pin(async move {
             let issue_i64 = u64_to_i64(issue_number, "issue_number")?;
             self.with_conn(move |conn| {
-                let sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE repo = ?1 AND issue_number = ?2");
+                let base = ISSUE_LIFECYCLE_SELECT.as_str();
+                let sql = format!("{base} WHERE repo = ?1 AND issue_number = ?2");
                 let mut stmt = conn.prepare(&sql).map_err(|err| {
                     TelemetryStoreError::Query(format!(
                         "failed preparing get_issue_lifecycle: {err}"
@@ -2271,7 +2272,8 @@ impl TelemetryStore for SqliteTelemetryStore {
                         by_repo.entry(repo.as_str()).or_default().push(*issue_i64);
                     }
 
-                    let mut sql = format!("{ISSUE_LIFECYCLE_SELECT} WHERE ");
+                    let base = ISSUE_LIFECYCLE_SELECT.as_str();
+                    let mut sql = format!("{base} WHERE ");
                     let mut values: Vec<SqlValue> = Vec::with_capacity(chunk.len() + by_repo.len());
 
                     for (repo_idx, (repo, issue_numbers)) in by_repo.into_iter().enumerate() {
@@ -2578,6 +2580,169 @@ mod tests {
         assert!(
             msg.contains("failed reading event_id"),
             "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn decode_issue_lifecycle_row_reads_columns_by_name_regardless_of_projection_order() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        run_migrations(&mut conn).expect("run migrations");
+
+        let created_ts = "2026-12-10T01:00:00.000000000Z";
+        let triage_ts = "2026-12-10T02:00:00.000000000Z";
+        let claimed_ts = "2026-12-10T03:00:00.000000000Z";
+        let pr_opened_ts = "2026-12-10T04:00:00.000000000Z";
+        let handoff_ts = "2026-12-10T05:00:00.000000000Z";
+        let merged_ts = "2026-12-10T06:00:00.000000000Z";
+        let closed_ts = "2026-12-10T07:00:00.000000000Z";
+        let updated_ts = "2026-12-10T08:00:00.000000000Z";
+
+        conn.execute(
+            "INSERT INTO issue_lifecycles (
+                repo, issue_number, issue_trace_id, status, owner_agent, pr_number,
+                issue_created_at, triage_completed_at, first_claimed_at, pr_opened_at,
+                handoff_at, merged_at, closed_at, merged_by,
+                lead_time_ms, cycle_time_ms,
+                pre_claim_triage_wait_ms, pre_claim_backlog_wait_ms,
+                active_agent_execution_ms, remote_ci_wait_ms,
+                peer_review_queue_wait_ms, human_wait_ms, unattributed_gap_ms,
+                rework_ms, rework_active_agent_execution_ms, rework_remote_ci_wait_ms,
+                rework_peer_review_queue_wait_ms, rework_rounds, review_rounds,
+                escalation_count, total_ai_credits, total_input_tokens,
+                total_output_tokens, updated_at
+            ) VALUES (
+                'octo/demo', 399, 'trace-399', 'merged', 'agent-c[bot]', 410,
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reviewer-h',
+                1001, 1002,
+                1003, 1004,
+                1005, 1006,
+                1007, 1008, 1009,
+                1010, 1011, 1012,
+                1013, 2, 3,
+                1, 12.75, 20001,
+                30002, ?8
+            )",
+            params![
+                created_ts,
+                triage_ts,
+                claimed_ts,
+                pr_opened_ts,
+                handoff_ts,
+                merged_ts,
+                closed_ts,
+                updated_ts
+            ],
+        )
+        .expect("insert issue lifecycle");
+
+        // Select all columns in reverse order with table alias `l.` to verify name-based decoding.
+        let reversed_cols: Vec<String> = ISSUE_LIFECYCLE_COLUMNS
+            .iter()
+            .rev()
+            .map(|col| format!("l.{col}"))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM issue_lifecycles l WHERE l.repo = 'octo/demo' AND l.issue_number = 399",
+            reversed_cols.join(", ")
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .expect("prepare reversed lifecycle query");
+        let mut rows = stmt.query([]).expect("query lifecycle");
+        let row = rows.next().expect("next row").expect("row present");
+
+        let parse = |s: &str| DateTime::parse_from_rfc3339(s).expect("ts").to_utc();
+        let decoded = decode_issue_lifecycle_row(row).expect("decode by name");
+
+        assert_eq!(decoded.repo, "octo/demo");
+        assert_eq!(decoded.issue_number, 399);
+        assert_eq!(decoded.issue_trace_id, "trace-399");
+        assert_eq!(decoded.status, IssueLifecycleStatus::Merged);
+        assert_eq!(decoded.owner_agent.as_deref(), Some("agent-c[bot]"));
+        assert_eq!(decoded.pr_number, Some(410));
+        assert_eq!(decoded.issue_created_at, Some(parse(created_ts)));
+        assert_eq!(decoded.triage_completed_at, Some(parse(triage_ts)));
+        assert_eq!(decoded.first_claimed_at, Some(parse(claimed_ts)));
+        assert_eq!(decoded.pr_opened_at, Some(parse(pr_opened_ts)));
+        assert_eq!(decoded.handoff_at, Some(parse(handoff_ts)));
+        assert_eq!(decoded.merged_at, Some(parse(merged_ts)));
+        assert_eq!(decoded.closed_at, Some(parse(closed_ts)));
+        assert_eq!(decoded.merged_by.as_deref(), Some("reviewer-h"));
+        assert_eq!(decoded.lead_time_ms, Some(1001));
+        assert_eq!(decoded.cycle_time_ms, Some(1002));
+        assert_eq!(decoded.pre_claim_triage_wait_ms, 1003);
+        assert_eq!(decoded.pre_claim_backlog_wait_ms, 1004);
+        assert_eq!(decoded.active_agent_execution_ms, 1005);
+        assert_eq!(decoded.remote_ci_wait_ms, 1006);
+        assert_eq!(decoded.peer_review_queue_wait_ms, 1007);
+        assert_eq!(decoded.human_wait_ms, 1008);
+        assert_eq!(decoded.unattributed_gap_ms, 1009);
+        assert_eq!(decoded.rework_ms, 1010);
+        assert_eq!(decoded.rework_active_agent_execution_ms, 1011);
+        assert_eq!(decoded.rework_remote_ci_wait_ms, 1012);
+        assert_eq!(decoded.rework_peer_review_queue_wait_ms, 1013);
+        assert_eq!(decoded.rework_rounds, 2);
+        assert_eq!(decoded.review_rounds, 3);
+        assert_eq!(decoded.escalation_count, 1);
+        assert_eq!(decoded.total_ai_credits.to_bits(), 12.75_f64.to_bits());
+        assert_eq!(decoded.total_input_tokens, 20001);
+        assert_eq!(decoded.total_output_tokens, 30002);
+        assert_eq!(decoded.updated_at, parse(updated_ts));
+    }
+
+    #[test]
+    fn decode_issue_lifecycle_row_missing_column_reports_column_name() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        let mut stmt = conn
+            .prepare("SELECT 'octo/demo' AS repo, 'merged' AS status")
+            .expect("prepare");
+        let mut rows = stmt.query([]).expect("query");
+        let row = rows.next().expect("next").expect("row");
+
+        let err = decode_issue_lifecycle_row(row).expect_err("missing updated_at should fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed reading updated_at"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn issue_lifecycle_select_lists_derive_from_shared_column_list() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        run_migrations(&mut conn).expect("run migrations");
+
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(issue_lifecycles)")
+            .expect("prepare table_info");
+        let schema_cols: BTreeSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info")
+            .map(|r| r.expect("col name"))
+            .collect();
+        let declared_cols: BTreeSet<String> = ISSUE_LIFECYCLE_COLUMNS
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect();
+        assert_eq!(
+            declared_cols.len(),
+            ISSUE_LIFECYCLE_COLUMNS.len(),
+            "ISSUE_LIFECYCLE_COLUMNS must not contain duplicate column names"
+        );
+        assert_eq!(
+            declared_cols, schema_cols,
+            "ISSUE_LIFECYCLE_COLUMNS must stay in sync with issue_lifecycles schema"
+        );
+
+        assert_eq!(
+            ISSUE_LIFECYCLE_SELECT.as_str(),
+            issue_lifecycle_select_sql(None)
+        );
+        let (list_sql, _) = build_list_issue_lifecycles_sql(&IssuesQuery::default(), None, 50);
+        let expected_list_prefix = format!("{} WHERE 1 = 1", issue_lifecycle_select_sql(Some("l")));
+        assert!(
+            list_sql.starts_with(&expected_list_prefix),
+            "list_issue_lifecycles SQL must derive from ISSUE_LIFECYCLE_COLUMNS: {list_sql}"
         );
     }
 
