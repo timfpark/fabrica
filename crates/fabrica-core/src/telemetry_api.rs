@@ -2706,6 +2706,9 @@ pub type IssueLifecycleMap = BTreeMap<IssueLifecycleKey, IssueLifecycleSummary>;
 
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
+///
+/// When adding or changing methods on this trait, update [`delegate_telemetry_store!`]
+/// alongside real and base store implementations.
 pub trait TelemetryStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
@@ -2919,6 +2922,605 @@ pub trait TelemetryStore: Send + Sync {
         query: &'a TimeRangeQuery,
     ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>>;
 }
+
+/// Internal type alias allowing [`delegate_telemetry_store!`] to reference `DateTime<Utc>`
+/// without requiring callers to depend directly on `chrono`.
+#[doc(hidden)]
+pub type __DelegateUtcDateTime = DateTime<Utc>;
+
+/// Generates pass-through [`TelemetryStore`] method implementations inside an
+/// `impl TelemetryStore for Wrapper` block, delegating untouched methods to an inner store.
+///
+/// Intended for test-only decorators, spies, counting wrappers, and fault-injection doubles.
+/// Production adapters (`SqliteTelemetryStore`, `PostgresTelemetryStore`) and base in-memory
+/// stores should remain explicit full implementations of [`TelemetryStore`].
+///
+/// # Usage
+///
+/// Delegate all methods:
+///
+/// ```rust,ignore
+/// impl<S: TelemetryStore> TelemetryStore for PassThroughStore<S> {
+///     fabrica_core::delegate_telemetry_store!(self => self.inner);
+/// }
+/// ```
+///
+/// Override specific methods while delegating the rest (unknown method names in `except`
+/// fail at compile time):
+///
+/// ```rust,ignore
+/// impl<S: TelemetryStore> TelemetryStore for CountingStore<S> {
+///     fabrica_core::delegate_telemetry_store!(
+///         self => self.inner,
+///         except: [get_fleet_state, upsert_fleet_state]
+///     );
+///
+///     fn get_fleet_state<'a>(
+///         &'a self,
+///         repo: &'a str,
+///         agent: &'a str,
+///     ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>> {
+///         self.inner.get_fleet_state(repo, agent)
+///     }
+///
+///     fn upsert_fleet_state<'a>(
+///         &'a self,
+///         state: &'a AgentFleetStateRecord,
+///     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+///         self.inner.upsert_fleet_state(state)
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! delegate_telemetry_store {
+    ($self:ident => $inner:expr $(,)?) => {
+        $crate::delegate_telemetry_store!($self => $inner, except: []);
+    };
+    ($self:ident => $inner:expr, except: [$($except:ident),* $(,)?] $(,)?) => {
+        $crate::delegate_telemetry_store!(@validate_except $($except)*);
+
+        $crate::delegate_telemetry_store!(@if_not_excluded backend_name [$($except)*] {
+            fn backend_name(&$self) -> &'static str {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.backend_name()
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded schema_version [$($except)*] {
+            fn schema_version(
+                &$self,
+            ) -> $crate::telemetry_api::BoxFuture<
+                '_,
+                ::core::result::Result<u32, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.schema_version()
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded ingest_events [$($except)*] {
+            fn ingest_events<'a>(
+                &'a $self,
+                events: &'a [$crate::telemetry::LogRecord],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::IngestEventsOutcome,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.ingest_events(events)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded ingest_metrics [$($except)*] {
+            fn ingest_metrics<'a>(
+                &'a $self,
+                metrics: &'a [$crate::telemetry::MetricRecord],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::IngestResponse,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.ingest_metrics(metrics)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded upsert_github_timeline_events [$($except)*] {
+            fn upsert_github_timeline_events<'a>(
+                &'a $self,
+                events: &'a [$crate::telemetry_api::StoredGitHubTimelineEvent],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.upsert_github_timeline_events(events)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded get_fleet_state [$($except)*] {
+            fn get_fleet_state<'a>(
+                &'a $self,
+                repo: &'a str,
+                agent: &'a str,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::core::option::Option<$crate::telemetry_api::AgentFleetStateRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_fleet_state(repo, agent)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded upsert_fleet_state [$($except)*] {
+            fn upsert_fleet_state<'a>(
+                &'a $self,
+                state: &'a $crate::telemetry_api::AgentFleetStateRecord,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.upsert_fleet_state(state)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_fleet_agents [$($except)*] {
+            fn list_fleet_agents<'a>(
+                &'a $self,
+                repo: ::core::option::Option<&'a str>,
+                agent: ::core::option::Option<&'a str>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::AgentFleetStateRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_fleet_agents(repo, agent)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded latest_event_seq [$($except)*] {
+            fn latest_event_seq(
+                &$self,
+            ) -> $crate::telemetry_api::BoxFuture<
+                '_,
+                ::core::result::Result<i64, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.latest_event_seq()
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_events_after_seq [$($except)*] {
+            fn list_events_after_seq<'a>(
+                &'a $self,
+                repo: ::core::option::Option<&'a str>,
+                agent: ::core::option::Option<&'a str>,
+                after_seq: i64,
+                limit: usize,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredTelemetryEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_events_after_seq(repo, agent, after_seq, limit)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_agent_events [$($except)*] {
+            fn list_agent_events<'a>(
+                &'a $self,
+                query: &'a $crate::telemetry_api::TimeRangeQuery,
+                pagination: &'a $crate::telemetry_api::PaginationQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::EventsPageResponse,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_agent_events(query, pagination)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_events_by_names [$($except)*] {
+            fn list_events_by_names<'a>(
+                &'a $self,
+                event_names: &'a [&'a str],
+                query: &'a $crate::telemetry_api::TimeRangeQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredTelemetryEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_events_by_names(event_names, query)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_events_for_work_items [$($except)*] {
+            fn list_events_for_work_items<'a>(
+                &'a $self,
+                event_names: &'a [&'a str],
+                work_items: &'a [$crate::telemetry_api::EventWorkItemFilter],
+                to: ::core::option::Option<$crate::telemetry_api::__DelegateUtcDateTime>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredTelemetryEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_events_for_work_items(event_names, work_items, to)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded get_issue_events [$($except)*] {
+            fn get_issue_events<'a>(
+                &'a $self,
+                repo: &'a str,
+                issue_trace_id: &'a str,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredTelemetryEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_issue_events(repo, issue_trace_id)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded get_issue_github_timeline [$($except)*] {
+            fn get_issue_github_timeline<'a>(
+                &'a $self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredGitHubTimelineEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_issue_github_timeline(repo, issue_number)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded get_issue_lifecycle [$($except)*] {
+            fn get_issue_lifecycle<'a>(
+                &'a $self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::core::option::Option<$crate::telemetry_api::IssueLifecycleSummary>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_issue_lifecycle(repo, issue_number)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded get_issue_lifecycles_batch [$($except)*] {
+            fn get_issue_lifecycles_batch<'a>(
+                &'a $self,
+                keys: &'a [$crate::telemetry_api::IssueLifecycleKey],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::IssueLifecycleMap,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_issue_lifecycles_batch(keys)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_issue_lifecycles [$($except)*] {
+            fn list_issue_lifecycles<'a>(
+                &'a $self,
+                query: &'a $crate::telemetry_api::IssuesQuery,
+                pagination: &'a $crate::telemetry_api::PaginationQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::IssuesListResponse,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_issue_lifecycles(query, pagination)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_merged_issue_throughput_records [$($except)*] {
+            fn list_merged_issue_throughput_records<'a>(
+                &'a $self,
+                repo: ::core::option::Option<&'a str>,
+                agent: ::core::option::Option<&'a str>,
+                workflow: ::core::option::Option<&'a $crate::telemetry::WorkflowId>,
+                from: $crate::telemetry_api::__DelegateUtcDateTime,
+                to: $crate::telemetry_api::__DelegateUtcDateTime,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::MergedIssueThroughputRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_merged_issue_throughput_records(repo, agent, workflow, from, to)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_known_repos [$($except)*] {
+            fn list_known_repos(
+                &$self,
+            ) -> $crate::telemetry_api::BoxFuture<
+                '_,
+                ::core::result::Result<
+                    ::std::vec::Vec<::std::string::String>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_known_repos()
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded upsert_issue_lifecycle [$($except)*] {
+            fn upsert_issue_lifecycle<'a>(
+                &'a $self,
+                summary: &'a $crate::telemetry_api::IssueLifecycleSummary,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.upsert_issue_lifecycle(summary)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded delete_issue_lifecycle [$($except)*] {
+            fn delete_issue_lifecycle<'a>(
+                &'a $self,
+                repo: &'a str,
+                issue_number: u64,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<bool, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.delete_issue_lifecycle(repo, issue_number)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded upsert_issue_participants [$($except)*] {
+            fn upsert_issue_participants<'a>(
+                &'a $self,
+                participants: &'a [$crate::telemetry_api::IssueParticipantRecord],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.upsert_issue_participants(participants)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_issue_participants [$($except)*] {
+            fn list_issue_participants<'a>(
+                &'a $self,
+                query: &'a $crate::telemetry_api::TimeRangeQuery,
+                role: ::core::option::Option<$crate::telemetry_api::AgentIssueRole>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::IssueParticipantRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_issue_participants(query, role)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded insert_execution_baselines [$($except)*] {
+            fn insert_execution_baselines<'a>(
+                &'a $self,
+                baselines: &'a [$crate::telemetry_api::ExecutionBaselineRecord],
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<usize, $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.insert_execution_baselines(baselines)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded query_execution_baselines [$($except)*] {
+            fn query_execution_baselines<'a>(
+                &'a $self,
+                source: ::core::option::Option<$crate::telemetry_api::BaselineSourceFilter<'a>>,
+                query: &'a $crate::telemetry_api::TimeRangeQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::ExecutionBaselineRecord>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.query_execution_baselines(source, query)
+            }
+        });
+    };
+
+    (@validate_except) => {};
+    (@validate_except backend_name $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except schema_version $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except ingest_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except ingest_metrics $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except upsert_github_timeline_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except get_fleet_state $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except upsert_fleet_state $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_fleet_agents $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except latest_event_seq $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_events_after_seq $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_agent_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_events_by_names $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_events_for_work_items $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except get_issue_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except get_issue_github_timeline $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except get_issue_lifecycle $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except get_issue_lifecycles_batch $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_issue_lifecycles $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_merged_issue_throughput_records $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_known_repos $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except upsert_issue_lifecycle $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except delete_issue_lifecycle $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except upsert_issue_participants $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_issue_participants $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except insert_execution_baselines $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except query_execution_baselines $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+
+    (@if_not_excluded backend_name [backend_name $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded schema_version [schema_version $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded ingest_events [ingest_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded ingest_metrics [ingest_metrics $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded upsert_github_timeline_events [upsert_github_timeline_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_fleet_state [get_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded upsert_fleet_state [upsert_fleet_state $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_fleet_agents [list_fleet_agents $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded latest_event_seq [latest_event_seq $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_events_after_seq [list_events_after_seq $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_agent_events [list_agent_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_events_by_names [list_events_by_names $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_events_for_work_items [list_events_for_work_items $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_issue_events [get_issue_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_issue_lifecycle [get_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_issue_lifecycles [list_issue_lifecycles $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_merged_issue_throughput_records [list_merged_issue_throughput_records $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_known_repos [list_known_repos $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded upsert_issue_lifecycle [upsert_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded delete_issue_lifecycle [delete_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded upsert_issue_participants [upsert_issue_participants $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_issue_participants [list_issue_participants $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded insert_execution_baselines [insert_execution_baselines $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded query_execution_baselines [query_execution_baselines $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded $method:ident [$other:ident $($rest:ident)*] { $($item:tt)* }) => {
+        $crate::delegate_telemetry_store!(@if_not_excluded $method [$($rest)*] { $($item)* });
+    };
+    (@if_not_excluded $method:ident [] { $($item:tt)* }) => {
+        $($item)*
+    };
+}
+
+pub use crate::delegate_telemetry_store;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GitHubTimelineClientError {
@@ -5861,5 +6463,320 @@ mod tests {
                     .expect("Monday MIN_UTC week bucket should be representable");
             assert_eq!(min_week.buckets.len(), 1);
         }
+    }
+
+    #[test]
+    fn delegate_telemetry_store_forwards_all_methods_and_supports_selective_overrides() {
+        use std::future::ready;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        fn poll_ready<T>(mut fut: BoxFuture<'_, T>) -> T {
+            let mut cx = Context::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => val,
+                Poll::Pending => panic!("stub TelemetryStore future must resolve immediately"),
+            }
+        }
+
+        struct StubStore {
+            schema_version_calls: AtomicUsize,
+            latest_event_seq_calls: AtomicUsize,
+            known_repos_calls: AtomicUsize,
+            baselines_calls: AtomicUsize,
+        }
+
+        impl StubStore {
+            fn new() -> Self {
+                Self {
+                    schema_version_calls: AtomicUsize::new(0),
+                    latest_event_seq_calls: AtomicUsize::new(0),
+                    known_repos_calls: AtomicUsize::new(0),
+                    baselines_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl TelemetryStore for StubStore {
+            fn backend_name(&self) -> &'static str {
+                "stub-store"
+            }
+
+            fn schema_version(&self) -> BoxFuture<'_, Result<u32, TelemetryStoreError>> {
+                self.schema_version_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(Ok(4)))
+            }
+
+            fn ingest_events<'a>(
+                &'a self,
+                _events: &'a [LogRecord],
+            ) -> BoxFuture<'a, Result<IngestEventsOutcome, TelemetryStoreError>> {
+                Box::pin(ready(Ok(IngestEventsOutcome::default())))
+            }
+
+            fn ingest_metrics<'a>(
+                &'a self,
+                _metrics: &'a [MetricRecord],
+            ) -> BoxFuture<'a, Result<IngestResponse, TelemetryStoreError>> {
+                Box::pin(ready(Ok(IngestResponse::default())))
+            }
+
+            fn upsert_github_timeline_events<'a>(
+                &'a self,
+                _events: &'a [StoredGitHubTimelineEvent],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                Box::pin(ready(Ok(0)))
+            }
+
+            fn get_fleet_state<'a>(
+                &'a self,
+                _repo: &'a str,
+                _agent: &'a str,
+            ) -> BoxFuture<'a, Result<Option<AgentFleetStateRecord>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(None)))
+            }
+
+            fn upsert_fleet_state<'a>(
+                &'a self,
+                _state: &'a AgentFleetStateRecord,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn list_fleet_agents<'a>(
+                &'a self,
+                _repo: Option<&'a str>,
+                _agent: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Vec<AgentFleetStateRecord>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+                self.latest_event_seq_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(Ok(42)))
+            }
+
+            fn list_events_after_seq<'a>(
+                &'a self,
+                _repo: Option<&'a str>,
+                _agent: Option<&'a str>,
+                _after_seq: i64,
+                _limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_agent_events<'a>(
+                &'a self,
+                _query: &'a TimeRangeQuery,
+                _pagination: &'a PaginationQuery,
+            ) -> BoxFuture<'a, Result<EventsPageResponse, TelemetryStoreError>> {
+                Box::pin(ready(Ok(EventsPageResponse {
+                    events: Vec::new(),
+                    next_cursor: None,
+                })))
+            }
+
+            fn list_events_by_names<'a>(
+                &'a self,
+                _event_names: &'a [&'a str],
+                _query: &'a TimeRangeQuery,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_events_for_work_items<'a>(
+                &'a self,
+                _event_names: &'a [&'a str],
+                _work_items: &'a [EventWorkItemFilter],
+                _to: Option<DateTime<Utc>>,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn get_issue_events<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_trace_id: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn get_issue_github_timeline<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_number: u64,
+            ) -> BoxFuture<'a, Result<Vec<StoredGitHubTimelineEvent>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn get_issue_lifecycle<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_number: u64,
+            ) -> BoxFuture<'a, Result<Option<IssueLifecycleSummary>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(None)))
+            }
+
+            fn get_issue_lifecycles_batch<'a>(
+                &'a self,
+                _keys: &'a [IssueLifecycleKey],
+            ) -> BoxFuture<'a, Result<IssueLifecycleMap, TelemetryStoreError>> {
+                Box::pin(ready(Ok(IssueLifecycleMap::new())))
+            }
+
+            fn list_issue_lifecycles<'a>(
+                &'a self,
+                _query: &'a IssuesQuery,
+                _pagination: &'a PaginationQuery,
+            ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>> {
+                Box::pin(ready(Ok(IssuesListResponse {
+                    issues: Vec::new(),
+                    next_cursor: None,
+                })))
+            }
+
+            fn list_merged_issue_throughput_records<'a>(
+                &'a self,
+                _repo: Option<&'a str>,
+                _agent: Option<&'a str>,
+                _workflow: Option<&'a WorkflowId>,
+                _from: DateTime<Utc>,
+                _to: DateTime<Utc>,
+            ) -> BoxFuture<'a, Result<Vec<MergedIssueThroughputRecord>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
+                self.known_repos_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(Ok(vec!["octo/demo".to_string()])))
+            }
+
+            fn upsert_issue_lifecycle<'a>(
+                &'a self,
+                _summary: &'a IssueLifecycleSummary,
+            ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+                Box::pin(ready(Ok(())))
+            }
+
+            fn delete_issue_lifecycle<'a>(
+                &'a self,
+                _repo: &'a str,
+                _issue_number: u64,
+            ) -> BoxFuture<'a, Result<bool, TelemetryStoreError>> {
+                Box::pin(ready(Ok(false)))
+            }
+
+            fn upsert_issue_participants<'a>(
+                &'a self,
+                _participants: &'a [IssueParticipantRecord],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                Box::pin(ready(Ok(0)))
+            }
+
+            fn list_issue_participants<'a>(
+                &'a self,
+                _query: &'a TimeRangeQuery,
+                _role: Option<AgentIssueRole>,
+            ) -> BoxFuture<'a, Result<Vec<IssueParticipantRecord>, TelemetryStoreError>>
+            {
+                Box::pin(ready(Ok(Vec::new())))
+            }
+
+            fn insert_execution_baselines<'a>(
+                &'a self,
+                _baselines: &'a [ExecutionBaselineRecord],
+            ) -> BoxFuture<'a, Result<usize, TelemetryStoreError>> {
+                Box::pin(ready(Ok(0)))
+            }
+
+            fn query_execution_baselines<'a>(
+                &'a self,
+                _source: Option<BaselineSourceFilter<'a>>,
+                _query: &'a TimeRangeQuery,
+            ) -> BoxFuture<'a, Result<Vec<ExecutionBaselineRecord>, TelemetryStoreError>>
+            {
+                self.baselines_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(Ok(Vec::new())))
+            }
+        }
+
+        // Full zero-override delegation over an owned inner store.
+        struct FullPassThrough {
+            inner: StubStore,
+        }
+
+        impl TelemetryStore for FullPassThrough {
+            crate::delegate_telemetry_store!(self => self.inner);
+        }
+
+        // Selective override delegation over a generic `Arc<S>` inner store.
+        struct SelectiveSpy<S> {
+            inner: Arc<S>,
+            intercepted_seq_calls: AtomicUsize,
+        }
+
+        impl<S: TelemetryStore> TelemetryStore for SelectiveSpy<S> {
+            crate::telemetry_api::delegate_telemetry_store!(
+                self => self.inner,
+                except: [backend_name, latest_event_seq,]
+            );
+
+            fn backend_name(&self) -> &'static str {
+                "selective-spy"
+            }
+
+            fn latest_event_seq(&self) -> BoxFuture<'_, Result<i64, TelemetryStoreError>> {
+                self.intercepted_seq_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(Ok(99)))
+            }
+        }
+
+        let full = FullPassThrough {
+            inner: StubStore::new(),
+        };
+        assert_eq!(full.backend_name(), "stub-store");
+        assert_eq!(poll_ready(full.schema_version()).unwrap(), 4);
+        assert_eq!(poll_ready(full.latest_event_seq()).unwrap(), 42);
+        assert_eq!(
+            poll_ready(full.list_known_repos()).unwrap(),
+            vec!["octo/demo".to_string()]
+        );
+        assert_eq!(
+            poll_ready(full.query_execution_baselines(
+                Some(BaselineSourceFilter::CommandFamily),
+                &TimeRangeQuery::default(),
+            ))
+            .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(full.inner.schema_version_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(full.inner.latest_event_seq_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(full.inner.known_repos_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(full.inner.baselines_calls.load(Ordering::SeqCst), 1);
+
+        let backing = Arc::new(StubStore::new());
+        let spy = SelectiveSpy {
+            inner: backing.clone(),
+            intercepted_seq_calls: AtomicUsize::new(0),
+        };
+        assert_eq!(spy.backend_name(), "selective-spy");
+        assert_eq!(poll_ready(spy.latest_event_seq()).unwrap(), 99);
+        assert_eq!(spy.intercepted_seq_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.latest_event_seq_calls.load(Ordering::SeqCst), 0);
+        // Non-overridden methods still forward cleanly through `Arc<S>`.
+        assert_eq!(poll_ready(spy.schema_version()).unwrap(), 4);
+        assert_eq!(
+            poll_ready(spy.list_known_repos()).unwrap(),
+            vec!["octo/demo".to_string()]
+        );
+        assert_eq!(backing.schema_version_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.known_repos_calls.load(Ordering::SeqCst), 1);
     }
 }
