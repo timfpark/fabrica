@@ -57,6 +57,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 const UPDATE_AVAILABLE_EXIT_CODE: u8 = 75;
+const TELEMETRY_SPOOL_DIR_ENV: &str = "FABRICA_TELEMETRY_SPOOL_DIR";
 
 #[derive(Debug, Serialize)]
 struct VersionInfo {
@@ -533,6 +534,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         .map(SecretString::new);
     let (shipper, logger, metrics) = if let Some(shipper_cfg) =
         TelemetryShipperConfig::from_observability(&config.observability, ingest_token)
+            .map(|cfg| cfg.with_spool_dir(Some(resolve_telemetry_spool_dir())))
     {
         match TelemetryShipper::start(
             &shipper_cfg,
@@ -750,6 +752,38 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     }
 }
 
+fn resolve_telemetry_spool_dir() -> std::path::PathBuf {
+    resolve_telemetry_spool_dir_with(|key| std::env::var(key).ok())
+}
+
+fn resolve_telemetry_spool_dir_with<F>(env_lookup: F) -> std::path::PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |key: &str| {
+        env_lookup(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    if let Some(override_dir) = non_empty(TELEMETRY_SPOOL_DIR_ENV) {
+        return std::path::PathBuf::from(override_dir);
+    }
+    if let Some(state_home) = non_empty("XDG_STATE_HOME") {
+        return std::path::PathBuf::from(state_home)
+            .join("fabrica")
+            .join("telemetry-spool");
+    }
+    if let Some(home) = non_empty("HOME") {
+        return std::path::PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("fabrica")
+            .join("telemetry-spool");
+    }
+    std::env::temp_dir().join("fabrica-telemetry-spool")
+}
+
 fn classify_run_exit(
     run_result: &Result<CycleOutcome, AgentError>,
     shutdown_requested: bool,
@@ -893,5 +927,42 @@ mod tests {
         );
         assert_eq!(records[1].event, events::RUNNER_STOPPED);
         assert_eq!(records[1].fields["exit_code"], json!(1));
+    }
+
+    #[test]
+    fn resolve_telemetry_spool_dir_follows_precedence_and_ignores_blank_values() {
+        let dir = resolve_telemetry_spool_dir_with(|k| match k {
+            TELEMETRY_SPOOL_DIR_ENV => Some(" /var/spool/fabrica ".to_string()),
+            "XDG_STATE_HOME" => Some("/home/dev/.state".to_string()),
+            "HOME" => Some("/home/dev".to_string()),
+            _ => None,
+        });
+        assert_eq!(dir, std::path::PathBuf::from("/var/spool/fabrica"));
+
+        let xdg_dir = resolve_telemetry_spool_dir_with(|k| match k {
+            TELEMETRY_SPOOL_DIR_ENV => Some("   ".to_string()),
+            "XDG_STATE_HOME" => Some("/home/dev/.state".to_string()),
+            "HOME" => Some("/home/dev".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            xdg_dir,
+            std::path::PathBuf::from("/home/dev/.state/fabrica/telemetry-spool")
+        );
+
+        let home_dir = resolve_telemetry_spool_dir_with(|k| match k {
+            "HOME" => Some("/home/dev".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            home_dir,
+            std::path::PathBuf::from("/home/dev/.local/state/fabrica/telemetry-spool")
+        );
+
+        let fallback_dir = resolve_telemetry_spool_dir_with(|_| None);
+        assert_eq!(
+            fallback_dir,
+            std::env::temp_dir().join("fabrica-telemetry-spool")
+        );
     }
 }

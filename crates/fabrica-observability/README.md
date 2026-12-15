@@ -24,5 +24,15 @@ estimated_reading_time: 1
 * `logger`: Four-layer redacting NDJSON (`stderr`) and pretty structured logger with `LogLevel` filtering and injectable writers.
 * `host`: Execution-environment `HostProfile` detection (`os`, `arch`, `cpu_count`, `containerized`).
 * `metrics`: Pluggable `MetricsSinkPort` implementations (`none`, `jsonl`, and `otlp` HTTP via `rustls`).
-* `shipper`: Non-blocking batched HTTP telemetry exporter (`TelemetryShipper`) with bounded event/metric buffers and fan-out adapters (`FanoutTelemetrySink`, `FanoutMetricsSink`) posting to `fabrica-telemetry-api`.
+* `shipper`: Non-blocking batched HTTP telemetry exporter (`TelemetryShipper`) with bounded event/metric buffers, optional bounded per-`(repo, agent)` on-shutdown NDJSON disk spooling and startup replay, and fan-out adapters (`FanoutTelemetrySink`, `FanoutMetricsSink`) posting to `fabrica-telemetry-api`.
 * `heartbeat`: Periodic background runner liveness reporter (`HeartbeatReporter`) emitting `runner.heartbeat` events with current stage, issue, PR state, and dynamically refreshed runtime configuration (`polling_interval_seconds` and CONWIP cap `max_active_backlog_items`), including immediate `info` heartbeats when `max_active_backlog_items` changes.
+
+## Telemetry spool lifecycle and failure isolation
+
+When `TelemetryShipperConfig::spool_dir` is set (wired by default in `fabrica-runner` via `FABRICA_TELEMETRY_SPOOL_DIR` > `$XDG_STATE_HOME/fabrica/telemetry-spool` > `$HOME/.local/state/fabrica/telemetry-spool` > temp dir), `TelemetryShipper` preserves unsent redacted telemetry across runner restarts during temporary `fabrica-telemetry-api` outages:
+
+* **Per-`(repo, agent)` isolation:** Spool files are named `<sanitized-repo>--<sanitized-agent>-<hash>.events.ndjson` and `.metrics.ndjson` inside `spool_dir` (`spool_file_stem`), avoiding path traversal and cross-agent contention under `fabrica-runner`'s exclusive same-host `(repo, agent)` instance lock.
+* **Shutdown persistence:** After `shutdown_and_flush()` finishes its bounded final HTTP flush (restoring any timed-out in-flight batch back into memory), remaining already-redacted records are written atomically via a same-directory mode-`0600` temp file + `fsync` + `rename`.
+* **Strict bounds & milestone priority:** Entry counts are bounded by `buffer_capacity` and file sizes by `spool_max_bytes` (default 4 MiB per file), evicting the oldest non-milestone events first so milestone events survive prolonged or back-to-back outages.
+* **Startup replay & cleanup:** On `TelemetryShipper::start()`, valid lines are re-redacted, loaded into the ring buffers, and flushed immediately (relying on ADR 0007 server-side `event_id` idempotency). Spool files are deleted once delivered, or atomically replaced if a subsequent shutdown fails again.
+* **Failure isolation:** Corrupt or truncated lines are skipped with a single `telemetry.ship_dropped` stderr warning; any filesystem error (unwritable path, read-only container, full disk) logs a redacted warning and degrades gracefully to in-memory drop behavior without ever failing startup or blocking the runner.
