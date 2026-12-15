@@ -1,8 +1,10 @@
 use crate::backlog_lock::LockPurpose;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::secret::SecretRedactor;
+use crate::telemetry::RepoOwnerType;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use url::Url;
 
@@ -2851,6 +2853,168 @@ fn normalize_login_for_compare(login: &str) -> String {
         .trim_matches('`')
         .trim_start_matches('@')
         .to_string()
+}
+
+/// Host GitHub work-graph capabilities discovered via capability probing (ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkGraphCapabilities {
+    pub repo_owner_type: RepoOwnerType,
+    pub blocked_by: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_unavailable_reason: Option<String>,
+}
+
+impl WorkGraphCapabilities {
+    /// Returns the human-readable unavailability reason when `blocked_by` is unsupported.
+    pub fn blocked_by_reason_or_default(&self) -> &str {
+        self.blocked_by_unavailable_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("GraphQL Issue.blockedBy is not supported by the target GitHub host")
+    }
+}
+
+/// Per-edge outcome reported by `fabrica backlog sync-dependencies` (ADR 0019 Section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDependencyStatus {
+    AlreadyExists,
+    WouldCreate,
+    Created,
+    Skipped,
+    Failed,
+}
+
+impl SyncDependencyStatus {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::AlreadyExists => "ALREADY_EXISTS",
+            Self::WouldCreate => "WOULD_CREATE",
+            Self::Created => "CREATED",
+            Self::Skipped => "SKIPPED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// Outcome for a single `(issue_number, prerequisite_number)` dependency edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDependencyEdgeReport {
+    pub issue_number: u64,
+    pub prerequisite_number: u64,
+    pub status: SyncDependencyStatus,
+    pub message: String,
+}
+
+/// Aggregate counts across all evaluated dependency edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDependenciesSummary {
+    pub total_edges: usize,
+    pub already_exists: usize,
+    pub would_create: usize,
+    pub created: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+impl SyncDependenciesSummary {
+    pub fn from_edges(edges: &[SyncDependencyEdgeReport]) -> Self {
+        let mut summary = Self {
+            total_edges: edges.len(),
+            ..Self::default()
+        };
+        for edge in edges {
+            match edge.status {
+                SyncDependencyStatus::AlreadyExists => summary.already_exists += 1,
+                SyncDependencyStatus::WouldCreate => summary.would_create += 1,
+                SyncDependencyStatus::Created => summary.created += 1,
+                SyncDependencyStatus::Skipped => summary.skipped += 1,
+                SyncDependencyStatus::Failed => summary.failed += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Structured report emitted by `fabrica backlog sync-dependencies [--apply]` (ADR 0019 Section 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDependenciesReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub repo: String,
+    pub backlog_issue: Option<u64>,
+    pub malformed_rows_skipped: usize,
+    pub edges: Vec<SyncDependencyEdgeReport>,
+    pub summary: SyncDependenciesSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SyncDependenciesReport {
+    pub fn render_json(&self, redactor: &SecretRedactor) -> String {
+        let raw = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
+        redactor.redact(&raw)
+    }
+
+    pub fn render_pretty(&self, redactor: &SecretRedactor) -> String {
+        let mut out = String::new();
+        let mode = if self.dry_run { "dry-run" } else { "apply" };
+        let _ = writeln!(out, "Fabrica Backlog Sync Dependencies ({mode})");
+        if !self.repo.is_empty() {
+            let _ = writeln!(out, "  Repo:    {}", self.repo);
+        }
+        if let Some(issue) = self.backlog_issue {
+            let _ = writeln!(out, "  Backlog: #{issue}");
+        }
+        if self.malformed_rows_skipped > 0 {
+            let _ = writeln!(
+                out,
+                "  Skipped: {} malformed backlog row(s)",
+                self.malformed_rows_skipped
+            );
+        }
+        if let Some(err) = &self.error {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Error: {err}");
+            return redactor.redact(&out);
+        }
+        let _ = writeln!(out);
+        if self.edges.is_empty() {
+            let _ = writeln!(
+                out,
+                "  (no Markdown Prerequisite edges found in valid backlog rows)"
+            );
+        } else {
+            for edge in &self.edges {
+                let _ = writeln!(
+                    out,
+                    "  [{}] #{} <- #{}: {}",
+                    edge.status.badge(),
+                    edge.issue_number,
+                    edge.prerequisite_number,
+                    edge.message
+                );
+            }
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Summary: total={}, created={}, would_create={}, already_exists={}, skipped={}, failed={}",
+            self.summary.total_edges,
+            self.summary.created,
+            self.summary.would_create,
+            self.summary.already_exists,
+            self.summary.skipped,
+            self.summary.failed,
+        );
+        if self.dry_run && self.summary.would_create > 0 {
+            let _ = writeln!(
+                out,
+                "Re-run with --apply to create missing native blocked_by links (Backlog Issue Markdown is never modified)."
+            );
+        }
+        redactor.redact(&out)
+    }
 }
 
 #[cfg(test)]

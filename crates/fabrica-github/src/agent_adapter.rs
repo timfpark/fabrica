@@ -13,7 +13,7 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
     BacklogMutation, ClaimConwipLimit, DependencySource, PrerequisiteStateEvaluation,
-    evaluate_live_prerequisite_state, parse_backlog_document,
+    WorkGraphCapabilities, evaluate_live_prerequisite_state, parse_backlog_document,
 };
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
@@ -898,6 +898,18 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 }
             }
             Ok(owned)
+        })
+    }
+
+    fn probe_work_graph_capabilities<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<WorkGraphCapabilities, AgentPortError>> {
+        Box::pin(async move {
+            self.gh
+                .probe_work_graph_capabilities(repo)
+                .await
+                .map_err(|e| AgentPortError::Backlog(e.to_string()))
         })
     }
 }
