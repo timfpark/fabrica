@@ -2,13 +2,15 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId};
+use fabrica_core::telemetry::{
+    DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricKind, RunnerState, WorkflowId,
+};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter,
     CI_BASELINE_SOURCES, COMMAND_BASELINE_SOURCES, EventWorkItemFilter, ExecutionBaselineRecord,
     IssueLifecycleStatus, IssueLifecycleSummary, IssueParticipantRecord, IssuesQuery,
-    PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStoreError,
-    TimeRangeQuery, normalize_issue_lifecycle_statuses,
+    MergedIssueThroughputRecord, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStoreError, TimeRangeQuery, normalize_issue_lifecycle_statuses,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -520,6 +522,120 @@ pub fn build_list_issue_lifecycles_query<'a>(
     let mut qb = QueryBuilder::<Postgres>::new("");
     push_list_issue_lifecycles_query(&mut qb, query, cursor, fetch_limit);
     qb
+}
+
+/// Appends the indexed `list_merged_issue_throughput_records` SQL query and bound parameters
+/// onto `qb` (ADR 0018 §3.2). Used by [`build_list_merged_issue_throughput_records_query`] and
+/// `EXPLAIN` query-plan tests.
+pub fn push_list_merged_issue_throughput_records_query<'a>(
+    qb: &mut QueryBuilder<'a, Postgres>,
+    repo: Option<&'a str>,
+    agent: Option<&'a str>,
+    workflow: Option<&'a WorkflowId>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) {
+    qb.push(
+        "SELECT l.repo, l.issue_number, l.issue_trace_id, l.pr_number, \
+         l.owner_agent, l.handoff_at, l.merged_by, \
+         COALESCE(l.merged_at, l.closed_at, l.updated_at) AS effective_merged_at \
+         FROM issue_lifecycles l WHERE l.status = 'merged'",
+    );
+    if let Some(r) = repo {
+        qb.push(" AND l.repo = ").push_bind(r);
+    }
+    qb.push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= ")
+        .push_bind(from)
+        .push(" AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= ")
+        .push_bind(to);
+
+    if let Some(a) = agent {
+        qb.push(" AND (l.owner_agent = ")
+            .push_bind(a)
+            .push(
+                " OR EXISTS (SELECT 1 FROM issue_participants p \
+                 WHERE p.repo = l.repo AND p.issue_number = l.issue_number \
+                 AND p.agent = ",
+            )
+            .push_bind(a)
+            .push(" AND p.role = 'author'))");
+    }
+
+    if let Some(wf) = workflow {
+        if wf.as_str() == DEFAULT_WORKFLOW {
+            qb.push(
+                " AND ((l.issue_trace_id <> '' AND EXISTS (SELECT 1 FROM telemetry_events e \
+                 WHERE e.repo = l.repo AND e.issue_trace_id = l.issue_trace_id \
+                 AND e.workflow = ",
+            )
+            .push_bind(wf.as_str())
+            .push(
+                ")) OR l.issue_trace_id = '' OR NOT EXISTS (SELECT 1 FROM telemetry_events e \
+                 WHERE e.repo = l.repo AND e.issue_trace_id = l.issue_trace_id))",
+            );
+        } else {
+            qb.push(
+                " AND l.issue_trace_id <> '' AND EXISTS (SELECT 1 FROM telemetry_events e \
+                 WHERE e.repo = l.repo AND e.issue_trace_id = l.issue_trace_id \
+                 AND e.workflow = ",
+            )
+            .push_bind(wf.as_str())
+            .push(")");
+        }
+    }
+
+    qb.push(
+        " ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC",
+    );
+}
+
+/// Builds the indexed `list_merged_issue_throughput_records` query (ADR 0018 §3.2).
+pub fn build_list_merged_issue_throughput_records_query<'a>(
+    repo: Option<&'a str>,
+    agent: Option<&'a str>,
+    workflow: Option<&'a WorkflowId>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> QueryBuilder<'a, Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    push_list_merged_issue_throughput_records_query(&mut qb, repo, agent, workflow, from, to);
+    qb
+}
+
+pub fn row_to_merged_issue_throughput_record(
+    row: &PgRow,
+) -> Result<MergedIssueThroughputRecord, TelemetryStoreError> {
+    let issue_number = i64_to_u64(
+        row.try_get("issue_number")
+            .map_err(|e| map_row_err("issue_number", &e))?,
+        "issue_number",
+    )?;
+    let pr_number: Option<u64> = row
+        .try_get::<Option<i64>, _>("pr_number")
+        .map_err(|e| map_row_err("pr_number", &e))?
+        .map(|v| i64_to_u64(v, "pr_number"))
+        .transpose()?;
+
+    Ok(MergedIssueThroughputRecord {
+        repo: row.try_get("repo").map_err(|e| map_row_err("repo", &e))?,
+        issue_number,
+        issue_trace_id: row
+            .try_get("issue_trace_id")
+            .map_err(|e| map_row_err("issue_trace_id", &e))?,
+        pr_number,
+        owner_agent: row
+            .try_get("owner_agent")
+            .map_err(|e| map_row_err("owner_agent", &e))?,
+        handoff_at: row
+            .try_get("handoff_at")
+            .map_err(|e| map_row_err("handoff_at", &e))?,
+        merged_by: row
+            .try_get("merged_by")
+            .map_err(|e| map_row_err("merged_by", &e))?,
+        effective_merged_at: row
+            .try_get("effective_merged_at")
+            .map_err(|e| map_row_err("effective_merged_at", &e))?,
+    })
 }
 
 /// Builds the `list_issue_participants` query with optional `repo`, `agent`, `role`, and time range.
@@ -1267,5 +1383,57 @@ mod tests {
             build_get_issue_lifecycles_batch_query(&[("octo/alpha".to_string(), u64::MAX)]),
             Err(TelemetryStoreError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn list_merged_issue_throughput_records_query_avoids_events_join_when_workflow_none() {
+        let from = dt("2026-12-01T00:00:00Z");
+        let to = dt("2026-12-10T00:00:00Z");
+
+        let qb_no_wf = build_list_merged_issue_throughput_records_query(
+            Some("octo/alpha"),
+            Some("octo-agent-alejandro[bot]"),
+            None,
+            from,
+            to,
+        );
+        let sql_no_wf = qb_no_wf.sql();
+        assert!(sql_no_wf.contains("WHERE l.status = 'merged'"));
+        assert!(sql_no_wf.contains("AND l.repo = $1"));
+        assert!(sql_no_wf.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) >= $2"));
+        assert!(sql_no_wf.contains("AND COALESCE(l.merged_at, l.closed_at, l.updated_at) <= $3"));
+        assert!(
+            sql_no_wf
+                .contains("AND (l.owner_agent = $4 OR EXISTS (SELECT 1 FROM issue_participants p")
+        );
+        assert!(sql_no_wf.contains("AND p.role = 'author'"));
+        assert!(!sql_no_wf.contains("telemetry_events"));
+        assert!(sql_no_wf.contains(
+            "ORDER BY COALESCE(l.merged_at, l.closed_at, l.updated_at) DESC, l.repo ASC, l.issue_number DESC"
+        ));
+
+        let default_wf = WorkflowId::feature_delivery();
+        let qb_default_wf = build_list_merged_issue_throughput_records_query(
+            None,
+            None,
+            Some(&default_wf),
+            from,
+            to,
+        );
+        let sql_default_wf = qb_default_wf.sql();
+        assert!(sql_default_wf.contains("telemetry_events"));
+        assert!(sql_default_wf.contains("NOT EXISTS (SELECT 1 FROM telemetry_events e"));
+
+        let custom_wf = WorkflowId::new("security_review").unwrap();
+        let qb_custom_wf = build_list_merged_issue_throughput_records_query(
+            None,
+            None,
+            Some(&custom_wf),
+            from,
+            to,
+        );
+        let sql_custom_wf = qb_custom_wf.sql();
+        assert!(sql_custom_wf.contains("EXISTS (SELECT 1 FROM telemetry_events e"));
+        assert!(!sql_custom_wf.contains("NOT EXISTS"));
     }
 }

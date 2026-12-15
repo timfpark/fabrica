@@ -1,11 +1,11 @@
 use crate::http::{
     __path_get_agent_activity_handler, __path_get_ci_baselines_handler,
     __path_get_command_baselines_handler, __path_get_issue_timeline_handler,
-    __path_get_kpis_summary_handler, __path_get_locks_health_handler,
-    __path_get_reviews_effectiveness_handler, __path_health_handler, __path_ingest_events_handler,
-    __path_ingest_metrics_handler, __path_ingest_ndjson_handler, __path_list_agents_handler,
-    __path_list_fleet_agents_handler, __path_list_issues_handler, __path_stream_events_handler,
-    ApiErrorResponse,
+    __path_get_kpis_summary_handler, __path_get_kpis_throughput_handler,
+    __path_get_locks_health_handler, __path_get_reviews_effectiveness_handler,
+    __path_health_handler, __path_ingest_events_handler, __path_ingest_metrics_handler,
+    __path_ingest_ndjson_handler, __path_list_agents_handler, __path_list_fleet_agents_handler,
+    __path_list_issues_handler, __path_stream_events_handler, ApiErrorResponse,
 };
 use crate::stream::{
     FleetUpdatedEvent, LifecycleUpdatedEvent, StreamHeartbeatEvent, StreamResyncRequiredEvent,
@@ -24,7 +24,8 @@ use fabrica_core::telemetry_api::{
     IssueLifecycleSummary, IssueTimelineResponse, IssuesListResponse, KpisSummaryResponse,
     LocksHealthResponse, PhaseBreakdownSummary, PhaseBucket, PhaseSpan, RepoConwipCapacity,
     RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse, StageBreakdownItem,
-    StoredTelemetryEvent, TimelineEntry, TimelineEntrySource,
+    StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit, ThroughputSeriesResponse,
+    TimelineEntry, TimelineEntrySource,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -68,6 +69,7 @@ impl Modify for SecurityAddon {
         list_issues_handler,
         get_issue_timeline_handler,
         get_kpis_summary_handler,
+        get_kpis_throughput_handler,
         get_locks_health_handler,
         get_reviews_effectiveness_handler,
         get_command_baselines_handler,
@@ -127,6 +129,9 @@ impl Modify for SecurityAddon {
             StreamHeartbeatEvent,
             StreamResyncRequiredEvent,
             TelemetryStreamEvent,
+            ThroughputBucket,
+            ThroughputBucketUnit,
+            ThroughputSeriesResponse,
             TimelineEntry,
             TimelineEntrySource,
             WorkflowId,
@@ -183,6 +188,7 @@ mod tests {
         assert!(parsed["paths"]["/v1/issues"]["get"].is_object());
         assert!(parsed["paths"]["/v1/issues/{issue_number}/timeline"]["get"].is_object());
         assert!(parsed["paths"]["/v1/kpis/summary"]["get"].is_object());
+        assert!(parsed["paths"]["/v1/kpis/throughput"]["get"].is_object());
         assert!(parsed["paths"]["/v1/locks/health"]["get"].is_object());
         assert!(parsed["paths"]["/v1/reviews/effectiveness"]["get"].is_object());
         assert!(parsed["paths"]["/v1/baselines/commands"]["get"].is_object());
@@ -221,6 +227,9 @@ mod tests {
             );
         }
         assert!(parsed["components"]["schemas"]["KpisSummaryResponse"].is_object());
+        assert!(parsed["components"]["schemas"]["ThroughputBucketUnit"].is_object());
+        assert!(parsed["components"]["schemas"]["ThroughputBucket"].is_object());
+        assert!(parsed["components"]["schemas"]["ThroughputSeriesResponse"].is_object());
         assert!(parsed["components"]["schemas"]["LocksHealthResponse"].is_object());
         assert!(parsed["components"]["schemas"]["ReviewsEffectivenessResponse"].is_object());
         assert!(parsed["components"]["schemas"]["CommandBaselinesResponse"].is_object());

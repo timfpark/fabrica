@@ -8,24 +8,26 @@ use crate::query::{
     build_list_agent_events_query, build_list_events_after_seq_query,
     build_list_events_by_names_query, build_list_events_for_work_items_query,
     build_list_fleet_agents_query, build_list_issue_lifecycles_query,
-    build_list_issue_participants_query, build_query_execution_baselines_query,
-    decode_events_cursor, decode_issues_cursor, issue_role_as_str, issue_status_as_str,
-    log_level_as_str, metric_kind_as_str, normalize_page_limit, row_to_execution_baseline,
-    row_to_fleet_state, row_to_github_timeline_event, row_to_issue_lifecycle,
-    row_to_issue_participant, row_to_stored_event, u32_to_i32, u64_to_i64,
+    build_list_issue_participants_query, build_list_merged_issue_throughput_records_query,
+    build_query_execution_baselines_query, decode_events_cursor, decode_issues_cursor,
+    issue_role_as_str, issue_status_as_str, log_level_as_str, metric_kind_as_str,
+    normalize_page_limit, row_to_execution_baseline, row_to_fleet_state,
+    row_to_github_timeline_event, row_to_issue_lifecycle, row_to_issue_participant,
+    row_to_merged_issue_throughput_record, row_to_stored_event, u32_to_i32, u64_to_i64,
 };
 use crate::watermark::acquire_ingest_seq_lock;
 use chrono::{DateTime, Utc};
 use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::secret::SecretRedactor;
 use fabrica_core::stage::StageId;
-use fabrica_core::telemetry::{LogRecord, MetricRecord, events};
+use fabrica_core::telemetry::{LogRecord, MetricRecord, WorkflowId, events};
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, BaselineSourceFilter, BoxFuture, EventWorkItemFilter,
     EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome, IngestResponse,
     IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary, IssueParticipantRecord,
-    IssuesListResponse, IssuesQuery, PaginationQuery, StoredGitHubTimelineEvent,
-    StoredTelemetryEvent, TelemetryStore, TelemetryStoreError, TimeRangeQuery,
+    IssuesListResponse, IssuesQuery, MergedIssueThroughputRecord, PaginationQuery,
+    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
+    TimeRangeQuery,
 };
 use serde_json::Value;
 use sqlx_core::{executor::Executor, row::Row, transaction::Transaction};
@@ -873,6 +875,33 @@ impl TelemetryStore for PostgresTelemetryStore {
                 issues,
                 next_cursor,
             })
+        })
+    }
+
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        workflow: Option<&'a WorkflowId>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergedIssueThroughputRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if from > to {
+                return Err(TelemetryStoreError::Validation(
+                    "`from` must not be later than `to`".to_string(),
+                ));
+            }
+            let mut qb =
+                build_list_merged_issue_throughput_records_query(repo, agent, workflow, from, to);
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(|e| {
+                TelemetryStoreError::Query(format!(
+                    "failed to list_merged_issue_throughput_records: {e}"
+                ))
+            })?;
+            rows.iter()
+                .map(row_to_merged_issue_throughput_record)
+                .collect()
         })
     }
 
