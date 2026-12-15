@@ -1031,16 +1031,21 @@ pub struct MarkerVerificationContext<'a> {
     pub review_claim_timeout_seconds: Option<u64>,
     /// Latest authorized `needs-human` label removal timestamp for `fabrica:attempt` reset windowing.
     pub needs_human_reset_at: Option<DateTime<Utc>>,
-    /// Trusted `fabrica:decomposition` proposal IDs present on the parent issue (used to bind
-    /// `fabrica:decomposition-declined` and Tier 2 `fabrica:human-*` markers).
+    /// Trusted `fabrica:decomposition` proposal IDs present on the parent issue (required for
+    /// `fabrica:decomposition-declined` and accepted as active-proposal evidence for Tier 2
+    /// `fabrica:human-*` proposal commands).
     pub trusted_proposal_ids: Option<&'a [String]>,
-    /// Timestamp of the referenced proposal (for Tier 2 `fabrica:human-*` post-dating check).
+    /// Timestamp of the referenced proposal (required with `comment_created_at` for Tier 2
+    /// `fabrica:human-*` proposal commands to enforce strict `comment_created_at > proposal_created_at`).
     pub proposal_created_at: Option<DateTime<Utc>>,
-    /// Expected target binding (`proposal`, `head`, or `id`) for Tier 2 `fabrica:human-*` markers.
+    /// Expected active target binding (`proposal`, `head`, or `id`) for Tier 2 `fabrica:human-*`
+    /// markers.
     pub expected_target_binding: Option<&'a str>,
-    /// Expected `fabrica:idempotency` key when verifying a specific operation's idempotency marker.
+    /// Expected `fabrica:idempotency` operation key (required for `fabrica:idempotency`
+    /// verification).
     pub expected_idempotency_key: Option<&'a str>,
-    /// Expected 16-hex finding fingerprint when verifying `fabrica:security-finding`.
+    /// Runner-computed 16-hex finding fingerprint (required for `fabrica:security-finding`
+    /// verification).
     pub expected_finding_fp: Option<&'a str>,
 }
 
@@ -2034,9 +2039,14 @@ fn verify_decomposition_declined_marker(
             ),
         ));
     }
-    if let Some(trusted_ids) = ctx.trusted_proposal_ids
-        && !trusted_ids.iter().any(|known| known == proposal)
-    {
+    let Some(trusted_ids) = ctx.trusted_proposal_ids else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing trusted proposal IDs evidence for fabrica:decomposition-declined verification",
+        ));
+    };
+    if !trusted_ids.iter().any(|known| known == proposal) {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
@@ -2181,9 +2191,14 @@ fn verify_security_finding_marker(
         ));
     }
 
-    if let Some(expected_fp) = ctx.expected_finding_fp
-        && !fp.eq_ignore_ascii_case(expected_fp)
-    {
+    let Some(expected_fp) = ctx.expected_finding_fp else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing expected finding fingerprint for fabrica:security-finding verification",
+        ));
+    };
+    if !fp.eq_ignore_ascii_case(expected_fp) {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
@@ -2233,6 +2248,105 @@ fn verify_human_command_marker(
         ));
     }
 
+    if let Some(prop) = proposal {
+        if prop.starts_with("dec-") {
+            let Some(entity_num) = ctx.entity_number else {
+                return Err(rejection_for(
+                    marker,
+                    MarkerRejectionReason::ScopeMismatch,
+                    "missing entity number for Tier 2 decomposition proposal marker",
+                ));
+            };
+            let expected_prefix = format!("dec-{entity_num}-");
+            if prop
+                .strip_prefix(&expected_prefix)
+                .is_none_or(str::is_empty)
+            {
+                return Err(rejection_for(
+                    marker,
+                    MarkerRejectionReason::ScopeMismatch,
+                    format!("Tier 2 human marker 'proposal' must carry prefix '{expected_prefix}'"),
+                ));
+            }
+        }
+
+        let has_trusted_list = ctx.trusted_proposal_ids.is_some();
+        let matches_expected = ctx.expected_target_binding == Some(prop);
+        if !has_trusted_list && !matches_expected {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing or mismatched active proposal evidence for Tier 2 human marker",
+            ));
+        }
+        if let Some(trusted_ids) = ctx.trusted_proposal_ids
+            && !trusted_ids.iter().any(|known| known == prop)
+        {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker 'proposal' does not match an active proposal on this entity",
+            ));
+        }
+
+        let (Some(proposal_at), Some(comment_at)) =
+            (ctx.proposal_created_at, ctx.comment_created_at)
+        else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing proposal or comment timestamp to verify Tier 2 human marker post-dates proposal",
+            ));
+        };
+        if comment_at <= proposal_at {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker must strictly post-date the referenced proposal",
+            ));
+        }
+    }
+
+    if let Some(sha) = head {
+        let has_pr_head = ctx.pr_head_sha.is_some();
+        let matches_expected = ctx
+            .expected_target_binding
+            .is_some_and(|expected| sha.eq_ignore_ascii_case(expected));
+        if !has_pr_head && !matches_expected {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing or mismatched active head SHA evidence for Tier 2 human marker",
+            ));
+        }
+        if let Some(pr_head) = ctx.pr_head_sha
+            && !sha.eq_ignore_ascii_case(pr_head)
+        {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker 'head' does not match active PR head SHA",
+            ));
+        }
+    }
+
+    if let Some(target_id) = id {
+        let Some(expected) = ctx.expected_target_binding else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing active target binding evidence for Tier 2 human marker",
+            ));
+        };
+        if target_id != expected {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "Tier 2 human marker 'id' does not match active target",
+            ));
+        }
+    }
+
     if let Some(expected) = ctx.expected_target_binding {
         let matches_target = proposal.is_some_and(|p| p == expected)
             || id.is_some_and(|v| v == expected)
@@ -2246,29 +2360,21 @@ fn verify_human_command_marker(
         }
     }
 
-    if let (Some(prop), Some(trusted_ids)) = (proposal, ctx.trusted_proposal_ids)
-        && !trusted_ids.iter().any(|known| known == prop)
+    if proposal.is_none()
+        && let Some(proposal_at) = ctx.proposal_created_at
     {
-        return Err(rejection_for(
-            marker,
-            MarkerRejectionReason::ScopeMismatch,
-            "Tier 2 human marker 'proposal' does not match an active proposal on this entity",
-        ));
-    }
-
-    if let Some(proposal_at) = ctx.proposal_created_at {
         let Some(comment_at) = ctx.comment_created_at else {
             return Err(rejection_for(
                 marker,
                 MarkerRejectionReason::ScopeMismatch,
-                "missing comment timestamp to verify Tier 2 human marker post-dates proposal",
+                "missing comment timestamp to verify Tier 2 human marker post-dates referenced target",
             ));
         };
-        if comment_at < proposal_at {
+        if comment_at <= proposal_at {
             return Err(rejection_for(
                 marker,
                 MarkerRejectionReason::ScopeMismatch,
-                "Tier 2 human marker predates the referenced proposal",
+                "Tier 2 human marker must strictly post-date the referenced target",
             ));
         }
     }
@@ -2306,9 +2412,14 @@ fn verify_idempotency_marker(
         ));
     }
 
-    if let Some(expected_key) = ctx.expected_idempotency_key
-        && key != expected_key
-    {
+    let Some(expected_key) = ctx.expected_idempotency_key else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing expected operation key for fabrica:idempotency verification",
+        ));
+    };
+    if key != expected_key {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::ScopeMismatch,
@@ -2316,7 +2427,8 @@ fn verify_idempotency_marker(
         ));
     }
 
-    // ADR 0016 Section 3 companion-scope checks for decomposition and security-finding keys.
+    // ADR 0016 Section 3 surface and companion-scope checks for decomposition and
+    // security-finding keys.
     if namespace == "decompose" {
         let parts: Vec<&str> = tokens.split(':').collect();
         let Some(parent_num) = (parts.len() == 3 && parts.iter().all(|p| !p.is_empty()))
@@ -2329,19 +2441,24 @@ fn verify_idempotency_marker(
                 "decompose idempotency key must have format 'decompose:<parent>:<proposal>:<local_id>'",
             ));
         };
-        if marker.surface == MarkerSurface::IssueBody {
-            let expected_parent = format!("#{parent_num}");
-            let has_companion = verified_companions.iter().any(|m| {
-                m.known_kind == KnownMarkerKind::Lineage
-                    && m.field("parent") == Some(expected_parent.as_str())
-            });
-            if !has_companion {
-                return Err(rejection_for(
-                    marker,
-                    MarkerRejectionReason::ScopeMismatch,
-                    "decompose idempotency marker requires companion verified fabrica:lineage with matching parent",
-                ));
-            }
+        if marker.surface != MarkerSurface::IssueBody {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::InvalidSurface,
+                "decompose idempotency marker is only permitted on child issue bodies",
+            ));
+        }
+        let expected_parent = format!("#{parent_num}");
+        let has_companion = verified_companions.iter().any(|m| {
+            m.known_kind == KnownMarkerKind::Lineage
+                && m.field("parent") == Some(expected_parent.as_str())
+        });
+        if !has_companion {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "decompose idempotency marker requires companion verified fabrica:lineage with matching parent",
+            ));
         }
     } else if namespace == "security-finding" {
         if !is_valid_lower_hex(tokens, 16) {
@@ -2351,20 +2468,25 @@ fn verify_idempotency_marker(
                 "security-finding idempotency key must carry a 16-hex lowercase fingerprint",
             ));
         }
-        if matches!(
+        if !matches!(
             marker.surface,
             MarkerSurface::IssueBody | MarkerSurface::SecurityAdvisory
         ) {
-            let has_companion = verified_companions.iter().any(|m| {
-                m.known_kind == KnownMarkerKind::SecurityFinding && m.field("fp") == Some(tokens)
-            });
-            if !has_companion {
-                return Err(rejection_for(
-                    marker,
-                    MarkerRejectionReason::ScopeMismatch,
-                    "security-finding idempotency marker requires companion verified fabrica:security-finding with matching fp",
-                ));
-            }
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::InvalidSurface,
+                "security-finding idempotency marker is only permitted on issue bodies or security advisories",
+            ));
+        }
+        let has_companion = verified_companions.iter().any(|m| {
+            m.known_kind == KnownMarkerKind::SecurityFinding && m.field("fp") == Some(tokens)
+        });
+        if !has_companion {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "security-finding idempotency marker requires companion verified fabrica:security-finding with matching fp",
+            ));
         }
     }
 
@@ -2484,9 +2606,17 @@ fn verify_backlog_markers_step5(
     verified: &mut Vec<ParsedMarker>,
     rejections: &mut Vec<MarkerRejection>,
 ) {
-    if let Some(expected_backlog) = ctx.backlog_issue
-        && ctx.entity_number != Some(expected_backlog)
-    {
+    let (Some(expected_backlog), Some(entity_num)) = (ctx.backlog_issue, ctx.entity_number) else {
+        for marker in backlog_markers {
+            rejections.push(rejection_for(
+                &marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing authoritative backlog issue binding for fabrica:backlog verification",
+            ));
+        }
+        return;
+    };
+    if entity_num != expected_backlog {
         for marker in backlog_markers {
             rejections.push(rejection_for(
                 &marker,
@@ -2587,13 +2717,83 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
     let target_repo = repo.trim();
     let mut issues = BTreeSet::new();
 
-    for line in strip_non_executable_markdown(body) {
-        // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab).
-        let Some(after_indent) = strip_up_to_three_spaces(line.text) else {
+    let executable = strip_non_executable_markdown(body);
+    let mut paragraph: Vec<ExecutableLine<'_>> = Vec::new();
+    let mut prev_line_number: Option<usize> = None;
+
+    for line in executable {
+        let is_blank = line.text.trim().is_empty();
+        let has_line_gap = prev_line_number.is_some_and(|prev| line.span.line_number != prev + 1);
+        let after_indent = strip_up_to_three_spaces(line.text);
+
+        if is_blank {
+            collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+            paragraph.clear();
+            prev_line_number = Some(line.span.line_number);
             continue;
-        };
-        let sanitized = strip_inline_code_and_html_comments(after_indent);
-        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(&sanitized) {
+        }
+
+        if has_line_gap {
+            collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+            paragraph.clear();
+        }
+
+        // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab) at the start
+        // of a block so their backticks never pair with a subsequent paragraph.
+        if paragraph.is_empty() && after_indent.is_none() {
+            prev_line_number = Some(line.span.line_number);
+            continue;
+        }
+
+        // CommonMark ATX headings and list-item starts interrupt paragraphs.
+        if let Some(trimmed) = after_indent {
+            if is_atx_heading_line(trimmed) {
+                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+                paragraph.clear();
+                collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
+                prev_line_number = Some(line.span.line_number);
+                continue;
+            }
+            if !paragraph.is_empty() && is_list_item_start(trimmed) {
+                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+                paragraph.clear();
+            }
+        }
+
+        paragraph.push(line);
+        prev_line_number = Some(line.span.line_number);
+    }
+
+    collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+
+    issues
+}
+
+fn collect_closing_issues_from_paragraph(
+    lines: &[ExecutableLine<'_>],
+    target_repo: &str,
+    issues: &mut BTreeSet<u64>,
+) {
+    if lines.is_empty() {
+        return;
+    }
+
+    let mut joined = String::new();
+    let mut is_indented = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+        }
+        is_indented.push(strip_up_to_three_spaces(line.text).is_none());
+        joined.push_str(line.text);
+    }
+
+    let sanitized = strip_inline_code_and_html_comments(&joined);
+    for (sanitized_line, indented) in sanitized.split('\n').zip(is_indented) {
+        if indented {
+            continue;
+        }
+        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(sanitized_line) {
             let repo_matches = caps
                 .get(1)
                 .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
@@ -2602,40 +2802,68 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
             }
         }
     }
-
-    issues
 }
 
-/// Strips `CommonMark` §6.1 backtick inline code spans and single-line HTML comments
-/// (`<!-- ... -->`) from an executable line so documentation examples never pollute closing-issue
-/// linkage extraction.
-fn strip_inline_code_and_html_comments(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+fn is_atx_heading_line(after_indent: &str) -> bool {
+    let hashes = after_indent.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    matches!(
+        after_indent.as_bytes().get(hashes),
+        None | Some(b' ' | b'\t')
+    )
+}
+
+fn is_list_item_start(after_indent: &str) -> bool {
+    let bytes = after_indent.as_bytes();
+    if let Some(&first) = bytes.first()
+        && matches!(first, b'-' | b'+' | b'*')
+        && matches!(bytes.get(1), None | Some(b' ' | b'\t'))
+    {
+        return true;
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    (1..=9).contains(&digits)
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t'))
+}
+
+/// Strips `CommonMark` §6.1 backtick inline code spans (including multiline spans across
+/// paragraph lines) and inline HTML comments (`<!-- ... -->`) while preserving `\n` line counts
+/// so documentation examples never pollute closing-issue linkage extraction.
+fn strip_inline_code_and_html_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'`' {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'`' | b'<') {
+            out.push(bytes[i] as char);
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'`' {
             let mut run_len = 1;
             while i + run_len < bytes.len() && bytes[i + run_len] == b'`' {
                 run_len += 1;
             }
             if let Some(close_end) = find_closing_backtick_run(bytes, i + run_len, run_len) {
-                // Insert a non-whitespace, non-word separator so adjacent tokens cannot fuse.
-                out.push_str(" | ");
+                push_redacted_span(&mut out, &text[i..close_end]);
                 i = close_end;
             } else {
-                out.push_str(&line[i..i + run_len]);
+                out.push_str(&text[i..i + run_len]);
                 i += run_len;
             }
-        } else if line[i..].starts_with("<!--") {
-            if let Some(rel_close) = line[i + 4..].find("-->") {
-                out.push_str(" | ");
-                i = i + 4 + rel_close + 3;
+        } else if text[i..].starts_with("<!--") {
+            if let Some(rel_close) = text[i + 4..].find("-->") {
+                let close_end = i + 4 + rel_close + 3;
+                push_redacted_span(&mut out, &text[i..close_end]);
+                i = close_end;
             } else {
-                break;
+                let line_end = text[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
+                i = line_end;
             }
-        } else if let Some(ch) = line[i..].chars().next() {
+        } else if let Some(ch) = text[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -2644,6 +2872,20 @@ fn strip_inline_code_and_html_comments(line: &str) -> String {
     }
 
     out
+}
+
+/// Emits non-word separators around a stripped span while preserving `\n` count so line indices
+/// stay aligned with `is_indented`.
+fn push_redacted_span(out: &mut String, span: &str) {
+    out.push_str(" | ");
+    let mut saw_newline = false;
+    for _ in span.matches('\n') {
+        out.push('\n');
+        saw_newline = true;
+    }
+    if saw_newline {
+        out.push_str(" | ");
+    }
 }
 
 fn find_closing_backtick_run(bytes: &[u8], start: usize, target_len: usize) -> Option<usize> {
@@ -4115,7 +4357,8 @@ mod tests {
         assert_eq!(res.rejections, []);
 
         // 6. lineage self-loop & decompose idempotency companion lineage check.
-        let child_ctx = MarkerVerificationContext::for_issue_body(&author_bot, 50);
+        let child_ctx = MarkerVerificationContext::for_issue_body(&author_bot, 50)
+            .with_expected_idempotency_key("decompose:42:dec-42-1a2b3c4d:c1");
         let self_loop = "<!-- fabrica:lineage v=1 parent=#50 root=#10 depth=2 -->";
         let res =
             extract_verified_markers(self_loop, MarkerSurface::IssueBody, &child_ctx, &policy);
@@ -4162,11 +4405,310 @@ mod tests {
 
         let sec_body = "<!-- fabrica:security-finding v=1 fp=3a7f9c12e4b081d2 category=injection severity=high workflow=security_review -->\n\
                         <!-- fabrica:idempotency v=1 key=security-finding:3a7f9c12e4b081d2 -->\n";
-        let adv_ctx = MarkerVerificationContext::for_security_advisory(&author_bot);
+        let adv_ctx = MarkerVerificationContext::for_security_advisory(&author_bot)
+            .with_expected_finding_fp("3a7f9c12e4b081d2")
+            .with_expected_idempotency_key("security-finding:3a7f9c12e4b081d2");
         let res =
             extract_verified_markers(sec_body, MarkerSurface::SecurityAdvisory, &adv_ctx, &policy);
         assert_eq!(res.markers.len(), 2);
         assert_eq!(res.rejections, []);
+    }
+
+    #[test]
+    fn extract_verified_markers_fails_closed_when_mandatory_step5_evidence_is_absent_or_wrong_surface()
+     {
+        let policy =
+            TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"]);
+        let author_bot =
+            MarkerActor::new("octo-agent-alejandro[bot]").with_user_type(ActorUserType::Bot);
+        let maintainer = MarkerActor::new("timfpark")
+            .with_user_type(ActorUserType::User)
+            .with_collaborator_permission(CollaboratorPermission::Admin);
+        let t0 = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = DateTime::parse_from_rfc3339("2026-12-13T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let trusted_proposals = vec!["dec-42-1a2b3c4d".to_string()];
+
+        // 1. decomposition-declined requires trusted_proposal_ids evidence and an exact match.
+        let decline_nonexistent = "<!-- fabrica:decomposition-declined v=1 proposal=dec-42-nonexistent issue_hash=111111111111 adr_hash=222222222222 by=timfpark at=2026-12-13T10:05:00Z -->";
+        let decline_valid = "<!-- fabrica:decomposition-declined v=1 proposal=dec-42-1a2b3c4d issue_hash=111111111111 adr_hash=222222222222 by=timfpark at=2026-12-13T10:05:00Z -->";
+        let bare_issue_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 42);
+        let res = extract_verified_markers(
+            decline_nonexistent,
+            MarkerSurface::IssueComment,
+            &bare_issue_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let proposal_ctx = bare_issue_ctx
+            .clone()
+            .with_trusted_proposal_ids(&trusted_proposals);
+        let res = extract_verified_markers(
+            decline_nonexistent,
+            MarkerSurface::IssueComment,
+            &proposal_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let res = extract_verified_markers(
+            decline_valid,
+            MarkerSurface::IssueComment,
+            &proposal_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // 2. security-finding requires an independently supplied expected_finding_fp.
+        let sec_body = "<!-- fabrica:security-finding v=1 fp=3a7f9c12e4b081d2 category=injection severity=high workflow=security_review -->\n\
+                        <!-- fabrica:idempotency v=1 key=security-finding:3a7f9c12e4b081d2 -->\n";
+        let bare_adv_ctx = MarkerVerificationContext::for_security_advisory(&author_bot)
+            .with_expected_idempotency_key("security-finding:3a7f9c12e4b081d2");
+        let res = extract_verified_markers(
+            sec_body,
+            MarkerSurface::SecurityAdvisory,
+            &bare_adv_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(res.rejections.len(), 2);
+        assert!(
+            res.rejections
+                .iter()
+                .all(|r| r.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
+
+        let wrong_fp_ctx = bare_adv_ctx
+            .clone()
+            .with_expected_finding_fp("0000000000000000");
+        let res = extract_verified_markers(
+            sec_body,
+            MarkerSurface::SecurityAdvisory,
+            &wrong_fp_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(res.rejections.len(), 2);
+        assert!(
+            res.rejections
+                .iter()
+                .all(|r| r.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
+
+        let ok_adv_ctx = bare_adv_ctx.with_expected_finding_fp("3a7f9c12e4b081d2");
+        let res = extract_verified_markers(
+            sec_body,
+            MarkerSurface::SecurityAdvisory,
+            &ok_adv_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 2);
+        assert_eq!(res.rejections, []);
+
+        // 3. Tier 2 human-* markers require active target evidence and strict post-dating.
+        let bare_human_ctx = MarkerVerificationContext::for_issue_comment(&maintainer, 42);
+        let cross_issue_cmd = "<!-- fabrica:human-approve v=1 proposal=dec-99-example -->";
+        let res = extract_verified_markers(
+            cross_issue_cmd,
+            MarkerSurface::IssueComment,
+            &bare_human_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        let matching_prefix_cmd = "<!-- fabrica:human-approve v=1 proposal=dec-42-1a2b3c4d -->";
+        let res = extract_verified_markers(
+            matching_prefix_cmd,
+            MarkerSurface::IssueComment,
+            &bare_human_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Missing proposal/comment timestamps rejected.
+        let no_ts_ctx = bare_human_ctx
+            .clone()
+            .with_trusted_proposal_ids(&trusted_proposals);
+        let res = extract_verified_markers(
+            matching_prefix_cmd,
+            MarkerSurface::IssueComment,
+            &no_ts_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Equal timestamp (comment_created_at == proposal_created_at) rejected; must strictly post-date.
+        let equal_ts_ctx = no_ts_ctx
+            .clone()
+            .with_proposal_created_at(t0)
+            .with_comment_created_at(t0);
+        let res = extract_verified_markers(
+            matching_prefix_cmd,
+            MarkerSurface::IssueComment,
+            &equal_ts_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Strictly post-dated with active proposal evidence succeeds.
+        let valid_human_proposal_ctx = no_ts_ctx
+            .with_proposal_created_at(t0)
+            .with_comment_created_at(t1);
+        let res = extract_verified_markers(
+            matching_prefix_cmd,
+            MarkerSurface::IssueComment,
+            &valid_human_proposal_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // Tier 2 head/id commands without active target evidence fail closed.
+        let head_cmd = format!("<!-- fabrica:human-override v=1 head={SHA_A} -->");
+        let res = extract_verified_markers(
+            &head_cmd,
+            MarkerSurface::IssueComment,
+            &bare_human_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+        let pr_human_ctx = MarkerVerificationContext::for_pr_comment(
+            &maintainer,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        );
+        let res =
+            extract_verified_markers(&head_cmd, MarkerSurface::PrComment, &pr_human_ctx, &policy);
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        let id_cmd = "<!-- fabrica:human-override v=1 id=gate-1 -->";
+        let res = extract_verified_markers(
+            id_cmd,
+            MarkerSurface::IssueComment,
+            &bare_human_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+        let id_human_ctx = bare_human_ctx.with_expected_target_binding("gate-1");
+        let res =
+            extract_verified_markers(id_cmd, MarkerSurface::IssueComment, &id_human_ctx, &policy);
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        // 4. idempotency requires expected_idempotency_key AND operation-specific surface + companion.
+        let child_body = "<!-- fabrica:idempotency v=1 key=decompose:42:dec-42-1a2b3c4d:c1 -->\n\
+                          <!-- fabrica:lineage v=1 parent=#42 root=#42 depth=1 -->\n";
+        let no_key_child_ctx = MarkerVerificationContext::for_issue_body(&author_bot, 50);
+        let res = extract_verified_markers(
+            child_body,
+            MarkerSurface::IssueBody,
+            &no_key_child_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.markers[0].known_kind, KnownMarkerKind::Lineage);
+        assert_eq!(res.rejections.len(), 1);
+        assert_eq!(res.rejections[0].marker_kind, "idempotency");
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Wrong surface for decompose:* even when expected_idempotency_key matches -> InvalidSurface.
+        let decompose_idemp =
+            "<!-- fabrica:idempotency v=1 key=decompose:42:dec-42-1a2b3c4d:c1 -->";
+        let pr_comment_decompose_ctx = MarkerVerificationContext::for_pr_comment(
+            &author_bot,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        )
+        .with_expected_idempotency_key("decompose:42:dec-42-1a2b3c4d:c1");
+        let res = extract_verified_markers(
+            decompose_idemp,
+            MarkerSurface::PrComment,
+            &pr_comment_decompose_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::InvalidSurface
+        );
+
+        // Wrong surface for security-finding:* even when expected_idempotency_key matches -> InvalidSurface.
+        let finding_idemp =
+            "<!-- fabrica:idempotency v=1 key=security-finding:3a7f9c12e4b081d2 -->";
+        let pr_comment_finding_ctx = MarkerVerificationContext::for_pr_comment(
+            &author_bot,
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+        )
+        .with_expected_idempotency_key("security-finding:3a7f9c12e4b081d2");
+        let res = extract_verified_markers(
+            finding_idemp,
+            MarkerSurface::PrComment,
+            &pr_comment_finding_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::InvalidSurface
+        );
+
+        // Backlog delimiter without authoritative backlog issue binding fails closed.
+        let bare_backlog_ctx = MarkerVerificationContext::new(&author_bot);
+        let res = extract_verified_markers(
+            "<!-- fabrica:backlog:start -->\n| # |\n<!-- fabrica:backlog:end -->\n",
+            MarkerSurface::BacklogBody,
+            &bare_backlog_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(res.rejections.len(), 2);
+        assert!(
+            res.rejections
+                .iter()
+                .all(|r| r.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
     }
 
     #[test]
@@ -4294,6 +4836,9 @@ mod tests {
         let examples_only = [
             "## Summary",
             "Example usage: `Closes #99` and ``Fixes #99`` and Closes`example`#99",
+            "Multiline example: `",
+            "Closes #99",
+            "`",
             "    Closes #99",
             "\tFixes #99",
             "<!-- Closes #99 -->",
@@ -4305,6 +4850,51 @@ mod tests {
         let ok = verify_trace_anchor(&examples_only, &ctx, &policy);
         assert_eq!(ok.rejections, []);
         assert_eq!(ok.anchor.as_ref().map(|a| a.issue), Some(42));
+
+        // Multiline CommonMark code spans across paragraph lines containing `Closes #42` MUST NOT
+        // mask a conflicting real `Closes #99`.
+        let multiline_code_span_conflict = [
+            "## Summary",
+            "Example: `",
+            "Closes #42",
+            "`",
+            "Double-tick example: ``",
+            "Fixes #42",
+            "``",
+            "Closes #99",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->"
+            ),
+        ]
+        .join("\n");
+        let multiline_conflict = verify_trace_anchor(&multiline_code_span_conflict, &ctx, &policy);
+        assert!(multiline_conflict.anchor.is_none());
+        assert_eq!(
+            multiline_conflict.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Unmatched backticks separated by a blank line (paragraph boundary) or escaped with `\`
+        // MUST NOT swallow a real conflicting `Closes #99`.
+        let paragraph_boundary_conflict = [
+            "Unmatched ` in first paragraph",
+            "",
+            "Escaped \\` backtick before real ref",
+            "Closes #99",
+            "Escaped \\` backtick after real ref",
+            "",
+            "Another unmatched ` in third paragraph",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->"
+            ),
+        ]
+        .join("\n");
+        let boundary_conflict = verify_trace_anchor(&paragraph_boundary_conflict, &ctx, &policy);
+        assert!(boundary_conflict.anchor.is_none());
+        assert_eq!(
+            boundary_conflict.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
     }
 
     #[test]
