@@ -697,22 +697,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         let _ = handle.await;
     }
 
-    let (stop_reason, exit_code) = match &run_result {
-        Err(AgentError::FatalConfig(_)) => (
-            RunnerStopReason::FatalError,
-            i32::from(CONFIG_ERROR_EXIT_CODE),
-        ),
-        Err(_) => (RunnerStopReason::FatalError, 1),
-        Ok(_) if *shutdown_rx.borrow() => (RunnerStopReason::Signal, 0),
-        Ok(CycleOutcome::UpdateAvailable { .. }) => (
-            RunnerStopReason::CompletedOnce,
-            i32::from(UPDATE_AVAILABLE_EXIT_CODE),
-        ),
-        Ok(_) if args.once => (RunnerStopReason::CompletedOnce, 0),
-        Ok(_) => (RunnerStopReason::Signal, 0),
-    };
+    let (stop_reason, exit_code) = classify_run_exit(&run_result, *shutdown_rx.borrow(), args.once);
     let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    heartbeat_reporter.emit_stopped(stop_reason, exit_code, uptime_ms, Utc::now());
+    heartbeat_reporter.emit_stopped(stop_reason, i32::from(exit_code), uptime_ms, Utc::now());
 
     if let Some(shipper) = shipper {
         shipper.shutdown_and_flush(Duration::from_secs(5)).await;
@@ -728,25 +715,44 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             eprintln!(
                 "origin/{update_default_branch} updated ({short_base} -> {short_remote}); exiting with code {UPDATE_AVAILABLE_EXIT_CODE} for restart."
             );
-            ExitCode::from(UPDATE_AVAILABLE_EXIT_CODE)
+            ExitCode::from(exit_code)
         }
-        Ok(_) => ExitCode::SUCCESS,
-        Err(err @ AgentError::FatalConfig(_)) => {
+        Ok(_) => ExitCode::from(exit_code),
+        Err(err @ AgentError::UnsupportedCapability(_)) => {
             eprintln!(
                 "{}",
                 outcome
                     .redactor
                     .redact(&format!("fatal_config_error: {err}"))
             );
-            ExitCode::from(CONFIG_ERROR_EXIT_CODE)
+            ExitCode::from(exit_code)
         }
         Err(err) => {
             eprintln!(
                 "{}",
                 outcome.redactor.redact(&format!("runner error: {err}"))
             );
-            ExitCode::FAILURE
+            ExitCode::from(exit_code)
         }
+    }
+}
+
+fn classify_run_exit(
+    run_result: &Result<CycleOutcome, AgentError>,
+    shutdown_requested: bool,
+    once: bool,
+) -> (RunnerStopReason, u8) {
+    match run_result {
+        Err(AgentError::UnsupportedCapability(_)) => {
+            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
+        }
+        Err(_) => (RunnerStopReason::FatalError, 1),
+        Ok(_) if shutdown_requested => (RunnerStopReason::Signal, 0),
+        Ok(CycleOutcome::UpdateAvailable { .. }) => {
+            (RunnerStopReason::CompletedOnce, UPDATE_AVAILABLE_EXIT_CODE)
+        }
+        Ok(_) if once => (RunnerStopReason::CompletedOnce, 0),
+        Ok(_) => (RunnerStopReason::Signal, 0),
     }
 }
 
@@ -788,5 +794,91 @@ async fn handle_init(args: &InitArgs) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabrica_core::agent::AgentPortError;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        records: Mutex<Vec<LogRecord>>,
+    }
+
+    impl TelemetrySink for RecordingSink {
+        fn emit(&self, record: LogRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    #[test]
+    fn classify_run_exit_distinguishes_unsupported_capability_from_ordinary_config_errors() {
+        let capability_err: Result<CycleOutcome, AgentError> = Err(
+            AgentError::UnsupportedCapability("blockedBy unsupported".into()),
+        );
+        assert_eq!(
+            classify_run_exit(&capability_err, false, false),
+            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
+        );
+
+        let yaml_err: Result<CycleOutcome, AgentError> =
+            Err(AgentError::FatalConfig("invalid YAML".into()));
+        assert_eq!(
+            classify_run_exit(&yaml_err, false, false),
+            (RunnerStopReason::FatalError, 1)
+        );
+
+        let port_err: Result<CycleOutcome, AgentError> =
+            Err(AgentError::Port(AgentPortError::GitHub("502".into())));
+        assert_eq!(
+            classify_run_exit(&port_err, false, false),
+            (RunnerStopReason::FatalError, 1)
+        );
+
+        let update_available = Ok(CycleOutcome::UpdateAvailable {
+            baseline_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            remote_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        });
+        assert_eq!(
+            classify_run_exit(&update_available, false, false),
+            (RunnerStopReason::CompletedOnce, UPDATE_AVAILABLE_EXIT_CODE)
+        );
+
+        // Verify `runner.stopped` telemetry records matching exit codes for both error kinds.
+        let sink = Arc::new(RecordingSink::default());
+        let reporter = HeartbeatReporter::new(
+            sink.clone(),
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            CorrelationContext {
+                agent: "agent-alpha".into(),
+                repo: "acme/demo".into(),
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            "0.1.0",
+            detect_host_profile(),
+            30,
+            60,
+            Some(2),
+        );
+
+        let (cap_reason, cap_code) = classify_run_exit(&capability_err, false, false);
+        reporter.emit_stopped(cap_reason, i32::from(cap_code), 100, Utc::now());
+
+        let (cfg_reason, cfg_code) = classify_run_exit(&yaml_err, false, false);
+        reporter.emit_stopped(cfg_reason, i32::from(cfg_code), 200, Utc::now());
+
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].event, events::RUNNER_STOPPED);
+        assert_eq!(
+            records[0].fields["exit_code"],
+            json!(i32::from(CONFIG_ERROR_EXIT_CODE))
+        );
+        assert_eq!(records[1].event, events::RUNNER_STOPPED);
+        assert_eq!(records[1].fields["exit_code"], json!(1));
     }
 }

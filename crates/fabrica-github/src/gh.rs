@@ -3006,36 +3006,44 @@ fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
                 seg.as_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case("blockedBy"))
             });
-            let err_type = err.error_type.as_deref();
-            let is_transient_server_type = err_type.is_some_and(|t| {
-                t.eq_ignore_ascii_case("INTERNAL") || t.eq_ignore_ascii_case("SERVICE_UNAVAILABLE")
-            });
-
-            if is_transient_server_type {
+            if !(path_mentions_blocked_by || mentions_blocked_by) {
                 return false;
             }
-            if err_type.is_some_and(|t| t.eq_ignore_ascii_case("undefinedField"))
-                && (path_mentions_blocked_by || mentions_blocked_by)
-            {
+
+            let err_type = err.error_type.as_deref();
+            if err_type.is_some_and(|t| t.eq_ignore_ascii_case("undefinedField")) {
                 return true;
             }
-            if path_mentions_blocked_by {
-                return true;
+
+            let is_non_capability_type = err_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("INTERNAL")
+                    || t.eq_ignore_ascii_case("SERVICE_UNAVAILABLE")
+                    || t.eq_ignore_ascii_case("RATE_LIMITED")
+                    || t.eq_ignore_ascii_case("TIMEOUT")
+                    || t.eq_ignore_ascii_case("FORBIDDEN")
+                    || t.eq_ignore_ascii_case("UNAUTHORIZED")
+                    || t.eq_ignore_ascii_case("NOT_FOUND")
+                    || t.eq_ignore_ascii_case("INSUFFICIENT_SCOPES")
+            });
+            if is_non_capability_type {
+                return false;
             }
-            mentions_blocked_by
-                && [
-                    "doesn't exist",
-                    "does not exist",
-                    "cannot query field",
-                    "unknown field",
-                    "not supported",
-                    "unsupported",
-                    "not implemented",
-                    "not enabled",
-                    "not available",
-                ]
-                .iter()
-                .any(|needle| msg_lower.contains(needle))
+
+            [
+                "doesn't exist",
+                "does not exist",
+                "cannot query field",
+                "unknown field",
+                "not supported",
+                "unsupported",
+                "not implemented",
+                "not enabled",
+            ]
+            .iter()
+            .any(|needle| msg_lower.contains(needle))
+                || (mentions_blocked_by
+                    && msg_lower.contains("not available")
+                    && !msg_lower.contains("temporarily"))
         })
 }
 
@@ -5073,9 +5081,18 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"{"data":{"repository":{"owner":{"__typename":"User"},"issues":{"nodes":[{"blockedBy":null}]}}}}"#,
         );
+        let feature_not_enabled = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"Issue dependencies are not enabled on this host"}]}"#,
+        );
 
         let client = GhClient::with_executor(
-            MockGhExecutor::new(vec![undefined_field, rest_repo_org, null_blocked_by]),
+            MockGhExecutor::new(vec![
+                undefined_field,
+                rest_repo_org,
+                null_blocked_by,
+                feature_not_enabled,
+            ]),
             None,
             SecretRedactor::new(),
         )
@@ -5105,6 +5122,19 @@ X-RateLimit-Remaining: 4990\r\n\
                 .as_deref()
                 .is_some_and(|r| r.contains("null"))
         );
+
+        let disabled_caps = client
+            .probe_work_graph_capabilities("acme/disabled-host")
+            .await
+            .unwrap();
+        assert_eq!(disabled_caps.repo_owner_type, RepoOwnerType::Organization);
+        assert!(!disabled_caps.blocked_by);
+        assert!(
+            disabled_caps
+                .blocked_by_unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("not enabled"))
+        );
     }
 
     #[tokio::test]
@@ -5117,9 +5147,32 @@ X-RateLimit-Remaining: 4990\r\n\
             "",
             r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository"}]}"#,
         );
+        let field_timeout = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"TIMEOUT","path":["repository","issues","nodes",0,"blockedBy"],"message":"Resolver timed out"}]}"#,
+        );
+        let field_rate_limited = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"RATE_LIMITED","path":["repository","issues","nodes",0,"blockedBy"],"message":"API rate limit exceeded"}]}"#,
+        );
+        let field_untyped_operational = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"Something went wrong while executing your query"}]}"#,
+        );
+        let field_service_unavailable = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"SERVICE_UNAVAILABLE","path":["repository","issues","nodes",0,"blockedBy"],"message":"blockedBy backend is not available"}]}"#,
+        );
 
         let client = GhClient::with_executor(
-            MockGhExecutor::new(vec![repo_forbidden, repo_not_found]),
+            MockGhExecutor::new(vec![
+                repo_forbidden,
+                repo_not_found,
+                field_timeout,
+                field_rate_limited,
+                field_untyped_operational,
+                field_service_unavailable,
+            ]),
             None,
             SecretRedactor::new(),
         )
@@ -5148,5 +5201,27 @@ X-RateLimit-Remaining: 4990\r\n\
                 ..
             }
         ));
+
+        for repo in [
+            "acme/timeout",
+            "acme/rate-limited",
+            "acme/untyped-operational",
+            "acme/service-unavailable",
+        ] {
+            let err = client
+                .probe_work_graph_capabilities(repo)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GhError::ApiStatus {
+                        status_code: 422,
+                        ..
+                    }
+                ),
+                "field-scoped operational error on '{repo}' must propagate, got {err:?}"
+            );
+        }
     }
 }
