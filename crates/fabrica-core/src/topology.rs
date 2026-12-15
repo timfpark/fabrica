@@ -4,9 +4,9 @@ use crate::telemetry::{
     DEFAULT_WORKFLOW, LogRecord, WorkflowId, deserialize_workflow_or_default, event_fields, events,
 };
 use crate::telemetry_api::{
-    Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
-    TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, is_pr_review_claim,
-    merge_intervals, ms_to_dt, subtract_intervals, sum_intervals_ms,
+    CiWindow, Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
+    TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, extract_ci_window,
+    is_pr_review_claim, merge_intervals, ms_to_dt, subtract_intervals, sum_intervals_ms,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1423,12 +1423,25 @@ pub(crate) fn correlate_local_gate_repairs(runner_events: &[LogRecord]) -> Vec<O
     origins
 }
 
+fn is_pre_ci_event_at_same_ts(ev: &LogRecord) -> bool {
+    match ev.event.as_str() {
+        events::COPILOT_COMPLETED | events::COMMAND_COMPLETED | events::PR_OPENED => true,
+        events::WORK_CLAIMED => !is_pr_review_claim(ev),
+        events::STAGE_TRANSITION => {
+            let to = ev.fields.get("to").and_then(Value::as_str);
+            let from = ev.fields.get("from").and_then(Value::as_str);
+            from != Some("remote_ci") && !matches!(to, Some("ci_fix" | "followup"))
+        }
+        _ => false,
+    }
+}
+
 /// Applies the snapshot cutoff (`window_end_ms`, retaining explicit post-merge Stage 7
 /// `followup` events for merged `feature_delivery` issues), deduplicates repeated PR
-/// `ci.run.completed` observations of the same run, orders explicit CI intervals
-/// chronologically at their completion time so historical Tier 2 CI observations precede
-/// their claim without leaking into preceding visits, and attaches local-gate repair
-/// correlation metadata.
+/// `ci.run.completed` observations of the same run (including zero-duration check completions),
+/// orders explicit CI windows chronologically at their completion time so historical Tier 2 CI
+/// observations precede their claim without leaking into preceding visits, and attaches
+/// local-gate repair correlation metadata.
 fn prepare_events_for_attribution<'a>(
     runner_events: &'a [LogRecord],
     is_feature_delivery: bool,
@@ -1487,19 +1500,20 @@ fn prepare_events_for_attribution<'a>(
         }
     }
 
-    // 2. Deduplicate repeated PR `ci.run.completed` replays while preserving advancing
-    //    same-SHA CI snapshots (e.g. Stage 5 transient-flake job reruns where previously
-    //    passing checks retain the earlier `ci_started_at` while `ci_completed_at` advances),
-    //    and chronologically place explicit CI intervals at `iv.end_ms` (keeping all non-CI
-    //    events in exact order).
-    let mut ordered: Vec<(i64, u8, usize, &'a LogRecord, bool)> = Vec::with_capacity(scoped.len());
-    let mut seen_pr_ci: Vec<(Interval, Option<String>, Option<String>)> = Vec::new();
+    // 2. Deduplicate repeated PR `ci.run.completed` replays (including valid zero-duration
+    //    check completions) while preserving advancing same-SHA CI snapshots (e.g. Stage 5
+    //    transient-flake job reruns where previously passing checks retain the earlier
+    //    `ci_started_at` while `ci_completed_at` advances), and chronologically place CI
+    //    completions at `win.end_ms` (keeping all non-CI events in exact relative order).
+    let mut non_ci: Vec<(i64, usize, &'a LogRecord)> = Vec::with_capacity(scoped.len());
+    let mut pr_ci: Vec<(i64, usize, &'a LogRecord, bool)> = Vec::new();
+    let mut seen_pr_ci: Vec<(CiWindow, Option<String>, Option<String>)> = Vec::new();
     for (orig_idx, ev) in scoped.into_iter().enumerate() {
         let ev_ms = ev.ts.timestamp_millis();
         if is_feature_delivery
             && ev.event == events::CI_RUN_COMPLETED
             && !is_main_baseline_ci(ev)
-            && let Some(iv) = extract_ci_interval(ev)
+            && let Some(win) = extract_ci_window(ev)
         {
             let head_sha = ev
                 .head_sha
@@ -1508,50 +1522,68 @@ fn prepare_events_for_attribution<'a>(
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase);
             let outcome = non_empty_field(ev, "outcome").map(|s| s.to_ascii_lowercase());
-            let is_dup = seen_pr_ci.iter().any(|(prev_iv, prev_sha, prev_outcome)| {
+            let is_dup = seen_pr_ci.iter().any(|(prev_win, prev_sha, prev_outcome)| {
                 let same_outcome =
                     prev_outcome.is_none() || outcome.is_none() || prev_outcome == &outcome;
-                let exact_interval = *prev_iv == iv
+                let exact_window = *prev_win == win
                     && same_outcome
                     && (prev_sha.is_none() || head_sha.is_none() || prev_sha == &head_sha);
                 let same_sha_subsumed = prev_sha.is_some()
                     && prev_sha == &head_sha
                     && same_outcome
-                    && prev_iv.start_ms < iv.end_ms
-                    && iv.start_ms < prev_iv.end_ms
-                    && iv.end_ms <= prev_iv.end_ms;
-                exact_interval || same_sha_subsumed
+                    && prev_win.start_ms <= win.end_ms
+                    && win.start_ms <= prev_win.end_ms
+                    && win.end_ms <= prev_win.end_ms;
+                exact_window || same_sha_subsumed
             });
             if is_dup {
                 continue;
             }
-            let is_advancing_same_sha_rerun = seen_pr_ci.iter().any(|(prev_iv, prev_sha, _)| {
+            let is_advancing_same_sha_rerun = seen_pr_ci.iter().any(|(prev_win, prev_sha, _)| {
                 prev_sha.is_some()
                     && prev_sha == &head_sha
-                    && prev_iv.start_ms < iv.end_ms
-                    && iv.start_ms < prev_iv.end_ms
-                    && iv.end_ms > prev_iv.end_ms
+                    && prev_win.start_ms <= win.end_ms
+                    && win.start_ms <= prev_win.end_ms
+                    && win.end_ms > prev_win.end_ms
             });
-            seen_pr_ci.push((iv, head_sha, outcome));
-            ordered.push((
-                iv.end_ms.min(window_end_ms),
-                0,
+            seen_pr_ci.push((win, head_sha, outcome));
+            pr_ci.push((
+                win.end_ms.min(window_end_ms),
                 orig_idx,
                 ev,
                 is_advancing_same_sha_rerun,
             ));
         } else {
-            ordered.push((ev_ms, 1, orig_idx, ev, false));
+            non_ci.push((ev_ms, orig_idx, ev));
         }
     }
-    ordered.sort_by_key(|(eff_ms, prio, idx, _, _)| (*eff_ms, *prio, *idx));
+    non_ci.sort_by_key(|(ev_ms, idx, _)| (*ev_ms, *idx));
+    pr_ci.sort_by_key(|(eff_ms, idx, _, _)| (*eff_ms, *idx));
+
+    let mut ordered: Vec<(&'a LogRecord, bool)> = Vec::with_capacity(non_ci.len() + pr_ci.len());
+    let mut ci_iter = pr_ci.into_iter().peekable();
+    for (non_ci_ms, _, non_ci_ev) in non_ci {
+        while let Some(&(ci_eff_ms, _, _, _)) = ci_iter.peek() {
+            if ci_eff_ms < non_ci_ms
+                || (ci_eff_ms == non_ci_ms && !is_pre_ci_event_at_same_ts(non_ci_ev))
+            {
+                let Some((_, _, ci_ev, is_advancing)) = ci_iter.next() else {
+                    break;
+                };
+                ordered.push((ci_ev, is_advancing));
+            } else {
+                break;
+            }
+        }
+        ordered.push((non_ci_ev, false));
+    }
+    for (_, _, ci_ev, is_advancing) in ci_iter {
+        ordered.push((ci_ev, is_advancing));
+    }
 
     // 3. Correlate pre-push local-gate repair transitions/executions back to their
     //    originating write stage across the deduplicated, chronologically ordered stream.
-    let ordered_records: Vec<LogRecord> = ordered
-        .iter()
-        .map(|(_, _, _, ev, _)| (*ev).clone())
-        .collect();
+    let ordered_records: Vec<LogRecord> = ordered.iter().map(|(ev, _)| (*ev).clone()).collect();
     let repair_origins = if is_feature_delivery {
         correlate_local_gate_repairs(&ordered_records)
     } else {
@@ -1562,7 +1594,7 @@ fn prepare_events_for_attribution<'a>(
         .into_iter()
         .zip(repair_origins)
         .map(
-            |((_, _, _, ev, is_advancing_same_sha_rerun), local_repair_origin)| PreparedEvent {
+            |((ev, is_advancing_same_sha_rerun), local_repair_origin)| PreparedEvent {
                 ev,
                 local_repair_origin,
                 is_advancing_same_sha_rerun,
@@ -1832,7 +1864,7 @@ fn attribute_feature_delivery_backward_loops(
             }
             events::CI_RUN_COMPLETED => {
                 if !is_main_baseline_ci(ev) {
-                    let ci_end_ms = extract_ci_interval(ev).map_or(ev_ms, |iv| iv.end_ms);
+                    let ci_end_ms = extract_ci_window(ev).map_or(ev_ms, |win| win.end_ms);
                     if let Some(cur) = &mut open {
                         if matches!(cur.loop_id, LOOP_CI_FIX | LOOP_CONFLICT_RESOLUTION)
                             && ci_end_ms >= cur.started_ms
@@ -3268,25 +3300,25 @@ pub(crate) fn attribute_unit_with_waits(
                 if is_main_baseline_ci(ev) {
                     continue;
                 }
-                let ci_iv = extract_ci_interval(ev);
+                let ci_win = extract_ci_window(ev);
                 // Ignore overlapping/stale CI runs from an earlier commit that began before
                 // the current active visit or finished at or before an already-reached node,
                 // while preserving advancing same-SHA reruns (e.g. Stage 5 transient-flake
                 // reruns whose `earliest_start` reflects an earlier passing check).
-                if let (Some(cur), Some(iv)) = (&current_visit, ci_iv)
-                    && iv.start_ms < cur.started_ms
-                    && !(prep.is_advancing_same_sha_rerun && iv.end_ms > cur.last_event_ms)
+                if let (Some(cur), Some(win)) = (&current_visit, ci_win)
+                    && win.start_ms < cur.started_ms
+                    && !(prep.is_advancing_same_sha_rerun && win.end_ms > cur.last_event_ms)
                 {
                     continue;
                 }
                 if current_visit.is_none()
-                    && let (Some(node_ms), Some(iv)) = (last_node_ms, ci_iv)
-                    && iv.end_ms <= node_ms
+                    && let (Some(node_ms), Some(win)) = (last_node_ms, ci_win)
+                    && win.end_ms <= node_ms
                 {
                     continue;
                 }
-                let ci_start = ci_iv.map_or(ev_ms, |iv| iv.start_ms);
-                let ci_end = ci_iv.map_or(ev_ms, |iv| iv.end_ms);
+                let ci_start = ci_win.map_or(ev_ms, |win| win.start_ms);
+                let ci_end = ci_win.map_or(ev_ms, |win| win.end_ms);
                 let transition_ms = if let Some(prev) = current_visit.take() {
                     let close_at = if ci_start < prev.started_ms && prep.is_advancing_same_sha_rerun
                     {
@@ -5956,171 +5988,194 @@ mod tests {
         let mut c_ci_watch = base_corr(author, Some(Stage::CiFix.into()), Some(442), Some(511));
         c_ci_watch.head_sha = Some(sha_v2.clone());
 
-        let runner_events = vec![
-            ev(
-                events::WORK_CLAIMED,
-                &c_impl,
-                "2026-12-15T10:05:00Z",
-                json!({"tier": 3}),
+        for (ci_started_at, ci_completed_at, wait_ms, expected_ci_wait_ms) in [
+            (
+                "2026-12-15T10:18:00.000Z",
+                "2026-12-15T10:21:00.000Z",
+                180_000u64,
+                180_000u64,
             ),
-            ev(
-                events::STAGE_TRANSITION,
-                &c_impl,
-                "2026-12-15T10:05:00Z",
-                json!({"from": null, "to": "implementation"}),
+            (
+                "2026-12-15T10:18:00.000Z",
+                "2026-12-15T10:18:00.000Z",
+                0u64,
+                0u64,
             ),
-            ev(
-                events::COPILOT_COMPLETED,
-                &c_impl,
-                "2026-12-15T10:08:00Z",
-                json!({"duration_ms": 180_000}),
-            ),
-            ev(
-                events::PR_OPENED,
-                &c_impl,
-                "2026-12-15T10:08:00Z",
-                json!({}),
-            ),
-            ev(
-                events::REVIEW_SUBMITTED,
-                &c_rev,
-                "2026-12-15T10:12:00Z",
-                json!({"verdict": "REQUEST_CHANGES"}),
-            ),
-            // Feedback push (no `pr.opened` event because PR is already open):
-            ev(
-                events::STAGE_TRANSITION,
-                &c_fb,
-                "2026-12-15T10:15:00Z",
-                json!({"from": null, "to": "feedback"}),
-            ),
-            ev(
-                events::COPILOT_COMPLETED,
-                &c_fb,
-                "2026-12-15T10:17:00Z",
-                json!({"duration_ms": 120_000}),
-            ),
-            ev(
-                events::COMMAND_COMPLETED,
-                &c_fb,
-                "2026-12-15T10:18:00Z",
-                json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
-            ),
-            // Tier 2 reviewer claims PR at 10:23:00 BEFORE emitting its historical CI observation
-            // covering [10:18:00, 10:21:00].
-            ev(
-                events::WORK_CLAIMED,
-                &c_rev,
-                "2026-12-15T10:23:00Z",
-                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
-            ),
-            ev(
-                events::CI_RUN_COMPLETED,
-                &c_rev,
-                "2026-12-15T10:23:01Z",
-                json!({
-                    "branch_context": "pr",
-                    "source": "tier2_review_claim",
-                    "ci_started_at": "2026-12-15T10:18:00.000Z",
-                    "ci_completed_at": "2026-12-15T10:21:00.000Z",
-                    "wait_ms": 180_000,
-                    "outcome": "passed"
-                }),
-            ),
-            ev(
-                events::COPILOT_COMPLETED,
-                &c_rev,
-                "2026-12-15T10:25:00Z",
-                json!({"duration_ms": 120_000}),
-            ),
-            ev(
-                events::REVIEW_SUBMITTED,
-                &c_rev,
-                "2026-12-15T10:25:00Z",
-                json!({"verdict": "APPROVE"}),
-            ),
-            // Stage 5b replays the exact same CI interval after approval (with `current_visit == None`).
-            ev(
-                events::CI_RUN_COMPLETED,
-                &c_ci_watch,
-                "2026-12-15T10:25:30Z",
-                json!({
-                    "branch_context": "pr",
-                    "ci_started_at": "2026-12-15T10:18:00.000Z",
-                    "ci_completed_at": "2026-12-15T10:21:00.000Z",
-                    "wait_ms": 180_000,
-                    "outcome": "passed"
-                }),
-            ),
-            ev(
-                events::PR_MERGED,
-                &c_impl,
-                "2026-12-15T10:26:00Z",
-                json!({}),
-            ),
-        ];
+        ] {
+            let runner_events = vec![
+                ev(
+                    events::WORK_CLAIMED,
+                    &c_impl,
+                    "2026-12-15T10:05:00Z",
+                    json!({"tier": 3}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c_impl,
+                    "2026-12-15T10:05:00Z",
+                    json!({"from": null, "to": "implementation"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_impl,
+                    "2026-12-15T10:08:00Z",
+                    json!({"duration_ms": 180_000}),
+                ),
+                ev(
+                    events::PR_OPENED,
+                    &c_impl,
+                    "2026-12-15T10:08:00Z",
+                    json!({}),
+                ),
+                ev(
+                    events::REVIEW_SUBMITTED,
+                    &c_rev,
+                    "2026-12-15T10:12:00Z",
+                    json!({"verdict": "REQUEST_CHANGES"}),
+                ),
+                // Feedback push (no `pr.opened` event because PR is already open):
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c_fb,
+                    "2026-12-15T10:15:00Z",
+                    json!({"from": null, "to": "feedback"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_fb,
+                    "2026-12-15T10:17:00Z",
+                    json!({"duration_ms": 120_000}),
+                ),
+                ev(
+                    events::COMMAND_COMPLETED,
+                    &c_fb,
+                    "2026-12-15T10:18:00Z",
+                    json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
+                ),
+                // Tier 2 reviewer claims PR at 10:23:00 BEFORE emitting its historical CI
+                // observation covering `[ci_started_at, ci_completed_at]`.
+                ev(
+                    events::WORK_CLAIMED,
+                    &c_rev,
+                    "2026-12-15T10:23:00Z",
+                    json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
+                ),
+                ev(
+                    events::CI_RUN_COMPLETED,
+                    &c_rev,
+                    "2026-12-15T10:23:01Z",
+                    json!({
+                        "branch_context": "pr",
+                        "source": "tier2_review_claim",
+                        "ci_started_at": ci_started_at,
+                        "ci_completed_at": ci_completed_at,
+                        "wait_ms": wait_ms,
+                        "outcome": "passed"
+                    }),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_rev,
+                    "2026-12-15T10:25:00Z",
+                    json!({"duration_ms": 120_000}),
+                ),
+                ev(
+                    events::REVIEW_SUBMITTED,
+                    &c_rev,
+                    "2026-12-15T10:25:00Z",
+                    json!({"verdict": "APPROVE"}),
+                ),
+                // Stage 5b replays the exact same CI window after approval (with
+                // `current_visit == None`).
+                ev(
+                    events::CI_RUN_COMPLETED,
+                    &c_ci_watch,
+                    "2026-12-15T10:25:30Z",
+                    json!({
+                        "branch_context": "pr",
+                        "ci_started_at": ci_started_at,
+                        "ci_completed_at": ci_completed_at,
+                        "wait_ms": wait_ms,
+                        "outcome": "passed"
+                    }),
+                ),
+                ev(
+                    events::PR_MERGED,
+                    &c_impl,
+                    "2026-12-15T10:26:00Z",
+                    json!({}),
+                ),
+            ];
 
-        let b = decompose_issue_timeline(&TimelineDecompositionInput {
-            issue_created_at: dt("2026-12-15T10:00:00Z"),
-            triage_completed_at: None,
-            merged_at: Some(dt("2026-12-15T10:26:00Z")),
-            closed_at: Some(dt("2026-12-15T10:26:00Z")),
-            as_of: None,
-            runner_events: runner_events.clone(),
-            github_events: Vec::new(),
-        });
+            let b = decompose_issue_timeline(&TimelineDecompositionInput {
+                issue_created_at: dt("2026-12-15T10:00:00Z"),
+                triage_completed_at: None,
+                merged_at: Some(dt("2026-12-15T10:26:00Z")),
+                closed_at: Some(dt("2026-12-15T10:26:00Z")),
+                as_of: None,
+                runner_events: runner_events.clone(),
+                github_events: Vec::new(),
+            });
 
-        assert_timeline_invariants(&b);
+            assert_timeline_invariants(&b);
+            assert_eq!(b.remote_ci_wait_ms, expected_ci_wait_ms);
+            assert_eq!(b.rework_remote_ci_wait_ms, expected_ci_wait_ms);
 
-        // Preceding `local_checks` visit must close at CI start (10:18), NOT swallow [10:18..10:21].
-        let local_check = b
-            .stage_executions
-            .iter()
-            .find(|e| e.node_id == "local_checks")
-            .expect("local_checks visit");
-        assert_eq!(local_check.started_at, dt("2026-12-15T10:17:00Z"));
-        assert_eq!(local_check.ended_at, dt("2026-12-15T10:18:00Z"));
-        assert_eq!(local_check.wall_clock_ms, 60_000);
-        assert_eq!(local_check.active_duration_ms, 60_000);
+            // Preceding `local_checks` visit must close at CI start (10:18), NOT swallow [10:18..10:21].
+            let local_check = b
+                .stage_executions
+                .iter()
+                .find(|e| e.node_id == "local_checks")
+                .expect("local_checks visit");
+            assert_eq!(local_check.started_at, dt("2026-12-15T10:17:00Z"));
+            assert_eq!(local_check.ended_at, dt("2026-12-15T10:18:00Z"));
+            assert_eq!(local_check.wall_clock_ms, 60_000);
+            assert_eq!(local_check.active_duration_ms, 60_000);
 
-        let edges: Vec<(&str, &str)> = b
-            .transitions
-            .iter()
-            .map(|t| (t.from_node.as_str(), t.to_node.as_str()))
-            .collect();
-        assert_eq!(
-            edges,
-            vec![
-                ("claim", "implementation"),
-                ("implementation", "remote_ci"),
-                ("remote_ci", "review"),
-                ("review", "feedback"),
-                ("feedback", "local_checks"),
-                ("local_checks", "remote_ci"),
-                ("remote_ci", "review_queue"),
-                ("review_queue", "review"),
-                ("review", "merge"),
-            ]
-        );
-        assert!(
-            !edges.contains(&("review", "remote_ci")),
-            "Stage 5b replay must not emit spurious backward review -> remote_ci edge"
-        );
+            let edges: Vec<(&str, &str)> = b
+                .transitions
+                .iter()
+                .map(|t| (t.from_node.as_str(), t.to_node.as_str()))
+                .collect();
+            assert_eq!(
+                edges,
+                vec![
+                    ("claim", "implementation"),
+                    ("implementation", "remote_ci"),
+                    ("remote_ci", "review"),
+                    ("review", "feedback"),
+                    ("feedback", "local_checks"),
+                    ("local_checks", "remote_ci"),
+                    ("remote_ci", "review_queue"),
+                    ("review_queue", "review"),
+                    ("review", "merge"),
+                ],
+                "unexpected edges for CI window [{ci_started_at}, {ci_completed_at}]"
+            );
+            assert!(
+                !edges.contains(&("review", "remote_ci")),
+                "Stage 5b replay must not emit spurious backward review -> remote_ci edge"
+            );
+            assert!(
+                edges.contains(&("review", "merge")),
+                "review -> merge edge must be preserved"
+            );
 
-        let proj = attribute_workflow_unit(&WorkflowUnitAttributionInput {
-            repo: "octo/demo".to_string(),
-            workflow: WorkflowId::feature_delivery(),
-            unit_key: "trace-442".to_string(),
-            issue_number: Some(442),
-            merged_at: Some(dt("2026-12-15T10:26:00Z")),
-            closed_at: Some(dt("2026-12-15T10:26:00Z")),
-            as_of: None,
-            runner_events,
-            github_events: Vec::new(),
-        });
-        assert_eq!(proj.stage_executions, b.stage_executions);
-        assert_eq!(proj.transitions, b.transitions);
-        assert_eq!(proj.loop_cycles, b.loop_cycles);
+            let proj = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+                repo: "octo/demo".to_string(),
+                workflow: WorkflowId::feature_delivery(),
+                unit_key: "trace-442".to_string(),
+                issue_number: Some(442),
+                merged_at: Some(dt("2026-12-15T10:26:00Z")),
+                closed_at: Some(dt("2026-12-15T10:26:00Z")),
+                as_of: None,
+                runner_events,
+                github_events: Vec::new(),
+            });
+            assert_eq!(proj.stage_executions, b.stage_executions);
+            assert_eq!(proj.transitions, b.transitions);
+            assert_eq!(proj.loop_cycles, b.loop_cycles);
+        }
     }
 
     #[test]

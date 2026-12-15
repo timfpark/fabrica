@@ -1889,9 +1889,32 @@ pub(crate) fn is_pr_review_claim(ev: &LogRecord) -> bool {
     target_is_pr || stage_is_review
 }
 
-pub(crate) fn extract_ci_interval(ev: &LogRecord) -> Option<Interval> {
+/// Inclusive-endpoint CI observation window (`end_ms >= start_ms`), preserving valid
+/// zero-duration check completions for chronological ordering and replay deduplication
+/// independently of positive-duration [`Interval`] wait accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CiWindow {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+}
+
+impl CiWindow {
+    pub(crate) fn new(start_ms: i64, end_ms: i64) -> Option<Self> {
+        if end_ms >= start_ms {
+            Some(Self { start_ms, end_ms })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn into_positive_interval(self) -> Option<Interval> {
+        Interval::new(self.start_ms, self.end_ms)
+    }
+}
+
+pub(crate) fn extract_ci_window(ev: &LogRecord) -> Option<CiWindow> {
     let ev_ms = ev.ts.timestamp_millis();
-    let explicit_interval = ev
+    let explicit_window = ev
         .fields
         .get(event_fields::CI_STARTED_AT)
         .and_then(serde_json::Value::as_str)
@@ -1903,10 +1926,10 @@ pub(crate) fn extract_ci_interval(ev: &LogRecord) -> Option<Interval> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
         )
         .and_then(|(start_dt, end_dt)| {
-            Interval::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
+            CiWindow::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
         });
 
-    explicit_interval.or_else(|| {
+    explicit_window.or_else(|| {
         // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks
         // for legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
         let wait_ms = ev
@@ -1917,8 +1940,12 @@ pub(crate) fn extract_ci_interval(ev: &LogRecord) -> Option<Interval> {
             .and_then(serde_json::Value::as_u64)?;
         let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
         let start = ev_ms.saturating_sub(wait_i64);
-        Interval::new(start, ev_ms)
+        CiWindow::new(start, ev_ms)
     })
+}
+
+pub(crate) fn extract_ci_interval(ev: &LogRecord) -> Option<Interval> {
+    extract_ci_window(ev).and_then(CiWindow::into_positive_interval)
 }
 
 pub(crate) fn collect_human_label_intervals(
