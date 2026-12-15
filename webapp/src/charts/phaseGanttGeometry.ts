@@ -27,6 +27,21 @@ export interface PhaseGanttHandoff {
   readonly spanIndex: number | null;
 }
 
+export interface PhaseGanttBoundaryEvent {
+  readonly ts: string;
+  readonly source: TimelineEntry["source"];
+  readonly event: string;
+  readonly actor: string | null;
+  readonly stage: string | null;
+}
+
+export interface PhaseGanttGapContext {
+  readonly prevPhaseLabel: string | null;
+  readonly nextPhaseLabel: string | null;
+  readonly boundaryEvents: ReadonlyArray<PhaseGanttBoundaryEvent>;
+  readonly totalBoundaryEventCount: number;
+}
+
 export interface PhaseGanttBar {
   readonly id: string;
   readonly index: number;
@@ -48,6 +63,7 @@ export interface PhaseGanttBar {
   readonly pauseReasons: ReadonlyArray<string>;
   readonly agents: ReadonlyArray<string>;
   readonly handoffs: ReadonlyArray<PhaseGanttHandoff>;
+  readonly gapContext: PhaseGanttGapContext | null;
 }
 
 export interface PhaseGanttTick {
@@ -94,6 +110,20 @@ export const DEFAULT_GANTT_VIEWBOX_HEIGHT = 64;
 export const DEFAULT_GANTT_BAR_HEIGHT = 30;
 export const DEFAULT_GANTT_MIN_SPAN_WIDTH = 12;
 export const DEFAULT_GANTT_TICK_COUNT = 5;
+
+/**
+ * Thresholds governing minimum-width expansion for `unattributed_gap` spans.
+ * Sub-second gaps (< 1s) and short negligible gaps (< 10s AND < 1% of total
+ * wall-clock duration) stay proportional so tiny slivers never bloat the Gantt
+ * chart; meaningful gaps (>= 10s or >= 1% of wall-clock) remain expanded for
+ * clickability.
+ */
+export const UNATTRIBUTED_GAP_SUBSECOND_MS = 1_000;
+export const UNATTRIBUTED_GAP_MEANINGFUL_DURATION_MS = 10_000;
+export const UNATTRIBUTED_GAP_MEANINGFUL_SHARE = 0.01;
+
+export const DEFAULT_GAP_BOUNDARY_WINDOW_MS = 1_000;
+export const DEFAULT_GAP_BOUNDARY_EVENT_LIMIT = 5;
 
 const BUCKET_META_MAP: ReadonlyMap<
   PhaseBucket,
@@ -148,6 +178,77 @@ function getBucketMeta(bucket: PhaseBucket): {
       shortLabel: bucket.replace(/_/g, " "),
     }
   );
+}
+
+function formatPhaseSpanLabel(span: NormalizedSpan): string {
+  const meta = getBucketMeta(span.bucket);
+  if (span.stage === null) {
+    return meta.label;
+  }
+  return `${meta.label} (${formatStageLabel(span.stage)})`;
+}
+
+function isHeartbeatEntry(entry: TimelineEntry): boolean {
+  return entry.event.trim().toLowerCase() === "runner.heartbeat";
+}
+
+function buildGapContext(
+  spanIndex: number,
+  spans: ReadonlyArray<NormalizedSpan>,
+  entries: ReadonlyArray<ParsedEntry>,
+): PhaseGanttGapContext {
+  const span = spans[spanIndex]!;
+  const prevSpan = spanIndex > 0 ? spans[spanIndex - 1]! : null;
+  const nextSpan = spanIndex + 1 < spans.length ? spans[spanIndex + 1]! : null;
+
+  const windowStart = span.startMs - DEFAULT_GAP_BOUNDARY_WINDOW_MS;
+  const windowEnd = span.endMs + DEFAULT_GAP_BOUNDARY_WINDOW_MS;
+  const matched: PhaseGanttBoundaryEvent[] = [];
+
+  for (const { entry, tsMs } of entries) {
+    if (tsMs < windowStart) {
+      continue;
+    }
+    if (tsMs > windowEnd) {
+      break;
+    }
+    if (isHeartbeatEntry(entry)) {
+      continue;
+    }
+    const rawActor = entry.agent_or_actor?.trim() ?? "";
+    const rawStage = entry.stage?.trim() ?? "";
+    matched.push({
+      ts: entry.ts,
+      source: entry.source,
+      event: entry.event,
+      actor: rawActor.length > 0 ? rawActor : null,
+      stage: rawStage.length > 0 ? rawStage : null,
+    });
+  }
+
+  return {
+    prevPhaseLabel: prevSpan !== null ? formatPhaseSpanLabel(prevSpan) : null,
+    nextPhaseLabel: nextSpan !== null ? formatPhaseSpanLabel(nextSpan) : null,
+    boundaryEvents: matched.slice(0, DEFAULT_GAP_BOUNDARY_EVENT_LIMIT),
+    totalBoundaryEventCount: matched.length,
+  };
+}
+
+function isExpandableSpan(
+  span: NormalizedSpan,
+  totalRawDuration: number,
+): boolean {
+  if (span.bucket !== "unattributed_gap") {
+    return true;
+  }
+  if (span.durationMs < UNATTRIBUTED_GAP_SUBSECOND_MS) {
+    return false;
+  }
+  if (span.durationMs >= UNATTRIBUTED_GAP_MEANINGFUL_DURATION_MS) {
+    return true;
+  }
+  const share = totalRawDuration > 0 ? span.durationMs / totalRawDuration : 0;
+  return share >= UNATTRIBUTED_GAP_MEANINGFUL_SHARE;
 }
 
 function parseSortedEntries(
@@ -451,13 +552,30 @@ function computeLaidOutSlots(
     }));
   }
 
-  const effectiveMinWidth = Math.min(
-    requestedMinSpanWidth,
-    viewBoxWidth / spans.length,
-  );
+  const expandableSlotIndices = new Set<number>();
+  for (let i = 0; i < rawSlots.length; i += 1) {
+    const slot = rawSlots[i]!;
+    if (
+      slot.kind === "span" &&
+      slot.spanIndex !== null &&
+      isExpandableSpan(spans[slot.spanIndex]!, totalRawDuration)
+    ) {
+      expandableSlotIndices.add(i);
+    }
+  }
 
-  // Iteratively lock span slots whose proportional width falls below
+  const effectiveMinWidth =
+    expandableSlotIndices.size > 0
+      ? Math.min(
+          requestedMinSpanWidth,
+          viewBoxWidth / expandableSlotIndices.size,
+        )
+      : 0;
+
+  // Iteratively lock expandable span slots whose proportional width falls below
   // `effectiveMinWidth`, then distribute remaining width across unlocked slots.
+  // Negligible `unattributed_gap` spans remain unlocked so they render at their
+  // honest proportional width instead of visually bloating the chart.
   const lockedIndices = new Map<number, number>();
   let unlockedIndices = rawSlots.map((_, idx) => idx);
   let remainingWidth = viewBoxWidth;
@@ -472,7 +590,7 @@ function computeLaidOutSlots(
 
     for (const idx of unlockedIndices) {
       const slot = rawSlots[idx]!;
-      if (slot.kind !== "span") {
+      if (!expandableSlotIndices.has(idx)) {
         nextUnlocked.push(idx);
         continue;
       }
@@ -505,8 +623,8 @@ function computeLaidOutSlots(
   // If all remaining unlocked slots have 0 duration (e.g. only 0ms gaps),
   // redistribute any leftover width equally across locked spans.
   const extraPerSpan =
-    unlockedDuration <= 0 && remainingWidth > 0 && spans.length > 0
-      ? remainingWidth / spans.length
+    unlockedDuration <= 0 && remainingWidth > 0 && lockedIndices.size > 0
+      ? remainingWidth / lockedIndices.size
       : 0;
 
   const laidOut: LaidOutSlot[] = [];
@@ -740,6 +858,10 @@ export function computePhaseGanttLayout(
       : [];
     const agents = collectSpanAgents(span, sortedEntries);
     const spanHandoffs = handoffsBySpan.get(slot.spanIndex) ?? [];
+    const gapContext =
+      span.bucket === "unattributed_gap"
+        ? buildGapContext(slot.spanIndex, normalizedSpans, sortedEntries)
+        : null;
 
     if (isHumanPause) {
       humanPauseCount += 1;
@@ -780,6 +902,7 @@ export function computePhaseGanttLayout(
       pauseReasons,
       agents,
       handoffs: spanHandoffs,
+      gapContext,
     });
   }
 

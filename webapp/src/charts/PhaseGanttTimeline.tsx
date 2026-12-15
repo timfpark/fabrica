@@ -9,6 +9,7 @@ import {
 import { computePhaseGanttLayout } from "./phaseGanttGeometry";
 import type {
   PhaseGanttBar,
+  PhaseGanttGapContext,
   PhaseSpan,
   TimelineEntry,
 } from "./phaseGanttGeometry";
@@ -31,6 +32,25 @@ const BUCKET_CLASS_MAP: Readonly<Record<PhaseBucket, string | undefined>> = {
   unattributed_gap: styles["phaseGap"],
 };
 
+function formatGapAdjacentSummary(
+  gapContext: PhaseGanttGapContext,
+): { readonly label: string; readonly text: string } | null {
+  const { prevPhaseLabel, nextPhaseLabel } = gapContext;
+  if (prevPhaseLabel !== null && nextPhaseLabel !== null) {
+    return {
+      label: "Between:",
+      text: `${prevPhaseLabel} → ${nextPhaseLabel}`,
+    };
+  }
+  if (prevPhaseLabel !== null) {
+    return { label: "After:", text: prevPhaseLabel };
+  }
+  if (nextPhaseLabel !== null) {
+    return { label: "Before:", text: nextPhaseLabel };
+  }
+  return null;
+}
+
 function formatBarTitle(bar: PhaseGanttBar): string {
   const phaseSummary =
     bar.stageLabel !== null ? `${bar.label} (${bar.stageLabel})` : bar.label;
@@ -39,6 +59,12 @@ function formatBarTitle(bar: PhaseGanttBar): string {
     `${formatDurationMs(bar.durationMs)} (${formatPercent(bar.share)})`,
     `${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`,
   ];
+  if (bar.gapContext !== null) {
+    const adjacent = formatGapAdjacentSummary(bar.gapContext);
+    if (adjacent !== null) {
+      parts.push(`${adjacent.label} ${adjacent.text}`);
+    }
+  }
   if (bar.isHumanPause && bar.pauseReasons.length > 0) {
     parts.push(`Human pause: ${bar.pauseReasons.join(", ")}`);
   }
@@ -102,6 +128,16 @@ export function PhaseGanttTimeline({
 
   const startTick = layout.ticks[0];
   const endTick = layout.ticks[layout.ticks.length - 1];
+  const activeGapAdjacent =
+    activeBar?.gapContext !== null && activeBar?.gapContext !== undefined
+      ? formatGapAdjacentSummary(activeBar.gapContext)
+      : null;
+  const hasActiveMetaRow =
+    activeBar !== null &&
+    (activeBar.isHumanPause ||
+      activeBar.agents.length > 0 ||
+      activeBar.handoffs.length > 0 ||
+      activeBar.compressed);
 
   return (
     <div className={styles["container"]} data-testid="phase-gantt-timeline">
@@ -280,32 +316,86 @@ export function PhaseGanttTimeline({
                   ) : null}
                 </div>
               </div>
-              <div className={styles["inspectorMetaRow"]}>
-                {activeBar.isHumanPause ? (
-                  <>
-                    {activeBar.pauseReasons.map((reason) => (
-                      <span key={reason} className={styles["pausePill"]}>
-                        {`Human pause: ${reason}`}
+              {hasActiveMetaRow ? (
+                <div className={styles["inspectorMetaRow"]}>
+                  {activeBar.isHumanPause ? (
+                    <>
+                      {activeBar.pauseReasons.map((reason) => (
+                        <span key={reason} className={styles["pausePill"]}>
+                          {`Human pause: ${reason}`}
+                        </span>
+                      ))}
+                    </>
+                  ) : null}
+                  {activeBar.agents.map((agent) => (
+                    <span key={agent} className={styles["agentPill"]}>
+                      {agent}
+                    </span>
+                  ))}
+                  {activeBar.handoffs.map((handoff) => (
+                    <span key={handoff.id} className={styles["handoffPill"]}>
+                      {`${handoff.label}: ${handoff.fromAgent} → ${handoff.toAgent}`}
+                    </span>
+                  ))}
+                  {activeBar.compressed ? (
+                    <span className={styles["inspectorHint"]}>
+                      Bar expanded to minimum clickable width
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {activeBar.gapContext !== null ? (
+                <div
+                  className={styles["gapDiagnostics"]}
+                  data-testid="phase-gantt-gap-diagnostics"
+                >
+                  {activeGapAdjacent !== null ? (
+                    <div className={styles["gapAdjacentRow"]}>
+                      <span className={styles["gapDiagnosticsLabel"]}>
+                        {`${activeGapAdjacent.label} `}
                       </span>
-                    ))}
-                  </>
-                ) : null}
-                {activeBar.agents.map((agent) => (
-                  <span key={agent} className={styles["agentPill"]}>
-                    {agent}
-                  </span>
-                ))}
-                {activeBar.handoffs.map((handoff) => (
-                  <span key={handoff.id} className={styles["handoffPill"]}>
-                    {`${handoff.label}: ${handoff.fromAgent} → ${handoff.toAgent}`}
-                  </span>
-                ))}
-                {activeBar.compressed ? (
-                  <span className={styles["inspectorHint"]}>
-                    Bar expanded to minimum clickable width
-                  </span>
-                ) : null}
-              </div>
+                      <span>{activeGapAdjacent.text}</span>
+                    </div>
+                  ) : null}
+                  <div className={styles["gapBoundaryRow"]}>
+                    <span className={styles["gapDiagnosticsLabel"]}>
+                      {"Boundary events (±1s): "}
+                    </span>
+                    {activeBar.gapContext.boundaryEvents.length > 0 ? (
+                      <ul
+                        className={styles["boundaryEventList"]}
+                        aria-label="Boundary events around unattributed gap"
+                      >
+                        {activeBar.gapContext.boundaryEvents.map((ev, idx) => (
+                          <li
+                            key={`${ev.ts}-${ev.source}-${ev.event}-${idx}`}
+                            className={styles["boundaryEventItem"]}
+                          >
+                            <span className={styles["boundaryEventName"]}>
+                              {ev.event}
+                            </span>
+                            {ev.actor !== null ? (
+                              <span className={styles["boundaryEventActor"]}>
+                                {` · ${ev.actor}`}
+                              </span>
+                            ) : null}
+                          </li>
+                        ))}
+                        {activeBar.gapContext.totalBoundaryEventCount >
+                        activeBar.gapContext.boundaryEvents.length ? (
+                          <li className={styles["boundaryEventMore"]}>
+                            {`+${activeBar.gapContext.totalBoundaryEventCount - activeBar.gapContext.boundaryEvents.length} more`}
+                          </li>
+                        ) : null}
+                      </ul>
+                    ) : (
+                      <span className={styles["inspectorHint"]}>
+                        No non-heartbeat events recorded within ±1s
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ) : null}
             </>
           ) : (
             <div className={styles["inspectorHeader"]}>

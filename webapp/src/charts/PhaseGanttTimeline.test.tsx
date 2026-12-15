@@ -4,6 +4,7 @@ import {
   computePhaseGanttLayout,
   DEFAULT_GANTT_MIN_SPAN_WIDTH,
   DEFAULT_GANTT_VIEWBOX_WIDTH,
+  DEFAULT_GAP_BOUNDARY_EVENT_LIMIT,
 } from "./phaseGanttGeometry";
 import type { PhaseSpan, TimelineEntry } from "./phaseGanttGeometry";
 import { PhaseGanttTimeline } from "./PhaseGanttTimeline";
@@ -278,6 +279,261 @@ describe("computePhaseGanttLayout", () => {
     expect(layout.bars[2]!.stageLabel).toBeNull();
     expect(layout.bars[3]!.stage).toBe("custom_verify");
     expect(layout.bars[3]!.stageLabel).toBe("Custom Verify");
+  });
+
+  it("keeps sub-second and negligible unattributed_gap spans proportional while expanding meaningful gaps", () => {
+    // 2-day timeline with:
+    // - 36ms sub-second unattributed_gap sliver
+    // - 4s negligible unattributed_gap (< 10s and < 1% of wall-clock)
+    // - 15s meaningful unattributed_gap (>= 10s)
+    // - 2-day human_wait
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:30:00.000Z",
+        duration_ms: 1_800_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:30:00.000Z",
+        end_at: "2026-12-10T09:30:00.036Z",
+        duration_ms: 36,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:30:00.036Z",
+        end_at: "2026-12-10T09:35:00.036Z",
+        duration_ms: 300_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:35:00.036Z",
+        end_at: "2026-12-10T09:35:04.036Z",
+        duration_ms: 4_000,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:35:04.036Z",
+        end_at: "2026-12-10T09:50:04.036Z",
+        duration_ms: 900_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:50:04.036Z",
+        end_at: "2026-12-10T09:50:19.036Z",
+        duration_ms: 15_000,
+      },
+      {
+        bucket: "human_wait",
+        start_at: "2026-12-10T09:50:19.036Z",
+        end_at: "2026-12-12T09:50:19.036Z",
+        duration_ms: 172_800_000,
+      },
+    ];
+
+    const layout = computePhaseGanttLayout(spans, [], {
+      viewBoxWidth: 800,
+      minSpanWidth: 12,
+    });
+
+    const subSecondGap = layout.bars[1]!;
+    const shortNegligibleGap = layout.bars[3]!;
+    const meaningfulGap = layout.bars[5]!;
+
+    // Tiny gaps are NOT inflated to minSpanWidth (12) and are not flagged compressed.
+    expect(subSecondGap.durationMs).toBe(36);
+    expect(subSecondGap.width).toBeLessThan(0.1);
+    expect(subSecondGap.compressed).toBe(false);
+
+    expect(shortNegligibleGap.durationMs).toBe(4_000);
+    expect(shortNegligibleGap.width).toBeLessThan(1);
+    expect(shortNegligibleGap.compressed).toBe(false);
+
+    // Meaningful (>= 10s) gap stays expanded to minSpanWidth for clickability.
+    expect(meaningfulGap.durationMs).toBe(15_000);
+    expect(meaningfulGap.width).toBeGreaterThanOrEqual(12);
+    expect(meaningfulGap.compressed).toBe(true);
+
+    // Exact gap totals are preserved in presentBuckets and totalSpanDurationMs.
+    const gapSummary = layout.presentBuckets.find(
+      (b) => b.bucket === "unattributed_gap",
+    );
+    expect(gapSummary?.totalDurationMs).toBe(36 + 4_000 + 15_000);
+    expect(gapSummary?.count).toBe(3);
+
+    // Bars remain contiguous and fill [0, 800].
+    let expectedX = 0;
+    for (const bar of layout.bars) {
+      expect(bar.x).toBeCloseTo(expectedX, 6);
+      expectedX += bar.width;
+    }
+    expect(expectedX).toBeCloseTo(800, 6);
+  });
+
+  it("expands a short unattributed_gap when it represents at least 1% of wall-clock duration", () => {
+    // 5s gap out of 400s total (1.25% >= 1%, raw proportional width = 10 < 12).
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        start_at: "2026-12-10T09:00:00Z",
+        end_at: "2026-12-10T09:03:00Z",
+        duration_ms: 180_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:03:00Z",
+        end_at: "2026-12-10T09:03:05Z",
+        duration_ms: 5_000,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:03:05Z",
+        end_at: "2026-12-10T09:06:40Z",
+        duration_ms: 215_000,
+      },
+    ];
+
+    const layout = computePhaseGanttLayout(spans, [], {
+      viewBoxWidth: 800,
+      minSpanWidth: 12,
+    });
+
+    expect(layout.bars[1]!.width).toBeCloseTo(12, 6);
+    expect(layout.bars[1]!.compressed).toBe(true);
+  });
+
+  it("attaches adjacent phase labels and capped non-heartbeat boundary events to unattributed_gap bars", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:10:00.000Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:10:00.000Z",
+        end_at: "2026-12-10T09:10:30.000Z",
+        duration_ms: 30_000,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:10:30.000Z",
+        end_at: "2026-12-10T09:20:30.000Z",
+        duration_ms: 600_000,
+      },
+    ];
+
+    const entries: TimelineEntry[] = [
+      // Outside -1s tolerance: excluded.
+      {
+        ts: "2026-12-10T09:09:58.500Z",
+        source: "runner",
+        event: "stage.started",
+        stage: "implementation",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      // Heartbeat inside window: excluded.
+      {
+        ts: "2026-12-10T09:10:05.000Z",
+        source: "runner",
+        event: "runner.heartbeat",
+        stage: "implementation",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      // 7 non-heartbeat events within [startMs - 1000, endMs + 1000] to verify cap.
+      {
+        ts: "2026-12-10T09:09:59.500Z",
+        source: "runner",
+        event: "stage.completed",
+        stage: "implementation",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:10:00.200Z",
+        source: "runner",
+        event: "pr.opened",
+        stage: "implementation",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:10:10.000Z",
+        source: "git_hub",
+        event: "labeled",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: { label_name: "needs-review" },
+      },
+      {
+        ts: "2026-12-10T09:10:15.000Z",
+        source: "git_hub",
+        event: "check_suite.requested",
+        agent_or_actor: null,
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:10:20.000Z",
+        source: "runner",
+        event: "work.released",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:10:29.800Z",
+        source: "runner",
+        event: "review.queued",
+        agent_or_actor: "octo-agent-beatriz[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:10:30.800Z",
+        source: "runner",
+        event: "review.claimed",
+        stage: "review",
+        agent_or_actor: "octo-agent-beatriz[bot]",
+        details: {},
+      },
+      // Outside +1s tolerance: excluded.
+      {
+        ts: "2026-12-10T09:10:31.500Z",
+        source: "runner",
+        event: "review.started",
+        stage: "review",
+        agent_or_actor: "octo-agent-beatriz[bot]",
+        details: {},
+      },
+    ];
+
+    const layout = computePhaseGanttLayout(spans, entries);
+    expect(layout.bars[0]!.gapContext).toBeNull();
+    expect(layout.bars[2]!.gapContext).toBeNull();
+
+    const gapCtx = layout.bars[1]!.gapContext;
+    expect(gapCtx).not.toBeNull();
+    expect(gapCtx!.prevPhaseLabel).toBe(
+      "Active agent execution (Stage 3 · Implementation)",
+    );
+    expect(gapCtx!.nextPhaseLabel).toBe("Peer review queue wait");
+    expect(gapCtx!.totalBoundaryEventCount).toBe(7);
+    expect(gapCtx!.boundaryEvents).toHaveLength(
+      DEFAULT_GAP_BOUNDARY_EVENT_LIMIT,
+    );
+    expect(gapCtx!.boundaryEvents.map((ev) => ev.event)).toEqual([
+      "stage.completed",
+      "pr.opened",
+      "labeled",
+      "check_suite.requested",
+      "work.released",
+    ]);
+    expect(
+      gapCtx!.boundaryEvents.some((ev) => ev.event === "runner.heartbeat"),
+    ).toBe(false);
   });
 });
 
@@ -574,5 +830,172 @@ describe("PhaseGanttTimeline component", () => {
     expect(row1Cells[2]).toHaveTextContent("Stage 3 · Implementation");
     expect(row2Cells[2]).toHaveTextContent("—");
     expect(row3Cells[2]).toHaveTextContent("—");
+  });
+
+  it("renders adjacent phase labels and non-heartbeat boundary events in the inspector for unattributed_gap spans", () => {
+    const spans: PhaseSpan[] = [
+      {
+        bucket: "active_agent_execution",
+        stage: "implementation",
+        start_at: "2026-12-10T09:00:00.000Z",
+        end_at: "2026-12-10T09:20:00.000Z",
+        duration_ms: 1_200_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:20:00.000Z",
+        end_at: "2026-12-10T09:20:00.036Z",
+        duration_ms: 36,
+      },
+      {
+        bucket: "remote_ci_wait",
+        start_at: "2026-12-10T09:20:00.036Z",
+        end_at: "2026-12-10T09:30:00.036Z",
+        duration_ms: 600_000,
+      },
+      {
+        bucket: "unattributed_gap",
+        start_at: "2026-12-10T09:30:00.036Z",
+        end_at: "2026-12-10T09:30:25.036Z",
+        duration_ms: 25_000,
+      },
+      {
+        bucket: "peer_review_queue_wait",
+        start_at: "2026-12-10T09:30:25.036Z",
+        end_at: "2026-12-10T10:30:25.036Z",
+        duration_ms: 3_600_000,
+      },
+    ];
+
+    const entries: TimelineEntry[] = [
+      {
+        ts: "2026-12-10T09:20:00.010Z",
+        source: "runner",
+        event: "stage.completed",
+        stage: "implementation",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:00.500Z",
+        source: "runner",
+        event: "runner.heartbeat",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:00.800Z",
+        source: "git_hub",
+        event: "check_suite.completed",
+        agent_or_actor: "github-actions[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:05.000Z",
+        source: "runner",
+        event: "ci.passed",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:10.000Z",
+        source: "git_hub",
+        event: "labeled",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: { label_name: "needs-review" },
+      },
+      {
+        ts: "2026-12-10T09:30:15.000Z",
+        source: "runner",
+        event: "pr.ready_for_review",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:20.000Z",
+        source: "runner",
+        event: "work.released",
+        agent_or_actor: "octo-agent-alejandro[bot]",
+        details: {},
+      },
+      {
+        ts: "2026-12-10T09:30:25.200Z",
+        source: "runner",
+        event: "review.claimed",
+        stage: "review",
+        agent_or_actor: "octo-agent-beatriz[bot]",
+        details: {},
+      },
+    ];
+
+    const { container } = render(
+      <PhaseGanttTimeline phaseSpans={spans} entries={entries} />,
+    );
+
+    // Strict CSP: zero inline styles and zero SVG <text> elements.
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+    expect(container.querySelectorAll("svg text")).toHaveLength(0);
+
+    // Sub-second 36ms gap bar is not inflated in SVG, while 25s meaningful gap is expanded.
+    const sliverWidth = Number(
+      screen.getByTestId("gantt-bar-1").getAttribute("width"),
+    );
+    const meaningfulWidth = Number(
+      screen.getByTestId("gantt-bar-3").getAttribute("width"),
+    );
+    expect(sliverWidth).toBeLessThan(1);
+    expect(meaningfulWidth).toBeGreaterThanOrEqual(
+      DEFAULT_GANTT_MIN_SPAN_WIDTH,
+    );
+
+    // Exact 36ms duration remains intact in the companion DataTable.
+    const sliverRowCells = within(
+      screen.getByTestId("gantt-table-row-1"),
+    ).getAllByRole("cell");
+    expect(sliverRowCells[4]).toHaveTextContent("36ms");
+
+    const inspector = screen.getByTestId("phase-gantt-inspector");
+
+    // Hovering the meaningful 25s unattributed_gap bar shows adjacent phases and capped boundary events.
+    fireEvent.mouseEnter(screen.getByTestId("gantt-bar-3"));
+    const gapDiagnostics = screen.getByTestId("phase-gantt-gap-diagnostics");
+    expect(gapDiagnostics).toHaveTextContent(
+      "Between: Remote CI wait → Peer review queue wait",
+    );
+    expect(gapDiagnostics).toHaveTextContent("check_suite.completed");
+    expect(gapDiagnostics).toHaveTextContent("github-actions[bot]");
+    expect(gapDiagnostics).toHaveTextContent("ci.passed");
+    expect(gapDiagnostics).toHaveTextContent("+1 more");
+    expect(gapDiagnostics).not.toHaveTextContent("runner.heartbeat");
+
+    // Clicking pins the gap span and preserves diagnostics after mouse leave.
+    fireEvent.click(screen.getByTestId("gantt-bar-3"));
+    fireEvent.mouseLeave(screen.getByTestId("gantt-bar-3"));
+    expect(inspector).toHaveTextContent("Span #4 · Unattributed gap");
+    expect(screen.getByTestId("phase-gantt-gap-diagnostics")).toHaveTextContent(
+      "Remote CI wait → Peer review queue wait",
+    );
+
+    // Focusing the tiny 36ms gap row in the companion table shows its stage-qualified adjacent phases.
+    const sliverButton = screen.getByRole("button", {
+      name: "Inspect span #2: Unattributed gap",
+    });
+    fireEvent.focus(sliverButton);
+    expect(screen.getByTestId("phase-gantt-gap-diagnostics")).toHaveTextContent(
+      "Between: Active agent execution (Stage 3 · Implementation) → Remote CI wait",
+    );
+    expect(screen.getByTestId("phase-gantt-gap-diagnostics")).toHaveTextContent(
+      "stage.completed",
+    );
+
+    // Focusing a non-gap span hides gap diagnostics.
+    fireEvent.focus(
+      screen.getByRole("button", {
+        name: "Inspect span #1: Active agent execution (Stage 3 · Implementation)",
+      }),
+    );
+    expect(
+      screen.queryByTestId("phase-gantt-gap-diagnostics"),
+    ).not.toBeInTheDocument();
   });
 });
