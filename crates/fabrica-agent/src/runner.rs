@@ -10064,8 +10064,29 @@ mod tests {
                 Some(&json!(60_000u64))
             );
             assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
             assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
             assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("passed")
+            );
         }
 
         // 2. main check is already terminal on first poll (no sleep) -> does NOT emit a
@@ -10169,7 +10190,7 @@ mod tests {
         }
 
         // 3. main check stays pending until ci_timeout_seconds -> emits main_baseline
-        //    ci.run.completed with outcome="timed_out" and elapsed wait_ms.
+        //    ci.run.completed with ADR 0003 terminal outcome="failed", timed_out=true, and wait_ms.
         {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
@@ -10247,9 +10268,279 @@ mod tests {
                 ev.fields.get(event_fields::WAIT_MS),
                 Some(&json!(60_000u64))
             );
-            assert_eq!(ev.fields.get("outcome"), Some(&json!("timed_out")));
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("failed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(true)));
             assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
             assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("failed")
+            );
+        }
+
+        // 4. matching main check passes while an unrelated main check remains in_progress ->
+        //    emits outcome="passed", timed_out=false derived from the relevant baseline check
+        //    (never "pending").
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                100,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    216,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(976),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![
+                        make_check(217, "Rust CI", "in_progress", None, Some(977)),
+                        make_check(218, "Docs Lint", "in_progress", None, Some(978)),
+                    ],
+                    vec![
+                        make_check(217, "Rust CI", "completed", Some("success"), Some(977)),
+                        make_check(218, "Docs Lint", "in_progress", None, Some(978)),
+                    ],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(976, "assertion failed: left != right".to_string());
+
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() =
+                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed failing assertion.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Off-by-one".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: Some("Fixed bound".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 180;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 100,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(30_000u64))
+            );
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("passed")
+            );
+        }
+
+        // 5. matching main check is cancelled while an unrelated main check remains in_progress ->
+        //    emits outcome="cancelled", timed_out=false derived from the relevant baseline check.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                101,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    219,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(979),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![
+                        make_check(220, "Rust CI", "in_progress", None, Some(980)),
+                        make_check(221, "Docs Lint", "in_progress", None, Some(981)),
+                    ],
+                    vec![
+                        make_check(220, "Rust CI", "completed", Some("cancelled"), Some(980)),
+                        make_check(221, "Docs Lint", "in_progress", None, Some(981)),
+                    ],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(979, "assertion failed: left != right".to_string());
+
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_inherited_from_main".to_string(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("cancelled")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(1)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("cancelled")
+            );
         }
     }
 

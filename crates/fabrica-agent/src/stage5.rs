@@ -13,12 +13,12 @@ use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_count
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiFailureClass, MergeOriginMainResult,
-    RerunCheckBaseline, actionable_unresolved_review_threads, active_changes_requested_reviews,
-    are_changes_requested_already_addressed, are_required_approvals_met,
-    build_stage5a_feedback_entries, check_run_duration_ms, classify_ci_failure,
-    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
-    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiFailureClass,
+    MergeOriginMainResult, RerunCheckBaseline, actionable_unresolved_review_threads,
+    active_changes_requested_reviews, are_changes_requested_already_addressed,
+    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
+    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
+    format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
     is_post_rerun_snapshot_stale, is_pr_behind_or_conflicted, latest_check_runs_by_name,
@@ -2111,12 +2111,9 @@ impl IssueAgentRunner {
                             now.signed_duration_since(empty_origin).num_milliseconds();
                         if empty_elapsed_ms >= empty_grace_ms || elapsed_ms >= timeout_ms {
                             if slept {
+                                let summary = summarize_check_runs(&main_checks);
                                 self.emit_main_baseline_ci_run_completed(
-                                    corr,
-                                    wait_start,
-                                    now,
-                                    &main_checks,
-                                    true,
+                                    corr, wait_start, now, &summary, true,
                                 );
                             }
                             return MainBaselineWatchOutcome::Ready {
@@ -2133,11 +2130,16 @@ impl IssueAgentRunner {
                         );
                         if !still_pending || elapsed_ms >= timeout_ms {
                             if slept {
+                                let summary = summarize_main_baseline_checks(
+                                    failed_checks,
+                                    logs_by_run_id,
+                                    &main_checks,
+                                );
                                 self.emit_main_baseline_ci_run_completed(
                                     corr,
                                     wait_start,
                                     now,
-                                    &main_checks,
+                                    &summary,
                                     still_pending,
                                 );
                             }
@@ -2159,12 +2161,9 @@ impl IssueAgentRunner {
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
                     if elapsed_ms >= timeout_ms {
                         if slept {
+                            let summary = summarize_check_runs(&[]);
                             self.emit_main_baseline_ci_run_completed(
-                                corr,
-                                wait_start,
-                                now,
-                                &[],
-                                true,
+                                corr, wait_start, now, &summary, true,
                             );
                         }
                         return MainBaselineWatchOutcome::Ready {
@@ -2187,7 +2186,7 @@ impl IssueAgentRunner {
         corr: &CorrelationContext,
         wait_start: DateTime<Utc>,
         now: DateTime<Utc>,
-        main_checks: &[CheckRunInfo],
+        summary: &CiChecksSummary,
         timed_out: bool,
     ) {
         let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
@@ -2195,21 +2194,23 @@ impl IssueAgentRunner {
             return;
         }
         let wait_ms = u64::try_from(elapsed_ms).unwrap_or(0);
-        let summary = summarize_check_runs(main_checks);
+        // Keep `outcome` within ADR 0003's terminal vocabulary (`passed`, `failed`, `cancelled`);
+        // timeout status is emitted separately via `timed_out`.
         let outcome_str = if timed_out {
-            "timed_out"
-        } else if summary.has_any_failure {
-            let all_cancelled = summary.failed_checks.iter().all(|c| {
-                c.conclusion
-                    .as_deref()
-                    .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-            });
-            if all_cancelled { "cancelled" } else { "failed" }
+            "failed"
         } else {
             match summary.status {
                 CiCheckStatus::Passed => "passed",
-                CiCheckStatus::Failed => "failed",
-                CiCheckStatus::Pending => "pending",
+                CiCheckStatus::Failed => {
+                    let all_cancelled = !summary.failed_checks.is_empty()
+                        && summary.failed_checks.iter().all(|c| {
+                            c.conclusion
+                                .as_deref()
+                                .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
+                        });
+                    if all_cancelled { "cancelled" } else { "failed" }
+                }
+                CiCheckStatus::Pending => "failed",
             }
         };
 
@@ -2230,6 +2231,7 @@ impl IssueAgentRunner {
             json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
         fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert("timed_out".to_string(), json!(timed_out));
         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
         fields.insert("check_count".to_string(), json!(summary.total_checks));
         fields.insert(
@@ -2448,4 +2450,37 @@ enum MainBaselineWatchOutcome {
         baseline_error: Option<String>,
     },
     Cancelled,
+}
+
+/// Summarizes the default-branch baseline checks relevant to non-infra failing PR checks,
+/// falling back to all `main_checks` when none of the failing PR check names exist on the
+/// default branch.
+fn summarize_main_baseline_checks(
+    failed_checks: &[CheckRunInfo],
+    logs_by_run_id: &BTreeMap<u64, String>,
+    main_checks: &[CheckRunInfo],
+) -> CiChecksSummary {
+    let non_infra_failed: Vec<&CheckRunInfo> = failed_checks
+        .iter()
+        .filter(|fc| {
+            let log_opt = fc
+                .run_id
+                .and_then(|id| logs_by_run_id.get(&id).map(String::as_str));
+            classify_ci_failure(fc, &[], log_opt).classification != CiFailureClass::InfraFlake
+        })
+        .collect();
+    let relevant: Vec<CheckRunInfo> = latest_check_runs_by_name(main_checks)
+        .into_iter()
+        .filter(|mc| {
+            non_infra_failed
+                .iter()
+                .any(|fc| mc.name.eq_ignore_ascii_case(&fc.name))
+        })
+        .cloned()
+        .collect();
+    if relevant.is_empty() {
+        summarize_check_runs(main_checks)
+    } else {
+        summarize_check_runs(&relevant)
+    }
 }
