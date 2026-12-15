@@ -387,11 +387,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
                 None,
             )
             .await?;
+        let mut excluded_participant_issues: BTreeSet<u64> = BTreeSet::new();
         for participant in participants {
-            if !lifecycle_by_issue.contains_key(&participant.issue_number)
-                && !self.is_excluded_backlog_issue(repo, participant.issue_number)
-            {
-                target_issues.insert(participant.issue_number);
+            if !lifecycle_by_issue.contains_key(&participant.issue_number) {
+                if self.is_excluded_backlog_issue(repo, participant.issue_number) {
+                    excluded_participant_issues.insert(participant.issue_number);
+                } else {
+                    target_issues.insert(participant.issue_number);
+                }
             }
         }
 
@@ -399,6 +402,14 @@ impl<S: TelemetryStore + ?Sized, C: GitHubTimelineClient + ?Sized> GitHubTimelin
             repo: repo.to_string(),
             ..ReconcilePassSummary::default()
         };
+
+        for issue_number in excluded_participant_issues {
+            if let Err(err) = self.store.delete_issue_lifecycle(repo, issue_number).await {
+                let reconciler_err = ReconcilerError::Store(err);
+                summary.failed_issues += 1;
+                self.log_reconcile_error("active_issue", repo, Some(issue_number), &reconciler_err);
+            }
+        }
 
         for issue_number in target_issues {
             let existing = lifecycle_by_issue.get(&issue_number);
@@ -3557,7 +3568,11 @@ mod tests {
             last_seen_at: dt("2026-12-11T09:45:00Z"),
         };
         store
-            .upsert_issue_participants(&[backlog_author.clone(), backlog_reviewer, work_author])
+            .upsert_issue_participants(&[
+                backlog_author.clone(),
+                backlog_reviewer.clone(),
+                work_author,
+            ])
             .await
             .unwrap();
 
@@ -3644,10 +3659,11 @@ mod tests {
         assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
         assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 2);
 
-        // Even if historical reprojection rebuilds an issue_participants row for #1,
-        // active polling skips excluded backlog issues without fetching their snapshot.
+        // Even if historical reprojection rebuilds issue_participants rows for #1,
+        // active polling purges them locally without fetching the GitHub snapshot
+        // so AgentAnalyticsService continues to omit the excluded Backlog Issue.
         store
-            .upsert_issue_participants(&[backlog_author])
+            .upsert_issue_participants(&[backlog_author, backlog_reviewer])
             .await
             .unwrap();
         let pass3 = reconciler
@@ -3658,6 +3674,176 @@ mod tests {
         assert_eq!(pass3.issues_reconciled, 1);
         assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
         assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 3);
+
+        let post_reproject_participants = store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await
+            .unwrap();
+        assert!(
+            post_reproject_participants
+                .iter()
+                .all(|p| p.issue_number != 1)
+        );
+        assert!(
+            post_reproject_participants
+                .iter()
+                .any(|p| p.issue_number == 42)
+        );
+
+        let post_reproject_roster = analytics
+            .list_agents(&TimeRangeQuery::default(), dt("2026-12-11T10:03:30Z"))
+            .await
+            .unwrap();
+        let post_reproject_agent_a = post_reproject_roster
+            .agents
+            .iter()
+            .find(|a| a.agent == "agent-a[bot]")
+            .expect("agent-a[bot] in roster");
+        assert_eq!(post_reproject_agent_a.authored_issues, 1);
+        assert!(
+            post_reproject_roster
+                .agents
+                .iter()
+                .all(|a| a.agent != "agent-b[bot]"),
+            "agent-b[bot] had only the re-projected excluded backlog issue participant row"
+        );
+
+        let post_reproject_activity_a = analytics
+            .get_agent_activity(
+                "agent-a[bot]",
+                &TimeRangeQuery::default(),
+                &PaginationQuery::default(),
+                dt("2026-12-11T10:03:30Z"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_reproject_activity_a.totals.authored_issues, 1);
+        assert_eq!(post_reproject_activity_a.recent_issues.len(), 1);
+        assert_eq!(post_reproject_activity_a.recent_issues[0].issue_number, 42);
+    }
+
+    #[tokio::test]
+    async fn reconcile_active_issues_retries_excluded_backlog_participant_purge_after_store_error()
+    {
+        use fabrica_core::telemetry_api::{AgentIssueRole, IssueParticipantRecord};
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let client = Arc::new(MockGitHubTimelineClient::default());
+
+        let backlog_snap = GitHubIssueSnapshot {
+            number: 1,
+            state: "open".to_string(),
+            state_reason: None,
+            labels: vec!["fabrica:backlog".to_string()],
+            created_at: dt("2026-12-01T00:00:00Z"),
+            closed_at: None,
+            updated_at: dt("2026-12-11T10:00:00Z"),
+        };
+        let work_snap = GitHubIssueSnapshot {
+            number: 42,
+            state: "open".to_string(),
+            state_reason: None,
+            labels: vec![],
+            created_at: dt("2026-12-11T09:00:00Z"),
+            closed_at: None,
+            updated_at: dt("2026-12-11T10:00:00Z"),
+        };
+
+        client.set_issue_snapshot("octo/demo", backlog_snap, "\"backlog-v1\"");
+        client.set_issue_snapshot("octo/demo", work_snap, "\"iss-42-v1\"");
+        client.set_timeline("octo/demo", 42, vec![], "\"tl-42\"");
+
+        store
+            .upsert_issue_lifecycle(&pre_seeded_backlog_lifecycle("octo/demo", 1))
+            .await
+            .unwrap();
+        let mut active_42 = pre_seeded_backlog_lifecycle("octo/demo", 42);
+        active_42.status = IssueLifecycleStatus::Open;
+        active_42.pr_number = None;
+        active_42.pr_opened_at = None;
+        active_42.merged_at = None;
+        active_42.merged_by = None;
+        active_42.lead_time_ms = None;
+        store.upsert_issue_lifecycle(&active_42).await.unwrap();
+
+        let reconciler = GitHubTimelineReconciler::new(
+            Arc::clone(&store),
+            Arc::clone(&client),
+            ReconcilerConfig::for_repos(["octo/demo"]),
+        );
+
+        // First active pass discovers and excludes backlog issue #1.
+        let initial = reconciler
+            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:01:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(initial.failed_issues, 0);
+        assert_eq!(initial.issues_reconciled, 1);
+        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
+
+        // Simulate historical reprojection inserting multiple participant rows for #1.
+        store
+            .upsert_issue_participants(&[
+                IssueParticipantRecord {
+                    repo: "octo/demo".to_string(),
+                    issue_number: 1,
+                    issue_trace_id: compute_issue_trace_id("octo/demo", 1),
+                    agent: "agent-a[bot]".to_string(),
+                    role: AgentIssueRole::Author,
+                    first_seen_at: dt("2026-12-11T09:30:00Z"),
+                    last_seen_at: dt("2026-12-11T09:45:00Z"),
+                },
+                IssueParticipantRecord {
+                    repo: "octo/demo".to_string(),
+                    issue_number: 1,
+                    issue_trace_id: compute_issue_trace_id("octo/demo", 1),
+                    agent: "agent-b[bot]".to_string(),
+                    role: AgentIssueRole::Reviewer,
+                    first_seen_at: dt("2026-12-11T09:50:00Z"),
+                    last_seen_at: dt("2026-12-11T09:55:00Z"),
+                },
+            ])
+            .await
+            .unwrap();
+
+        // A transient store delete failure is counted once per deduplicated issue without
+        // polling GitHub for #1 or aborting reconciliation of active issue #42.
+        store.fail_next_lifecycle_delete("transient delete failure");
+        let failed_pass = reconciler
+            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:02:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(failed_pass.failed_issues, 1);
+        assert_eq!(failed_pass.issues_reconciled, 1);
+        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
+        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 2);
+        let remaining_after_failure = store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining_after_failure
+                .iter()
+                .filter(|p| p.issue_number == 1)
+                .count(),
+            2,
+            "deduplicated single delete call failed, leaving both participant rows for retry"
+        );
+
+        // Subsequent active pass retries the local purge and clears both participant rows.
+        let retry_pass = reconciler
+            .reconcile_active_issues("octo/demo", dt("2026-12-11T10:03:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(retry_pass.failed_issues, 0);
+        assert_eq!(retry_pass.issues_reconciled, 1);
+        assert_eq!(client.issue_snapshot_calls("octo/demo", 1), 1);
+        assert_eq!(client.issue_snapshot_calls("octo/demo", 42), 3);
+        let remaining_after_retry = store
+            .list_issue_participants(&TimeRangeQuery::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_retry, Vec::new());
     }
 
     #[tokio::test]
