@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
 import { App } from "../../App";
@@ -14,10 +14,21 @@ import { App } from "../../App";
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
+type ThroughputSeriesResponse =
+  components["schemas"]["ThroughputSeriesResponse"];
 type ReviewsEffectivenessResponse =
   components["schemas"]["ReviewsEffectivenessResponse"];
 type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 type DurationDistribution = components["schemas"]["DurationDistribution"];
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location-probe">
+      {`${location.pathname}${location.search}`}
+    </output>
+  );
+}
 
 function makeDist(
   meanMs: number | null,
@@ -108,9 +119,15 @@ function makeKpisSummary(
       active_agent_execution_ms: makeDist(1_500_000),
       remote_ci_wait_ms: makeDist(420_000),
       peer_review_queue_wait_ms: makeDist(780_000),
+      first_pass_active_agent_execution_ms: makeDist(1_200_000),
+      first_pass_remote_ci_wait_ms: makeDist(320_000),
+      first_pass_peer_review_queue_wait_ms: makeDist(700_000),
+      rework_active_agent_execution_ms: makeDist(300_000),
+      rework_remote_ci_wait_ms: makeDist(100_000),
+      rework_peer_review_queue_wait_ms: makeDist(80_000),
       human_wait_ms: makeDist(300_000),
       unattributed_gap_ms: makeDist(60_000),
-      rework_ms: makeDist(480_000, { count: 3 }),
+      rework_ms: makeDist(480_000),
     },
     active_work: {
       issue_count: 2,
@@ -215,14 +232,59 @@ function makeCiBaselines(
   };
 }
 
+function makeThroughputSeries(
+  overrides: Partial<ThroughputSeriesResponse> = {},
+): ThroughputSeriesResponse {
+  return {
+    bucket: "hour",
+    from: "2026-12-12T00:00:00Z",
+    to: "2026-12-13T00:00:00Z",
+    total_merged_prs: 12,
+    total_autonomous_merged_prs: 9,
+    total_human_merged_prs: 3,
+    rate_per_bucket: 0.5,
+    autonomous_rate_per_bucket: 0.375,
+    human_rate_per_bucket: 0.125,
+    buckets: [
+      {
+        bucket_start: "2026-12-12T00:00:00Z",
+        bucket_end: "2026-12-12T01:00:00Z",
+        merged_prs: 4,
+        autonomous_merged_prs: 3,
+        human_merged_prs: 1,
+        is_partial: true,
+      },
+      {
+        bucket_start: "2026-12-12T01:00:00Z",
+        bucket_end: "2026-12-12T02:00:00Z",
+        merged_prs: 5,
+        autonomous_merged_prs: 4,
+        human_merged_prs: 1,
+        is_partial: false,
+      },
+      {
+        bucket_start: "2026-12-12T02:00:00Z",
+        bucket_end: "2026-12-12T03:00:00Z",
+        merged_prs: 3,
+        autonomous_merged_prs: 2,
+        human_merged_prs: 1,
+        is_partial: true,
+      },
+    ],
+    ...overrides,
+  };
+}
+
 interface FetchStubOptions {
   readonly kpis?: KpisSummaryResponse | number | Error;
+  readonly throughput?: ThroughputSeriesResponse | number | Error;
   readonly reviews?: ReviewsEffectivenessResponse | number | Error;
   readonly ciBaselines?: CiBaselinesResponse | number | Error;
 }
 
 function stubKpisFetch(options: FetchStubOptions = {}) {
   const kpis = options.kpis ?? makeKpisSummary();
+  const throughput = options.throughput ?? makeThroughputSeries();
   const reviews = options.reviews ?? makeReviewsEffectiveness();
   const ciBaselines = options.ciBaselines ?? makeCiBaselines();
   const recordedUrls: string[] = [];
@@ -253,6 +315,32 @@ function stubKpisFetch(options: FetchStubOptions = {}) {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
+        );
+      }
+
+      if (url.includes("/v1/kpis/throughput")) {
+        if (throughput instanceof Error) {
+          return Promise.reject(throughput);
+        }
+        if (typeof throughput === "number") {
+          return Promise.resolve(new Response("{}", { status: throughput }));
+        }
+        const parsed = new URL(url, "http://127.0.0.1:5180");
+        const requestedBucket = parsed.searchParams.get("bucket");
+        const echoedBucket =
+          requestedBucket === "hour" ||
+          requestedBucket === "day" ||
+          requestedBucket === "week"
+            ? requestedBucket
+            : throughput.bucket;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ...throughput, bucket: echoedBucket }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          ),
         );
       }
 
@@ -381,22 +469,37 @@ describe("KpisPage (/kpis)", () => {
     );
     expect(screen.getByTestId("kpi-escalations-total")).toHaveTextContent("3");
 
-    // 7-bucket stacked phase-wait SVG bar, sample scope, rework callout, and active/escalated work callout.
+    // Band 2 window scope badge, ThroughputBarChart, Lead/Cycle Time table, and 8-bucket PhaseWaitStackedBar.
+    expect(screen.getByTestId("band2-window-badge")).toHaveTextContent(
+      "Window · Last 24h",
+    );
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "0.5 PRs / hour",
+    );
+    expect(screen.getByTestId("throughput-autonomous-pill")).toHaveTextContent(
+      "9 autonomous",
+    );
+    expect(screen.getByTestId("throughput-human-pill")).toHaveTextContent(
+      "3 human-merged",
+    );
+    expect(
+      screen.getByRole("table", {
+        name: "Lead time and cycle time duration distributions",
+      }),
+    ).toBeInTheDocument();
+
     expect(
       screen.getByRole("img", {
-        name: /7-bucket additive mean phase-wait breakdown/,
+        name: /8-bucket additive mean phase-wait breakdown/,
       }),
     ).toBeInTheDocument();
     expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
       /Per-issue means over 4 of 12 merged issues with reconciled phase telemetry \(8 pre-telemetry excluded to prevent zero-dilution\)/,
     );
-    expect(screen.getByTestId("rework-callout")).toHaveTextContent("8m 00s");
-    const activeCallout = screen.getByTestId("active-work-callout");
-    expect(activeCallout).toHaveTextContent("30m 00s");
-    expect(activeCallout).toHaveTextContent("11h 00m");
-    expect(activeCallout).toHaveTextContent(
-      /1 awaiting human merge, 1 escalated/,
-    );
+
+    // Retired orthogonal rework and active-work callouts are absent.
+    expect(screen.queryByTestId("rework-callout")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("active-work-callout")).not.toBeInTheDocument();
 
     // Escalations & AI Spend panel is retained.
     expect(screen.getByText("ci_timeout")).toBeInTheDocument();
@@ -424,6 +527,7 @@ describe("KpisPage (/kpis)", () => {
     // All-repo slice omits `repo` and `agent` from retained endpoints.
     for (const endpoint of [
       "/v1/kpis/summary",
+      "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",
       "/v1/baselines/ci",
     ]) {
@@ -481,35 +585,131 @@ describe("KpisPage (/kpis)", () => {
     });
   });
 
-  it("clarifies when no active or escalated issues are in flight", async () => {
-    stubKpisFetch({
-      kpis: makeKpisSummary({
-        merged_prs: 4,
-        active_work: {
-          issue_count: 0,
-          in_progress_count: 0,
-          awaiting_human_merge_count: 0,
-          escalated_count: 0,
-          total_active_agent_execution_ms: 0,
-          total_human_wait_ms: 0,
-        },
-      }),
-    });
+  it("manages ?bucket= URL persistence, omits defaults, disables Hour over 366 buckets with tooltip, and falls back automatically", async () => {
+    const { recordedUrls } = stubKpisFetch();
 
     render(
-      <MemoryRouter initialEntries={["/kpis"]}>
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
         <App streamStatus="live" />
+        <LocationProbe />
       </MemoryRouter>,
     );
 
+    expect(screen.getByTestId("band2-window-badge")).toHaveTextContent(
+      "Window · Last 7d",
+    );
+
+    const unitGroup = screen.getByRole("group", {
+      name: "Throughput time unit",
+    });
+    const hourBtn = within(unitGroup).getByRole("button", { name: "Hour" });
+    const dayBtn = within(unitGroup).getByRole("button", { name: "Day" });
+    const weekBtn = within(unitGroup).getByRole("button", { name: "Week" });
+
+    // Default for 7d is Day and ?bucket= is omitted from URL.
+    expect(dayBtn).toHaveAttribute("aria-pressed", "true");
+    expect(hourBtn).not.toBeDisabled();
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?window=7d",
+    );
     await waitFor(() => {
-      expect(screen.getByTestId("active-work-callout")).toHaveTextContent(
-        /No active, awaiting-human-merge, or escalated issues are currently in flight/,
+      expect(
+        recordedUrls.some(
+          (url) =>
+            url.includes("/v1/kpis/throughput") && url.includes("bucket=day"),
+        ),
+      ).toBe(true);
+    });
+
+    // Selecting non-default Hour persists ?bucket=hour in URL and fetches hourly series.
+    fireEvent.click(hourBtn);
+    expect(hourBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?window=7d&bucket=hour",
+    );
+    await waitFor(() => {
+      expect(
+        recordedUrls.some(
+          (url) =>
+            url.includes("/v1/kpis/throughput") && url.includes("bucket=hour"),
+        ),
+      ).toBe(true);
+    });
+
+    // Switching to 30d disables Hour with explanatory tooltip, falls back to Day, and clears ?bucket=hour.
+    fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    expect(screen.getByTestId("band2-window-badge")).toHaveTextContent(
+      "Window · Last 30d",
+    );
+    expect(hourBtn).toBeDisabled();
+    expect(hourBtn).toHaveAttribute(
+      "title",
+      "Hour view supports up to 15 days",
+    );
+    expect(dayBtn).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/kpis?window=30d",
       );
     });
-    expect(screen.getByTestId("phase-wait-scope")).toHaveTextContent(
-      /Per-issue means over 4 merged issues with reconciled phase telemetry\./,
+
+    // Selecting Week persists ?bucket=week; switching back to Day omits ?bucket=.
+    fireEvent.click(weekBtn);
+    expect(weekBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?window=30d&bucket=week",
     );
+    fireEvent.click(dayBtn);
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?window=30d",
+    );
+  });
+
+  it("falls back automatically from ?bucket=hour on a >366-hour custom range and renders Custom range badge", async () => {
+    const { recordedUrls } = stubKpisFetch();
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-12-01T00:00:00Z&to=2026-12-20T00:00:00Z&bucket=hour",
+        ]}
+      >
+        <App streamStatus="live" />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("band2-window-badge")).toHaveTextContent(
+      "Window · Custom range",
+    );
+    const unitGroup = screen.getByRole("group", {
+      name: "Throughput time unit",
+    });
+    const hourBtn = within(unitGroup).getByRole("button", { name: "Hour" });
+    const dayBtn = within(unitGroup).getByRole("button", { name: "Day" });
+
+    expect(hourBtn).toBeDisabled();
+    expect(hourBtn).toHaveAttribute(
+      "title",
+      "Hour view supports up to 15 days",
+    );
+    expect(dayBtn).toHaveAttribute("aria-pressed", "true");
+
+    await waitFor(() => {
+      const throughputCalls = recordedUrls.filter((u) =>
+        u.includes("/v1/kpis/throughput"),
+      );
+      expect(throughputCalls.length).toBeGreaterThanOrEqual(1);
+      expect(throughputCalls.every((u) => u.includes("bucket=day"))).toBe(true);
+      expect(throughputCalls.some((u) => u.includes("bucket=hour"))).toBe(
+        false,
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe").textContent).not.toContain(
+        "bucket=",
+      );
+    });
   });
 
   it("renders Review Effectiveness calibration and dual-branch CI Baselines when post-merge main samples exist", async () => {
@@ -749,6 +949,7 @@ describe("KpisPage (/kpis)", () => {
 
     for (const endpoint of [
       "/v1/kpis/summary",
+      "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",
       "/v1/baselines/ci",
     ]) {
@@ -823,6 +1024,7 @@ describe("KpisPage (/kpis)", () => {
 
   it("clears stale cross-scope data on pending/failed scope changes and discards stale responses across all retained /kpis panels", async () => {
     let resolveDemoKpis: ((response: Response) => void) | null = null;
+    let resolveDemoThroughput: ((response: Response) => void) | null = null;
     let resolveDemoReviews: ((response: Response) => void) | null = null;
     let resolveDemoCi: ((response: Response) => void) | null = null;
 
@@ -834,6 +1036,11 @@ describe("KpisPage (/kpis)", () => {
         if (url.pathname === "/v1/kpis/summary") {
           return new Promise<Response>((resolve) => {
             resolveDemoKpis = resolve;
+          });
+        }
+        if (url.pathname === "/v1/kpis/throughput") {
+          return new Promise<Response>((resolve) => {
+            resolveDemoThroughput = resolve;
           });
         }
         if (url.pathname === "/v1/reviews/effectiveness") {
@@ -861,6 +1068,12 @@ describe("KpisPage (/kpis)", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.pathname === "/v1/reviews/effectiveness") {
         return new Response(JSON.stringify(makeReviewsEffectiveness()), {
           status: 200,
@@ -882,12 +1095,15 @@ describe("KpisPage (/kpis)", () => {
       </MemoryRouter>,
     );
 
-    // Wait for initial All-repos scope to populate all three panels.
+    // Wait for initial All-repos scope to populate all four panels.
     expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(
+      await screen.findByTestId("throughput-headline-rate"),
+    ).toHaveTextContent("0.5 PRs / hour");
     expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
     expect(await screen.findByText("rust-test")).toBeInTheDocument();
 
-    // 1. Switch repository to octo/demo (pending promises) -> all three panels immediately clear stale data and show loading.
+    // 1. Switch repository to octo/demo (pending promises) -> all four panels immediately clear stale data and show loading.
     const repoSelect = screen.getByRole("combobox", { name: "Repository" });
     await waitFor(() => {
       expect(
@@ -897,21 +1113,27 @@ describe("KpisPage (/kpis)", () => {
     fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
 
     expect(screen.getByText("Loading engineering KPIs")).toBeInTheDocument();
+    expect(screen.getByText("Loading delivery throughput")).toBeInTheDocument();
     expect(
       screen.getByText("Loading review effectiveness"),
     ).toBeInTheDocument();
     expect(screen.getByText("Loading CI baselines")).toBeInTheDocument();
     expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
     expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
 
-    // 2. Reject octo/demo requests with HTTP 500 -> full error notices appear with zero stale data.
+    // 2. Reject octo/demo requests with HTTP 500/404 -> full error notices appear with zero stale data.
     expect(resolveDemoKpis).not.toBeNull();
+    expect(resolveDemoThroughput).not.toBeNull();
     expect(resolveDemoReviews).not.toBeNull();
     expect(resolveDemoCi).not.toBeNull();
 
     await act(async () => {
       resolveDemoKpis!(new Response("{}", { status: 500 }));
+      resolveDemoThroughput!(new Response("{}", { status: 500 }));
       resolveDemoReviews!(new Response("{}", { status: 500 }));
       resolveDemoCi!(new Response("{}", { status: 404 }));
       await Promise.resolve();
@@ -919,6 +1141,9 @@ describe("KpisPage (/kpis)", () => {
 
     expect(
       await screen.findByText("Unable to load engineering KPIs"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Unable to load delivery throughput"),
     ).toBeInTheDocument();
     expect(
       await screen.findByText("Unable to load review effectiveness"),
@@ -930,18 +1155,27 @@ describe("KpisPage (/kpis)", () => {
       screen.queryByText("KPI summary refresh failed"),
     ).not.toBeInTheDocument();
     expect(
+      screen.queryByText("Delivery throughput refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
       screen.queryByText("Review effectiveness refresh failed"),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText("CI baselines refresh failed"),
     ).not.toBeInTheDocument();
     expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
     expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
 
     // 3. Switch back to All repositories (succeeds), then switch agent to failing beatriz[bot] -> clears again.
     fireEvent.change(repoSelect, { target: { value: "" } });
     expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(
+      await screen.findByTestId("throughput-headline-rate"),
+    ).toHaveTextContent("0.5 PRs / hour");
     expect(await screen.findByText("claude-sonnet-4.6")).toBeInTheDocument();
     expect(await screen.findByText("rust-test")).toBeInTheDocument();
 
@@ -961,18 +1195,25 @@ describe("KpisPage (/kpis)", () => {
       await screen.findByText("Unable to load engineering KPIs"),
     ).toBeInTheDocument();
     expect(
+      await screen.findByText("Unable to load delivery throughput"),
+    ).toBeInTheDocument();
+    expect(
       await screen.findByText("Unable to load review effectiveness"),
     ).toBeInTheDocument();
     expect(
       await screen.findByText("Unable to load CI baselines"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText("claude-sonnet-4.6")).not.toBeInTheDocument();
     expect(screen.queryByText("rust-test")).not.toBeInTheDocument();
   });
 
   it("discards late-resolving responses from an abandoned scope across all retained /kpis panels", async () => {
     let resolveStaleKpis: ((response: Response) => void) | null = null;
+    let resolveStaleThroughput: ((response: Response) => void) | null = null;
     let resolveStaleReviews: ((response: Response) => void) | null = null;
     let resolveStaleCi: ((response: Response) => void) | null = null;
 
@@ -982,6 +1223,11 @@ describe("KpisPage (/kpis)", () => {
         if (url.pathname === "/v1/kpis/summary") {
           return new Promise<Response>((resolve) => {
             resolveStaleKpis = resolve;
+          });
+        }
+        if (url.pathname === "/v1/kpis/throughput") {
+          return new Promise<Response>((resolve) => {
+            resolveStaleThroughput = resolve;
           });
         }
         if (url.pathname === "/v1/reviews/effectiveness") {
@@ -1001,6 +1247,20 @@ describe("KpisPage (/kpis)", () => {
           JSON.stringify(
             makeKpisSummary({
               merged_prs: repo === "timfpark/fabrica" ? 7 : 12,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              rate_per_bucket: repo === "timfpark/fabrica" ? 2.4 : 0.5,
+              total_merged_prs: repo === "timfpark/fabrica" ? 7 : 12,
             }),
           ),
           {
@@ -1072,12 +1332,16 @@ describe("KpisPage (/kpis)", () => {
     // Switch to octo/demo (leaves requests pending), then immediately switch to timfpark/fabrica.
     fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
     expect(resolveStaleKpis).not.toBeNull();
+    expect(resolveStaleThroughput).not.toBeNull();
     expect(resolveStaleReviews).not.toBeNull();
     expect(resolveStaleCi).not.toBeNull();
 
     fireEvent.change(repoSelect, { target: { value: "timfpark/fabrica" } });
 
     expect(await screen.findByTestId("kpi-merged-prs")).toHaveTextContent("7");
+    expect(
+      await screen.findByTestId("throughput-headline-rate"),
+    ).toHaveTextContent("2.4 PRs / hour");
     expect(await screen.findByText("active-fabrica-model")).toBeInTheDocument();
     expect(await screen.findByText("active-fabrica-check")).toBeInTheDocument();
 
@@ -1088,6 +1352,20 @@ describe("KpisPage (/kpis)", () => {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
+      );
+      resolveStaleThroughput!(
+        new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              rate_per_bucket: 99.9,
+              total_merged_prs: 999,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
       );
       resolveStaleReviews!(
         new Response(
@@ -1129,6 +1407,9 @@ describe("KpisPage (/kpis)", () => {
     });
 
     expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("7");
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "2.4 PRs / hour",
+    );
     expect(screen.getByText("active-fabrica-model")).toBeInTheDocument();
     expect(screen.getByText("active-fabrica-check")).toBeInTheDocument();
     expect(screen.queryByText("stale-demo-model")).not.toBeInTheDocument();
@@ -1141,6 +1422,7 @@ describe("KpisPage (/kpis)", () => {
     vi.stubGlobal("EventSource", undefined);
 
     let kpisAttempt = 0;
+    let throughputAttempt = 0;
     let reviewsAttempt = 0;
     let ciAttempt = 0;
 
@@ -1153,6 +1435,25 @@ describe("KpisPage (/kpis)", () => {
         return new Response(
           JSON.stringify(
             makeKpisSummary({ merged_prs: kpisAttempt >= 3 ? 15 : 12 }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        throughputAttempt += 1;
+        if (throughputAttempt === 2) {
+          return new Response("{}", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              bucket: "day",
+              rate_per_bucket: throughputAttempt >= 3 ? 5.1 : 4.3,
+              total_merged_prs: throughputAttempt >= 3 ? 15 : 12,
+            }),
           ),
           {
             status: 200,
@@ -1193,19 +1494,28 @@ describe("KpisPage (/kpis)", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "4.3 PRs / day",
+    );
     expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
     expect(screen.getByText("rust-test")).toBeInTheDocument();
 
-    // Trigger same-scope 60s poll refresh which returns HTTP 503 across all three endpoints.
+    // Trigger same-scope 60s poll refresh which returns HTTP 503 across all four endpoints.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
 
     // Last-known data remains visible alongside inline refresh-error notices.
     expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "4.3 PRs / day",
+    );
     expect(screen.getByText("claude-sonnet-4.6")).toBeInTheDocument();
     expect(screen.getByText("rust-test")).toBeInTheDocument();
     expect(screen.getByText("KPI summary refresh failed")).toBeInTheDocument();
+    expect(
+      screen.getByText("Delivery throughput refresh failed"),
+    ).toBeInTheDocument();
     expect(
       screen.getByText("Review effectiveness refresh failed"),
     ).toBeInTheDocument();
@@ -1217,8 +1527,14 @@ describe("KpisPage (/kpis)", () => {
     });
 
     expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("15");
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "5.1 PRs / day",
+    );
     expect(
       screen.queryByText("KPI summary refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Delivery throughput refresh failed"),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText("Review effectiveness refresh failed"),
@@ -1251,6 +1567,7 @@ describe("KpisPage (/kpis)", () => {
 
     const endpoints = [
       "/v1/kpis/summary",
+      "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",
       "/v1/baselines/ci",
     ];
@@ -1310,6 +1627,7 @@ describe("KpisPage (/kpis)", () => {
 
     const endpoints = [
       "/v1/kpis/summary",
+      "/v1/kpis/throughput",
       "/v1/reviews/effectiveness",
       "/v1/baselines/ci",
     ];
@@ -1334,5 +1652,193 @@ describe("KpisPage (/kpis)", () => {
         },
       ]);
     }
+  });
+
+  it("clears prior throughput series immediately when switching ?bucket= unit and discards stale bucket responses", async () => {
+    let resolveDayRequest: ((response: Response) => void) | null = null;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/throughput") {
+        const bucket = url.searchParams.get("bucket");
+        if (bucket === "day") {
+          return new Promise<Response>((resolve) => {
+            resolveDayRequest = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              bucket: bucket === "week" ? "week" : "hour",
+              rate_per_bucket: bucket === "week" ? 14.0 : 0.5,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/kpis/summary") {
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByTestId("throughput-headline-rate"),
+    ).toHaveTextContent("0.5 PRs / hour");
+
+    const unitGroup = screen.getByRole("group", {
+      name: "Throughput time unit",
+    });
+
+    // Switch to Day (pending) -> immediately clears hourly series and displays loading notice.
+    fireEvent.click(within(unitGroup).getByRole("button", { name: "Day" }));
+    expect(screen.getByText("Loading delivery throughput")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
+    expect(resolveDayRequest).not.toBeNull();
+
+    // Immediately switch to Week (resolves quickly) -> displays weekly series.
+    fireEvent.click(within(unitGroup).getByRole("button", { name: "Week" }));
+    expect(
+      await screen.findByTestId("throughput-headline-rate"),
+    ).toHaveTextContent("14.0 PRs / week");
+
+    // Late-resolving abandoned Day response must not overwrite active Week series.
+    await act(async () => {
+      resolveDayRequest!(
+        new Response(
+          JSON.stringify(
+            makeThroughputSeries({ bucket: "day", rate_per_bucket: 99.9 }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "14.0 PRs / week",
+    );
+  });
+
+  it("clears previously loaded throughput series when a same-scope refresh returns HTTP 404", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let throughputAttempt = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/throughput") {
+        throughputAttempt += 1;
+        if (throughputAttempt === 2) {
+          return new Response("{}", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify(
+            makeThroughputSeries({
+              bucket: "day",
+              rate_per_bucket: throughputAttempt >= 3 ? 6.2 : 4.3,
+              total_merged_prs: throughputAttempt >= 3 ? 18 : 12,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.pathname === "/v1/kpis/summary") {
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?window=7d"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "4.3 PRs / day",
+    );
+    expect(screen.getByTestId("throughput-bar-chart")).toBeInTheDocument();
+
+    // Same-scope 60s poll returns HTTP 404 -> prior throughput chart must be cleared immediately.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(
+      screen.queryByTestId("throughput-bar-chart"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("throughput-headline-rate"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Delivery throughput refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load delivery throughput"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/HTTP 404/)).toBeInTheDocument();
+
+    // Next poll succeeds -> throughput chart recovers cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.getByTestId("throughput-headline-rate")).toHaveTextContent(
+      "6.2 PRs / day",
+    );
+    expect(
+      screen.queryByText("Unable to load delivery throughput"),
+    ).not.toBeInTheDocument();
   });
 });

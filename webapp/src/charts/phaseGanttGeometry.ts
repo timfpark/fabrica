@@ -4,7 +4,7 @@ import {
   formatDurationMs,
   formatStageLabel,
 } from "../lib/format";
-import { PHASE_WAIT_BUCKETS } from "./phaseWaitGeometry";
+import { PHASE_SPAN_BUCKETS } from "./phaseWaitGeometry";
 import type { PhaseBucket } from "./phaseWaitGeometry";
 
 export type PhaseSpan = components["schemas"]["PhaseSpan"];
@@ -129,7 +129,7 @@ const BUCKET_META_MAP: ReadonlyMap<
   PhaseBucket,
   { readonly label: string; readonly shortLabel: string }
 > = new Map(
-  PHASE_WAIT_BUCKETS.map((spec) => [
+  PHASE_SPAN_BUCKETS.map((spec) => [
     spec.bucket,
     { label: spec.label, shortLabel: spec.shortLabel },
   ]),
@@ -910,7 +910,7 @@ export function computePhaseGanttLayout(
     });
   }
 
-  const presentBuckets = PHASE_WAIT_BUCKETS.filter((spec) =>
+  const presentBuckets = PHASE_SPAN_BUCKETS.filter((spec) =>
     bucketTotals.has(spec.bucket),
   ).map((spec) => {
     const totals = bucketTotals.get(spec.bucket)!;

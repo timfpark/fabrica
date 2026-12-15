@@ -1,0 +1,275 @@
+.container {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.headlineRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.headlinePrimary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.headlineRate {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xl);
+  font-weight: 600;
+  letter-spacing: var(--tracking-tight);
+  color: var(--color-text);
+}
+
+.headlineTotal {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+}
+
+.pills {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.125rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.pillHuman {
+  color: var(--color-accent);
+  background-color: var(--color-accent-subtle);
+  border-color: var(--color-accent-border);
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.swatchAutonomous {
+  background-color: var(--color-throughput-autonomous);
+}
+
+.swatchHuman {
+  background-color: var(--color-throughput-human);
+}
+
+.chartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.plotGrid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: stretch;
+}
+
+.yAxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  padding: 0.25rem var(--space-1) 1.5rem 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  min-width: 1.75rem;
+  user-select: none;
+}
+
+.plotColumn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 11.25rem;
+  overflow: visible;
+}
+
+.gridLine {
+  stroke: var(--color-chart-grid);
+  stroke-width: 1;
+}
+
+.baseline {
+  stroke: var(--color-border-strong);
+}
+
+.slotHighlight {
+  fill: var(--color-accent-subtle);
+}
+
+.barSegment {
+  transition: opacity 120ms ease;
+}
+
+.barAutonomous {
+  fill: var(--color-throughput-autonomous);
+}
+
+.barHuman {
+  fill: var(--color-throughput-human);
+}
+
+.barDimmed {
+  opacity: 0.45;
+}
+
+.barActive {
+  opacity: 1;
+}
+
+.hitTarget {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.hitTarget:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: -1px;
+  stroke: var(--color-focus-ring);
+  stroke-width: 1.5;
+}
+
+.xAxis {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  user-select: none;
+}
+
+.xTickStart {
+  justify-self: start;
+}
+
+.xTickMid {
+  justify-self: center;
+}
+
+.xTickEnd {
+  justify-self: end;
+}
+
+.inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-surface-subtle);
+  font-size: var(--text-xs);
+}
+
+.inspectorTitleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.inspectorTitle {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.inspectorMetrics {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.partialBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.0625rem var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-warning-border);
+  background-color: var(--color-warning-bg);
+  color: var(--color-warning-text);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.completeLabel {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.tableDisclosure {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  overflow: hidden;
+}
+
+.tableSummary {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  background-color: var(--color-surface-subtle);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tableSummary:hover {
+  color: var(--color-text);
+  background-color: var(--color-surface-hover);
+}
+
+.tableScroll {
+  max-height: 18rem;
+  overflow-y: auto;
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.rowActive {
+  background-color: var(--color-accent-subtle);
+}

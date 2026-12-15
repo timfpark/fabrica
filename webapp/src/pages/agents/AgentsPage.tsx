@@ -27,6 +27,14 @@ interface AgentsSnapshotResult {
   readonly errorMessage: string | null;
 }
 
+interface AgentsRosterState {
+  readonly key: string;
+  readonly agents: ReadonlyArray<AgentRosterSummary>;
+  readonly errorMessage: string | null;
+}
+
+const EMPTY_AGENTS: ReadonlyArray<AgentRosterSummary> = [];
+
 async function fetchAgentsRoster(
   repo: string | null,
   from: string,
@@ -69,23 +77,48 @@ export function AgentsPage() {
     subscribeToRefresh,
   } = useShell();
 
-  const [agents, setAgents] = useState<ReadonlyArray<AgentRosterSummary>>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const currentScopeKey = useMemo(
+    () =>
+      JSON.stringify([filters.repo, filters.window, filters.from, filters.to]),
+    [filters.repo, filters.window, filters.from, filters.to],
+  );
+
+  const [rosterState, setRosterState] = useState<AgentsRosterState | null>(
+    null,
+  );
+
+  const isCurrentLoaded = rosterState?.key === currentScopeKey;
+  const activeAgents = isCurrentLoaded ? rosterState.agents : EMPTY_AGENTS;
+  const activeErrorMessage = isCurrentLoaded ? rosterState.errorMessage : null;
+  const isLoading = !isCurrentLoaded;
 
   const activeRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
 
   const applySnapshot = useCallback(
-    (requestSeq: number, snapshot: AgentsSnapshotResult): void => {
+    (
+      requestSeq: number,
+      targetKey: string,
+      snapshot: AgentsSnapshotResult,
+    ): void => {
       if (!activeRef.current || requestSeqRef.current !== requestSeq) {
         return;
       }
-      if (snapshot.agents !== null) {
-        setAgents(snapshot.agents);
-      }
-      setErrorMessage(snapshot.errorMessage);
-      setIsLoading(false);
+      setRosterState((prev) => {
+        if (snapshot.agents !== null) {
+          return {
+            key: targetKey,
+            agents: snapshot.agents,
+            errorMessage: null,
+          };
+        }
+        const isSameKey = prev !== null && prev.key === targetKey;
+        return {
+          key: targetKey,
+          agents: isSameKey ? prev.agents : EMPTY_AGENTS,
+          errorMessage: snapshot.errorMessage,
+        };
+      });
     },
     [],
   );
@@ -93,17 +126,19 @@ export function AgentsPage() {
   const loadRoster = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
     requestSeqRef.current = requestSeq;
+    const targetKey = currentScopeKey;
     const { from, to } = getTimeBounds();
     return fetchAgentsRoster(filters.repo, from, to).then((snapshot) => {
-      applySnapshot(requestSeq, snapshot);
+      applySnapshot(requestSeq, targetKey, snapshot);
     });
-  }, [filters.repo, getTimeBounds, applySnapshot]);
+  }, [currentScopeKey, filters.repo, getTimeBounds, applySnapshot]);
 
   useEffect(() => {
     activeRef.current = true;
     void loadRoster();
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, [loadRoster]);
 
@@ -116,14 +151,24 @@ export function AgentsPage() {
     });
   }, [subscribeToRefresh, loadRoster]);
 
-  const sortedAgents = useMemo(() => sortAgentRoster(agents), [agents]);
-  const statusCounts = useMemo(() => countRosterByStatus(agents), [agents]);
+  const sortedAgents = useMemo(
+    () => sortAgentRoster(activeAgents),
+    [activeAgents],
+  );
+  const statusCounts = useMemo(
+    () => countRosterByStatus(activeAgents),
+    [activeAgents],
+  );
 
   const handleRetry = useCallback(() => {
-    setIsLoading(true);
+    setRosterState((prev) =>
+      prev !== null && prev.key === currentScopeKey && prev.agents.length > 0
+        ? { ...prev, errorMessage: null }
+        : null,
+    );
     void loadRoster();
     void telemetry.refresh();
-  }, [loadRoster, telemetry]);
+  }, [currentScopeKey, loadRoster, telemetry]);
 
   return (
     <div className={styles["page"]}>
@@ -156,17 +201,17 @@ export function AgentsPage() {
         ))}
       </section>
 
-      {isLoading && agents.length === 0 ? (
+      {isLoading ? (
         <StateNotice
           kind="loading"
           title="Loading agent roster"
           description="Fetching grouped agent activity from /v1/agents."
         />
-      ) : errorMessage !== null && agents.length === 0 ? (
+      ) : activeErrorMessage !== null && activeAgents.length === 0 ? (
         <StateNotice
           kind="error"
           title="Unable to load agent roster"
-          description={errorMessage}
+          description={activeErrorMessage}
           onRetry={handleRetry}
         />
       ) : sortedAgents.length === 0 ? (
@@ -190,12 +235,12 @@ export function AgentsPage() {
           }
           flush
         >
-          {errorMessage !== null ? (
+          {activeErrorMessage !== null ? (
             <div className={styles["errorBannerWrap"]}>
               <StateNotice
                 kind="error"
                 title="Roster refresh failed"
-                description={errorMessage}
+                description={activeErrorMessage}
                 onRetry={handleRetry}
               />
             </div>
