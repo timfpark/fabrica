@@ -42,20 +42,21 @@ FABRICA_TELEMETRY_PORT=8090 npm run dev
 
 ## Scripts
 
-| Command                    | Purpose                                                                        |
-|----------------------------|--------------------------------------------------------------------------------|
-| `npm run dev`              | Start Vite dev server on `127.0.0.1:5180` with same-origin `/v1` proxy         |
-| `npm run build`            | Build production static bundle to `webapp/dist/`                               |
-| `npm run preview`          | Preview the built `webapp/dist/` bundle on `127.0.0.1:5180`                    |
-| `npm run api:generate`     | Regenerate `src/api/generated/schema.d.ts` from `openapi.json`                 |
-| `npm run api:check`        | Verify `src/api/generated/schema.d.ts` matches `openapi.json` without edits    |
-| `npm run format`           | Format source and config files with Prettier 3                                 |
-| `npm run format:check`     | Verify Prettier formatting without modifying files                             |
-| `npm run lint`             | Run Oxlint 1 + `oxlint-tsgolint` (`--type-aware --deny-warnings`)              |
-| `npm run typecheck`        | Run TypeScript 6.0 type checking (`tsc --noEmit`)                              |
-| `npm run test`             | Run Vitest 5 unit and component tests (`jsdom` + Testing Library)              |
-| `npm run test:e2e:install` | Install the pinned Playwright Chromium browser binary (`ignore-scripts=true`)  |
-| `npm run test:e2e`         | Run Playwright real-browser E2E tests against embedded `fabrica-telemetry-api` |
+| Command                    | Purpose                                                                         |
+|----------------------------|---------------------------------------------------------------------------------|
+| `npm run dev`              | Start Vite dev server on `127.0.0.1:5180` with same-origin `/v1` proxy          |
+| `npm run build`            | Build production static bundle to `webapp/dist/`                                |
+| `npm run preview`          | Preview the built `webapp/dist/` bundle on `127.0.0.1:5180`                     |
+| `npm run api:generate`     | Regenerate `src/api/generated/schema.d.ts` from `openapi.json`                  |
+| `npm run api:check`        | Verify `src/api/generated/schema.d.ts` matches `openapi.json` without edits     |
+| `npm run format`           | Format source and config files with Prettier 3                                  |
+| `npm run format:check`     | Verify Prettier formatting without modifying files                              |
+| `npm run lint`             | Run Oxlint 1 + `oxlint-tsgolint` (`--type-aware --deny-warnings`)               |
+| `npm run typecheck`        | Run TypeScript 6.0 type checking (`tsc --noEmit`)                               |
+| `npm run test`             | Run Vitest 5 unit and component tests (`jsdom` + Testing Library)               |
+| `npm run test:e2e:install` | Install the pinned Playwright Chromium browser binary (`ignore-scripts=true`)   |
+| `npm run test:e2e`         | Run all Playwright real-browser E2E tests (including WCAG 2.1 AA accessibility) |
+| `npm run test:e2e:a11y`    | Run only the `@axe-core/playwright` WCAG 2.1 AA light/dark accessibility audit  |
 
 ## Browser E2E tests (Playwright)
 
@@ -76,9 +77,12 @@ Before running the Playwright suite, build the production SPA bundle and compile
 (cd webapp && npm run build)
 cargo build -p fabrica-telemetry-api
 
-# Run the browser E2E suite
+# Run the full browser E2E suite (includes WCAG 2.1 AA accessibility specs)
 cd webapp
 npm run test:e2e
+
+# Or run only the @axe-core/playwright WCAG 2.1 AA light/dark accessibility suite
+npm run test:e2e:a11y
 ```
 
 * Set `FABRICA_TELEMETRY_API_BIN=/path/to/fabrica-telemetry-api` to test a specific prebuilt binary instead of auto-discovering `target/debug/` or `target/release/`.

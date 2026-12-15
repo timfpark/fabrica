@@ -85,7 +85,7 @@ export function TrendSparkline({
               {seriesLabel}
             </span>
           ) : null}
-          <span className={styles["empty"]} aria-label={ariaLabel}>
+          <span className={styles["empty"]} title={ariaLabel}>
             No samples
           </span>
         </div>
@@ -174,8 +174,12 @@ export function TrendSparkline({
         : styles["pointPr"];
   const controlAriaLabel =
     layout.points.length > 1
-      ? `Inspect ${label} samples (use Left and Right arrow keys)`
-      : `Inspect ${label} sample`;
+      ? clampedFocusedIndex !== null
+        ? `Inspect ${label} samples (${clampedFocusedIndex + 1}/${layout.points.length}, use Left and Right arrow keys)`
+        : `Inspect ${label} samples (use Left and Right arrow keys)`
+      : clampedFocusedIndex !== null
+        ? `Inspect ${label} sample (1/1)`
+        : `Inspect ${label} sample`;
   const controlKeyShortcuts =
     layout.points.length > 1
       ? "ArrowLeft ArrowRight Home End Escape"

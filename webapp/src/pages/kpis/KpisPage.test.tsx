@@ -875,7 +875,11 @@ describe("KpisPage (/kpis)", () => {
     expect(
       within(ciTable).getByRole("columnheader", { name: "p50 delta" }),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Branch context legend")).toBeInTheDocument();
+    const branchLegend = screen.getByRole("list", {
+      name: "Branch context legend",
+    });
+    expect(branchLegend).toBeInTheDocument();
+    expect(within(branchLegend).getAllByRole("listitem")).toHaveLength(2);
 
     expect(screen.getByText("rust-test")).toBeInTheDocument();
     expect(screen.getByText("ubuntu-latest")).toBeInTheDocument();
