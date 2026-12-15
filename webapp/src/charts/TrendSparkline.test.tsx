@@ -201,9 +201,11 @@ describe("TrendSparkline component", () => {
 
     const circles = svg.querySelectorAll("circle");
 
-    // Focusing the companion control activates the latest sample in the docked readout.
+    // Focusing the companion control activates the latest sample in the docked readout
+    // and keeps the visible index aligned with the accessible name (WCAG 2.5.3).
     fireEvent.focus(control);
     expect(control).toHaveTextContent("‹ 3/3 ›");
+    expect(control).toHaveAccessibleName(/3\/3/);
     expect(screen.getByText("4.0s")).toBeInTheDocument();
     expect(screen.getByText("2026-12-12 12:00:00 UTC")).toBeInTheDocument();
     expect(screen.getByText("exit 0")).toBeInTheDocument();
@@ -332,7 +334,13 @@ describe("TrendSparkline component", () => {
       />,
     );
 
-    expect(screen.getByText("No samples")).toBeInTheDocument();
+    const emptyLabel = screen.getByText("No samples");
+    expect(emptyLabel).toBeInTheDocument();
+    expect(emptyLabel).not.toHaveAttribute("aria-label");
+    expect(emptyLabel).toHaveAttribute(
+      "title",
+      "empty trend: no samples recorded",
+    );
     expect(container.querySelector("svg")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
     expect(container.querySelectorAll("[style]")).toHaveLength(0);

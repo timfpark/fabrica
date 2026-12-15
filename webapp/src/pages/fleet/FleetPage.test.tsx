@@ -670,6 +670,11 @@ describe("View 1: Live Agent Fleet & Live Event Tail (/)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
     expect(within(eventList).getAllByRole("listitem")).toHaveLength(100);
 
+    // Filter controls use a semantic <fieldset> (avoiding prohibited aria-label on generic <div>).
+    expect(
+      screen.getByRole("group", { name: "Live event filters" }),
+    ).toBeInTheDocument();
+
     // Filter by repo + agent + stage
     fireEvent.change(screen.getByLabelText("Event repo"), {
       target: { value: "octo/demo" },

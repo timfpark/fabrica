@@ -18,10 +18,11 @@ use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiFailureClass,
     MergeOriginMainResult, RerunCheckBaseline, actionable_unresolved_review_threads,
-    active_changes_requested_reviews, are_changes_requested_already_addressed,
-    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
-    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
-    format_ci_fix_comment, format_ci_inherited_from_main_comment, format_feedback_summary_comment,
+    active_bot_changes_requested_reviews, active_changes_requested_reviews,
+    are_changes_requested_already_addressed, are_required_approvals_met,
+    build_stage5a_feedback_entries, check_run_duration_ms, classify_ci_failure,
+    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
+    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
     has_non_infra_ci_failures, has_pending_main_baseline_for_failures,
     is_ancestry_only_stage5c_sync, is_check_completed, is_post_rerun_snapshot_stale,
@@ -701,7 +702,13 @@ impl IssueAgentRunner {
                     count_distinct_peer_approvals(&pr_author, &new_head_sha, &reviews).len();
                 let peer_approvals_on_head_met =
                     peer_approvals_on_head >= usize::from(self.config.review.required_approvals);
-                if !actual_commits_created && changes_requested && peer_approvals_on_head_met {
+                let has_active_bot_cr =
+                    !active_bot_changes_requested_reviews(&pr_author, &reviews).is_empty();
+                if !actual_commits_created
+                    && changes_requested
+                    && peer_approvals_on_head_met
+                    && !has_active_bot_cr
+                {
                     let reviewers = active_changes_requested
                         .iter()
                         .map(|r| format!("@{} (`review:{}`)", r.author, r.id))

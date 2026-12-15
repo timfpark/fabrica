@@ -69,22 +69,22 @@ async function fetchCiBaselines(
 
 function BaselineLegend() {
   return (
-    <div className={styles["legend"]} aria-label="Branch context legend">
-      <span className={styles["legendItem"]}>
+    <ul className={styles["legend"]} aria-label="Branch context legend">
+      <li className={styles["legendItem"]}>
         <span
           className={`${styles["swatch"]} ${styles["swatchPr"]}`}
           aria-hidden="true"
         />
         <span>Pre-merge (PR)</span>
-      </span>
-      <span className={styles["legendItem"]}>
+      </li>
+      <li className={styles["legendItem"]}>
         <span
           className={`${styles["swatch"]} ${styles["swatchMain"]}`}
           aria-hidden="true"
         />
         <span>Post-merge (main)</span>
-      </span>
-    </div>
+      </li>
+    </ul>
   );
 }
 
