@@ -60,6 +60,7 @@ limits:
   max_active_issues_per_agent: 2
   max_active_backlog_items: 4  # Repo-wide CONWIP cap across all agents (checked in Stage 1 Tier 3)
   max_local_fix_attempts: 2    # Local worktree fix loops when checks.local_command fails before push
+  max_local_flake_retries: 1   # Bounded deterministic retries on transient host/runtime crashes in checks.local_command (0 disables)
   max_review_rounds: 3
   max_ci_fix_attempts: 2
   max_ci_infra_reruns: 2       # Bounded gh run rerun --failed attempts for classified infra flakes

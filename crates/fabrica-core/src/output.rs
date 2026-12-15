@@ -283,6 +283,7 @@ pub struct FeedbackOutput {
 #[serde(rename_all = "snake_case")]
 pub enum CiFixStatus {
     Fixed,
+    TransientFlake,
     Unfixable,
 }
 
@@ -773,6 +774,15 @@ fn validate_ci_fix(out: &CiFixOutput) -> Result<(), StageOutputError> {
         &mut errors,
     );
 
+    if out.status == CiFixStatus::TransientFlake
+        && out
+            .root_cause
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        errors.push("status 'transient_flake' requires a non-empty 'root_cause'".to_string());
+    }
+
     if out.status == CiFixStatus::Unfixable
         && out
             .blocking_reason
@@ -1038,6 +1048,53 @@ mod tests {
                 &OutputValidationContext::default()
             ),
             Err(StageOutputError::MissingOutput)
+        ));
+    }
+
+    #[test]
+    fn ci_fix_transient_flake_parses_and_requires_non_empty_root_cause() {
+        let valid = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"ci_fix","summary":"Non-reproducible SIGBUS in Vitest fork","status":"transient_flake","root_cause":"Transient SIGBUS crash in Node worker fork; ./tools/check passed cleanly on unchanged HEAD.","failing_checks":["./tools/check"],"tests_run":[{"command":"./tools/check","passed":true,"notes":"Passed on rerun"}]}"#,
+        );
+        let parsed = parse_and_validate_stage_output(
+            Stage::CiFix,
+            &valid,
+            &OutputValidationContext::default(),
+        )
+        .unwrap();
+        let StageOutput::CiFix(out) = parsed.output else {
+            panic!("expected ci_fix output");
+        };
+        assert_eq!(out.status, CiFixStatus::TransientFlake);
+        assert_eq!(
+            serde_json::to_string(&out.status).unwrap(),
+            "\"transient_flake\""
+        );
+
+        // Missing root_cause -> ValidationFailed
+        let missing_rc = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"ci_fix","summary":"Flake","status":"transient_flake"}"#,
+        );
+        assert!(matches!(
+            parse_and_validate_stage_output(
+                Stage::CiFix,
+                &missing_rc,
+                &OutputValidationContext::default()
+            ),
+            Err(StageOutputError::ValidationFailed { .. })
+        ));
+
+        // Whitespace-only root_cause -> ValidationFailed
+        let blank_rc = wrap_sentinels(
+            r#"{"schema_version":1,"stage":"ci_fix","summary":"Flake","status":"transient_flake","root_cause":"   "}"#,
+        );
+        assert!(matches!(
+            parse_and_validate_stage_output(
+                Stage::CiFix,
+                &blank_rc,
+                &OutputValidationContext::default()
+            ),
+            Err(StageOutputError::ValidationFailed { .. })
         ));
     }
 }

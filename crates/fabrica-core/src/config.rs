@@ -610,11 +610,17 @@ impl Default for ReviewConfig {
     }
 }
 
+const fn default_max_local_flake_retries() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LimitsConfig {
     pub max_active_issues_per_agent: u32,
     pub max_active_backlog_items: u32,
     pub max_local_fix_attempts: u32,
+    #[serde(default = "default_max_local_flake_retries")]
+    pub max_local_flake_retries: u32,
     pub max_review_rounds: u32,
     pub max_ci_fix_attempts: u32,
     pub max_ci_infra_reruns: u32,
@@ -629,6 +635,7 @@ impl Default for LimitsConfig {
             max_active_issues_per_agent: 1,
             max_active_backlog_items: 3,
             max_local_fix_attempts: 2,
+            max_local_flake_retries: default_max_local_flake_retries(),
             max_review_rounds: 3,
             max_ci_fix_attempts: 2,
             max_ci_infra_reruns: 2,
@@ -1025,6 +1032,7 @@ struct RawLimitsConfig {
     max_active_issues_per_agent: Option<u32>,
     max_active_backlog_items: Option<u32>,
     max_local_fix_attempts: Option<u32>,
+    max_local_flake_retries: Option<u32>,
     max_review_rounds: Option<u32>,
     max_ci_fix_attempts: Option<u32>,
     max_ci_infra_reruns: Option<u32>,
@@ -1458,6 +1466,9 @@ impl FabricaConfig {
             }
             if let Some(v) = limits.max_local_fix_attempts {
                 self.limits.max_local_fix_attempts = v;
+            }
+            if let Some(v) = limits.max_local_flake_retries {
+                self.limits.max_local_flake_retries = v;
             }
             if let Some(v) = limits.max_review_rounds {
                 self.limits.max_review_rounds = v;
@@ -2805,5 +2816,39 @@ backlog:
             load_err("version: 1\nbacklog:\n  project_v2:\n    max_items: 1001\n"),
             ConfigError::InvalidValue { ref field, .. } if field == "backlog.project_v2.max_items"
         ));
+    }
+
+    #[test]
+    fn max_local_flake_retries_defaults_to_one_and_accepts_zero_or_custom_values() {
+        assert_eq!(FabricaConfig::default().limits.max_local_flake_retries, 1);
+
+        let template_cfg = FabricaConfig::load_from_yaml_str(
+            Some(include_str!("../templates/config.yml")),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(template_cfg.limits.max_local_flake_retries, 1);
+
+        let disabled = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\nlimits:\n  max_local_flake_retries: 0\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(disabled.limits.max_local_flake_retries, 0);
+
+        let custom = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\nlimits:\n  max_local_flake_retries: 3\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(custom.limits.max_local_flake_retries, 3);
+
+        // Legacy LimitsConfig JSON omitting max_local_flake_retries still defaults to 1.
+        let legacy_json = r#"{"max_active_issues_per_agent":1,"max_active_backlog_items":3,"max_local_fix_attempts":2,"max_review_rounds":3,"max_ci_fix_attempts":2,"max_ci_infra_reruns":2,"max_sync_attempts":3,"max_review_failures":3,"max_credits_per_issue":null}"#;
+        let decoded: LimitsConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.max_local_flake_retries, 1);
     }
 }
