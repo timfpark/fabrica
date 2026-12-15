@@ -572,12 +572,18 @@ impl ContextTierConfig {
     }
 }
 
+const fn default_blocking_reviewer_timeout_seconds() -> u64 {
+    3600
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollingConfig {
     pub interval_seconds: u64,
     pub ci_poll_interval_seconds: u64,
     pub ci_timeout_seconds: u64,
     pub review_claim_timeout_seconds: u64,
+    #[serde(default = "default_blocking_reviewer_timeout_seconds")]
+    pub blocking_reviewer_timeout_seconds: u64,
 }
 
 impl Default for PollingConfig {
@@ -587,6 +593,7 @@ impl Default for PollingConfig {
             ci_poll_interval_seconds: 30,
             ci_timeout_seconds: 1800,
             review_claim_timeout_seconds: 900,
+            blocking_reviewer_timeout_seconds: default_blocking_reviewer_timeout_seconds(),
         }
     }
 }
@@ -1032,6 +1039,7 @@ struct RawPollingConfig {
     ci_poll_interval_seconds: Option<u64>,
     ci_timeout_seconds: Option<u64>,
     review_claim_timeout_seconds: Option<u64>,
+    blocking_reviewer_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1501,6 +1509,9 @@ impl FabricaConfig {
             if let Some(v) = polling.review_claim_timeout_seconds {
                 self.polling.review_claim_timeout_seconds = v;
             }
+            if let Some(v) = polling.blocking_reviewer_timeout_seconds {
+                self.polling.blocking_reviewer_timeout_seconds = v;
+            }
         }
 
         if let Some(checks) = raw.checks {
@@ -1963,6 +1974,10 @@ impl FabricaConfig {
         require_positive_u64(
             "polling.review_claim_timeout_seconds",
             self.polling.review_claim_timeout_seconds,
+        )?;
+        require_positive_u64(
+            "polling.blocking_reviewer_timeout_seconds",
+            self.polling.blocking_reviewer_timeout_seconds,
         )?;
 
         require_positive_u64(
@@ -3222,5 +3237,47 @@ agents:
         )
         .unwrap();
         assert_eq!(fallback_cli.agents.trusted_logins, vec!["cli-peer[bot]"]);
+    }
+
+    #[test]
+    fn blocking_reviewer_timeout_seconds_defaults_to_one_hour_and_validates_positive() {
+        assert_eq!(
+            FabricaConfig::default()
+                .polling
+                .blocking_reviewer_timeout_seconds,
+            3600
+        );
+
+        let template_cfg = FabricaConfig::load_from_yaml_str(
+            Some(include_str!("../templates/config.yml")),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(template_cfg.polling.blocking_reviewer_timeout_seconds, 3600);
+
+        let custom = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\npolling:\n  blocking_reviewer_timeout_seconds: 5400\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(custom.polling.blocking_reviewer_timeout_seconds, 5400);
+
+        let invalid = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\npolling:\n  blocking_reviewer_timeout_seconds: 0\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        );
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue { ref field, .. })
+                if field == "polling.blocking_reviewer_timeout_seconds"
+        ));
+
+        // Legacy PollingConfig JSON omitting blocking_reviewer_timeout_seconds still defaults to 3600.
+        let legacy_json = r#"{"interval_seconds":60,"ci_poll_interval_seconds":30,"ci_timeout_seconds":1800,"review_claim_timeout_seconds":900}"#;
+        let decoded: PollingConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.blocking_reviewer_timeout_seconds, 3600);
     }
 }

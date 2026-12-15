@@ -12,7 +12,7 @@ use fabrica_core::agent::{
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
 use fabrica_core::backlog::{
-    BacklogMutation, ClaimConwipLimit, PrerequisiteStateEvaluation,
+    BacklogMutation, ClaimConwipLimit, DependencySource, PrerequisiteStateEvaluation,
     evaluate_live_prerequisite_state, parse_backlog_document,
 };
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
@@ -708,6 +708,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
+        dependency_source: DependencySource,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
         Box::pin(async move {
@@ -743,7 +744,8 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 backlog_issue_number,
                 self.telemetry.as_ref(),
                 corr.clone(),
-            );
+            )
+            .with_dependency_source(dependency_source);
             resolver
                 .prefetch_for_backlog(&doc)
                 .await
@@ -839,7 +841,8 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 self.metrics.as_ref(),
                 corr.clone(),
                 self.runtime.clone(),
-            );
+            )
+            .with_dependency_source(config.backlog.dependency_source);
             if matches!(mutation, BacklogMutation::Claim { .. }) {
                 coordinator = coordinator.with_claim_conwip(ClaimConwipLimit {
                     max_active_backlog_items: config.limits.max_active_backlog_items as usize,
@@ -966,16 +969,21 @@ mod tests {
 | 14 | #14 Blocked by PR prereq | `core` | | Blocked | #101 |
 | 15 | #15 Blocked by missing prereq | `core` | | Blocked | #102 |
 ";
+        let empty_blocked_by = json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": []
+        });
         let graphql_response = json!({
             "data": {
                 "repository": {
-                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i11": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": null },
-                    "i13": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED" },
-                    "i14": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i15": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i11": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i13": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED", "blockedBy": empty_blocked_by },
+                    "i14": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i15": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
                     "i101": { "__typename": "PullRequest" },
                     "i102": null
                 }
@@ -1013,7 +1021,12 @@ mod tests {
 
         let target = BacklogTarget::Issue { issue_number: 1 };
         let result = adapter
-            .scan_backlog("example-org/example-repo", &target, &corr)
+            .scan_backlog(
+                "example-org/example-repo",
+                &target,
+                DependencySource::Merged,
+                &corr,
+            )
             .await
             .unwrap();
 
@@ -1080,7 +1093,12 @@ mod tests {
         };
 
         let scan_err = adapter
-            .scan_backlog("example-org/example-repo", &target, &corr)
+            .scan_backlog(
+                "example-org/example-repo",
+                &target,
+                DependencySource::Merged,
+                &corr,
+            )
             .await
             .unwrap_err();
         assert!(scan_err.to_string().contains("BacklogTarget::Issue"));
@@ -1091,5 +1109,92 @@ mod tests {
             .unwrap_err();
         assert!(list_err.to_string().contains("BacklogTarget::Issue"));
         assert!(endpoints.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_backlog_propagates_dependency_source_across_merged_table_and_native() {
+        // #10 has Markdown Prerequisite #100 (OPEN) and no native blockers.
+        // #11 has Markdown Prerequisite None and native blockedBy #101 (OPEN).
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Table-blocked only | `backlog` | | Blocked | #100 |
+| 11 | #11 Native-blocked only | `backlog` | | Blocked | None |
+";
+        let repo = "example-org/example-repo";
+        let graphql_response = json!({
+            "data": {
+                "repository": {
+                    "i10": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    },
+                    "i11": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 101, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i100": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    }
+                }
+            }
+        });
+
+        let target = BacklogTarget::Issue { issue_number: 1 };
+        let corr = CorrelationContext {
+            agent: "agent-alpha".to_string(),
+            repo: repo.to_string(),
+            run_id: "run-source".to_string(),
+            ..Default::default()
+        };
+
+        for (source, expected_eligible) in [
+            (DependencySource::Merged, Vec::<u64>::new()),
+            (DependencySource::Table, vec![11]),
+            (DependencySource::Native, vec![10]),
+        ] {
+            let endpoints = Arc::new(Mutex::new(Vec::new()));
+            let gh = Arc::new(
+                GhClient::with_executor(
+                    ScanBacklogExecutor {
+                        backlog_body: backlog_body.to_string(),
+                        graphql_response: graphql_response.clone(),
+                        endpoints,
+                    },
+                    None,
+                    SecretRedactor::new(),
+                )
+                .without_sleep(),
+            );
+            let adapter = GitHubBacklogAdapter::new(
+                gh,
+                Arc::new(NoopTelemetrySink),
+                Arc::new(NoopMetricsSinkPort),
+                "agent-alpha",
+                "run-source",
+                Some("main".to_string()),
+            );
+
+            let BacklogScanResult::Ready(snapshot) = adapter
+                .scan_backlog(repo, &target, source, &corr)
+                .await
+                .unwrap()
+            else {
+                panic!("expected BacklogScanResult::Ready for {source}");
+            };
+            let eligible: Vec<u64> = snapshot
+                .eligible_items
+                .into_iter()
+                .map(|i| i.issue_number)
+                .collect();
+            assert_eq!(eligible, expected_eligible, "mismatch for {source}");
+        }
     }
 }

@@ -2,7 +2,9 @@ use crate::attempt::{
     MarkerError, NeedsHumanUnlabelEvent, PrConversationComment, TRACE_ANCHOR_VERSION, TraceAnchor,
     parse_trace_anchor,
 };
-use crate::backlog::{BacklogMutation, BacklogSchemaError, IssueStateReason, RowMalformedReason};
+use crate::backlog::{
+    BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
+};
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::config::{FabricaConfig, MergeStrategy};
 use crate::convergence::{
@@ -1374,6 +1376,7 @@ pub trait BacklogPort: Send + Sync {
         &'a self,
         repo: &'a str,
         target: &'a BacklogTarget,
+        dependency_source: DependencySource,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>>;
 

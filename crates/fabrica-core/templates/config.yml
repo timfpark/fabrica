@@ -50,6 +50,7 @@ polling:
   ci_poll_interval_seconds: 30
   ci_timeout_seconds: 1800
   review_claim_timeout_seconds: 900
+  blocking_reviewer_timeout_seconds: 3600
 
 checks:
   local_command: null # Set to your deterministic local verification command (e.g., ./tools/check)

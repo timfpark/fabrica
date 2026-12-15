@@ -401,17 +401,33 @@ impl GhExecutor for MultiAgentMockGh {
                         let node = if st.prs.iter().any(|pr| pr.number == num) {
                             json!({ "__typename": "PullRequest" })
                         } else if st.closed_issues.contains(&num) {
-                            json!({
+                            let mut issue_obj = json!({
                                 "__typename": "Issue",
                                 "state": "CLOSED",
                                 "stateReason": "COMPLETED"
-                            })
+                            });
+                            if query.contains("blockedBy") {
+                                issue_obj["blockedBy"] = json!({
+                                    "totalCount": 0,
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": []
+                                });
+                            }
+                            issue_obj
                         } else if st.issues.contains_key(&num) {
-                            json!({
+                            let mut issue_obj = json!({
                                 "__typename": "Issue",
                                 "state": "OPEN",
                                 "stateReason": null
-                            })
+                            });
+                            if query.contains("blockedBy") {
+                                issue_obj["blockedBy"] = json!({
+                                    "totalCount": 0,
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": []
+                                });
+                            }
+                            issue_obj
                         } else {
                             Value::Null
                         };
