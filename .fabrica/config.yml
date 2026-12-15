@@ -111,7 +111,7 @@ timeouts:
   readiness_seconds: 300
   implementation_seconds: 1800
   review_seconds: 600
-  feedback_seconds: 900
+  feedback_seconds: 1800
   ci_fix_seconds: 900
   conflict_resolution_seconds: 600
   followup_seconds: 300

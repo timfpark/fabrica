@@ -767,7 +767,7 @@ impl Default for TimeoutsConfig {
             readiness_seconds: 300,
             implementation_seconds: 1800,
             review_seconds: 600,
-            feedback_seconds: 900,
+            feedback_seconds: 1800,
             ci_fix_seconds: 900,
             conflict_resolution_seconds: 600,
             followup_seconds: 300,
@@ -2269,7 +2269,34 @@ mod tests {
         assert!(cfg.copilot.sandbox);
         assert_eq!(cfg.prompts.budgets.scoped_guides_bytes, 32_768);
         assert_eq!(cfg.timeouts.implementation_seconds, 1800);
+        assert_eq!(cfg.timeouts.feedback_seconds, 1800);
+        assert_eq!(cfg.timeouts.for_stage(Stage::Feedback), 1800);
         assert_eq!(cfg.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn feedback_timeout_defaults_to_1800_and_matches_template() {
+        let default_cfg = FabricaConfig::default();
+        assert_eq!(default_cfg.timeouts.feedback_seconds, 1800);
+        assert_eq!(default_cfg.timeouts.for_stage(Stage::Feedback), 1800);
+
+        let template_cfg = FabricaConfig::load_from_yaml_str(
+            Some(include_str!("../templates/config.yml")),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("starter template config.yml should load");
+        assert_eq!(template_cfg.timeouts.feedback_seconds, 1800);
+        assert_eq!(template_cfg.timeouts.for_stage(Stage::Feedback), 1800);
+
+        let custom_cfg = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\ntimeouts:\n  feedback_seconds: 1200\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("custom feedback_seconds override should load");
+        assert_eq!(custom_cfg.timeouts.feedback_seconds, 1200);
+        assert_eq!(custom_cfg.timeouts.for_stage(Stage::Feedback), 1200);
     }
 
     #[test]
