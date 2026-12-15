@@ -1,11 +1,13 @@
 use crate::SUPPORTED_CONFIG_VERSION;
 pub use crate::backlog::DependencySource;
+use crate::backlog::is_valid_github_login;
+use crate::marker::TrustedActorPolicy;
 use crate::stage::Stage;
 use globset::Glob;
 use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -204,6 +206,15 @@ pub enum MetricsSink {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub min_version: Option<Version>,
+}
+
+/// Agent pool trust-boundary settings (ADR 0016).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsConfig {
+    /// Explicit GitHub logins (e.g., `octo-agent-alejandro[bot]`) trusted for cross-agent
+    /// Tier 1 markers. Normalized to lowercase ASCII without leading `@` and deduplicated.
+    #[serde(default)]
+    pub trusted_logins: Vec<String>,
 }
 
 pub const DEFAULT_PROJECT_V2_MAX_ITEMS: u32 = 250;
@@ -839,6 +850,8 @@ pub struct FabricaConfig {
     pub version: u32,
     pub repo: Option<String>,
     pub runner: RunnerConfig,
+    #[serde(default)]
+    pub agents: AgentsConfig,
     pub backlog: BacklogConfig,
     pub models: ModelsConfig,
     pub reasoning_effort: ReasoningEffortConfig,
@@ -861,6 +874,7 @@ impl Default for FabricaConfig {
             version: SUPPORTED_CONFIG_VERSION,
             repo: None,
             runner: RunnerConfig::default(),
+            agents: AgentsConfig::default(),
             backlog: BacklogConfig::default(),
             models: ModelsConfig::default(),
             reasoning_effort: ReasoningEffortConfig::default(),
@@ -886,6 +900,7 @@ struct RawFabricaConfig {
     #[serde(default, deserialize_with = "deserialize_nullable")]
     repo: Nullable<String>,
     runner: Option<RawRunnerConfig>,
+    agents: Option<RawAgentsConfig>,
     backlog: Option<RawBacklogConfig>,
     models: Option<RawModelsConfig>,
     reasoning_effort: Option<RawReasoningEffortConfig>,
@@ -906,6 +921,11 @@ struct RawFabricaConfig {
 struct RawRunnerConfig {
     #[serde(default, deserialize_with = "deserialize_nullable")]
     min_version: Nullable<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAgentsConfig {
+    trusted_logins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1124,7 +1144,7 @@ struct RawObservabilityConfig {
     heartbeat_interval_seconds: Option<u64>,
 }
 
-/// Environment overrides defined by ADRs 0002, 0003, 0007, and Issue #8.
+/// Environment overrides defined by ADRs 0002, 0003, 0007, 0016, and Issue #8.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EnvOverrides {
     pub repo: Option<String>,
@@ -1138,6 +1158,7 @@ pub struct EnvOverrides {
     pub max_credits_per_issue: Option<f64>,
     pub log_format: Option<LogFormat>,
     pub telemetry_api_url: Option<String>,
+    pub trusted_agent_logins: Option<Vec<String>>,
 }
 
 impl EnvOverrides {
@@ -1215,6 +1236,12 @@ impl EnvOverrides {
         if let Some(val) = non_empty(lookup("FABRICA_TELEMETRY_API_URL")) {
             overrides.telemetry_api_url = Some(val);
         }
+        if let Some(val) = non_empty(lookup("FABRICA_TRUSTED_AGENT_LOGINS")) {
+            overrides.trusted_agent_logins = Some(parse_trusted_agent_logins_csv(
+                "FABRICA_TRUSTED_AGENT_LOGINS",
+                &val,
+            )?);
+        }
 
         Ok(overrides)
     }
@@ -1230,6 +1257,7 @@ pub struct CliOverrides {
     pub max_ai_credits: Option<f64>,
     pub max_credits_per_issue: Option<f64>,
     pub log_format: Option<LogFormat>,
+    pub trusted_agent_logins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1291,8 +1319,8 @@ impl FabricaConfig {
             config.apply_raw(raw)?;
         }
 
-        config.apply_env(env);
-        config.apply_cli(cli);
+        config.apply_env(env)?;
+        config.apply_cli(cli)?;
         config.validate()?;
         Ok(config)
     }
@@ -1318,6 +1346,13 @@ impl FabricaConfig {
                     };
                 }
             }
+        }
+
+        if let Some(agents) = raw.agents
+            && let Some(trusted_logins) = agents.trusted_logins
+        {
+            self.agents.trusted_logins =
+                normalize_trusted_logins("agents.trusted_logins", &trusted_logins)?;
         }
 
         if let Some(backlog) = raw.backlog {
@@ -1648,7 +1683,7 @@ impl FabricaConfig {
         Ok(())
     }
 
-    fn apply_env(&mut self, env: &EnvOverrides) {
+    fn apply_env(&mut self, env: &EnvOverrides) -> Result<(), ConfigError> {
         if let Some(repo) = &env.repo {
             self.repo = Some(repo.clone());
         }
@@ -1701,9 +1736,14 @@ impl FabricaConfig {
         if let Some(url) = &env.telemetry_api_url {
             self.observability.telemetry_api_url = Some(url.clone());
         }
+        if let Some(logins) = &env.trusted_agent_logins {
+            self.agents.trusted_logins =
+                normalize_trusted_logins("FABRICA_TRUSTED_AGENT_LOGINS", logins)?;
+        }
+        Ok(())
     }
 
-    fn apply_cli(&mut self, cli: &CliOverrides) {
+    fn apply_cli(&mut self, cli: &CliOverrides) -> Result<(), ConfigError> {
         if let Some(repo) = &cli.repo {
             self.repo = Some(repo.clone());
         }
@@ -1734,6 +1774,10 @@ impl FabricaConfig {
         if let Some(v) = cli.log_format {
             self.observability.log_format = v;
         }
+        if let Some(logins) = &cli.trusted_agent_logins {
+            self.agents.trusted_logins = normalize_trusted_logins("--trusted-agent-login", logins)?;
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1745,6 +1789,10 @@ impl FabricaConfig {
 
         if let Some(repo) = &self.repo {
             validate_repo_slug(repo)?;
+        }
+
+        for login in &self.agents.trusted_logins {
+            normalize_trusted_login("agents.trusted_logins", login)?;
         }
 
         if self.backlog.label.trim().is_empty() {
@@ -2084,6 +2132,12 @@ impl FabricaConfig {
         self.context_tier.resolve(stage)
     }
 
+    /// Builds an ADR 0016 [`TrustedActorPolicy`] for `self_login` using the resolved
+    /// `agents.trusted_logins` pool allowlist.
+    pub fn trusted_actor_policy(&self, self_login: &str) -> TrustedActorPolicy {
+        TrustedActorPolicy::new(self_login, &self.agents.trusted_logins)
+    }
+
     /// Checks ADR 0002 Section 2 cross-model family diversity between `implementation` and `review`.
     pub fn check_model_diversity(&self) -> Option<ModelDiversityWarning> {
         let impl_model = self.resolved_model(Stage::Implementation);
@@ -2157,6 +2211,53 @@ pub fn validate_repo_slug(repo: &str) -> Result<(), ConfigError> {
         });
     }
     Ok(())
+}
+
+/// Normalizes and validates a single GitHub login for `agents.trusted_logins` (ADR 0016).
+///
+/// Trims whitespace, strips an optional single leading `@`, lowercases ASCII, and enforces
+/// GitHub login syntax (`[A-Za-z0-9-]`, max 39 chars, optional `[bot]`, no `--` double hyphens).
+pub fn normalize_trusted_login(field: &str, raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let normalized = without_at.to_ascii_lowercase();
+    if normalized.is_empty() || normalized.contains("--") || !is_valid_github_login(&normalized) {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: format!(
+                "invalid GitHub login '{raw}' (expected '[A-Za-z0-9-]', max 39 chars, no '--', optional '[bot]')"
+            ),
+        });
+    }
+    Ok(normalized)
+}
+
+fn normalize_trusted_logins(field: &str, logins: &[String]) -> Result<Vec<String>, ConfigError> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(logins.len());
+    for raw in logins {
+        let login = normalize_trusted_login(field, raw)?;
+        if seen.insert(login.clone()) {
+            normalized.push(login);
+        }
+    }
+    Ok(normalized)
+}
+
+fn parse_trusted_agent_logins_csv(field: &str, raw: &str) -> Result<Vec<String>, ConfigError> {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if parts.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: "must contain at least one valid GitHub login when set".to_string(),
+        });
+    }
+    normalize_trusted_logins(field, &parts)
 }
 
 fn non_empty(val: Option<String>) -> Option<String> {
@@ -2372,8 +2473,10 @@ observability:
             max_ai_credits: Some(9.0),
             max_credits_per_issue: Some(30.0),
             log_format: Some(LogFormat::Json),
+            trusted_agent_logins: Some(vec!["cli-agent[bot]".to_string()]),
         };
         let cfg_cli = FabricaConfig::load_from_yaml_str(Some(yaml), &env, &cli).unwrap();
+        assert_eq!(cfg_cli.agents.trusted_logins, vec!["cli-agent[bot]"]);
         assert_eq!(cfg_cli.repo.as_deref(), Some("cli-org/cli-repo"));
         assert_eq!(
             cfg_cli.resolved_model(Stage::Implementation),
@@ -2877,5 +2980,171 @@ backlog:
         let legacy_json = r#"{"max_active_issues_per_agent":1,"max_active_backlog_items":3,"max_local_fix_attempts":2,"max_review_rounds":3,"max_ci_fix_attempts":2,"max_ci_infra_reruns":2,"max_sync_attempts":3,"max_review_failures":3,"max_credits_per_issue":null}"#;
         let decoded: LimitsConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.max_local_flake_retries, 1);
+    }
+
+    #[test]
+    fn agents_trusted_logins_defaults_normalizes_deduplicates_and_enforces_precedence() {
+        // 1. Defaults to empty when omitted or null.
+        let default_cfg = FabricaConfig::default();
+        assert_eq!(default_cfg.agents.trusted_logins, Vec::<String>::new());
+
+        let omitted_cfg = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(omitted_cfg.agents.trusted_logins, Vec::<String>::new());
+
+        let null_cfg = FabricaConfig::load_from_yaml_str(
+            Some("version: 1\nagents:\n  trusted_logins: null\n"),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(null_cfg.agents.trusted_logins, Vec::<String>::new());
+
+        // 2. YAML deserialization normalizes case, trims whitespace, strips leading '@', deduplicates.
+        let yaml = "
+version: 1
+agents:
+  trusted_logins:
+    - '  Octo-Agent-Alejandro[BOT]  '
+    - '@octo-agent-beatriz[bot]'
+    - octo-agent-alejandro[bot]
+    - Machine-User-1
+";
+        let yaml_cfg = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            yaml_cfg.agents.trusted_logins,
+            vec![
+                "octo-agent-alejandro[bot]",
+                "octo-agent-beatriz[bot]",
+                "machine-user-1",
+            ]
+        );
+
+        // Policy built from config trusts configured peers and self_login case-insensitively.
+        let policy = yaml_cfg.trusted_actor_policy("Octo-Agent-Carlos[bot]");
+        assert!(policy.is_in_trusted_pool("octo-agent-carlos[bot]"));
+        assert!(policy.is_in_trusted_pool("OCTO-AGENT-ALEJANDRO[BOT]"));
+        assert!(policy.is_in_trusted_pool("octo-agent-beatriz[bot]"));
+        assert!(!policy.is_in_trusted_pool("untrusted-peer[bot]"));
+
+        // 3. Blank FABRICA_TRUSTED_AGENT_LOGINS is treated as unset and preserves YAML.
+        let blank_env = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_TRUSTED_AGENT_LOGINS").then(|| "   ".to_string())
+        })
+        .unwrap();
+        assert_eq!(blank_env.trusted_agent_logins, None);
+        let cfg_blank_env =
+            FabricaConfig::load_from_yaml_str(Some(yaml), &blank_env, &CliOverrides::default())
+                .unwrap();
+        assert_eq!(cfg_blank_env.agents.trusted_logins.len(), 3);
+
+        // 4. Env (FABRICA_TRUSTED_AGENT_LOGINS) overrides YAML with normalization & dedup.
+        let env = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_TRUSTED_AGENT_LOGINS")
+                .then(|| " @Env-Agent-A[BOT], env-agent-b[bot] , env-agent-a[bot], ".to_string())
+        })
+        .unwrap();
+        let cfg_env =
+            FabricaConfig::load_from_yaml_str(Some(yaml), &env, &CliOverrides::default()).unwrap();
+        assert_eq!(
+            cfg_env.agents.trusted_logins,
+            vec!["env-agent-a[bot]", "env-agent-b[bot]"]
+        );
+
+        // 5. CLI (--trusted-agent-login) overrides Env and YAML.
+        let cli = CliOverrides {
+            trusted_agent_logins: Some(vec![
+                "CLI-Agent-X[BOT]".to_string(),
+                "@cli-agent-y[bot]".to_string(),
+                "cli-agent-x[bot]".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let cfg_cli = FabricaConfig::load_from_yaml_str(Some(yaml), &env, &cli).unwrap();
+        assert_eq!(
+            cfg_cli.agents.trusted_logins,
+            vec!["cli-agent-x[bot]", "cli-agent-y[bot]"]
+        );
+    }
+
+    #[test]
+    fn agents_trusted_logins_rejects_invalid_logins_across_yaml_env_and_cli() {
+        let too_long = format!("{}[bot]", "a".repeat(40));
+        let invalid_cases = [
+            "",
+            "   ",
+            "@",
+            "@@double-at",
+            "-leading-hyphen",
+            "trailing-hyphen-",
+            "double--hyphen[bot]",
+            "[bot]",
+            "alice[bot][bot]",
+            "has space",
+            "owner/repo",
+            "alice@example.com",
+            &too_long,
+        ];
+
+        for bad in invalid_cases {
+            let yaml = format!("version: 1\nagents:\n  trusted_logins:\n    - {bad:?}\n");
+            let err = FabricaConfig::load_from_yaml_str(
+                Some(&yaml),
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .expect_err(&format!("expected YAML login {bad:?} to fail"));
+            assert!(
+                matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "agents.trusted_logins"),
+                "unexpected error for {bad:?}: {err}"
+            );
+
+            let cli = CliOverrides {
+                trusted_agent_logins: Some(vec![bad.to_string()]),
+                ..Default::default()
+            };
+            let cli_err = FabricaConfig::load_from_yaml_str(None, &EnvOverrides::default(), &cli)
+                .expect_err(&format!("expected CLI login {bad:?} to fail"));
+            assert!(
+                matches!(cli_err, ConfigError::InvalidValue { ref field, .. } if field == "--trusted-agent-login"),
+                "unexpected CLI error for {bad:?}: {cli_err}"
+            );
+        }
+
+        // Comma-only FABRICA_TRUSTED_AGENT_LOGINS fails closed.
+        let comma_only = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_TRUSTED_AGENT_LOGINS").then(|| " , , ".to_string())
+        });
+        assert!(matches!(
+            comma_only,
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "FABRICA_TRUSTED_AGENT_LOGINS"
+        ));
+
+        // Invalid token inside comma-separated env var fails closed.
+        let bad_env = EnvOverrides::from_lookup(|k| {
+            (k == "FABRICA_TRUSTED_AGENT_LOGINS")
+                .then(|| "valid-agent[bot],bad--agent[bot]".to_string())
+        });
+        assert!(matches!(
+            bad_env,
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "FABRICA_TRUSTED_AGENT_LOGINS"
+        ));
+
+        // Direct FabricaConfig::validate also rejects invalid entries.
+        let mut manual = FabricaConfig::default();
+        manual.agents.trusted_logins.push("bad/login".to_string());
+        assert!(matches!(
+            manual.validate(),
+            Err(ConfigError::InvalidValue { ref field, .. }) if field == "agents.trusted_logins"
+        ));
     }
 }

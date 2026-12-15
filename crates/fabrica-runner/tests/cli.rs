@@ -253,6 +253,80 @@ fn run_exit_on_main_update_flags_enforce_cli_constraints() {
     assert!(!missing_enable.status.success());
 }
 
+#[test]
+fn doctor_validates_trusted_agent_login_cli_and_env_overrides() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yml");
+    std::fs::write(&cfg_path, "version: 1\nrepo: acme/demo\n").unwrap();
+
+    // Invalid CLI --trusted-agent-login fails config check cleanly.
+    let bad_cli = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--trusted-agent-login",
+            "bad--login[bot]",
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica doctor with invalid --trusted-agent-login");
+    assert!(!bad_cli.status.success());
+    let cli_json: Value = serde_json::from_slice(&bad_cli.stdout).expect("valid doctor JSON");
+    assert!(cli_json["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "config"
+            && c["status"] == "fail"
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("--trusted-agent-login"))
+    }));
+
+    // Invalid FABRICA_TRUSTED_AGENT_LOGINS fails config check cleanly.
+    let bad_env = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ])
+        .env("FABRICA_TRUSTED_AGENT_LOGINS", "valid[bot],bad/login")
+        .output()
+        .expect("run fabrica doctor with invalid FABRICA_TRUSTED_AGENT_LOGINS");
+    assert!(!bad_env.status.success());
+    let env_json: Value = serde_json::from_slice(&bad_env.stdout).expect("valid doctor JSON");
+    assert!(env_json["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "config"
+            && c["status"] == "fail"
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("FABRICA_TRUSTED_AGENT_LOGINS"))
+    }));
+
+    // Valid repeatable --trusted-agent-login passes config check.
+    let good_cli = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--trusted-agent-login",
+            "Octo-Agent-Alejandro[BOT]",
+            "--trusted-agent-login",
+            "octo-agent-beatriz[bot]",
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica doctor with valid --trusted-agent-login");
+    let good_json: Value = serde_json::from_slice(&good_cli.stdout).expect("valid doctor JSON");
+    assert!(
+        good_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "config" && c["status"] == "pass"),
+        "checks={good_json}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn tools_run_agent_exits_immediately_on_duplicate_instance_exit_code() {

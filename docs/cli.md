@@ -34,6 +34,7 @@ Stage-specific model, reasoning-effort, and context-tier settings follow the per
 * `CLI --model` > `FABRICA_MODEL_<STAGE>` > `FABRICA_MODEL` > `models.<stage>` > `models.default`
 * `CLI --reasoning-effort` > `FABRICA_REASONING_EFFORT_<STAGE>` > `FABRICA_REASONING_EFFORT` > `reasoning_effort.<stage>` > `reasoning_effort.default`
 * `CLI --context-tier` > `FABRICA_CONTEXT_TIER_<STAGE>` > `FABRICA_CONTEXT_TIER` > `context_tier.<stage>` > `context_tier.default`
+* `CLI --trusted-agent-login` > `FABRICA_TRUSTED_AGENT_LOGINS` > `agents.trusted_logins` > `[]` (with `self_login` always implicitly trusted per [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md))
 
 Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`.
 
@@ -41,16 +42,17 @@ Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDB
 
 The `run`, `doctor`, and `render-prompt` subcommands accept the following shared flags:
 
-| Flag                          | Description                                                                               |
-|-------------------------------|-------------------------------------------------------------------------------------------|
-| `--repo <owner>/<name>`       | Target GitHub repository (overrides `FABRICA_REPO` and `.fabrica/config.yml`)             |
-| `--config <path>`             | Explicit `.fabrica/config.yml` path (bypasses `origin/main` lookup)                       |
-| `--model <model>`             | Override Copilot model for all stages (highest precedence)                                |
-| `--reasoning-effort <level>`  | Override reasoning effort for all stages (`none\|minimal\|low\|medium\|high\|xhigh\|max`) |
-| `--context-tier <tier>`       | Override context window tier for all stages (`default\|long_context`)                     |
-| `--max-ai-credits <n>`        | Override per-session Copilot credit ceiling (`--max-ai-credits`)                          |
-| `--max-credits-per-issue <n>` | Override cumulative per-issue Copilot credit ceiling                                      |
-| `--log-format <json\|pretty>` | Override structured log output format on `stderr` (default: `json`)                       |
+| Flag                            | Description                                                                                                                         |
+|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
+| `--repo <owner>/<name>`         | Target GitHub repository (overrides `FABRICA_REPO` and `.fabrica/config.yml`)                                                       |
+| `--config <path>`               | Explicit `.fabrica/config.yml` path (bypasses `origin/main` lookup)                                                                 |
+| `--model <model>`               | Override Copilot model for all stages (highest precedence)                                                                          |
+| `--reasoning-effort <level>`    | Override reasoning effort for all stages (`none\|minimal\|low\|medium\|high\|xhigh\|max`)                                           |
+| `--context-tier <tier>`         | Override context window tier for all stages (`default\|long_context`)                                                               |
+| `--max-ai-credits <n>`          | Override per-session Copilot credit ceiling (`--max-ai-credits`)                                                                    |
+| `--max-credits-per-issue <n>`   | Override cumulative per-issue Copilot credit ceiling                                                                                |
+| `--log-format <json\|pretty>`   | Override structured log output format on `stderr` (default: `json`)                                                                 |
+| `--trusted-agent-login <login>` | Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`) |
 
 ## Subcommands
 
@@ -66,12 +68,12 @@ fabrica run --once --log-format pretty
 fabrica run --log-format pretty
 ```
 
-| Flag                      | Description                                                                                                                            |
-|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
-| `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                            |
-| `--once`                  | Execute a single poll/execution cycle and exit                                                                                         |
-| `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                              |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+| Flag                      | Description                                                                                                                                                     |
+|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--workdir <path>`        | Base directory for ephemeral Git worktrees (must sit outside repo root and trusted folders)                                                                     |
+| `--once`                  | Execute a single poll/execution cycle and exit                                                                                                                  |
+| `--exit-on-main-update`   | Check `origin/main` at safe phase/idle boundaries and exit with code `75` on advance (conflicts `--once`)                                                       |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 ### `fabrica init`
 
@@ -99,11 +101,11 @@ fabrica doctor --log-format pretty
 fabrica doctor --json
 ```
 
-| Flag                      | Description                                                                                                                            |
-|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
-| `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                                      |
-| `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                                               |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+| Flag                      | Description                                                                                                                                                     |
+|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--json`                  | Emit machine-readable JSON diagnostics regardless of `log_format`                                                                                               |
+| `--refresh-remote`        | Fetch `origin/main` before loading `.fabrica/config.yml`                                                                                                        |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 ### `fabrica render-prompt`
 
@@ -114,13 +116,13 @@ fabrica render-prompt --stage readiness --issue 42
 fabrica render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fabrica-core/src/config.rs
 ```
 
-| Flag                      | Description                                                                                                                            |
-|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
-| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`)        |
-| `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                 |
-| `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                      |
-| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                               |
-| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format` |
+| Flag                      | Description                                                                                                                                                     |
+|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--stage <stage>`         | Required canonical stage key (`readiness`, `implementation`, `review`, `feedback`, `ci_fix`, `conflict_resolution`, `followup`)                                 |
+| `--issue <n>`             | Target or synthetic GitHub issue number (default: `1`)                                                                                                          |
+| `--pr <n>`                | Optional pull request number for PR-scoped stages                                                                                                               |
+| `--changed-file <path>`   | Repeatable changed file path used to assemble Stage 4 `scoped_guides` from `origin/main`                                                                        |
+| *(shared override flags)* | `--repo`, `--config`, `--model`, `--reasoning-effort`, `--context-tier`, `--max-ai-credits`, `--max-credits-per-issue`, `--log-format`, `--trusted-agent-login` |
 
 ### `fabrica pool`
 
@@ -136,7 +138,7 @@ By default, `fabrica pool` stores a reusable shared pool in `~/.config/fabrica/p
 | `mint`      | Mint a short-lived repository-scoped installation token (`ghs_...`) for one agent or `--name readonly`      | `--name <name\|readonly>` (required), `--repo`, `--per-repo`, `--pool-dir`                                                                                                                                             |
 | `env`       | Emit `shell` exports or `dotenv` (`deploy/.env`) variables for agent, read-only App, and optional telemetry | `--name <name>`, `--format <shell\|dotenv>` (default `shell`), `--repo`, `--per-repo`, `--pool-dir`, `--telemetry-api-url <url>`, `--telemetry-ingest-token <token>`, `--no-telemetry`                                 |
 
-`fabrica pool env` omits `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` by default so pools stay stateless unless telemetry shipping is explicitly configured. When configured, each value resolves independently in precedence order:
+`fabrica pool env` automatically emits `FABRICA_TRUSTED_AGENT_LOGINS` listing every provisioned write-agent `<slug>[bot]` login from `pool.json` (excluding the shared read-only App) so peer `[bot]` agents trust one another's Tier 1 markers per [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md). It omits `FABRICA_TELEMETRY_API_URL` and `FABRICA_TELEMETRY_INGEST_TOKEN` by default so pools stay stateless unless telemetry shipping is explicitly configured. When configured, each value resolves independently in precedence order:
 
 1. Explicit `fabrica pool env` flags (`--telemetry-api-url`, `--telemetry-ingest-token`; prefer environment variables or mode-`0600` `pool.json` over CLI flags for tokens to avoid shell history exposure)
 2. Operator environment variables (`FABRICA_TELEMETRY_API_URL`, `FABRICA_TELEMETRY_INGEST_TOKEN`)
@@ -188,6 +190,7 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 | `FABRICA_MAX_AI_CREDITS`           | Per-session Copilot credit ceiling override                                                                     |
 | `FABRICA_MAX_CREDITS_PER_ISSUE`    | Cumulative per-issue Copilot credit ceiling override                                                            |
 | `FABRICA_LOG_FORMAT`               | Structured log format (`json` or `pretty`)                                                                      |
+| `FABRICA_TRUSTED_AGENT_LOGINS`     | Comma-separated GitHub logins trusted for cross-agent Tier 1 markers (overrides `agents.trusted_logins`)        |
 | `FABRICA_AGENT_APP_ID`             | Per-agent GitHub App ID (must be paired with `FABRICA_AGENT_APP_KEY_FILE`)                                      |
 | `FABRICA_AGENT_APP_KEY_FILE`       | Path to mode-`0400` per-agent GitHub App PEM private key                                                        |
 | `GH_TOKEN`                         | Per-agent machine-user PAT fallback when GitHub App identity is not configured (never passed to Copilot stages) |

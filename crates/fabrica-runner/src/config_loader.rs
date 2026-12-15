@@ -268,4 +268,77 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn loads_agents_trusted_logins_strictly_from_origin_branch_and_honors_cli_override() {
+        let tmp = tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git(&origin, &["init", "--bare", "--initial-branch=main"]);
+        git(&seed, &["init", "--initial-branch=main"]);
+        git(&seed, &["config", "user.name", "Synthetic Test Bot"]);
+        git(&seed, &["config", "user.email", "test-bot@example.invalid"]);
+        std::fs::create_dir_all(seed.join(".fabrica")).unwrap();
+        std::fs::write(
+            seed.join(".fabrica/config.yml"),
+            "version: 1\nagents:\n  trusted_logins:\n    - Octo-Agent-Alejandro[BOT]\n    - octo-agent-beatriz[bot]\n",
+        )
+        .unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-m", "chore: seed trusted logins"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git(&seed, &["push", "-u", "origin", "main"]);
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                &origin.display().to_string(),
+                &clone.display().to_string(),
+            ],
+        );
+
+        // Tamper with local worktree .fabrica/config.yml; origin/main must remain authoritative.
+        std::fs::write(
+            clone.join(".fabrica/config.yml"),
+            "version: 1\nagents:\n  trusted_logins:\n    - attacker-bot[bot]\n",
+        )
+        .unwrap();
+
+        let loaded = load_config(
+            Some(&clone),
+            None,
+            None,
+            true,
+            false,
+            &CliOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.source,
+            ConfigSource::OriginBranch("main".to_string())
+        );
+        assert_eq!(
+            loaded.config.agents.trusted_logins,
+            vec!["octo-agent-alejandro[bot]", "octo-agent-beatriz[bot]"]
+        );
+
+        // CLI override takes highest precedence over origin/main YAML.
+        let cli = CliOverrides {
+            trusted_agent_logins: Some(vec!["Octo-Agent-Carlos[bot]".to_string()]),
+            ..Default::default()
+        };
+        let loaded_cli = load_config(Some(&clone), None, None, true, false, &cli, None).unwrap();
+        assert_eq!(
+            loaded_cli.config.agents.trusted_logins,
+            vec!["octo-agent-carlos[bot]"]
+        );
+    }
 }
