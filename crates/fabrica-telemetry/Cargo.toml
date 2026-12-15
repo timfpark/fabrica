@@ -16,7 +16,7 @@ chrono = { workspace = true, features = ["clock"] }
 fabrica-core = { workspace = true, features = ["openapi"] }
 futures-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

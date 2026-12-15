@@ -4498,5 +4498,71 @@ async fn ingest_events_and_metrics_isolate_malformed_items_in_batch() {
         reqwest::StatusCode::UNPROCESSABLE_ENTITY
     );
 
+    // Positional-sequence envelopes (`[[]]`, `[[null]]`) must be rejected with 422.
+    for endpoint in ["/v1/ingest/events", "/v1/ingest/metrics"] {
+        for raw_seq in ["[[]]", "[[null]]"] {
+            let seq_resp = client
+                .post(format!("{base_url}{endpoint}"))
+                .header("content-type", "application/json")
+                .body(raw_seq)
+                .send()
+                .await
+                .expect("post positional sequence envelope");
+            assert_eq!(
+                seq_resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for {endpoint} body {raw_seq}"
+            );
+        }
+    }
+
+    // Raw JSON with duplicate known fields must be isolated as rejected and not persisted.
+    let valid_raw_ev = sample_heartbeat(
+        "partial-ev-raw-valid",
+        "octo/alpha",
+        "agent-a[bot]",
+        "run-1",
+        now,
+    );
+    let valid_raw_ev_json = serde_json::to_string(&valid_raw_ev).expect("serialize valid event");
+    let dup_head_sha_ev_json = format!(
+        r#"{{"telemetry_schema_version":1,"event_id":"partial-ev-dup-head-sha","ts":"{}","level":"info","event":"runner.heartbeat","agent":"agent-a[bot]","repo":"octo/alpha","run_id":"run-1","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+        now.to_rfc3339()
+    );
+    let dup_ev_resp = client
+        .post(format!("{base_url}/v1/ingest/events"))
+        .header("content-type", "application/json")
+        .body(format!(
+            r#"{{"events":[{valid_raw_ev_json},{dup_head_sha_ev_json}]}}"#
+        ))
+        .send()
+        .await
+        .expect("post raw duplicate-field event batch");
+    assert_eq!(dup_ev_resp.status(), reqwest::StatusCode::OK);
+    let dup_ev_body: IngestResponse = dup_ev_resp
+        .json()
+        .await
+        .expect("parse duplicate-field event response");
+    assert_eq!(dup_ev_body.accepted, 1);
+    assert_eq!(dup_ev_body.duplicates, 0);
+    assert_eq!(dup_ev_body.rejected, 1);
+
+    let stored_after_dup = store
+        .list_events_after_seq(None, None, 0, 10)
+        .await
+        .expect("list stored events after duplicate-field batch");
+    let stored_ids_after_dup: Vec<&str> = stored_after_dup
+        .iter()
+        .map(|ev| ev.record.event_id.as_str())
+        .collect();
+    assert_eq!(
+        stored_ids_after_dup,
+        vec![
+            "partial-ev-hb",
+            "partial-ev-claimed",
+            "partial-ev-raw-valid"
+        ]
+    );
+
     server_handle.abort();
 }

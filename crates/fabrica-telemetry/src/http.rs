@@ -34,8 +34,9 @@ use fabrica_core::telemetry_api::{
     ThroughputBucketUnit, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
     parse_issue_lifecycle_statuses,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -829,25 +830,89 @@ pub(crate) async fn health_handler(State(state): State<ApiState>) -> Response {
     }
 }
 
+fn deserialize_raw_batch_envelope<'de, D>(
+    deserializer: D,
+    field_name: &'static str,
+) -> Result<Vec<Box<RawValue>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct EnvelopeVisitor(&'static str);
+
+    impl<'de> Visitor<'de> for EnvelopeVisitor {
+        type Value = Vec<Box<RawValue>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "a JSON object containing a required `{}` array",
+                self.0
+            )
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut items: Option<Vec<Box<RawValue>>> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == self.0 {
+                    if items.is_some() {
+                        return Err(de::Error::duplicate_field(self.0));
+                    }
+                    items = Some(map.next_value()?);
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            items.ok_or_else(|| de::Error::missing_field(self.0))
+        }
+    }
+
+    deserializer.deserialize_map(EnvelopeVisitor(field_name))
+}
+
 /// Outer JSON envelope for `POST /v1/ingest/events` so per-item deserialization failures
 /// are isolated and counted in [`IngestResponse::rejected`] instead of failing the batch.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct RawIngestEventsRequest {
-    events: Vec<serde_json::Value>,
+    events: Vec<Box<RawValue>>,
+}
+
+impl<'de> Deserialize<'de> for RawIngestEventsRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Self {
+            events: deserialize_raw_batch_envelope(deserializer, "events")?,
+        })
+    }
 }
 
 /// Outer JSON envelope for `POST /v1/ingest/metrics` so per-item deserialization failures
 /// are isolated and counted in [`IngestResponse::rejected`] instead of failing the batch.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct RawIngestMetricsRequest {
-    metrics: Vec<serde_json::Value>,
+    metrics: Vec<Box<RawValue>>,
 }
 
-fn deserialize_batch_items<T: DeserializeOwned>(items: Vec<serde_json::Value>) -> (Vec<T>, usize) {
+impl<'de> Deserialize<'de> for RawIngestMetricsRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Self {
+            metrics: deserialize_raw_batch_envelope(deserializer, "metrics")?,
+        })
+    }
+}
+
+fn deserialize_batch_items<T: DeserializeOwned>(items: Vec<Box<RawValue>>) -> (Vec<T>, usize) {
     let mut parsed = Vec::with_capacity(items.len());
     let mut rejected = 0usize;
     for item in items {
-        match serde_json::from_value::<T>(item) {
+        match serde_json::from_str::<T>(item.get()) {
             Ok(record) => parsed.push(record),
             Err(_) => rejected += 1,
         }
@@ -2882,6 +2947,60 @@ mod tests {
         assert_eq!(all_bad_parsed.duplicates, 0);
         assert_eq!(all_bad_parsed.rejected, 3);
 
+        // Mixed batch with raw JSON duplicate known fields (`head_sha`, `event_id`):
+        // must be rejected during typed deserialization rather than silently collapsed.
+        let valid_ev_2 = sample_heartbeat_event(
+            "ev-valid-raw-2",
+            "octo/alpha",
+            "agent-a[bot]",
+            "run-1",
+            RunnerState::Active,
+            Some(Stage::Implementation),
+            Some(now - ChronoDuration::seconds(10)),
+            30,
+            now,
+        );
+        let valid_ev_2_json = serde_json::to_string(&valid_ev_2).unwrap();
+        let dup_head_sha_json = format!(
+            r#"{{"telemetry_schema_version":1,"event_id":"ev-dup-head-sha","ts":"{}","level":"info","event":"runner.heartbeat","agent":"agent-a[bot]","repo":"octo/alpha","run_id":"run-1","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+            now.to_rfc3339()
+        );
+        let dup_event_id_json = format!(
+            r#"{{"telemetry_schema_version":1,"event_id":"ev-dup-id-a","event_id":"ev-dup-id-b","ts":"{}","level":"info","event":"runner.heartbeat","agent":"agent-a[bot]","repo":"octo/alpha","run_id":"run-1"}}"#,
+            now.to_rfc3339()
+        );
+        let raw_dup_batch =
+            format!(r#"{{"events":[{valid_ev_2_json},{dup_head_sha_json},{dup_event_id_json}]}}"#);
+        let dup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/events")
+                    .header("content-type", "application/json")
+                    .body(Body::from(raw_dup_batch))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let dup_parsed: IngestResponse =
+            serde_json::from_slice(&to_bytes(dup_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(dup_parsed.accepted, 1);
+        assert_eq!(dup_parsed.duplicates, 0);
+        assert_eq!(dup_parsed.rejected, 2);
+
+        let stored_after_dup = store
+            .list_events_after_seq(None, None, 0, 10)
+            .await
+            .unwrap();
+        let stored_ids: Vec<&str> = stored_after_dup
+            .iter()
+            .map(|ev| ev.record.event_id.as_str())
+            .collect();
+        assert_eq!(stored_ids, vec!["ev-valid-1", "ev-valid-raw-2"]);
+
         // Invalid outer JSON and invalid envelope shapes continue returning 400 / 422.
         for (raw_payload, expected_status) in [
             (b"{not-json".as_slice(), StatusCode::BAD_REQUEST),
@@ -2895,6 +3014,12 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (b"[]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (b"[[]]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (b"[[null]]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                b"{\"events\":[],\"events\":[]}".as_slice(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
         ] {
             let err_resp = app
                 .clone()
@@ -3006,6 +3131,52 @@ mod tests {
         assert_eq!(all_bad_parsed.duplicates, 0);
         assert_eq!(all_bad_parsed.rejected, 2);
 
+        // Mixed batch with raw JSON duplicate known fields (`event_id`, `name`):
+        // must be rejected during typed deserialization rather than silently collapsed.
+        let mut labels_2 = BTreeMap::new();
+        labels_2.insert("repo".to_string(), "octo/alpha".to_string());
+        labels_2.insert("agent".to_string(), "agent-a[bot]".to_string());
+        let valid_metric_2 = MetricRecord::counter("fabrica.pr.merged.count", 3.0, labels_2, now);
+        let valid_metric_2_json = serde_json::to_string(&valid_metric_2).unwrap();
+        let dup_metric_id_json = format!(
+            r#"{{"telemetry_schema_version":1,"event_id":"m-dup-a","event_id":"m-dup-b","ts":"{}","name":"fabrica.pr.merged.count","kind":"counter","value":1.0,"labels":{{"repo":"octo/alpha"}}}}"#,
+            now.to_rfc3339()
+        );
+        let dup_metric_name_json = format!(
+            r#"{{"telemetry_schema_version":1,"event_id":"m-dup-name","ts":"{}","name":"fabrica.a","name":"fabrica.b","kind":"counter","value":1.0,"labels":{{"repo":"octo/alpha"}}}}"#,
+            now.to_rfc3339()
+        );
+        let raw_dup_metrics = format!(
+            r#"{{"metrics":[{valid_metric_2_json},{dup_metric_id_json},{dup_metric_name_json}]}}"#
+        );
+        let dup_metric_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ingest/metrics")
+                    .header("content-type", "application/json")
+                    .body(Body::from(raw_dup_metrics))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_metric_resp.status(), StatusCode::OK);
+        let dup_metric_parsed: IngestResponse = serde_json::from_slice(
+            &to_bytes(dup_metric_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup_metric_parsed.accepted, 1);
+        assert_eq!(dup_metric_parsed.duplicates, 0);
+        assert_eq!(dup_metric_parsed.rejected, 2);
+
+        // Confirm valid_metric_2 was persisted and the duplicate-field metrics were not.
+        let dup_2 = store.ingest_metrics(&[valid_metric_2]).await.unwrap();
+        assert_eq!(dup_2.accepted, 0);
+        assert_eq!(dup_2.duplicates, 1);
+
         // Invalid outer JSON and invalid envelope shapes continue returning 400 / 422.
         for (raw_payload, expected_status) in [
             (b"{not-json".as_slice(), StatusCode::BAD_REQUEST),
@@ -3019,6 +3190,12 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (b"[]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (b"[[]]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (b"[[null]]".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                b"{\"metrics\":[],\"metrics\":[]}".as_slice(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
         ] {
             let err_resp = app
                 .clone()
