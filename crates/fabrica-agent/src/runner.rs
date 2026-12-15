@@ -10167,8 +10167,12 @@ mod tests {
                 .insert(970, "assertion failed: left != right".to_string());
 
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let telemetry = RecordingTelemetry::new();
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
@@ -10307,8 +10311,12 @@ mod tests {
                 .insert(972, "assertion failed: left != right".to_string());
 
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let telemetry = RecordingTelemetry::new();
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
@@ -10516,8 +10524,12 @@ mod tests {
                 .insert(976, "assertion failed: left != right".to_string());
 
             let git = FakeGitWorkspace::new();
-            *git.head_shas.lock().unwrap() =
-                VecDeque::from([sha_fail.clone(), sha_fixed.clone(), sha_fixed.clone()]);
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
             let telemetry = RecordingTelemetry::new();
             let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
