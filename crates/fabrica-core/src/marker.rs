@@ -2868,14 +2868,17 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
                 continue;
             }
 
-            // GFM §4.10 pipe-table delimiter rows terminate the preceding header/paragraph and
-            // isolate subsequent table rows so backticks never pair across table rows.
-            if is_gfm_table_delimiter_row(trimmed) {
-                let preceded_by_pipe_line =
-                    paragraph.last().is_some_and(|prev| prev.text.contains('|'));
+            // GFM §4.10 pipe-table delimiter rows start a table and isolate subsequent rows only
+            // when preceded by a single-line pipe-table header with a matching column count;
+            // otherwise keep the line in the current paragraph so multiline code spans stay intact.
+            if let Some(delimiter_cols) = gfm_table_delimiter_column_count(trimmed)
+                && let [header_line] = paragraph.as_slice()
+                && let Some(header_after_indent) = strip_up_to_three_spaces(header_line.text)
+                && gfm_table_header_column_count(header_after_indent) == Some(delimiter_cols)
+            {
                 collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
                 paragraph.clear();
-                in_gfm_table = preceded_by_pipe_line;
+                in_gfm_table = true;
                 prev_line_number = Some(line.span.line_number);
                 continue;
             }
@@ -3083,22 +3086,69 @@ fn is_html_block_interrupt_line(after_indent: &str) -> bool {
     is_type6_boundary && TYPE6_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
 }
 
-fn is_gfm_table_delimiter_row(after_indent: &str) -> bool {
+fn gfm_table_delimiter_column_count(after_indent: &str) -> Option<usize> {
     let trimmed = after_indent.trim_matches([' ', '\t']);
     if !trimmed.contains('|') || !trimmed.contains('-') {
-        return false;
+        return None;
     }
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
     if inner.is_empty() {
-        return false;
+        return None;
     }
-    inner.split('|').all(|cell| {
+    let mut columns = 0usize;
+    for cell in inner.split('|') {
         let cell = cell.trim_matches([' ', '\t']);
         let cell = cell.strip_prefix(':').unwrap_or(cell);
         let cell = cell.strip_suffix(':').unwrap_or(cell);
-        !cell.is_empty() && cell.bytes().all(|b| b == b'-')
-    })
+        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        columns += 1;
+    }
+    Some(columns)
+}
+
+fn gfm_table_header_column_count(after_indent: &str) -> Option<usize> {
+    let trimmed = after_indent.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed == "|" {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut pipe_count = 0usize;
+    let mut first_pipe = None;
+    let mut last_pipe = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'|' && !is_escaped_pipe(bytes, idx) {
+            pipe_count += 1;
+            if first_pipe.is_none() {
+                first_pipe = Some(idx);
+            }
+            last_pipe = Some(idx);
+        }
+    }
+
+    if pipe_count == 0 {
+        return None;
+    }
+
+    let has_leading_pipe = first_pipe == Some(0);
+    let has_trailing_pipe =
+        pipe_count > usize::from(has_leading_pipe) && last_pipe == Some(bytes.len() - 1);
+    let internal_pipes =
+        pipe_count - usize::from(has_leading_pipe) - usize::from(has_trailing_pipe);
+    Some(internal_pipes + 1)
+}
+
+fn is_escaped_pipe(bytes: &[u8], pipe_idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut idx = pipe_idx;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        backslashes += 1;
+        idx -= 1;
+    }
+    backslashes % 2 == 1
 }
 
 fn is_atx_heading_line(after_indent: &str) -> bool {
@@ -5337,6 +5387,71 @@ mod tests {
             ],
         ];
         for lines in block_boundary_cases {
+            let body = lines.join("\n");
+            let res = verify_trace_anchor(&body, &ctx, &policy);
+            assert!(
+                res.anchor.is_none(),
+                "expected conflicting closing ref to reject trace for body:\n{body}"
+            );
+            assert_eq!(
+                res.rejections[0].reason_code,
+                MarkerRejectionReason::ScopeMismatch,
+                "expected ScopeMismatch for body:\n{body}"
+            );
+        }
+
+        // Delimiter-shaped lines inside multiline code spans without a valid matching GFM
+        // pipe-table header MUST stay in the paragraph so they do not split the code span and
+        // leak `Closes #42` to mask a real conflicting `Closes #99`.
+        let non_table_delimiter_cases = [
+            // No preceding pipe-table header.
+            vec![
+                "Example: `",
+                "| --- | --- |",
+                "Closes #42",
+                "`",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Preceding pipe-table header has mismatched column count (1 vs 2).
+            vec![
+                "| Col ` |",
+                "| --- | --- |",
+                "Closes #42",
+                "`",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Escaped pipe in header keeps it 1 column vs 2-column delimiter row.
+            vec![
+                "| Col A \\| Col B ` |",
+                "| --- | --- |",
+                "Closes #42",
+                "`",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Multi-line paragraph before pipe header + delimiter is not a GFM table.
+            vec![
+                "Example: `",
+                "| Col A | Col B |",
+                "| --- | --- |",
+                "Closes #42",
+                "`",
+                "Closes #99",
+                &trace_line,
+            ],
+            // Valid 2-column GFM pipe table still isolates rows so backticks do not mask #99.
+            vec![
+                "| Col A | Col B |",
+                "| --- | --- |",
+                "| ` | a |",
+                "| Closes #99 | b |",
+                "| ` | c |",
+                &trace_line,
+            ],
+        ];
+        for lines in non_table_delimiter_cases {
             let body = lines.join("\n");
             let res = verify_trace_anchor(&body, &ctx, &policy);
             assert!(
