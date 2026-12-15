@@ -21,6 +21,7 @@ import { useShell } from "../../shell/ShellContext";
 import {
   buildKpisScopeKey,
   CONWIP_SSE_DEBOUNCE_MS,
+  CONWIP_SSE_MAX_WAIT_MS,
   formatCredits,
   formatInteger,
   formatTokensPerMerge,
@@ -52,6 +53,7 @@ async function fetchKpisSummary(
   to: string,
 ): Promise<{
   readonly data: KpisSummaryResponse | null;
+  readonly notFound: boolean;
   readonly error: string | null;
 }> {
   const query: { repo?: string; agent?: string; from?: string; to?: string } = {
@@ -70,15 +72,17 @@ async function fetchKpisSummary(
       params: { query },
     });
     if (result.data !== undefined) {
-      return { data: result.data, error: null };
+      return { data: result.data, notFound: false, error: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       error: `Unable to load KPI summary (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       error: "Unable to reach /v1/kpis/summary telemetry endpoint",
     };
   }
@@ -116,6 +120,7 @@ export function KpisPage() {
   const requestSeqRef = useRef<number>(0);
   const conwipRequestSeqRef = useRef<number>(0);
   const conwipDebounceTimerRef = useRef<number | null>(null);
+  const conwipMaxWaitTimerRef = useRef<number | null>(null);
 
   const loadKpis = useCallback((): Promise<void> => {
     const requestSeq = requestSeqRef.current + 1;
@@ -138,10 +143,11 @@ export function KpisPage() {
                 error: null,
               };
             }
-            const isSameKey = prev !== null && prev.key === targetKey;
+            const retainPrevious =
+              !result.notFound && prev !== null && prev.key === targetKey;
             return {
               key: targetKey,
-              summary: isSameKey ? prev.summary : null,
+              summary: retainPrevious ? prev.summary : null,
               error: result.error,
             };
           });
@@ -155,10 +161,11 @@ export function KpisPage() {
                 error: null,
               };
             }
-            const isSameKey = prev !== null && prev.key === targetKey;
+            const retainPrevious =
+              !result.notFound && prev !== null && prev.key === targetKey;
             return {
               key: targetKey,
-              capacity: isSameKey ? prev.capacity : null,
+              capacity: retainPrevious ? prev.capacity : null,
               error: result.error,
             };
           });
@@ -185,10 +192,11 @@ export function KpisPage() {
               error: null,
             };
           }
-          const isSameKey = prev !== null && prev.key === targetKey;
+          const retainPrevious =
+            !result.notFound && prev !== null && prev.key === targetKey;
           return {
             key: targetKey,
-            capacity: isSameKey ? prev.capacity : null,
+            capacity: retainPrevious ? prev.capacity : null,
             error: result.error,
           };
         });
@@ -216,14 +224,36 @@ export function KpisPage() {
   }, [subscribeToRefresh, loadKpis]);
 
   useEffect(() => {
+    const clearConwipTimers = (): void => {
+      if (conwipDebounceTimerRef.current !== null) {
+        window.clearTimeout(conwipDebounceTimerRef.current);
+        conwipDebounceTimerRef.current = null;
+      }
+      if (conwipMaxWaitTimerRef.current !== null) {
+        window.clearTimeout(conwipMaxWaitTimerRef.current);
+        conwipMaxWaitTimerRef.current = null;
+      }
+    };
+
+    const flushConwipRefresh = (): void => {
+      clearConwipTimers();
+      void refreshLiveConwip();
+    };
+
     const scheduleConwipRefresh = (): void => {
       if (conwipDebounceTimerRef.current !== null) {
         window.clearTimeout(conwipDebounceTimerRef.current);
       }
-      conwipDebounceTimerRef.current = window.setTimeout(() => {
-        conwipDebounceTimerRef.current = null;
-        void refreshLiveConwip();
-      }, CONWIP_SSE_DEBOUNCE_MS);
+      conwipDebounceTimerRef.current = window.setTimeout(
+        flushConwipRefresh,
+        CONWIP_SSE_DEBOUNCE_MS,
+      );
+      if (conwipMaxWaitTimerRef.current === null) {
+        conwipMaxWaitTimerRef.current = window.setTimeout(
+          flushConwipRefresh,
+          CONWIP_SSE_MAX_WAIT_MS,
+        );
+      }
     };
 
     const unsubscribe = subscribeToStream((frame) => {
@@ -247,10 +277,7 @@ export function KpisPage() {
 
     return () => {
       unsubscribe();
-      if (conwipDebounceTimerRef.current !== null) {
-        window.clearTimeout(conwipDebounceTimerRef.current);
-        conwipDebounceTimerRef.current = null;
-      }
+      clearConwipTimers();
     };
   }, [subscribeToStream, filters.repo, refreshLiveConwip]);
 
@@ -351,6 +378,7 @@ export function KpisPage() {
               kind="error"
               title="Unable to load live floor capacity"
               description={conwipError}
+              {...(summary !== null ? { onRetry: handleConwipRetry } : {})}
             />
           ) : conwipCapacity !== null ? (
             <div className={styles["sectionStack"]}>

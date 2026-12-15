@@ -10,6 +10,7 @@ export type RepoConwipCapacity = components["schemas"]["RepoConwipCapacity"];
 export type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
 
 export const CONWIP_SSE_DEBOUNCE_MS = 2_000;
+export const CONWIP_SSE_MAX_WAIT_MS = 5_000;
 export type DurationDistribution =
   components["schemas"]["DurationDistribution"];
 export type PhaseBreakdownSummary =
