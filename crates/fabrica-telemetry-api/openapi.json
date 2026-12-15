@@ -3219,6 +3219,30 @@
             "type": "string",
             "format": "date-time"
           },
+          "loop_cycle": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loop_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pass_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpanPassKind"
+              }
+            ]
+          },
           "stage": {
             "oneOf": [
               {
@@ -3383,6 +3407,16 @@
             }
           }
         }
+      },
+      "SpanPassKind": {
+        "type": "string",
+        "description": "Orthogonal pass classification partitioning `PhaseSpan` intervals\nwithout breaking ADR 0007's non-overlapping 7-bucket wall-clock partition.",
+        "enum": [
+          "pre_claim",
+          "first_pass",
+          "backward_loop",
+          "intra_phase_loop"
+        ]
       },
       "StageBreakdownItem": {
         "type": "object",
