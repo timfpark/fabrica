@@ -521,12 +521,19 @@ struct GraphqlBlockedByIssueNode {
 }
 
 #[derive(Debug, Deserialize)]
+struct GraphqlBlockedByPageInfo {
+    #[serde(rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GraphqlBlockedByConnection {
-    #[serde(rename = "totalCount", default)]
+    #[serde(rename = "totalCount")]
     total_count: usize,
-    #[serde(rename = "pageInfo", default)]
-    page_info: Option<GraphqlPageInfo>,
-    #[serde(default)]
+    #[serde(rename = "pageInfo")]
+    page_info: GraphqlBlockedByPageInfo,
     nodes: Vec<Option<GraphqlBlockedByIssueNode>>,
 }
 
@@ -1408,7 +1415,11 @@ impl<E: GhExecutor> GhClient<E> {
                                         };
                                         Some(hydrated)
                                     }
-                                    None => Some(NativeBlockedBySnapshot::default()),
+                                    None => {
+                                        return Err(GhError::Json(self.redact(&format!(
+                                            "missing or null GraphQL blockedBy connection for '{repo}#{num}'"
+                                        ))));
+                                    }
                                 }
                             } else {
                                 None
@@ -1481,11 +1492,11 @@ impl<E: GhExecutor> GhClient<E> {
                 repo_name_with_owner,
             });
         }
-        let has_next_page = conn.page_info.as_ref().is_some_and(|p| p.has_next_page);
+        let has_next_page = conn.page_info.has_next_page;
         let end_cursor = conn
             .page_info
-            .as_ref()
-            .and_then(|p| p.end_cursor.clone())
+            .end_cursor
+            .clone()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
         Ok((
@@ -4615,6 +4626,62 @@ X-RateLimit-Remaining: 4990\r\n\
             .await
             .unwrap_err();
         assert!(matches!(err, GhError::Pagination(_)));
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_rejects_missing_or_null_blocked_by_connection() {
+        let missing_conn = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"i10":{"__typename":"Issue","state":"OPEN","stateReason":null}}}}"#,
+        );
+        let null_conn = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"i10":{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":null}}}}"#,
+        );
+        let partial_conn = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"i10":{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{"nodes":[]}}}}}"#,
+        );
+
+        for (label, resp) in [
+            ("missing blockedBy", missing_conn.clone()),
+            ("null blockedBy", null_conn),
+            (
+                "partial blockedBy missing totalCount/pageInfo",
+                partial_conn,
+            ),
+        ] {
+            let client = GhClient::with_executor(
+                MockGhExecutor::new(vec![resp]),
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep();
+            let err = client
+                .get_issue_states_batch("example-org/example-repo", &[10], true)
+                .await
+                .expect_err(&format!(
+                    "{label} must fail closed when include_blocked_by=true"
+                ));
+            assert!(
+                matches!(err, GhError::Json(_)),
+                "{label}: expected GhError::Json, got {err:?}"
+            );
+        }
+
+        // When include_blocked_by=false, omitting blockedBy remains valid.
+        let table_only = GhClient::with_executor(
+            MockGhExecutor::new(vec![missing_conn]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let hydrated = table_only
+            .get_issue_states_batch("example-org/example-repo", &[10], false)
+            .await
+            .unwrap();
+        assert_eq!(hydrated[&10].state, LiveIssueState::Open);
+        assert!(hydrated[&10].blocked_by.is_none());
     }
 
     #[tokio::test]

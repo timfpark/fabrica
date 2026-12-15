@@ -969,16 +969,21 @@ mod tests {
 | 14 | #14 Blocked by PR prereq | `core` | | Blocked | #101 |
 | 15 | #15 Blocked by missing prereq | `core` | | Blocked | #102 |
 ";
+        let empty_blocked_by = json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": []
+        });
         let graphql_response = json!({
             "data": {
                 "repository": {
-                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i11": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": null },
-                    "i13": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED" },
-                    "i14": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i15": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i11": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i13": { "__typename": "Issue", "state": "CLOSED", "stateReason": "NOT_PLANNED", "blockedBy": empty_blocked_by },
+                    "i14": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i15": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
                     "i101": { "__typename": "PullRequest" },
                     "i102": null
                 }
@@ -1134,7 +1139,10 @@ mod tests {
                             ]
                         }
                     },
-                    "i100": { "__typename": "Issue", "state": "OPEN", "stateReason": null }
+                    "i100": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": { "totalCount": 0, "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
+                    }
                 }
             }
         });

@@ -341,7 +341,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         let mut native_still_blocked_issues = BTreeSet::new();
         for dep in candidates {
             let snapshot = prefetched_blocked_by.get(&dep).and_then(Option::as_ref);
-            if has_unsatisfied_native_blockers(snapshot, &self.repo, *issue_number) {
+            if has_unsatisfied_native_blockers(snapshot) {
                 native_still_blocked_issues.insert(dep);
             }
         }
@@ -603,19 +603,37 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                         }
 
                         let mut retry_body = fresh_body;
-                        let mut already_verified = false;
 
-                        // Re-verify lock ownership & remaining TTL immediately before retry write.
-                        // When the lease must be re-acquired (including if it expired during live
-                        // claim/prerequisite checks), re-fetch the Backlog Issue uncached under the
-                        // new lock, re-evaluate preconditions (including live issue eligibility and
-                        // open PRs for `Claim`), and fence again immediately before writing.
-                        loop {
+                        // Complete any merged-mode hydration and patch computation BEFORE the
+                        // final ownership/TTL fence so no network I/O runs between fencing and
+                        // PATCH. When the lease must be re-acquired (including if it expired
+                        // during live claim/prerequisite checks or dependent hydration), re-fetch
+                        // the Backlog Issue uncached under the new lock, re-evaluate preconditions
+                        // (including live issue eligibility, open PRs, and hybrid cycles for
+                        // `Claim`), recompute the patch, and fence again immediately before writing.
+                        let repatched = loop {
+                            let retry_complete_options = self
+                                .build_complete_options(
+                                    &retry_body,
+                                    mutation,
+                                    &unblocked_issues,
+                                    prefetched_blocked_by,
+                                )
+                                .await?;
+                            let candidate_repatched = patch_backlog_body_with_complete_options(
+                                &retry_body,
+                                Some(&self.repo),
+                                mutation,
+                                &unblocked_issues,
+                                self.claim_conwip_limit,
+                                &retry_complete_options,
+                            )?;
+
                             let lease_ref = active_lease
                                 .as_ref()
                                 .expect("active lease present before conflict retry");
                             match self.lock_client.verify_pre_write_fencing(lease_ref).await {
-                                Ok(_) => break,
+                                Ok(_) => break Some(candidate_repatched),
                                 Err(
                                     LockError::OwnershipLost { .. }
                                     | LockError::InsufficientTtl { .. },
@@ -675,8 +693,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                     };
                                     match reacquired_verification {
                                         VerificationOutcome::Verified => {
-                                            already_verified = true;
-                                            break;
+                                            break None;
                                         }
                                         VerificationOutcome::SchemaError(schema_err) => {
                                             self.emit_schema_error(
@@ -707,32 +724,16 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                 }
                                 Err(other) => return Err(BacklogCoordinatorError::Lock(other)),
                             }
-                        }
+                        };
 
-                        if already_verified {
+                        let Some(repatched) = repatched else {
                             self.emit_backlog_updated(mutation, verify_attempt);
                             return Ok(BacklogMutationOutcome::Updated {
                                 verify_retries: verify_attempt,
                                 no_op: false,
                             });
-                        }
+                        };
 
-                        let retry_complete_options = self
-                            .build_complete_options(
-                                &retry_body,
-                                mutation,
-                                &unblocked_issues,
-                                prefetched_blocked_by,
-                            )
-                            .await?;
-                        let repatched = patch_backlog_body_with_complete_options(
-                            &retry_body,
-                            Some(&self.repo),
-                            mutation,
-                            &unblocked_issues,
-                            self.claim_conwip_limit,
-                            &retry_complete_options,
-                        )?;
                         for issue in repatched.unblocked_dependent_issues {
                             if !unblocked_issues.contains(&issue) {
                                 unblocked_issues.push(issue);
@@ -808,6 +809,20 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     if !prerequisites.is_empty()
                         || self.dependency_source != DependencySource::Table
                     {
+                        let doc = match parse_backlog_document(body, Some(&self.repo)) {
+                            Ok(doc) => doc,
+                            Err(schema_err) => {
+                                self.emit_schema_error(&schema_err, Some(*issue_number));
+                                self.emit_verification_failed(mutation, verify_attempt);
+                                return Ok(RetryPrecheck::Return(
+                                    self.handle_verification_failed_fallback(
+                                        mutation,
+                                        verify_attempt,
+                                    )
+                                    .await?,
+                                ));
+                            }
+                        };
                         let mut resolver = PrerequisiteResolver::new(
                             self.gh,
                             &self.repo,
@@ -816,20 +831,42 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                             self.corr_for(Some(*issue_number)),
                         )
                         .with_dependency_source(self.dependency_source);
-                        let status = resolver
-                            .evaluate_prerequisites_for_issue(*issue_number, &prerequisites)
-                            .await?;
-                        if status != RowEligibilityStatus::Eligible {
-                            self.emit_conflict_aborted(mutation, "human_superseded");
-                            return Ok(RetryPrecheck::Return(
-                                self.handle_human_superseded_fallback(
-                                    mutation,
-                                    format!(
-                                        "row #{issue_number} gained unsatisfied prerequisite(s)"
-                                    ),
-                                )
-                                .await?,
-                            ));
+                        let status = match resolver
+                            .evaluate_claim_retry_for_issue(&doc, *issue_number, &prerequisites)
+                            .await
+                        {
+                            Ok(status) => status,
+                            Err(err) => {
+                                return Err(self
+                                    .rollback_claim_assignee_on_error(*issue_number, agent, err)
+                                    .await);
+                            }
+                        };
+                        match status {
+                            RowEligibilityStatus::Eligible => {}
+                            RowEligibilityStatus::BlockedCycle { .. } => {
+                                self.emit_conflict_aborted(mutation, "human_superseded");
+                                return Ok(RetryPrecheck::Return(
+                                    self.handle_human_superseded_fallback(
+                                        mutation,
+                                        format!("row #{issue_number} gained cyclic prerequisites"),
+                                    )
+                                    .await?,
+                                ));
+                            }
+                            RowEligibilityStatus::BlockedOpen { .. }
+                            | RowEligibilityStatus::BlockedAnomaly { .. } => {
+                                self.emit_conflict_aborted(mutation, "human_superseded");
+                                return Ok(RetryPrecheck::Return(
+                                    self.handle_human_superseded_fallback(
+                                        mutation,
+                                        format!(
+                                            "row #{issue_number} gained unsatisfied prerequisite(s)"
+                                        ),
+                                    )
+                                    .await?,
+                                ));
+                            }
                         }
                     }
 
@@ -1202,32 +1239,18 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 }
 
 /// Returns `true` when `snapshot` is missing, truncated, contains redacted private cross-repo
-/// blockers, or contains any visible blocker (other than same-repo `completed_issue`) that does
-/// not satisfy ADR 0004's `CLOSED (COMPLETED | null)` rule (ADR 0019 Section 3).
-fn has_unsatisfied_native_blockers(
-    snapshot: Option<&NativeBlockedBySnapshot>,
-    repo: &str,
-    completed_issue: u64,
-) -> bool {
+/// blockers, or contains any visible blocker that does not satisfy ADR 0004's
+/// `CLOSED (COMPLETED | null)` rule (ADR 0019 Section 3).
+fn has_unsatisfied_native_blockers(snapshot: Option<&NativeBlockedBySnapshot>) -> bool {
     let Some(snapshot) = snapshot else {
         return true;
     };
     if snapshot.has_next_page || snapshot.inaccessible_cross_repo_count() > 0 {
         return true;
     }
-    for node in &snapshot.nodes {
-        let is_same_repo = node
-            .repo_name_with_owner
-            .as_deref()
-            .is_none_or(|r| r.eq_ignore_ascii_case(repo));
-        if is_same_repo && node.number == completed_issue {
-            continue;
-        }
-        if evaluate_live_prerequisite_state(&node.state) != PrerequisiteStateEvaluation::Satisfied {
-            return true;
-        }
-    }
-    false
+    snapshot.nodes.iter().any(|node| {
+        evaluate_live_prerequisite_state(&node.state) != PrerequisiteStateEvaluation::Satisfied
+    })
 }
 
 #[cfg(test)]
@@ -3863,15 +3886,21 @@ mod tests {
 |---|-----------|------------|-------|---------|--------------|
 | 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
 | 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | #19 |
-| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Blocked on prerequisites | #19 |
+| 23 | #23 Unblocked (native #19 CLOSED COMPLETED) | `backlog` | | Blocked on prerequisites | #19 |
 | 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | #19 |
+| 25 | #25 Still blocked by OPEN matching #19 | `backlog` | | Blocked on prerequisites | #19 |
+| 26 | #26 Still blocked by NOT_PLANNED matching #19 | `backlog` | | Blocked on prerequisites | #19 |
+| 27 | #27 Still blocked by DUPLICATE matching #19 | `backlog` | | Blocked on prerequisites | #19 |
 ";
         let expected_after = "\
 | # | Work item | Subsystems | Owner | Outcome | Prerequisite |
 |---|-----------|------------|-------|---------|--------------|
 | 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | None |
-| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Ready for implementation | None |
+| 23 | #23 Unblocked (native #19 CLOSED COMPLETED) | `backlog` | | Ready for implementation | None |
 | 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | None |
+| 25 | #25 Still blocked by OPEN matching #19 | `backlog` | | Blocked on prerequisites | None |
+| 26 | #26 Still blocked by NOT_PLANNED matching #19 | `backlog` | | Blocked on prerequisites | None |
+| 27 | #27 Still blocked by DUPLICATE matching #19 | `backlog` | | Blocked on prerequisites | None |
 ";
         let repo = "example-org/example-repo";
         let blocked_by_resp = json!({
@@ -3894,8 +3923,7 @@ mod tests {
                             "totalCount": 1,
                             "pageInfo": { "hasNextPage": false, "endCursor": null },
                             "nodes": [
-                                // Even if #19 hasn't propagated as CLOSED yet, #19 is the completed issue.
-                                { "number": 19, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                                { "number": 19, "state": "CLOSED", "stateReason": "COMPLETED", "repository": { "nameWithOwner": repo } }
                             ]
                         }
                     },
@@ -3905,6 +3933,36 @@ mod tests {
                             "totalCount": 1,
                             "pageInfo": { "hasNextPage": false, "endCursor": null },
                             "nodes": []
+                        }
+                    },
+                    "i25": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 19, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i26": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 19, "state": "CLOSED", "stateReason": "NOT_PLANNED", "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i27": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 19, "state": "CLOSED", "stateReason": "DUPLICATE", "repository": { "nameWithOwner": repo } }
+                            ]
                         }
                     }
                 }
@@ -3997,11 +4055,436 @@ mod tests {
             "| 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | None |"
         ));
         assert!(patched_body.contains(
-            "| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Ready for implementation | None |"
+            "| 23 | #23 Unblocked (native #19 CLOSED COMPLETED) | `backlog` | | Ready for implementation | None |"
         ));
         assert!(patched_body.contains(
             "| 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | None |"
         ));
+        assert!(patched_body.contains(
+            "| 25 | #25 Still blocked by OPEN matching #19 | `backlog` | | Blocked on prerequisites | None |"
+        ));
+        assert!(patched_body.contains(
+            "| 26 | #26 Still blocked by NOT_PLANNED matching #19 | `backlog` | | Blocked on prerequisites | None |"
+        ));
+        assert!(patched_body.contains(
+            "| 27 | #27 Still blocked by DUPLICATE matching #19 | `backlog` | | Blocked on prerequisites | None |"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage6_complete_merged_mode_conflict_retry_fences_after_new_dependent_hydration() {
+        let repo = "example-org/example-repo";
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Initial dependent | `backlog` | | Blocked on prerequisites | #19 |
+";
+        // Concurrent human save reverted removal of #19 and introduced a new dependent row #25.
+        let human_overwrote_with_new_dep = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Initial dependent | `backlog` | | Blocked on prerequisites | #19 |
+| 25 | #25 Newly added dependent | `backlog` | | Blocked on prerequisites | #19 |
+";
+        // While hydrating #25 outlasted the lease, another peer added row #26 under its own lock.
+        let reacquired_body_with_peer_edit = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Initial dependent | `backlog` | | Blocked on prerequisites | #19 |
+| 25 | #25 Newly added dependent | `backlog` | | Blocked on prerequisites | #19 |
+| 26 | #26 Peer added while lease expired | `agent` | | Ready for implementation | None |
+";
+        let verified_after_retry = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Initial dependent | `backlog` | | Ready for implementation | None |
+| 25 | #25 Newly added dependent | `backlog` | | Blocked on prerequisites | None |
+| 26 | #26 Peer added while lease expired | `agent` | | Ready for implementation | None |
+";
+
+        let initial_prefetch = json!({
+            "data": {
+                "repository": {
+                    "i22": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 19, "state": "CLOSED", "stateReason": "COMPLETED", "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let new_dep_hydration = json!({
+            "data": {
+                "repository": {
+                    "i25": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 50, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut responses = vec![
+            // Pre-lock read + GraphQL prefetch for #22
+            issue_resp(1, initial_body),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                &initial_prefetch.to_string(),
+            ),
+        ];
+        responses.extend(acquire_sequence("lock-sha-1"));
+        // Initial read + pre-write fence + PATCH #1
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 -> sees human overwrite with new dependent #25
+        responses.push(issue_resp(1, human_overwrote_with_new_dep));
+        // Retry loop hydrates newly introduced #25 BEFORE pre-write fencing
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:55 GMT",
+            &new_dep_hydration.to_string(),
+        ));
+        // Pre-write fencing detects InsufficientTtl (5s left < 10s min) because hydration outlasted lease!
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:55 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        // Release old lease and re-acquire lock-sha-2 (tree sha cached)
+        responses.extend(release_sequence("lock-sha-1"));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            r#"{"sha":"lock-sha-2","message":"ok","committer":{"date":"2026-12-10T18:30:56Z"}}"#,
+        ));
+        responses.push(http_resp(
+            201,
+            "Created",
+            "Thu, 10 Dec 2026 18:30:56 GMT",
+            "{}",
+        ));
+        // Re-fetch Backlog Issue uncached under lock-sha-2 -> includes peer edit #26
+        responses.push(issue_resp(1, reacquired_body_with_peer_edit));
+        // Final pre-write fencing on lock-sha-2 immediately before PATCH #2
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:57 GMT",
+            r#"{"object":{"sha":"lock-sha-2"}}"#,
+        ));
+        // PATCH #2
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:57 GMT", "{}"));
+        // Verification GET #2 succeeds
+        responses.push(issue_resp(1, verified_after_retry));
+        responses.extend(release_sequence("lock-sha-2"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            repo,
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_dependency_source(DependencySource::Merged);
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 1,
+                no_op: false,
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        let patches: Vec<(usize, &_)> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 2);
+        let (second_patch_idx, second_patch) = patches[1];
+        assert_eq!(
+            calls[second_patch_idx - 1].method,
+            "GET",
+            "final call before retry PATCH must be lock fencing GET"
+        );
+        assert!(
+            calls[second_patch_idx - 1]
+                .endpoint
+                .ends_with("/git/ref/fabrica/locks/backlog"),
+            "no GraphQL hydration may occur between final lock fence and retry PATCH, got {}",
+            calls[second_patch_idx - 1].endpoint
+        );
+        let second_patch_body = second_patch.body.as_deref().unwrap();
+        assert!(second_patch_body.contains("#26 Peer added while lease expired"));
+        assert!(second_patch_body.contains(
+            "| 22 | #22 Initial dependent | `backlog` | | Ready for implementation | None |"
+        ));
+        assert!(second_patch_body.contains(
+            "| 25 | #25 Newly added dependent | `backlog` | | Blocked on prerequisites | None |"
+        ));
+    }
+
+    #[tokio::test]
+    async fn claim_conflict_retry_merged_mode_rejects_hybrid_cycle_with_completed_direct_prereq() {
+        let repo = "example-org/example-repo";
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Candidate row | `backlog` | | Ready for implementation | None |
+";
+        // Concurrent human edit reverted our claim and added Markdown prerequisite #11,
+        // where #11 is already CLOSED (COMPLETED) (and not in the table) but carries a native
+        // blockedBy edge back to #10, forming a hybrid cycle (#10 -> #11 table, #11 -> #10 native).
+        let human_added_hybrid_cycle = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Candidate row | `backlog` | | Ready for implementation | #11 |
+";
+        let hybrid_cycle_graphql = json!({
+            "data": {
+                "repository": {
+                    "i10": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 0,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    },
+                    "i11": {
+                        "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED",
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 10, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(10, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 -> sees human edit adding #11
+        responses.push(issue_resp(1, human_added_hybrid_cycle));
+        // Retry precondition hydrates #10 and #11 with native blockedBy -> hybrid cycle detected!
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            &hybrid_cycle_graphql.to_string(),
+        ));
+        // Rollback non-bot assignee DELETE /repos/.../issues/10/assignees
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            repo,
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_dependency_source(DependencySource::Merged);
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(10, "agent-alpha"))
+            .await
+            .unwrap();
+        match outcome {
+            BacklogMutationOutcome::ConflictAbortedHumanSuperseded {
+                details,
+                claim_rolled_back,
+            } => {
+                assert!(claim_rolled_back);
+                assert!(
+                    details.contains("cyclic"),
+                    "expected cyclic prerequisite abort reason, got: {details}"
+                );
+            }
+            other => panic!("expected ConflictAbortedHumanSuperseded, got {other:?}"),
+        }
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must not send a second PATCH when retry introduces a hybrid cycle"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/10/assignees"))
+                .count(),
+            1,
+            "must roll back non-bot assignee when aborting on hybrid cycle"
+        );
+        let events = sink.events();
+        assert!(events.iter().any(|e| {
+            e.event == events::BACKLOG_PREREQUISITE_ANOMALY
+                && e.issue_number == Some(10)
+                && e.fields["reason_code"] == json!("cyclic_prerequisite")
+        }));
+    }
+
+    #[tokio::test]
+    async fn claim_conflict_retry_non_bot_rolls_back_assignee_when_native_lookup_fails() {
+        let repo = "example-org/example-repo";
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Candidate without table prereqs | `backlog` | | Ready for implementation | None |
+";
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(10, &[], &["agent-alpha"]));
+        responses.push(open_prs_resp(&[]));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        // Verification GET #1 -> sees unclaimed row (overwritten by concurrent human edit)
+        responses.push(issue_resp(1, initial_body));
+        // Native blockedBy GraphQL hydration fails with a non-retryable 403 API error!
+        responses.push(http_resp(
+            403,
+            "Forbidden",
+            "Thu, 10 Dec 2026 18:30:11 GMT",
+            r#"{"message":"GraphQL blockedBy denied"}"#,
+        ));
+        // Non-bot assignee rollback must execute before propagating the error!
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:12 GMT", "{}"));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            repo,
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_dependency_source(DependencySource::Merged);
+
+        let err = coord
+            .apply_mutation(&BacklogMutation::claim(10, "agent-alpha"))
+            .await
+            .expect_err("failed native prerequisite lookup must return an error");
+        assert!(
+            matches!(
+                err,
+                BacklogCoordinatorError::Gh(GhError::ApiStatus {
+                    status_code: 403,
+                    ..
+                })
+            ),
+            "expected Gh(ApiStatus 403), got {err:?}"
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.method == "PATCH").count(),
+            1,
+            "must not send a second PATCH when native lookup fails"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.method == "DELETE" && c.endpoint.ends_with("/issues/10/assignees"))
+                .count(),
+            1,
+            "must roll back non-bot assignee when conflict retry native lookup fails"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| {
+                    c.method == "DELETE" && c.endpoint.ends_with("/git/refs/fabrica/locks/backlog")
+                })
+                .count(),
+            1,
+            "must still release the backlog lock on error"
+        );
     }
 
     #[tokio::test]

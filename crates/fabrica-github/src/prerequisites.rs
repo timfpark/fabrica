@@ -212,6 +212,92 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         Ok(status)
     }
 
+    /// Re-evaluates `issue_number` against a freshly fetched `BacklogDocument` during claim
+    /// conflict recovery (ADR 0004 Section 5 & ADR 0019 Section 3): in `Merged`/`Native` mode,
+    /// hydrates same-repository native `blockedBy` edges and runs unified hybrid three-color DFS
+    /// cycle detection before evaluating direct prerequisites.
+    pub async fn evaluate_claim_retry_for_issue(
+        &mut self,
+        doc: &BacklogDocument,
+        issue_number: u64,
+        prerequisites: &[u64],
+    ) -> Result<RowEligibilityStatus, GhError> {
+        if self.dependency_source == DependencySource::Table {
+            if prerequisites.is_empty() {
+                return Ok(RowEligibilityStatus::Eligible);
+            }
+            return self
+                .evaluate_prerequisites_for_issue(issue_number, prerequisites)
+                .await;
+        }
+
+        let table_edges = if self.dependency_source == DependencySource::Native {
+            BTreeMap::new()
+        } else {
+            doc.prerequisite_edges()
+        };
+
+        let mut to_hydrate = BTreeSet::new();
+        to_hydrate.insert(issue_number);
+        for (_, valid) in doc.valid_rows() {
+            to_hydrate.insert(valid.issue_number);
+            if self.dependency_source == DependencySource::Merged {
+                to_hydrate.extend(valid.prerequisites.iter().copied());
+            }
+        }
+        if self.dependency_source == DependencySource::Merged {
+            to_hydrate.extend(prerequisites.iter().copied());
+        }
+        let list: Vec<u64> = to_hydrate.into_iter().collect();
+        self.prefetch_issue_states(&list).await?;
+
+        let native_edges = self.same_repo_native_edges();
+        let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
+        if let Some(cycle) = cycle_anomalies.get(&issue_number) {
+            let source = self.cycle_anomaly_source(cycle, &table_edges);
+            self.emit_prerequisite_anomaly(
+                cycle.issue_number,
+                &cycle.prerequisite_ref,
+                PrerequisiteAnomalyReason::CyclicPrerequisite,
+                Some(&cycle.cycle_path),
+                Some(source),
+            );
+            return Ok(RowEligibilityStatus::BlockedCycle {
+                anomaly: cycle.clone(),
+            });
+        }
+
+        self.evaluate_prerequisites_for_issue(issue_number, prerequisites)
+            .await
+    }
+
+    fn cycle_anomaly_source(
+        &self,
+        anomaly: &CycleAnomaly,
+        table_edges: &BTreeMap<u64, Vec<u64>>,
+    ) -> PrerequisiteAnomalySource {
+        match self.dependency_source {
+            DependencySource::Table => PrerequisiteAnomalySource::Table,
+            DependencySource::Native => PrerequisiteAnomalySource::NativeBlockedBy,
+            DependencySource::Merged => {
+                let trigger_num = anomaly
+                    .prerequisite_ref
+                    .strip_prefix('#')
+                    .and_then(|s| s.parse::<u64>().ok());
+                let in_table = trigger_num.is_some_and(|t| {
+                    table_edges
+                        .get(&anomaly.issue_number)
+                        .is_some_and(|edges| edges.contains(&t))
+                });
+                if in_table {
+                    PrerequisiteAnomalySource::Table
+                } else {
+                    PrerequisiteAnomalySource::NativeBlockedBy
+                }
+            }
+        }
+    }
+
     async fn evaluate_prerequisites_for_issue_detailed(
         &mut self,
         issue_number: u64,
@@ -427,26 +513,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
 
         let cycle_anomalies = detect_prerequisite_cycles(&table_edges, &native_edges);
         for anomaly in cycle_anomalies.values() {
-            let source = match self.dependency_source {
-                DependencySource::Table => PrerequisiteAnomalySource::Table,
-                DependencySource::Native => PrerequisiteAnomalySource::NativeBlockedBy,
-                DependencySource::Merged => {
-                    let trigger_num = anomaly
-                        .prerequisite_ref
-                        .strip_prefix('#')
-                        .and_then(|s| s.parse::<u64>().ok());
-                    let in_table = trigger_num.is_some_and(|t| {
-                        table_edges
-                            .get(&anomaly.issue_number)
-                            .is_some_and(|edges| edges.contains(&t))
-                    });
-                    if in_table {
-                        PrerequisiteAnomalySource::Table
-                    } else {
-                        PrerequisiteAnomalySource::NativeBlockedBy
-                    }
-                }
-            };
+            let source = self.cycle_anomaly_source(anomaly, &table_edges);
             self.emit_prerequisite_anomaly(
                 anomaly.issue_number,
                 &anomaly.prerequisite_ref,
@@ -786,14 +853,19 @@ mod tests {
         let repo = "example-org/example-repo";
         let doc = parse_backlog_document(backlog_body, Some(repo)).unwrap();
 
+        let empty_blocked_by = json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": []
+        });
         let graphql_body = json!({
             "data": {
                 "repository": {
-                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null },
-                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED" },
-                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null }
+                    "i10": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i11": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by },
+                    "i12": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i100": { "__typename": "Issue", "state": "CLOSED", "stateReason": "COMPLETED", "blockedBy": empty_blocked_by },
+                    "i101": { "__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_blocked_by }
                 }
             }
         });
