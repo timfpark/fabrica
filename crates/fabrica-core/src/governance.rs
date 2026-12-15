@@ -284,6 +284,11 @@ fn tokenize_codeowners_line(line: &str) -> Option<TokenizedLine> {
             if let Some((_, next_ch)) = chars.next() {
                 raw_pattern.push(next_ch);
                 pattern.push(next_ch);
+                if next_ch == '/' {
+                    syntax_errors.push(
+                        "escaped path separator '\\/' is not valid in CODEOWNERS patterns".into(),
+                    );
+                }
             } else {
                 syntax_errors.push("trailing unescaped backslash '\\' at end of pattern".into());
             }
@@ -326,11 +331,56 @@ fn tokenize_codeowners_line(line: &str) -> Option<TokenizedLine> {
     })
 }
 
-fn is_catch_all_pattern(pattern: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternAtom {
+    Slash,
+    Literal(char),
+    Star,
+    Question,
+}
+
+fn parse_codeowners_atoms(raw_pattern: &str) -> Option<Vec<PatternAtom>> {
+    if raw_pattern.is_empty() {
+        return None;
+    }
+    let mut atoms = Vec::with_capacity(raw_pattern.len());
+    let mut chars = raw_pattern.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, next_ch) = chars.next()?;
+                if next_ch == '/' {
+                    return None;
+                }
+                atoms.push(PatternAtom::Literal(next_ch));
+            }
+            '/' => atoms.push(PatternAtom::Slash),
+            '*' => atoms.push(PatternAtom::Star),
+            '?' => atoms.push(PatternAtom::Question),
+            '!' if idx == 0 => return None,
+            '[' | ']' | '{' | '}' => return None,
+            _ => atoms.push(PatternAtom::Literal(ch)),
+        }
+    }
+    if atoms.is_empty() { None } else { Some(atoms) }
+}
+
+fn is_catch_all_atoms(atoms: &[PatternAtom]) -> bool {
+    use PatternAtom::{Slash, Star};
     matches!(
-        pattern,
-        "*" | "/*" | "/**" | "**" | "**/*" | "/**/" | "/**/*" | "**/"
+        atoms,
+        [Star]
+            | [Slash | Star, Star]
+            | [Slash, Star, Star]
+            | [Star, Star, Slash]
+            | [Star, Star, Slash, Star]
+            | [Slash, Star, Star, Slash]
+            | [Slash, Star, Star, Slash, Star]
     )
+}
+
+fn is_catch_all_raw_pattern(raw_pattern: &str) -> bool {
+    parse_codeowners_atoms(raw_pattern).is_some_and(|atoms| is_catch_all_atoms(&atoms))
 }
 
 impl CodeownersFile {
@@ -379,7 +429,8 @@ impl CodeownersFile {
             }
 
             let is_unowning_reset = tok.raw_owners.is_empty();
-            let is_catch_all = !has_unsupported_syntax && is_catch_all_pattern(&tok.pattern);
+            let is_catch_all =
+                !has_unsupported_syntax && is_catch_all_raw_pattern(&tok.raw_pattern);
             if is_catch_all && !tok.raw_owners.is_empty() {
                 anomalies.push(CodeownersSyntaxAnomaly::CatchAllRule {
                     line: line_no,
@@ -414,11 +465,7 @@ impl CodeownersFile {
                 if rule.has_unsupported_syntax {
                     continue;
                 }
-                if codeowners_pattern_matches_path(
-                    &rule.pattern,
-                    &normalized,
-                    !rule.grants_ownership(),
-                ) {
+                if codeowners_pattern_matches_path(&rule.raw_pattern, &normalized) {
                     if rule.grants_ownership() {
                         seen_owned = true;
                     }
@@ -485,6 +532,10 @@ pub enum PatternTranslationError {
     #[error("reserved path pattern must not be empty")]
     EmptyPattern,
     #[error(
+        "pattern '{pattern}' contains unrepresentable CODEOWNERS character ({reason}); remove line breaks, tabs, and control characters"
+    )]
+    UnrepresentableCharacter { pattern: String, reason: String },
+    #[error(
         "pattern '{pattern}' uses '!' negation, which is unsupported in GitHub CODEOWNERS; expand into explicit positive patterns"
     )]
     NegationUnsupported { pattern: String },
@@ -510,10 +561,45 @@ pub enum PatternTranslationError {
     UnsupportedGlobForm { pattern: String },
 }
 
+fn check_representable_codeowners_chars(raw_pattern: &str) -> Result<(), PatternTranslationError> {
+    for ch in raw_pattern.chars() {
+        match ch {
+            '\n' | '\r' => {
+                return Err(PatternTranslationError::UnrepresentableCharacter {
+                    pattern: raw_pattern.to_string(),
+                    reason: "embedded line break (CR/LF)".to_string(),
+                });
+            }
+            '\t' => {
+                return Err(PatternTranslationError::UnrepresentableCharacter {
+                    pattern: raw_pattern.to_string(),
+                    reason: "embedded tab character".to_string(),
+                });
+            }
+            c if c.is_control() => {
+                return Err(PatternTranslationError::UnrepresentableCharacter {
+                    pattern: raw_pattern.to_string(),
+                    reason: format!("control character U+{:04X}", c as u32),
+                });
+            }
+            c if c.is_whitespace() && c != ' ' => {
+                return Err(PatternTranslationError::UnrepresentableCharacter {
+                    pattern: raw_pattern.to_string(),
+                    reason: format!("non-space whitespace character U+{:04X}", c as u32),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Deterministically translates a `merge.require_human_paths` (`globset` with
 /// `literal_separator(false)`) pattern into its canonical `.github/CODEOWNERS` form per
 /// ADR 0021 Section 1.
 pub fn translate_glob_to_codeowners(raw_pattern: &str) -> Result<String, PatternTranslationError> {
+    check_representable_codeowners_chars(raw_pattern)?;
+
     let trimmed = raw_pattern.trim();
     if trimmed.is_empty() {
         return Err(PatternTranslationError::EmptyPattern);
@@ -562,13 +648,12 @@ pub fn translate_glob_to_codeowners(raw_pattern: &str) -> Result<String, Pattern
         ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(segs)) => {
             format!("**/{}/", segs.join("/"))
         }
-        ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix { suffix, .. }) => {
+        ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix { suffix }) => {
             format!("*{suffix}")
         }
         ParsedPattern::Decidable(DecidablePattern::RootDirRecursiveBasenameSuffix {
             dir,
             suffix,
-            ..
         }) => {
             format!("/{}/**/*{suffix}", dir.join("/"))
         }
@@ -821,7 +906,9 @@ pub fn corroborate_tracked_files(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParityDiagnostic {
-    SyntaxAnomaly(CodeownersSyntaxAnomaly),
+    SyntaxAnomaly {
+        anomaly: CodeownersSyntaxAnomaly,
+    },
     MissingSelfProtection {
         reason: String,
     },
@@ -854,7 +941,7 @@ pub enum ParityDiagnostic {
 impl ParityDiagnostic {
     pub const fn severity(&self) -> GovernanceSeverity {
         match self {
-            Self::SyntaxAnomaly(anomaly) => anomaly.severity(),
+            Self::SyntaxAnomaly { anomaly } => anomaly.severity(),
             Self::MissingSelfProtection { .. }
             | Self::MissingConfigSelfProtection
             | Self::ShadowedCodeownersFile { .. }
@@ -869,7 +956,7 @@ impl ParityDiagnostic {
 impl fmt::Display for ParityDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SyntaxAnomaly(anomaly) => write!(f, "{anomaly}"),
+            Self::SyntaxAnomaly { anomaly } => write!(f, "{anomaly}"),
             Self::MissingSelfProtection { reason } => write!(
                 f,
                 "missing /.github/CODEOWNERS self-protection in .github/CODEOWNERS: {reason}"
@@ -999,7 +1086,9 @@ pub fn verify_codeowners_parity(
     let mut diagnostics = Vec::new();
 
     for anomaly in &codeowners.anomalies {
-        diagnostics.push(ParityDiagnostic::SyntaxAnomaly(anomaly.clone()));
+        diagnostics.push(ParityDiagnostic::SyntaxAnomaly {
+            anomaly: anomaly.clone(),
+        });
     }
 
     let mut shadowed_set = BTreeSet::new();
@@ -1166,24 +1255,10 @@ enum DecidablePattern {
     AnyDepthExact(Vec<String>),
     AnyDepthDir(Vec<String>),
     AnyDepthPathOrDir(Vec<String>),
-    AnyDepthBasenameSuffix {
-        suffix: String,
-        match_dirs: bool,
-    },
-    AnyDepthBasenamePrefix {
-        prefix: String,
-        match_dirs: bool,
-    },
-    RootDirSingleLevelBasenameSuffix {
-        dir: Vec<String>,
-        suffix: String,
-        match_dirs: bool,
-    },
-    RootDirRecursiveBasenameSuffix {
-        dir: Vec<String>,
-        suffix: String,
-        match_dirs: bool,
-    },
+    AnyDepthBasenameSuffix { suffix: String },
+    AnyDepthBasenamePrefix { prefix: String },
+    RootDirSingleLevelBasenameSuffix { dir: Vec<String>, suffix: String },
+    RootDirRecursiveBasenameSuffix { dir: Vec<String>, suffix: String },
     All,
 }
 
@@ -1194,20 +1269,20 @@ enum ParsedPattern {
 }
 
 impl DecidablePattern {
-    fn root_first_segment(&self) -> Option<&str> {
+    fn root_literal_prefix(&self) -> &[String] {
         match self {
             Self::ExactFile(s)
             | Self::RootDirRecursive(s)
             | Self::RootPathOrDir(s)
-            | Self::RootDirSingleLevel(s) => s.first().map(String::as_str),
+            | Self::RootDirSingleLevel(s) => s,
             Self::RootDirSingleLevelBasenameSuffix { dir, .. }
-            | Self::RootDirRecursiveBasenameSuffix { dir, .. } => dir.first().map(String::as_str),
+            | Self::RootDirRecursiveBasenameSuffix { dir, .. } => dir,
             Self::AnyDepthExact(_)
             | Self::AnyDepthDir(_)
             | Self::AnyDepthPathOrDir(_)
             | Self::AnyDepthBasenameSuffix { .. }
             | Self::AnyDepthBasenamePrefix { .. }
-            | Self::All => None,
+            | Self::All => &[],
         }
     }
 
@@ -1231,10 +1306,10 @@ impl DecidablePattern {
                     add_str(seg);
                 }
             }
-            Self::AnyDepthBasenameSuffix { suffix, .. } => add_str(suffix),
-            Self::AnyDepthBasenamePrefix { prefix, .. } => add_str(prefix),
-            Self::RootDirSingleLevelBasenameSuffix { dir, suffix, .. }
-            | Self::RootDirRecursiveBasenameSuffix { dir, suffix, .. } => {
+            Self::AnyDepthBasenameSuffix { suffix } => add_str(suffix),
+            Self::AnyDepthBasenamePrefix { prefix } => add_str(prefix),
+            Self::RootDirSingleLevelBasenameSuffix { dir, suffix }
+            | Self::RootDirRecursiveBasenameSuffix { dir, suffix } => {
                 for seg in dir {
                     add_str(seg);
                 }
@@ -1270,49 +1345,21 @@ impl DecidablePattern {
                     && segments_eq(&segs[segs.len() - target.len()..], target))
                     || contains_contiguous_dir(segs, target)
             }
-            Self::AnyDepthBasenameSuffix { suffix, match_dirs } => {
-                if *match_dirs {
-                    segs.iter().any(|s| s.ends_with(suffix.as_str()))
-                } else {
-                    segs.last().is_some_and(|s| s.ends_with(suffix.as_str()))
-                }
+            Self::AnyDepthBasenameSuffix { suffix } => {
+                segs.last().is_some_and(|s| s.ends_with(suffix.as_str()))
             }
-            Self::AnyDepthBasenamePrefix { prefix, match_dirs } => {
-                if *match_dirs {
-                    segs.iter().any(|s| s.starts_with(prefix.as_str()))
-                } else {
-                    segs.last().is_some_and(|s| s.starts_with(prefix.as_str()))
-                }
+            Self::AnyDepthBasenamePrefix { prefix } => {
+                segs.last().is_some_and(|s| s.starts_with(prefix.as_str()))
             }
-            Self::RootDirSingleLevelBasenameSuffix {
-                dir,
-                suffix,
-                match_dirs,
-            } => {
-                if segs.len() <= dir.len() || !segments_eq(&segs[..dir.len()], dir) {
-                    return false;
-                }
-                if *match_dirs {
-                    segs[dir.len()].ends_with(suffix.as_str())
-                } else {
-                    segs.len() == dir.len() + 1 && segs[dir.len()].ends_with(suffix.as_str())
-                }
+            Self::RootDirSingleLevelBasenameSuffix { dir, suffix } => {
+                segs.len() == dir.len() + 1
+                    && segments_eq(&segs[..dir.len()], dir)
+                    && segs[dir.len()].ends_with(suffix.as_str())
             }
-            Self::RootDirRecursiveBasenameSuffix {
-                dir,
-                suffix,
-                match_dirs,
-            } => {
-                if segs.len() <= dir.len() || !segments_eq(&segs[..dir.len()], dir) {
-                    return false;
-                }
-                if *match_dirs {
-                    segs[dir.len()..]
-                        .iter()
-                        .any(|s| s.ends_with(suffix.as_str()))
-                } else {
-                    segs.last().is_some_and(|s| s.ends_with(suffix.as_str()))
-                }
+            Self::RootDirRecursiveBasenameSuffix { dir, suffix } => {
+                segs.len() > dir.len()
+                    && segments_eq(&segs[..dir.len()], dir)
+                    && segs.last().is_some_and(|s| s.ends_with(suffix.as_str()))
             }
         }
     }
@@ -1364,6 +1411,9 @@ fn parse_globset_pattern(normalized: &str) -> ParsedPattern {
         || normalized.contains('{')
         || normalized.contains('}')
         || normalized.ends_with('/')
+        || normalized
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
     {
         return ParsedPattern::Indeterminate;
     }
@@ -1394,7 +1444,6 @@ fn parse_globset_pattern(normalized: &str) -> ParsedPattern {
         {
             return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix {
                 suffix: suffix.to_string(),
-                match_dirs: false,
             });
         }
         // `**/AGENTS.md` or `**/sub/path`
@@ -1412,7 +1461,6 @@ fn parse_globset_pattern(normalized: &str) -> ParsedPattern {
     {
         return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix {
             suffix: suffix.to_string(),
-            match_dirs: false,
         });
     }
 
@@ -1437,7 +1485,6 @@ fn parse_globset_pattern(normalized: &str) -> ParsedPattern {
             return ParsedPattern::Decidable(DecidablePattern::RootDirRecursiveBasenameSuffix {
                 dir: dir_segs,
                 suffix: suffix.to_string(),
-                match_dirs: false,
             });
         }
     }
@@ -1445,102 +1492,162 @@ fn parse_globset_pattern(normalized: &str) -> ParsedPattern {
     ParsedPattern::Indeterminate
 }
 
-/// Parses a `CODEOWNERS` rule's unescaped pattern into the decidable AST.
-///
-/// `conservative_dirs` is `false` for owned rules (avoiding over-claiming directory ownership for
-/// basename globs) and `true` for unowned reset rules (conservatively catching directory un-owning).
-fn parse_codeowners_pattern(pattern: &str, conservative_dirs: bool) -> ParsedPattern {
-    if pattern.is_empty()
-        || pattern.contains('?')
-        || pattern.contains('[')
-        || pattern.contains(']')
-        || pattern.contains('{')
-        || pattern.contains('}')
-    {
+fn segment_as_literal(seg: &[PatternAtom]) -> Option<String> {
+    if seg.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(seg.len());
+    for atom in seg {
+        match atom {
+            PatternAtom::Literal(ch) => out.push(*ch),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn segments_as_literals(segs: &[&[PatternAtom]]) -> Option<Vec<String>> {
+    if segs.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs {
+        out.push(segment_as_literal(seg)?);
+    }
+    Some(out)
+}
+
+fn is_single_star_seg(seg: &[PatternAtom]) -> bool {
+    seg == [PatternAtom::Star]
+}
+
+fn is_double_star_seg(seg: &[PatternAtom]) -> bool {
+    seg == [PatternAtom::Star, PatternAtom::Star]
+}
+
+fn strip_star_prefix_literal(seg: &[PatternAtom]) -> Option<String> {
+    let rest = seg.strip_prefix(&[PatternAtom::Star])?;
+    segment_as_literal(rest)
+}
+
+fn strip_star_suffix_literal(seg: &[PatternAtom]) -> Option<String> {
+    let prefix = seg.strip_suffix(&[PatternAtom::Star])?;
+    segment_as_literal(prefix)
+}
+
+fn split_atom_segments(atoms: &[PatternAtom]) -> Option<Vec<&[PatternAtom]>> {
+    if atoms.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    for (idx, atom) in atoms.iter().enumerate() {
+        if *atom == PatternAtom::Slash {
+            if idx == start {
+                return None;
+            }
+            segs.push(&atoms[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start == atoms.len() {
+        return None;
+    }
+    segs.push(&atoms[start..]);
+    Some(segs)
+}
+
+/// Parses a `CODEOWNERS` rule's raw pattern (preserving backslash escapes) into the decidable
+/// AST. Pattern matching is strictly independent of whether the rule declares owners.
+fn parse_codeowners_pattern(raw_pattern: &str) -> ParsedPattern {
+    let Some(atoms) = parse_codeowners_atoms(raw_pattern) else {
+        return ParsedPattern::Indeterminate;
+    };
+    if atoms.contains(&PatternAtom::Question) {
         return ParsedPattern::Indeterminate;
     }
 
-    if is_catch_all_pattern(pattern) {
+    if is_catch_all_atoms(&atoms) {
         return ParsedPattern::Decidable(DecidablePattern::All);
     }
 
-    let trailing_slash = pattern.ends_with('/');
-    let leading_slash = pattern.starts_with('/');
-    let trimmed = pattern.trim_start_matches('/').trim_end_matches('/');
-    if trimmed.is_empty() {
-        return ParsedPattern::Indeterminate;
+    let leading_slash = atoms.first() == Some(&PatternAtom::Slash);
+    let trailing_slash = atoms.last() == Some(&PatternAtom::Slash);
+
+    let mut start = 0usize;
+    while start < atoms.len() && atoms[start] == PatternAtom::Slash {
+        start += 1;
     }
+    let mut end = atoms.len();
+    while end > start && atoms[end - 1] == PatternAtom::Slash {
+        end -= 1;
+    }
+    let trimmed = &atoms[start..end];
+    let Some(segs) = split_atom_segments(trimmed) else {
+        return ParsedPattern::Indeterminate;
+    };
 
     // Patterns starting with `**/` are unanchored.
-    if let Some(rest) = trimmed.strip_prefix("**/") {
+    if segs.len() >= 2 && is_double_star_seg(segs[0]) {
+        let rest = &segs[1..];
         if trailing_slash {
-            if let Some(segs) = parse_literal_segments(rest) {
-                return ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(segs));
+            if let Some(lit_segs) = segments_as_literals(rest) {
+                return ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(lit_segs));
             }
             return ParsedPattern::Indeterminate;
         }
-        if let Some(mid) = rest
-            .strip_suffix("/**/*")
-            .or_else(|| rest.strip_suffix("/**"))
-            && let Some(segs) = parse_literal_segments(mid)
+        if rest.len() >= 3
+            && is_double_star_seg(rest[rest.len() - 2])
+            && is_single_star_seg(rest[rest.len() - 1])
+            && let Some(lit_segs) = segments_as_literals(&rest[..rest.len() - 2])
         {
-            return ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(segs));
+            return ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(lit_segs));
         }
-        if let Some(segs) = parse_literal_segments(rest) {
-            return ParsedPattern::Decidable(DecidablePattern::AnyDepthPathOrDir(segs));
+        if rest.len() >= 2
+            && is_double_star_seg(rest[rest.len() - 1])
+            && let Some(lit_segs) = segments_as_literals(&rest[..rest.len() - 1])
+        {
+            return ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(lit_segs));
         }
-        if !rest.contains('/') {
-            if let Some(suffix) = rest.strip_prefix('*')
-                && !suffix.is_empty()
-                && !contains_glob_meta(suffix)
-            {
+        if let Some(lit_segs) = segments_as_literals(rest) {
+            return ParsedPattern::Decidable(DecidablePattern::AnyDepthPathOrDir(lit_segs));
+        }
+        if rest.len() == 1 {
+            if let Some(suffix) = strip_star_prefix_literal(rest[0]) {
                 return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix {
-                    suffix: suffix.to_string(),
-                    match_dirs: conservative_dirs,
+                    suffix,
                 });
             }
-            if let Some(prefix) = rest.strip_suffix('*')
-                && !prefix.is_empty()
-                && !contains_glob_meta(prefix)
-            {
+            if let Some(prefix) = strip_star_suffix_literal(rest[0]) {
                 return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenamePrefix {
-                    prefix: prefix.to_string(),
-                    match_dirs: conservative_dirs,
+                    prefix,
                 });
             }
         }
         return ParsedPattern::Indeterminate;
     }
 
-    let has_internal_slash = trimmed.contains('/');
+    let has_internal_slash = segs.len() > 1;
     let anchored = leading_slash || has_internal_slash;
 
     if !anchored {
         // Single-segment unanchored pattern: `name`, `dir/`, `*.ext`, `prefix*`.
-        if let Some(segs) = parse_literal_segments(trimmed) {
+        if let Some(lit) = segment_as_literal(segs[0]) {
             return if trailing_slash {
-                ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(segs))
+                ParsedPattern::Decidable(DecidablePattern::AnyDepthDir(vec![lit]))
             } else {
-                ParsedPattern::Decidable(DecidablePattern::AnyDepthPathOrDir(segs))
+                ParsedPattern::Decidable(DecidablePattern::AnyDepthPathOrDir(vec![lit]))
             };
         }
         if !trailing_slash {
-            if let Some(suffix) = trimmed.strip_prefix('*')
-                && !suffix.is_empty()
-                && !contains_glob_meta(suffix)
-            {
+            if let Some(suffix) = strip_star_prefix_literal(segs[0]) {
                 return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenameSuffix {
-                    suffix: suffix.to_string(),
-                    match_dirs: conservative_dirs,
+                    suffix,
                 });
             }
-            if let Some(prefix) = trimmed.strip_suffix('*')
-                && !prefix.is_empty()
-                && !contains_glob_meta(prefix)
-            {
+            if let Some(prefix) = strip_star_suffix_literal(segs[0]) {
                 return ParsedPattern::Decidable(DecidablePattern::AnyDepthBasenamePrefix {
-                    prefix: prefix.to_string(),
-                    match_dirs: conservative_dirs,
+                    prefix,
                 });
             }
         }
@@ -1549,64 +1656,66 @@ fn parse_codeowners_pattern(pattern: &str, conservative_dirs: bool) -> ParsedPat
 
     // Root-anchored patterns.
     if trailing_slash {
-        if let Some(segs) = parse_literal_segments(trimmed) {
-            return ParsedPattern::Decidable(DecidablePattern::RootDirRecursive(segs));
+        if let Some(lit_segs) = segments_as_literals(&segs) {
+            return ParsedPattern::Decidable(DecidablePattern::RootDirRecursive(lit_segs));
         }
         return ParsedPattern::Indeterminate;
     }
 
-    if let Some(segs) = parse_literal_segments(trimmed) {
-        return ParsedPattern::Decidable(DecidablePattern::RootPathOrDir(segs));
+    if let Some(lit_segs) = segments_as_literals(&segs) {
+        return ParsedPattern::Decidable(DecidablePattern::RootPathOrDir(lit_segs));
     }
 
-    if let Some(prefix) = trimmed
-        .strip_suffix("/**/*")
-        .or_else(|| trimmed.strip_suffix("/**"))
-        && let Some(segs) = parse_literal_segments(prefix)
+    if segs.len() >= 3
+        && is_double_star_seg(segs[segs.len() - 2])
+        && is_single_star_seg(segs[segs.len() - 1])
+        && let Some(lit_segs) = segments_as_literals(&segs[..segs.len() - 2])
     {
-        return ParsedPattern::Decidable(DecidablePattern::RootDirRecursive(segs));
+        return ParsedPattern::Decidable(DecidablePattern::RootDirRecursive(lit_segs));
     }
 
-    if let Some(prefix) = trimmed.strip_suffix("/*")
-        && let Some(segs) = parse_literal_segments(prefix)
+    if segs.len() >= 2
+        && is_double_star_seg(segs[segs.len() - 1])
+        && let Some(lit_segs) = segments_as_literals(&segs[..segs.len() - 1])
     {
-        return ParsedPattern::Decidable(DecidablePattern::RootDirSingleLevel(segs));
+        return ParsedPattern::Decidable(DecidablePattern::RootDirRecursive(lit_segs));
     }
 
-    // Root-anchored single-level extension glob: `/*.ext` or `/dir/*.ext`
-    if !trimmed.contains('/') {
-        if let Some(suffix) = trimmed.strip_prefix('*')
-            && !suffix.is_empty()
-            && !contains_glob_meta(suffix)
-        {
+    if segs.len() >= 2
+        && is_single_star_seg(segs[segs.len() - 1])
+        && let Some(lit_segs) = segments_as_literals(&segs[..segs.len() - 1])
+    {
+        return ParsedPattern::Decidable(DecidablePattern::RootDirSingleLevel(lit_segs));
+    }
+
+    // Root-anchored single-level extension glob: `/*.ext`
+    if segs.len() == 1 {
+        if let Some(suffix) = strip_star_prefix_literal(segs[0]) {
             return ParsedPattern::Decidable(DecidablePattern::RootDirSingleLevelBasenameSuffix {
                 dir: Vec::new(),
-                suffix: suffix.to_string(),
-                match_dirs: conservative_dirs,
+                suffix,
             });
         }
         return ParsedPattern::Indeterminate;
     }
 
-    if let Some((dir_part, last)) = trimmed.rsplit_once('/')
-        && let Some(suffix) = last.strip_prefix('*')
-        && !suffix.is_empty()
-        && !contains_glob_meta(suffix)
-    {
-        if let Some(recursive_dir) = dir_part.strip_suffix("/**")
-            && let Some(dir_segs) = parse_literal_segments(recursive_dir)
+    // Root-anchored `/dir/*.ext` or `/dir/**/*.ext`
+    let dir_segs = &segs[..segs.len() - 1];
+    let last = segs[segs.len() - 1];
+    if let Some(suffix) = strip_star_prefix_literal(last) {
+        if dir_segs.len() >= 2
+            && is_double_star_seg(dir_segs[dir_segs.len() - 1])
+            && let Some(lit_dir) = segments_as_literals(&dir_segs[..dir_segs.len() - 1])
         {
             return ParsedPattern::Decidable(DecidablePattern::RootDirRecursiveBasenameSuffix {
-                dir: dir_segs,
-                suffix: suffix.to_string(),
-                match_dirs: conservative_dirs,
+                dir: lit_dir,
+                suffix,
             });
         }
-        if let Some(dir_segs) = parse_literal_segments(dir_part) {
+        if let Some(lit_dir) = segments_as_literals(dir_segs) {
             return ParsedPattern::Decidable(DecidablePattern::RootDirSingleLevelBasenameSuffix {
-                dir: dir_segs,
-                suffix: suffix.to_string(),
-                match_dirs: conservative_dirs,
+                dir: lit_dir,
+                suffix,
             });
         }
     }
@@ -1614,33 +1723,106 @@ fn parse_codeowners_pattern(pattern: &str, conservative_dirs: bool) -> ParsedPat
     ParsedPattern::Indeterminate
 }
 
-/// Extracts a literal root-anchored first segment from an indeterminate `CODEOWNERS` pattern
-/// when provably present (so `/other/a/*/b` does not trigger `IndeterminateCoverage` for
-/// `.fabrica/**`).
-fn indeterminate_root_first_segment(pattern: &str) -> Option<String> {
-    if pattern.is_empty() || pattern.starts_with('!') || pattern.starts_with("**/") {
-        return None;
+/// Extracts provably leading literal root-anchored segments from an indeterminate `CODEOWNERS`
+/// raw pattern (so `/other/a/*/b` does not trigger `IndeterminateCoverage` for `.fabrica/**`).
+fn extract_raw_root_literal_prefix(raw_pattern: &str) -> Vec<String> {
+    struct RawSeg {
+        literal: String,
+        has_meta: bool,
+        raw_stars: usize,
+        raw_non_stars: usize,
     }
-    let leading_slash = pattern.starts_with('/');
-    let trimmed = pattern.trim_start_matches('/').trim_end_matches('/');
-    let has_internal_slash = trimmed.contains('/');
-    if !(leading_slash || has_internal_slash) {
-        return None;
+
+    impl RawSeg {
+        fn new() -> Self {
+            Self {
+                literal: String::new(),
+                has_meta: false,
+                raw_stars: 0,
+                raw_non_stars: 0,
+            }
+        }
+        fn is_empty(&self) -> bool {
+            self.raw_stars == 0 && self.raw_non_stars == 0
+        }
+        fn is_double_star(&self) -> bool {
+            self.raw_stars == 2 && self.raw_non_stars == 0
+        }
     }
-    let first = trimmed.split('/').next()?;
-    if first.is_empty() || contains_glob_meta(first) {
-        return None;
+
+    if raw_pattern.is_empty() || raw_pattern.starts_with('!') {
+        return Vec::new();
     }
-    Some(first.to_string())
+
+    let mut leading_slash = false;
+    let mut segs: Vec<RawSeg> = Vec::new();
+    let mut current = RawSeg::new();
+    let mut chars = raw_pattern.char_indices();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some((_, next_ch)) = chars.next() else {
+                    return Vec::new();
+                };
+                if next_ch == '/' {
+                    return Vec::new();
+                }
+                current.literal.push(next_ch);
+                current.raw_non_stars += 1;
+            }
+            '/' => {
+                if idx == 0 && current.is_empty() {
+                    leading_slash = true;
+                } else if !current.is_empty() {
+                    segs.push(current);
+                    current = RawSeg::new();
+                }
+            }
+            '*' => {
+                current.has_meta = true;
+                current.raw_stars += 1;
+            }
+            '?' | '[' | ']' | '{' | '}' => {
+                current.has_meta = true;
+                current.raw_non_stars += 1;
+            }
+            _ => {
+                current.literal.push(ch);
+                current.raw_non_stars += 1;
+            }
+        }
+    }
+    if !current.is_empty() {
+        segs.push(current);
+    }
+
+    if segs.is_empty() || segs[0].is_double_star() {
+        return Vec::new();
+    }
+
+    let anchored = leading_slash || segs.len() > 1;
+    if !anchored {
+        return Vec::new();
+    }
+
+    let mut prefix = Vec::new();
+    for seg in segs {
+        if seg.has_meta || seg.literal.is_empty() {
+            break;
+        }
+        prefix.push(seg.literal);
+    }
+    prefix
+}
+
+fn prefixes_provably_disjoint(a: &[String], b: &[String]) -> bool {
+    a.iter().zip(b.iter()).any(|(x, y)| x != y)
 }
 
 /// Single-path `.gitignore`-subset matcher for `CodeownersFile::evaluate_path`, handling both
-/// decidable patterns and valid non-unsupported general globs.
-fn codeowners_pattern_matches_path(
-    pattern: &str,
-    normalized_path: &str,
-    conservative_dirs: bool,
-) -> bool {
+/// decidable patterns and valid non-unsupported general globs with escape preservation.
+fn codeowners_pattern_matches_path(raw_pattern: &str, normalized_path: &str) -> bool {
     let segs: Vec<&str> = normalized_path
         .split('/')
         .filter(|s| !s.is_empty())
@@ -1649,66 +1831,107 @@ fn codeowners_pattern_matches_path(
         return false;
     }
 
-    if let ParsedPattern::Decidable(dec) = parse_codeowners_pattern(pattern, conservative_dirs) {
+    if let ParsedPattern::Decidable(dec) = parse_codeowners_pattern(raw_pattern) {
         return dec.matches_segments(&segs);
     }
 
     // Fallback regex compilation for valid general CODEOWNERS globs (e.g., `/a/*/b`).
-    codeowners_fallback_regex(pattern).is_some_and(|re| re.is_match(normalized_path))
+    codeowners_fallback_regex(raw_pattern).is_some_and(|re| re.is_match(normalized_path))
 }
 
-fn codeowners_fallback_regex(pattern: &str) -> Option<Regex> {
-    if pattern.is_empty()
-        || pattern.starts_with('!')
-        || pattern.contains('[')
-        || pattern.contains(']')
-        || pattern.contains('{')
-        || pattern.contains('}')
-    {
-        return None;
-    }
+fn codeowners_fallback_regex(raw_pattern: &str) -> Option<Regex> {
+    let atoms = parse_codeowners_atoms(raw_pattern)?;
 
-    let trailing_slash = pattern.ends_with('/');
-    let leading_slash = pattern.starts_with('/');
-    let trimmed = pattern.trim_start_matches('/').trim_end_matches('/');
+    let leading_slash = atoms.first() == Some(&PatternAtom::Slash);
+    let trailing_slash = atoms.last() == Some(&PatternAtom::Slash);
+
+    let mut start = 0usize;
+    while start < atoms.len() && atoms[start] == PatternAtom::Slash {
+        start += 1;
+    }
+    let mut end = atoms.len();
+    while end > start && atoms[end - 1] == PatternAtom::Slash {
+        end -= 1;
+    }
+    let trimmed = &atoms[start..end];
     if trimmed.is_empty() {
         return None;
     }
 
-    let anchored = !trimmed.starts_with("**/") && (leading_slash || trimmed.contains('/'));
+    let starts_with_double_star_slash = trimmed.len() >= 3
+        && trimmed[0] == PatternAtom::Star
+        && trimmed[1] == PatternAtom::Star
+        && trimmed[2] == PatternAtom::Slash;
+    let has_internal_slash = trimmed.contains(&PatternAtom::Slash);
+    let anchored = !starts_with_double_star_slash && (leading_slash || has_internal_slash);
+
     let mut rx = String::from("^");
     if !anchored {
         rx.push_str("(?:.+/)?");
     }
 
-    let body = trimmed.strip_prefix("**/").unwrap_or(trimmed);
-    let bytes = body.as_bytes();
+    let body = if starts_with_double_star_slash {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    if body.is_empty() {
+        return None;
+    }
+
+    let mut ended_with_recursive_glob = false;
     let mut i = 0;
-    while i < bytes.len() {
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"/**" && i + 3 == bytes.len() {
+    while i < body.len() {
+        if i + 2 < body.len()
+            && body[i] == PatternAtom::Slash
+            && body[i + 1] == PatternAtom::Star
+            && body[i + 2] == PatternAtom::Star
+            && i + 3 == body.len()
+        {
             rx.push_str("/.+");
+            ended_with_recursive_glob = true;
             i += 3;
-        } else if i + 2 < bytes.len() && &bytes[i..i + 3] == b"**/" {
+        } else if i + 2 < body.len()
+            && body[i] == PatternAtom::Star
+            && body[i + 1] == PatternAtom::Star
+            && body[i + 2] == PatternAtom::Slash
+        {
             rx.push_str("(?:.+/)?");
             i += 3;
-        } else if i + 1 < bytes.len() && &bytes[i..i + 2] == b"**" {
+        } else if i + 1 < body.len()
+            && body[i] == PatternAtom::Star
+            && body[i + 1] == PatternAtom::Star
+        {
             rx.push_str(".*");
             i += 2;
         } else {
-            let ch = body[i..].chars().next()?;
-            match ch {
-                '*' => rx.push_str("[^/]*"),
-                '?' => rx.push_str("[^/]"),
-                _ => rx.push_str(&regex::escape(&ch.to_string())),
+            match body[i] {
+                PatternAtom::Slash => rx.push('/'),
+                PatternAtom::Star => rx.push_str("[^/]*"),
+                PatternAtom::Question => rx.push_str("[^/]"),
+                PatternAtom::Literal(ch) => rx.push_str(&regex::escape(&ch.to_string())),
             }
-            i += ch.len_utf8();
+            i += 1;
         }
     }
 
-    if trailing_slash {
+    if ended_with_recursive_glob {
+        rx.push('$');
+    } else if trailing_slash {
         rx.push_str("/.+$");
     } else {
-        rx.push_str("(?:/.*)?$");
+        let last_seg_start = body
+            .iter()
+            .rposition(|a| *a == PatternAtom::Slash)
+            .map_or(0, |pos| pos + 1);
+        let last_seg_has_wildcard = body[last_seg_start..]
+            .iter()
+            .any(|a| matches!(a, PatternAtom::Star | PatternAtom::Question));
+        if last_seg_has_wildcard {
+            rx.push('$');
+        } else {
+            rx.push_str("(?:/.*)?$");
+        }
     }
     Regex::new(&rx).ok()
 }
@@ -1717,7 +1940,7 @@ struct ParsedCodeownersRule<'a> {
     rule: &'a CodeownersRule,
     parsed: ParsedPattern,
     owned: bool,
-    root_first_segment: Option<String>,
+    root_literal_prefix: Vec<String>,
 }
 
 impl<'a> ParsedCodeownersRule<'a> {
@@ -1726,25 +1949,22 @@ impl<'a> ParsedCodeownersRule<'a> {
         let parsed = if rule.has_unsupported_syntax {
             ParsedPattern::Indeterminate
         } else {
-            parse_codeowners_pattern(&rule.pattern, !owned)
+            parse_codeowners_pattern(&rule.raw_pattern)
         };
-        let root_first_segment = match &parsed {
-            ParsedPattern::Decidable(dec) => dec.root_first_segment().map(ToString::to_string),
-            ParsedPattern::Indeterminate => indeterminate_root_first_segment(&rule.pattern),
+        let root_literal_prefix = match &parsed {
+            ParsedPattern::Decidable(dec) => dec.root_literal_prefix().to_vec(),
+            ParsedPattern::Indeterminate => extract_raw_root_literal_prefix(&rule.raw_pattern),
         };
         Self {
             rule,
             parsed,
             owned,
-            root_first_segment,
+            root_literal_prefix,
         }
     }
 
-    fn is_provably_disjoint_from(&self, reserved_root_first: Option<&str>) -> bool {
-        match (reserved_root_first, self.root_first_segment.as_deref()) {
-            (Some(a), Some(b)) => a != b,
-            _ => false,
-        }
+    fn is_provably_disjoint_from(&self, reserved_root_prefix: &[String]) -> bool {
+        prefixes_provably_disjoint(reserved_root_prefix, &self.root_literal_prefix)
     }
 }
 
@@ -1782,21 +2002,38 @@ fn verify_single_reserved_pattern(
         };
     };
 
-    let reserved_root_first = reserved_ast.root_first_segment();
+    let reserved_root_prefix = reserved_ast.root_literal_prefix();
 
-    // Collect relevant rules and check for indeterminate unowned resets.
+    // Collect potentially intersecting rules, keeping the provably-disjoint exemption.
     let mut relevant: Vec<&ParsedCodeownersRule<'_>> = Vec::new();
+    let mut indeterminate_patterns: Vec<String> = Vec::new();
     let mut literal_chars = BTreeSet::new();
     reserved_ast.collect_literal_chars(&mut literal_chars);
 
     for pr in rules {
-        if pr.is_provably_disjoint_from(reserved_root_first) {
+        if pr.is_provably_disjoint_from(reserved_root_prefix) {
             continue;
         }
-        if let ParsedPattern::Decidable(dec) = &pr.parsed {
-            dec.collect_literal_chars(&mut literal_chars);
+        match &pr.parsed {
+            ParsedPattern::Decidable(dec) => {
+                dec.collect_literal_chars(&mut literal_chars);
+                relevant.push(pr);
+            }
+            ParsedPattern::Indeterminate => {
+                indeterminate_patterns.push(pr.rule.raw_pattern.clone());
+            }
         }
-        relevant.push(pr);
+    }
+
+    // ADR 0021 Section 1: fail closed whenever ANY potentially intersecting CODEOWNERS rule
+    // falls outside the decidable subset, regardless of rule order or whether decidable rules
+    // alone would otherwise cover the reserved pattern.
+    if !indeterminate_patterns.is_empty() {
+        return SinglePatternOutcome::Indeterminate {
+            triggering_patterns: indeterminate_patterns,
+            reason: "intersecting CODEOWNERS rule falls outside the decidable structural subset"
+                .to_string(),
+        };
     }
 
     let alphabet = ClassAlphabet::from_chars(&literal_chars);
@@ -1822,126 +2059,92 @@ fn verify_single_reserved_pattern(
     };
 
     // Compile decidable DFAs for relevant rules up front.
-    let mut rule_dfas: Vec<Option<Dfa>> = Vec::with_capacity(relevant.len());
+    let mut rule_dfas: Vec<Dfa> = Vec::with_capacity(relevant.len());
     for pr in &relevant {
-        match &pr.parsed {
-            ParsedPattern::Decidable(dec) => match compile_pattern_dfa(dec, &alphabet) {
-                Ok(dfa) => rule_dfas.push(Some(dfa)),
-                Err(DfaBudgetExceeded) => {
-                    return SinglePatternOutcome::Indeterminate {
-                        triggering_patterns: vec![pr.rule.raw_pattern.clone()],
-                        reason: "DFA state budget exceeded while compiling CODEOWNERS rule"
-                            .to_string(),
-                    };
-                }
-            },
-            ParsedPattern::Indeterminate => rule_dfas.push(None),
+        let ParsedPattern::Decidable(dec) = &pr.parsed else {
+            unreachable!("indeterminate rules already returned early");
+        };
+        match compile_pattern_dfa(dec, &alphabet) {
+            Ok(dfa) => rule_dfas.push(dfa),
+            Err(DfaBudgetExceeded) => {
+                return SinglePatternOutcome::Indeterminate {
+                    triggering_patterns: vec![pr.rule.raw_pattern.clone()],
+                    reason: "DFA state budget exceeded while compiling CODEOWNERS rule".to_string(),
+                };
+            }
         }
     }
 
     let mut overrides = Vec::new();
-    let mut indeterminate_owned_after: Vec<String> = Vec::new();
-    let mut indeterminate_triggers: Vec<String> = Vec::new();
     let mut unowned_never_covered_witness: Option<String> = None;
 
     for i in (0..relevant.len()).rev() {
         let pr = relevant[i];
-        match (&pr.parsed, pr.owned) {
-            (ParsedPattern::Decidable(_), true) => {
-                let dfa = rule_dfas[i].as_ref().expect("decidable rule has DFA");
-                let Ok(next) = currently_uncovered.difference(dfa, MAX_DFA_STATES) else {
-                    return SinglePatternOutcome::Indeterminate {
-                        triggering_patterns: vec![pr.rule.raw_pattern.clone()],
-                        reason: "DFA state budget exceeded during coverage proof".to_string(),
-                    };
+        let dfa = &rule_dfas[i];
+        if pr.owned {
+            let Ok(next) = currently_uncovered.difference(dfa, MAX_DFA_STATES) else {
+                return SinglePatternOutcome::Indeterminate {
+                    triggering_patterns: vec![pr.rule.raw_pattern.clone()],
+                    reason: "DFA state budget exceeded during coverage proof".to_string(),
                 };
-                currently_uncovered = next;
-                if currently_uncovered.is_empty() {
-                    break;
-                }
+            };
+            currently_uncovered = next;
+            if currently_uncovered.is_empty() {
+                break;
             }
-            (ParsedPattern::Indeterminate, true) => {
-                indeterminate_owned_after.push(pr.rule.raw_pattern.clone());
-            }
-            (ParsedPattern::Indeterminate, false) => {
-                // An unowned reset rule outside the decidable subset could carve out part of
-                // `currently_uncovered`; fail closed.
-                indeterminate_triggers.push(pr.rule.raw_pattern.clone());
-            }
-            (ParsedPattern::Decidable(_), false) => {
-                let dfa = rule_dfas[i].as_ref().expect("decidable rule has DFA");
-                let Ok(hit) = currently_uncovered.intersect(dfa, MAX_DFA_STATES) else {
-                    return SinglePatternOutcome::Indeterminate {
-                        triggering_patterns: vec![pr.rule.raw_pattern.clone()],
-                        reason: "DFA state budget exceeded during override check".to_string(),
-                    };
+        } else {
+            let Ok(hit) = currently_uncovered.intersect(dfa, MAX_DFA_STATES) else {
+                return SinglePatternOutcome::Indeterminate {
+                    triggering_patterns: vec![pr.rule.raw_pattern.clone()],
+                    reason: "DFA state budget exceeded during override check".to_string(),
                 };
-                if hit.is_empty() {
+            };
+            if hit.is_empty() {
+                continue;
+            }
+
+            // Check whether any earlier owned rule covered parts of `hit` (making this a
+            // true last-match-wins override vs. never-owned paths).
+            let mut hit_minus_earlier_owned = hit.clone();
+            let mut overridden_witness: Option<String> = None;
+
+            for j in 0..i {
+                if !relevant[j].owned {
                     continue;
                 }
-
-                // If an indeterminate owned rule appeared AFTER this unowned reset, we cannot
-                // prove whether it re-covered `hit`; fail closed.
-                if !indeterminate_owned_after.is_empty() {
-                    let mut triggers = indeterminate_owned_after.clone();
-                    triggers.push(pr.rule.raw_pattern.clone());
-                    return SinglePatternOutcome::Indeterminate {
-                        triggering_patterns: triggers,
-                        reason: "indeterminate owned rule after ownerless reset prevents proving re-coverage"
-                            .to_string(),
-                    };
+                let earlier_dfa = &rule_dfas[j];
+                if overridden_witness.is_none()
+                    && let Ok(overlap) = hit.intersect(earlier_dfa, MAX_DFA_STATES)
+                {
+                    overridden_witness = overlap.find_witness(&alphabet);
                 }
-
-                // Check whether any earlier owned rule covered parts of `hit` (making this a
-                // true last-match-wins override vs. never-owned paths).
-                let mut hit_minus_earlier_owned = hit.clone();
-                let mut overridden_witness: Option<String> = None;
-                let mut had_earlier_indeterminate_owned = false;
-
-                for j in 0..i {
-                    if !relevant[j].owned {
-                        continue;
-                    }
-                    if let Some(earlier_dfa) = &rule_dfas[j] {
-                        if overridden_witness.is_none()
-                            && let Ok(overlap) = hit.intersect(earlier_dfa, MAX_DFA_STATES)
-                        {
-                            overridden_witness = overlap.find_witness(&alphabet);
-                        }
-                        if let Ok(rem) =
-                            hit_minus_earlier_owned.difference(earlier_dfa, MAX_DFA_STATES)
-                        {
-                            hit_minus_earlier_owned = rem;
-                        }
-                    } else {
-                        had_earlier_indeterminate_owned = true;
-                    }
+                if let Ok(rem) = hit_minus_earlier_owned.difference(earlier_dfa, MAX_DFA_STATES) {
+                    hit_minus_earlier_owned = rem;
                 }
+            }
 
-                if overridden_witness.is_some() {
-                    overrides.push(OverrideHit {
-                        line: pr.rule.line,
-                        pattern: pr.rule.raw_pattern.clone(),
-                        witness: overridden_witness,
-                    });
-                    if unowned_never_covered_witness.is_none() && !had_earlier_indeterminate_owned {
-                        unowned_never_covered_witness =
-                            hit_minus_earlier_owned.find_witness(&alphabet);
-                    }
-                } else if unowned_never_covered_witness.is_none() {
-                    unowned_never_covered_witness = hit.find_witness(&alphabet);
+            if overridden_witness.is_some() {
+                overrides.push(OverrideHit {
+                    line: pr.rule.line,
+                    pattern: pr.rule.raw_pattern.clone(),
+                    witness: overridden_witness,
+                });
+                if unowned_never_covered_witness.is_none() {
+                    unowned_never_covered_witness = hit_minus_earlier_owned.find_witness(&alphabet);
                 }
+            } else if unowned_never_covered_witness.is_none() {
+                unowned_never_covered_witness = hit.find_witness(&alphabet);
+            }
 
-                let Ok(next) = currently_uncovered.difference(dfa, MAX_DFA_STATES) else {
-                    return SinglePatternOutcome::Indeterminate {
-                        triggering_patterns: vec![pr.rule.raw_pattern.clone()],
-                        reason: "DFA state budget exceeded during override subtraction".to_string(),
-                    };
+            let Ok(next) = currently_uncovered.difference(dfa, MAX_DFA_STATES) else {
+                return SinglePatternOutcome::Indeterminate {
+                    triggering_patterns: vec![pr.rule.raw_pattern.clone()],
+                    reason: "DFA state budget exceeded during override subtraction".to_string(),
                 };
-                currently_uncovered = next;
-                if currently_uncovered.is_empty() {
-                    break;
-                }
+            };
+            currently_uncovered = next;
+            if currently_uncovered.is_empty() {
+                break;
             }
         }
     }
@@ -1957,28 +2160,10 @@ fn verify_single_reserved_pattern(
         };
     }
 
-    if !indeterminate_triggers.is_empty() {
-        indeterminate_triggers.reverse();
-        return SinglePatternOutcome::Indeterminate {
-            triggering_patterns: indeterminate_triggers,
-            reason: "unowned CODEOWNERS rule outside the decidable subset may override coverage"
-                .to_string(),
-        };
-    }
-
-    let remaining_witness = currently_uncovered
+    if let Some(witness) = currently_uncovered
         .find_witness(&alphabet)
-        .or(unowned_never_covered_witness);
-
-    if let Some(witness) = remaining_witness {
-        if !indeterminate_owned_after.is_empty() {
-            indeterminate_owned_after.reverse();
-            return SinglePatternOutcome::Indeterminate {
-                triggering_patterns: indeterminate_owned_after,
-                reason: "CODEOWNERS rule outside the decidable subset prevents proving coverage"
-                    .to_string(),
-            };
-        }
+        .or(unowned_never_covered_witness)
+    {
         return SinglePatternOutcome::Uncovered {
             witness: Some(witness),
         };
@@ -2466,31 +2651,19 @@ fn compile_pattern_dfa(
             let end = nfa.append_nonempty_subpath(after_segs, num_classes);
             nfa.accept[end] = true;
         }
-        DecidablePattern::AnyDepthBasenameSuffix { suffix, match_dirs } => {
+        DecidablePattern::AnyDepthBasenameSuffix { suffix } => {
             let mid = nfa.append_any_dir_prefix(start, num_classes);
             let after_star = nfa.append_any_non_slash_star(mid, num_classes);
             let end = nfa.append_literal(after_star, suffix, alphabet);
             nfa.accept[end] = true;
-            if *match_dirs {
-                let sub = nfa.append_nonempty_subpath(end, num_classes);
-                nfa.accept[sub] = true;
-            }
         }
-        DecidablePattern::AnyDepthBasenamePrefix { prefix, match_dirs } => {
+        DecidablePattern::AnyDepthBasenamePrefix { prefix } => {
             let mid = nfa.append_any_dir_prefix(start, num_classes);
             let after_lit = nfa.append_literal(mid, prefix, alphabet);
             let end = nfa.append_any_non_slash_star(after_lit, num_classes);
             nfa.accept[end] = true;
-            if *match_dirs {
-                let sub = nfa.append_nonempty_subpath(end, num_classes);
-                nfa.accept[sub] = true;
-            }
         }
-        DecidablePattern::RootDirSingleLevelBasenameSuffix {
-            dir,
-            suffix,
-            match_dirs,
-        } => {
+        DecidablePattern::RootDirSingleLevelBasenameSuffix { dir, suffix } => {
             let base = if dir.is_empty() {
                 start
             } else {
@@ -2502,16 +2675,8 @@ fn compile_pattern_dfa(
             let after_star = nfa.append_any_non_slash_star(base, num_classes);
             let end = nfa.append_literal(after_star, suffix, alphabet);
             nfa.accept[end] = true;
-            if *match_dirs {
-                let sub = nfa.append_nonempty_subpath(end, num_classes);
-                nfa.accept[sub] = true;
-            }
         }
-        DecidablePattern::RootDirRecursiveBasenameSuffix {
-            dir,
-            suffix,
-            match_dirs,
-        } => {
+        DecidablePattern::RootDirRecursiveBasenameSuffix { dir, suffix } => {
             let after_dir = nfa.append_segments(start, dir, alphabet);
             let after_slash = nfa.add_state(false);
             nfa.add_class(after_dir, ClassAlphabet::SLASH_CLASS, after_slash);
@@ -2519,10 +2684,6 @@ fn compile_pattern_dfa(
             let after_star = nfa.append_any_non_slash_star(mid, num_classes);
             let end = nfa.append_literal(after_star, suffix, alphabet);
             nfa.accept[end] = true;
-            if *match_dirs {
-                let sub = nfa.append_nonempty_subpath(end, num_classes);
-                nfa.accept[sub] = true;
-            }
         }
     }
 
@@ -2953,7 +3114,9 @@ mod tests {
         assert!(catch_all_report.has_warnings());
         assert!(catch_all_report.warnings().any(|d| matches!(
             d,
-            ParityDiagnostic::SyntaxAnomaly(CodeownersSyntaxAnomaly::CatchAllRule { line: 1, .. })
+            ParityDiagnostic::SyntaxAnomaly {
+                anomaly: CodeownersSyntaxAnomaly::CatchAllRule { line: 1, .. }
+            }
         )));
     }
 
@@ -3229,5 +3392,286 @@ AGENTS.md @maintainer
         assert_eq!(d.owners, vec!["@carol"]);
         assert_eq!(d.matched_line, Some(4));
         assert!(!d.overridden_by_reset);
+    }
+
+    #[test]
+    fn verify_parity_fails_closed_on_intersecting_indeterminate_rule_in_both_orders() {
+        let reserved = strings(&[".fabrica/**", ".github/CODEOWNERS"]);
+
+        // Order 1: full coverage first, then intersecting indeterminate owned rule.
+        let order_after = CodeownersFile::parse(
+            "\
+/.github/CODEOWNERS @alice
+/.fabrica/ @alice
+/.fabrica/*/config.yml @bob
+",
+        );
+        let report_after = verify_codeowners_parity(&order_after, &reserved, None, &[]);
+        assert!(!report_after.is_structurally_covered());
+        assert!(report_after.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::IndeterminateCoverage {
+                reserved_pattern,
+                triggering_patterns,
+                ..
+            } if reserved_pattern == ".fabrica/**"
+                && triggering_patterns == &vec!["/.fabrica/*/config.yml".to_string()]
+        )));
+
+        // Order 2: intersecting indeterminate owned rule first, then full coverage.
+        let order_before = CodeownersFile::parse(
+            "\
+/.github/CODEOWNERS @alice
+/.fabrica/*/config.yml @bob
+/.fabrica/ @alice
+",
+        );
+        let report_before = verify_codeowners_parity(&order_before, &reserved, None, &[]);
+        assert!(!report_before.is_structurally_covered());
+        assert!(report_before.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::IndeterminateCoverage {
+                reserved_pattern,
+                triggering_patterns,
+                ..
+            } if reserved_pattern == ".fabrica/**"
+                && triggering_patterns == &vec!["/.fabrica/*/config.yml".to_string()]
+        )));
+
+        // Provably-disjoint indeterminate rules (including deeper literal prefixes under `.github/`)
+        // remain exempted.
+        let disjoint = CodeownersFile::parse(
+            "\
+/.github/CODEOWNERS @alice
+/.fabrica/ @alice
+/.github/other/*/file.yml @bob
+/docs/*/secret @carol
+",
+        );
+        let report_disjoint = verify_codeowners_parity(&disjoint, &reserved, None, &[]);
+        assert!(
+            report_disjoint.is_structurally_covered(),
+            "disjoint indeterminate rules should not fail parity: {:?}",
+            report_disjoint.diagnostics
+        );
+    }
+
+    #[test]
+    fn identical_basename_glob_matches_identically_when_restoring_ownerless_reset() {
+        let file = CodeownersFile::parse(
+            "\
+/.github/CODEOWNERS @alice
+/.fabrica/ @alice
+*.tmp
+*.tmp @bob
+",
+        );
+        let reserved = strings(&[".fabrica/**", ".github/CODEOWNERS"]);
+        let tracked = strings(&[
+            ".github/CODEOWNERS",
+            ".fabrica/config.yml",
+            ".fabrica/cache.tmp",
+            ".fabrica/cache.tmp/file.yml",
+        ]);
+
+        let report = verify_codeowners_parity(&file, &reserved, Some(&tracked), &[]);
+        assert!(
+            report.is_structurally_covered(),
+            "complete restoration with identical basename glob must pass: {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.corroborated_reserved_files, 4);
+
+        // Both the matching file and a descendant of a directory whose name matches `*.tmp`
+        // must evaluate as owned.
+        let direct = file.evaluate_path(".fabrica/cache.tmp");
+        assert_eq!(direct.owners, vec!["@bob"]);
+        assert_eq!(direct.matched_line, Some(4));
+
+        let descendant = file.evaluate_path(".fabrica/cache.tmp/file.yml");
+        assert!(descendant.is_owned());
+        assert_eq!(descendant.owners, vec!["@alice"]);
+        assert_eq!(descendant.matched_line, Some(2));
+        assert!(!descendant.overridden_by_reset);
+
+        // Conversely, an owned basename glob `*.fabrica @alice` must NOT falsely cover `.fabrica/**`.
+        let bogus_cover = CodeownersFile::parse(
+            "\
+/.github/CODEOWNERS @alice
+*.fabrica @alice
+",
+        );
+        let bogus_report = verify_codeowners_parity(&bogus_cover, &reserved, None, &[]);
+        assert!(!bogus_report.is_structurally_covered());
+        assert!(bogus_report.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::UncoveredReservedPath { reserved_pattern, .. }
+                if reserved_pattern == ".fabrica/**"
+        )));
+    }
+
+    #[test]
+    fn escaped_wildcards_remain_literal_in_parser_verifier_and_path_evaluation() {
+        let content = "\
+/.github/CODEOWNERS @alice
+\\*.md @alice
+\\* @alice
+/.fabrica/\\*\\* @alice
+";
+        let file = CodeownersFile::parse(content);
+        assert!(file.anomalies.is_empty(), "anomalies: {:?}", file.anomalies);
+        // Escaped `\*` must NOT be treated as a catch-all rule.
+        assert!(!file.rules[2].is_catch_all);
+
+        // Structural verification: `\*.md @alice` does NOT cover reserved `*.md`, and
+        // `/.fabrica/\*\* @alice` does NOT cover `.fabrica/**`.
+        let reserved = strings(&[".github/CODEOWNERS", "*.md", ".fabrica/**"]);
+        let tracked = strings(&[
+            ".github/CODEOWNERS",
+            "README.md",
+            "*.md",
+            ".fabrica/config.yml",
+            ".fabrica/**",
+        ]);
+        let report = verify_codeowners_parity(&file, &reserved, Some(&tracked), &[]);
+        assert!(!report.is_structurally_covered());
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::UncoveredReservedPath { reserved_pattern, .. }
+                if reserved_pattern == "*.md"
+        )));
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::UncoveredReservedPath { reserved_pattern, .. }
+                if reserved_pattern == ".fabrica/**"
+        )));
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::UncoveredTrackedFile { path, .. } if path == "README.md"
+        )));
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            ParityDiagnostic::UncoveredTrackedFile { path, .. } if path == ".fabrica/config.yml"
+        )));
+
+        // Concrete evaluation: escaped stars match only literal `*`, never arbitrary chars.
+        assert!(!file.evaluate_path("README.md").is_owned());
+        assert_eq!(file.evaluate_path("*.md").owners, vec!["@alice"]);
+        assert!(!file.evaluate_path(".fabrica/config.yml").is_owned());
+        assert_eq!(file.evaluate_path(".fabrica/**").owners, vec!["@alice"]);
+
+        // Fallback regex evaluation also preserves escaped wildcards as literals.
+        let fallback_file = CodeownersFile::parse("/crates/*/file\\*.md @bob\n");
+        assert!(
+            fallback_file.anomalies.is_empty(),
+            "anomalies: {:?}",
+            fallback_file.anomalies
+        );
+        assert!(
+            !fallback_file
+                .evaluate_path("crates/core/file1.md")
+                .is_owned()
+        );
+        assert_eq!(
+            fallback_file.evaluate_path("crates/core/file*.md").owners,
+            vec!["@bob"]
+        );
+
+        // Escaped path separator `\/` is rejected as unsupported pattern syntax.
+        let bad_escape = CodeownersFile::parse("/.fabrica/a\\/b @alice\n");
+        assert!(bad_escape.anomalies.iter().any(|a| matches!(
+            a,
+            CodeownersSyntaxAnomaly::UnsupportedPatternSyntax { line: 1, .. }
+        )));
+    }
+
+    #[test]
+    fn translation_render_and_sync_reject_embedded_line_breaks_tabs_and_control_chars() {
+        let bad_inputs = [
+            "policy\narchive",
+            "policy\narchive/**",
+            "policy\r\narchive/**",
+            "policy\rarchive/**",
+            "policy\tarchive/**",
+            "policy\x00archive/**",
+        ];
+        let owners = strings(&["@alice"]);
+        let existing = "\
+# fabrica:codeowners:start
+/.fabrica/ @old
+# fabrica:codeowners:end
+";
+
+        for bad in bad_inputs {
+            assert!(
+                matches!(
+                    translate_glob_to_codeowners(bad),
+                    Err(PatternTranslationError::UnrepresentableCharacter { .. })
+                ),
+                "expected UnrepresentableCharacter for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    render_managed_codeowners_block(&[bad.to_string()], &owners),
+                    Err(CodeownersBlockError::PatternTranslation(
+                        PatternTranslationError::UnrepresentableCharacter { .. }
+                    ))
+                ),
+                "expected render failure for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    sync_managed_codeowners_block(existing, &[bad.to_string()], &owners),
+                    Err(CodeownersBlockError::PatternTranslation(
+                        PatternTranslationError::UnrepresentableCharacter { .. }
+                    ))
+                ),
+                "expected sync failure for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parity_report_serde_json_round_trips_syntax_anomalies_and_regular_diagnostics() {
+        let report = CodeownersParityReport {
+            diagnostics: vec![
+                ParityDiagnostic::SyntaxAnomaly {
+                    anomaly: CodeownersSyntaxAnomaly::BotOwner {
+                        line: 2,
+                        owner: "@octo-agent-carlos[bot]".to_string(),
+                    },
+                },
+                ParityDiagnostic::SyntaxAnomaly {
+                    anomaly: CodeownersSyntaxAnomaly::CatchAllRule {
+                        line: 5,
+                        pattern: "*".to_string(),
+                    },
+                },
+                ParityDiagnostic::MissingConfigSelfProtection,
+                ParityDiagnostic::UncoveredByOverride {
+                    reserved_pattern: ".fabrica/**".to_string(),
+                    override_line: 7,
+                    override_pattern: "/.fabrica/public/".to_string(),
+                    witness_path: Some(".fabrica/public/a".to_string()),
+                },
+            ],
+            corroborated_reserved_files: 3,
+        };
+
+        let json_str = serde_json::to_string(&report).expect("serialize report to JSON string");
+        let round_tripped_str: CodeownersParityReport =
+            serde_json::from_str(&json_str).expect("deserialize report from JSON string");
+        assert_eq!(round_tripped_str, report);
+
+        let json_val = serde_json::to_value(&report).expect("serialize report to JSON Value");
+        assert_eq!(json_val["diagnostics"][0]["kind"], "syntax_anomaly");
+        assert_eq!(json_val["diagnostics"][0]["anomaly"]["kind"], "bot_owner");
+        assert_eq!(
+            json_val["diagnostics"][2]["kind"],
+            "missing_config_self_protection"
+        );
+        let round_tripped_val: CodeownersParityReport =
+            serde_json::from_value(json_val).expect("deserialize report from JSON Value");
+        assert_eq!(round_tripped_val, report);
     }
 }
