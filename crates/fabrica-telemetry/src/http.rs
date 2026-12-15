@@ -24,13 +24,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::telemetry::WorkflowId;
 use fabrica_core::telemetry_api::{
     AgentActivityResponse, AgentRoleFilter, AgentsSummaryResponse, CiBaselinesResponse,
     CommandBaselinesResponse, FleetAgentsResponse, GitHubTimelineClient, HealthResponse,
     IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueTimelineResponse,
     IssuesListResponse, IssuesQuery, KpisSummaryResponse, LocksHealthResponse, PaginationQuery,
     RepoSyncStatus, ReviewsEffectivenessResponse, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, parse_issue_lifecycle_statuses,
+    ThroughputBucketUnit, ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery,
+    parse_issue_lifecycle_statuses,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -395,6 +397,30 @@ pub struct KpisSummaryQuery {
     pub to: Option<DateTime<Utc>>,
 }
 
+/// Query parameters for `GET /v1/kpis/throughput`.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct KpisThroughputQuery {
+    /// Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+    #[param(example = "octo/demo", nullable = false)]
+    pub repo: Option<String>,
+    /// Optional author agent login filter (for example `octo-agent-alejandro[bot]`).
+    #[param(example = "octo-agent-alejandro[bot]", nullable = false)]
+    pub agent: Option<String>,
+    /// Optional workflow identifier filter (for example `feature_delivery`). Omit to include all workflows.
+    #[param(example = "feature_delivery", nullable = false)]
+    pub workflow: Option<WorkflowId>,
+    /// Optional inclusive RFC 3339 lower bound timestamp (defaults to `to - 30d`).
+    #[param(example = "2026-12-01T00:00:00Z", nullable = false)]
+    pub from: Option<DateTime<Utc>>,
+    /// Optional inclusive RFC 3339 upper bound timestamp (defaults to current UTC time).
+    #[param(example = "2026-12-31T23:59:59Z", nullable = false)]
+    pub to: Option<DateTime<Utc>>,
+    /// Optional UTC time bucket granularity (`hour`, `day`, or `week`). Defaults automatically from `[from, to]` span.
+    #[param(nullable = false)]
+    pub bucket: Option<ThroughputBucketUnit>,
+}
+
 /// Query parameters for `GET /v1/locks/health`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -569,6 +595,7 @@ pub fn build_telemetry_router(
             get(get_issue_timeline_handler),
         )
         .route("/kpis/summary", get(get_kpis_summary_handler))
+        .route("/kpis/throughput", get(get_kpis_throughput_handler))
         .route("/locks/health", get(get_locks_health_handler))
         .route(
             "/reviews/effectiveness",
@@ -1212,6 +1239,48 @@ pub(crate) async fn get_kpis_summary_handler(
         to: query.to,
     };
     match state.kpis.get_kpis_summary(&range, Utc::now()).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => store_error_response(&state.redactor, &err),
+    }
+}
+
+/// Returns UTC time-bucketed merge throughput (`hour`, `day`, or `week`) split into
+/// autonomous vs. human-merged PRs, with contiguous zero-filling, `is_partial` boundary
+/// flags, and exact elapsed-window rates across one or all repositories (ADR 0018 §3.2).
+#[utoipa::path(
+    get,
+    path = "/v1/kpis/throughput",
+    tag = "kpis",
+    security(("bearer_auth" = [])),
+    params(KpisThroughputQuery),
+    responses(
+        (status = 200, description = "UTC time-bucketed merge throughput series", body = ThroughputSeriesResponse),
+        (status = 400, description = "Invalid query parameters, `from > to`, or bucket count exceeds 366", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Storage error", body = ApiErrorResponse)
+    )
+)]
+pub(crate) async fn get_kpis_throughput_handler(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<KpisThroughputQuery>,
+) -> Response {
+    if let Err(resp) = validate_time_range(query.from, query.to) {
+        return resp;
+    }
+
+    let throughput_query = ThroughputQuery {
+        repo: non_empty_trimmed(query.repo.as_deref()).map(ToString::to_string),
+        agent: non_empty_trimmed(query.agent.as_deref()).map(ToString::to_string),
+        workflow: query.workflow,
+        from: query.from,
+        to: query.to,
+        bucket: query.bucket,
+    };
+    match state
+        .kpis
+        .get_kpis_throughput(&throughput_query, Utc::now())
+        .await
+    {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => store_error_response(&state.redactor, &err),
     }
@@ -2369,5 +2438,205 @@ mod tests {
                 .message
                 .contains("postgres://admin:[REDACTED]@db.example.internal:5432/telemetry")
         );
+    }
+
+    #[tokio::test]
+    async fn kpis_throughput_route_enforces_auth_filters_zero_fills_and_rejects_overflow_with_400()
+    {
+        use fabrica_core::telemetry_api::{IssueLifecycleStatus, IssueLifecycleSummary};
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let make_merged =
+            |repo: &str, issue_number: u64, owner: &str, merged_at: &str, handoff: Option<&str>| {
+                let ts = DateTime::parse_from_rfc3339(merged_at)
+                    .unwrap()
+                    .with_timezone(&Utc);
+                IssueLifecycleSummary {
+                    repo: repo.to_string(),
+                    issue_number,
+                    issue_trace_id: format!("trace-{repo}-{issue_number}"),
+                    status: IssueLifecycleStatus::Merged,
+                    owner_agent: Some(owner.to_string()),
+                    pr_number: Some(issue_number + 100),
+                    issue_created_at: Some(ts - chrono::Duration::hours(2)),
+                    triage_completed_at: None,
+                    first_claimed_at: Some(ts - chrono::Duration::hours(1)),
+                    pr_opened_at: Some(ts - chrono::Duration::minutes(30)),
+                    handoff_at: handoff
+                        .map(|h| DateTime::parse_from_rfc3339(h).unwrap().with_timezone(&Utc)),
+                    merged_at: Some(ts),
+                    closed_at: Some(ts),
+                    merged_by: Some(if handoff.is_some() {
+                        "maintainer-tim".to_string()
+                    } else {
+                        owner.to_string()
+                    }),
+                    lead_time_ms: Some(7_200_000),
+                    cycle_time_ms: Some(3_600_000),
+                    pre_claim_triage_wait_ms: 0,
+                    pre_claim_backlog_wait_ms: 0,
+                    active_agent_execution_ms: 1_000,
+                    remote_ci_wait_ms: 0,
+                    peer_review_queue_wait_ms: 0,
+                    human_wait_ms: 0,
+                    unattributed_gap_ms: 0,
+                    rework_ms: 0,
+                    rework_active_agent_execution_ms: 0,
+                    rework_remote_ci_wait_ms: 0,
+                    rework_peer_review_queue_wait_ms: 0,
+                    rework_rounds: 0,
+                    review_rounds: 1,
+                    escalation_count: 0,
+                    total_ai_credits: 1.0,
+                    total_input_tokens: 100,
+                    total_output_tokens: 50,
+                    updated_at: ts,
+                }
+            };
+
+        // Clipped out of [Dec 10 06:00Z, Dec 12 06:00Z] despite sharing Dec 10 day bucket
+        store
+            .upsert_issue_lifecycle(&make_merged(
+                "octo/alpha",
+                1,
+                "octo-agent-alejandro[bot]",
+                "2026-12-10T05:00:00Z",
+                None,
+            ))
+            .await
+            .unwrap();
+        // Autonomous merge in Dec 10 bucket
+        store
+            .upsert_issue_lifecycle(&make_merged(
+                "octo/alpha",
+                2,
+                "octo-agent-alejandro[bot]",
+                "2026-12-10T10:00:00Z",
+                None,
+            ))
+            .await
+            .unwrap();
+        // Human-merged PR in Dec 12 bucket in octo/beta
+        store
+            .upsert_issue_lifecycle(&make_merged(
+                "octo/beta",
+                3,
+                "octo-agent-beatriz[bot]",
+                "2026-12-12T04:00:00Z",
+                Some("2026-12-12T03:00:00Z"),
+            ))
+            .await
+            .unwrap();
+
+        let policy = TelemetryAuthConfig {
+            ingest_token: Some(SecretString::new("ingest-tok")),
+            read_token: Some(SecretString::new("read-tok")),
+            allow_insecure_no_auth: false,
+        }
+        .resolve(loopback_addr())
+        .unwrap();
+
+        let app = build_telemetry_router(
+            store,
+            Arc::new(NoopRepoSyncStatusProvider),
+            SecretRedactor::default(),
+            TelemetryServerConfig {
+                auth: policy,
+                ..Default::default()
+            },
+        );
+
+        // 401 when missing read bearer token
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/kpis/throughput")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 200 OK with zero-filled daily buckets, boundary clipping, and exact 2.0-day rate
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/kpis/throughput?from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+        let series: ThroughputSeriesResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(series.bucket, ThroughputBucketUnit::Day);
+        assert_eq!(series.buckets.len(), 3);
+        assert!(series.buckets[0].is_partial);
+        assert!(!series.buckets[1].is_partial);
+        assert!(series.buckets[2].is_partial);
+        assert_eq!(series.total_merged_prs, 2);
+        assert_eq!(series.total_autonomous_merged_prs, 1);
+        assert_eq!(series.total_human_merged_prs, 1);
+        assert_eq!(series.buckets[0].autonomous_merged_prs, 1);
+        assert_eq!(series.buckets[1].merged_prs, 0);
+        assert_eq!(series.buckets[2].human_merged_prs, 1);
+        assert!((series.rate_per_bucket - 1.0).abs() < 1e-9);
+
+        // Repo + workflow filter
+        let repo_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/kpis/throughput?repo=octo/alpha&workflow=feature_delivery&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day")
+                    .header("authorization", "Bearer read-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repo_ok.status(), StatusCode::OK);
+        let repo_body = to_bytes(repo_ok.into_body(), usize::MAX).await.unwrap();
+        let repo_series: ThroughputSeriesResponse = serde_json::from_slice(&repo_body).unwrap();
+        assert_eq!(repo_series.total_merged_prs, 1);
+        assert_eq!(repo_series.total_autonomous_merged_prs, 1);
+
+        // 400 Bad Request cases: overflow (> 366 buckets), inverted range, invalid bucket, invalid workflow
+        for (uri, expected_code) in [
+            (
+                "/v1/kpis/throughput?from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z&bucket=hour",
+                "validation_error",
+            ),
+            (
+                "/v1/kpis/throughput?from=2026-12-12T00:00:00Z&to=2026-12-10T00:00:00Z",
+                "invalid_query",
+            ),
+            ("/v1/kpis/throughput?bucket=month", "invalid_query"),
+            ("/v1/kpis/throughput?workflow=INVALID!", "invalid_query"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer read-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {uri}"
+            );
+            let err_body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err: ApiErrorResponse = serde_json::from_slice(&err_body).unwrap();
+            assert_eq!(err.error, expected_code, "unexpected error code for {uri}");
+        }
     }
 }

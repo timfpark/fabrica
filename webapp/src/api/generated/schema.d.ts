@@ -227,6 +227,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/kpis/throughput": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns UTC time-bucketed merge throughput (`hour`, `day`, or `week`) split into
+         *     autonomous vs. human-merged PRs, with contiguous zero-filling, `is_partial` boundary
+         *     flags, and exact elapsed-window rates across one or all repositories (ADR 0018 §3.2).
+         */
+        get: operations["get_kpis_throughput_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/locks/health": {
         parameters: {
             query?: never;
@@ -853,6 +874,52 @@ export interface components {
             record: components["schemas"]["LogRecord"];
             /** Format: int64 */
             seq: number;
+        };
+        /**
+         * @description Single UTC-aligned half-open time bucket `[bucket_start, bucket_end)` in
+         *     `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+         */
+        ThroughputBucket: {
+            /** Format: int64 */
+            autonomous_merged_prs: number;
+            /** Format: date-time */
+            bucket_end: string;
+            /** Format: date-time */
+            bucket_start: string;
+            /** Format: int64 */
+            human_merged_prs: number;
+            is_partial: boolean;
+            /** Format: int64 */
+            merged_prs: number;
+        };
+        /**
+         * @description Time bucket granularity for `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+         * @enum {string}
+         */
+        ThroughputBucketUnit: "hour" | "day" | "week";
+        /**
+         * @description Server-side UTC time-bucketed merge throughput series returned by
+         *     `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+         */
+        ThroughputSeriesResponse: {
+            /** Format: double */
+            autonomous_rate_per_bucket: number;
+            bucket: components["schemas"]["ThroughputBucketUnit"];
+            buckets: components["schemas"]["ThroughputBucket"][];
+            /** Format: date-time */
+            from: string;
+            /** Format: double */
+            human_rate_per_bucket: number;
+            /** Format: double */
+            rate_per_bucket: number;
+            /** Format: date-time */
+            to: string;
+            /** Format: int64 */
+            total_autonomous_merged_prs: number;
+            /** Format: int64 */
+            total_human_merged_prs: number;
+            /** Format: int64 */
+            total_merged_prs: number;
         };
         TimelineEntry: {
             agent_or_actor?: string | null;
@@ -1702,6 +1769,81 @@ export interface operations {
                 };
             };
             /** @description Invalid query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_kpis_throughput_handler: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional `owner/name` repository filter. Omit to aggregate across all repositories.
+                 * @example octo/demo
+                 */
+                repo?: string;
+                /**
+                 * @description Optional author agent login filter (for example `octo-agent-alejandro[bot]`).
+                 * @example octo-agent-alejandro[bot]
+                 */
+                agent?: string;
+                /**
+                 * @description Optional workflow identifier filter (for example `feature_delivery`). Omit to include all workflows.
+                 * @example feature_delivery
+                 */
+                workflow?: components["schemas"]["WorkflowId"];
+                /**
+                 * @description Optional inclusive RFC 3339 lower bound timestamp (defaults to `to - 30d`).
+                 * @example 2026-12-01T00:00:00Z
+                 */
+                from?: string;
+                /**
+                 * @description Optional inclusive RFC 3339 upper bound timestamp (defaults to current UTC time).
+                 * @example 2026-12-31T23:59:59Z
+                 */
+                to?: string;
+                /** @description Optional UTC time bucket granularity (`hour`, `day`, or `week`). Defaults automatically from `[from, to]` span. */
+                bucket?: components["schemas"]["ThroughputBucketUnit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description UTC time-bucketed merge throughput series */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThroughputSeriesResponse"];
+                };
+            };
+            /** @description Invalid query parameters, `from > to`, or bucket count exceeds 366 */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -763,6 +763,24 @@ mod tests {
             self.inner.list_issue_lifecycles(query, pagination)
         }
 
+        fn list_merged_issue_throughput_records<'a>(
+            &'a self,
+            repo: Option<&'a str>,
+            agent: Option<&'a str>,
+            workflow: Option<&'a fabrica_core::telemetry::WorkflowId>,
+            from: DateTime<Utc>,
+            to: DateTime<Utc>,
+        ) -> BoxFuture<
+            'a,
+            Result<
+                Vec<fabrica_core::telemetry_api::MergedIssueThroughputRecord>,
+                TelemetryStoreError,
+            >,
+        > {
+            self.inner
+                .list_merged_issue_throughput_records(repo, agent, workflow, from, to)
+        }
+
         fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
             self.inner.list_known_repos()
         }

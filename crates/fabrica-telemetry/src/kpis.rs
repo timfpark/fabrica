@@ -1,12 +1,14 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use fabrica_core::diagnostics::is_bot_login;
 use fabrica_core::telemetry::{LogRecord, events};
 use fabrica_core::telemetry_api::{
     ActiveWorkSummary, AgentFleetStateRecord, AgentRoleFilter, ConwipCapacitySummary,
-    EventWorkItemFilter, FleetAgentStatus, IssueLifecycleStatus, IssueLifecycleSummary,
-    IssuesQuery, KpisSummaryResponse, PaginationQuery, PhaseBreakdownSummary, RepoConwipCapacity,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, TimelineDecompositionInput,
-    compute_duration_distribution, compute_fleet_liveness, decompose_issue_timeline,
+    DEFAULT_THROUGHPUT_WINDOW_DAYS, EventWorkItemFilter, FleetAgentStatus, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssuesQuery, KpisSummaryResponse, PaginationQuery,
+    PhaseBreakdownSummary, RepoConwipCapacity, TelemetryStore, TelemetryStoreError,
+    ThroughputQuery, ThroughputSeriesResponse, TimeRangeQuery, TimelineDecompositionInput,
+    build_throughput_series, compute_duration_distribution, compute_fleet_liveness,
+    decompose_issue_timeline, default_throughput_bucket, validate_throughput_bucket_count,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -368,6 +370,103 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         })
     }
 
+    /// Computes server-side UTC time-bucketed merge throughput (`GET /v1/kpis/throughput`)
+    /// per ADR 0018 §3.2, with deterministic default bucket selection, contiguous zero-filling,
+    /// `is_partial` boundary flags, exact elapsed-window rates, and autonomous vs. human-merge
+    /// classification aligned with [`Self::get_kpis_summary`].
+    pub async fn get_kpis_throughput(
+        &self,
+        query: &ThroughputQuery,
+        now: DateTime<Utc>,
+    ) -> Result<ThroughputSeriesResponse, TelemetryStoreError> {
+        let to = query.to.unwrap_or(now);
+        let from = query
+            .from
+            .unwrap_or_else(|| to - Duration::days(DEFAULT_THROUGHPUT_WINDOW_DAYS));
+        if from > to {
+            return Err(TelemetryStoreError::Validation(
+                "`from` must not be later than `to`".to_string(),
+            ));
+        }
+
+        let unit = query
+            .bucket
+            .unwrap_or_else(|| default_throughput_bucket(from, to));
+        validate_throughput_bucket_count(from, to, unit)?;
+
+        let repo = normalize_filter(query.repo.as_deref());
+        let agent = normalize_filter(query.agent.as_deref());
+
+        let records = self
+            .store
+            .list_merged_issue_throughput_records(repo, agent, query.workflow.as_ref(), from, to)
+            .await?;
+
+        let mut human_flags: Vec<bool> = vec![false; records.len()];
+        let mut pending_indices: Vec<usize> = Vec::new();
+        let mut work_items: BTreeSet<EventWorkItemFilter> = BTreeSet::new();
+
+        for (idx, rec) in records.iter().enumerate() {
+            if rec.handoff_at.is_some() {
+                human_flags[idx] = true;
+            } else if is_human_merger(rec.merged_by.as_deref(), rec.owner_agent.as_deref()) {
+                pending_indices.push(idx);
+                work_items.insert(EventWorkItemFilter::Issue {
+                    repo: rec.repo.clone(),
+                    issue_number: rec.issue_number,
+                });
+                if let Some(pr_number) = rec.pr_number {
+                    work_items.insert(EventWorkItemFilter::Pr {
+                        repo: rec.repo.clone(),
+                        pr_number,
+                    });
+                }
+                let trace = rec.issue_trace_id.trim();
+                if !trace.is_empty() {
+                    work_items.insert(EventWorkItemFilter::IssueTrace {
+                        repo: rec.repo.clone(),
+                        issue_trace_id: trace.to_string(),
+                    });
+                }
+            }
+        }
+
+        if !pending_indices.is_empty() {
+            let work_items_vec: Vec<EventWorkItemFilter> = work_items.into_iter().collect();
+            let runner_merge_events = self
+                .store
+                .list_events_for_work_items(&[events::PR_MERGED], &work_items_vec, None)
+                .await?;
+            let mut runner_merges = RunnerMergeIndex::default();
+            for stored in &runner_merge_events {
+                let rec = &stored.record;
+                let key = merged_pr_key(&rec.repo, rec.issue_number, rec.pr_number, &rec.event_id);
+                runner_merges.record(rec, key);
+            }
+
+            for idx in pending_indices {
+                let rec = &records[idx];
+                let key = MergedPrKey::Issue(rec.repo.clone(), rec.issue_number);
+                if !runner_merges.contains_work_item(
+                    &rec.repo,
+                    rec.pr_number,
+                    &rec.issue_trace_id,
+                    &key,
+                ) {
+                    human_flags[idx] = true;
+                }
+            }
+        }
+
+        let samples: Vec<(DateTime<Utc>, bool)> = records
+            .iter()
+            .zip(human_flags)
+            .map(|(rec, is_human)| (rec.effective_merged_at, is_human))
+            .collect();
+
+        build_throughput_series(from, to, Some(unit), &samples)
+    }
+
     async fn resolve_lifecycle_phases(
         &self,
         lc: &IssueLifecycleSummary,
@@ -723,17 +822,24 @@ impl RunnerMergeIndex {
     }
 
     fn contains_lifecycle(&self, lc: &IssueLifecycleSummary, key: &MergedPrKey) -> bool {
+        self.contains_work_item(&lc.repo, lc.pr_number, &lc.issue_trace_id, key)
+    }
+
+    fn contains_work_item(
+        &self,
+        repo: &str,
+        pr_number: Option<u64>,
+        issue_trace_id: &str,
+        key: &MergedPrKey,
+    ) -> bool {
         if self.keys.contains(key) {
             return true;
         }
-        if lc
-            .pr_number
-            .is_some_and(|pr| self.prs.contains(&(lc.repo.clone(), pr)))
-        {
+        if pr_number.is_some_and(|pr| self.prs.contains(&(repo.to_string(), pr))) {
             return true;
         }
-        let trace = lc.issue_trace_id.trim();
-        !trace.is_empty() && self.traces.contains(&(lc.repo.clone(), trace.to_string()))
+        let trace = issue_trace_id.trim();
+        !trace.is_empty() && self.traces.contains(&(repo.to_string(), trace.to_string()))
     }
 }
 
@@ -2929,5 +3035,315 @@ mod tests {
             pb.first_pass_active_agent_execution_ms.mean_ms,
             Some(400_000.0)
         );
+    }
+
+    #[tokio::test]
+    async fn throughput_buckets_zero_fills_clips_boundaries_and_matches_human_merge_classification()
+    {
+        use fabrica_core::telemetry::WorkflowId;
+        use fabrica_core::telemetry_api::{
+            AgentIssueRole, IssueParticipantRecord, ThroughputBucketUnit,
+        };
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-14T12:30:00Z");
+
+        // #1: outside [from, to] in same leading UTC hour bucket (12:15 < 12:30) -> clipped out
+        let lc_before = make_merged_lifecycle(
+            "octo/alpha",
+            1,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-13T12:15:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        // #2: autonomous bot merge in leading partial hour (12:30)
+        let lc_auto_bot = make_merged_lifecycle(
+            "octo/alpha",
+            2,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-13T12:30:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        // #3: human merge via handoff_at even though machine-user agent merged & emitted pr.merged
+        let mut lc_handoff = make_merged_lifecycle(
+            "octo/alpha",
+            3,
+            "fabrica-agent-1",
+            dt("2026-12-13T15:10:00Z"),
+            Some(dt("2026-12-13T15:00:00Z")),
+            100_000,
+            60_000,
+            0,
+        );
+        lc_handoff.merged_by = Some("fabrica-agent-1".to_string());
+        // #4: autonomous GH_TOKEN machine-user merge (merged_by == owner_agent case-insensitive)
+        let mut lc_machine_owner = make_merged_lifecycle(
+            "octo/alpha",
+            4,
+            "fabrica-agent-1",
+            dt("2026-12-13T15:40:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_machine_owner.merged_by = Some("  Fabrica-Agent-1 ".to_string());
+        // #5: autonomous peer machine-user merge whose pr.merged timestamp lands just past `to`
+        let mut lc_machine_peer = make_merged_lifecycle(
+            "octo/beta",
+            5,
+            "fabrica-agent-1",
+            dt("2026-12-14T12:30:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_machine_peer.merged_by = Some("fabrica-agent-2".to_string());
+        // #6: manual human merge (no handoff_at, no pr.merged) in custom workflow `security_review`
+        let mut lc_human_custom_wf = make_merged_lifecycle(
+            "octo/beta",
+            6,
+            "octo-agent-beatriz[bot]",
+            dt("2026-12-14T08:00:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+        lc_human_custom_wf.merged_by = Some("maintainer-tim".to_string());
+        // #7: closed without merge -> strictly excluded
+        let mut lc_closed = make_untracked_merged_lifecycle(
+            "octo/alpha",
+            7,
+            dt("2026-12-14T09:00:00Z"),
+            100_000,
+            None,
+        );
+        lc_closed.status = IssueLifecycleStatus::Closed;
+        lc_closed.merged_at = None;
+        // #8: outside [from, to] in trailing partial hour (12:45 > 12:30) -> clipped out
+        let lc_after = make_merged_lifecycle(
+            "octo/alpha",
+            8,
+            "octo-agent-alejandro[bot]",
+            dt("2026-12-14T12:45:00Z"),
+            None,
+            100_000,
+            60_000,
+            0,
+        );
+
+        for lc in [
+            &lc_before,
+            &lc_auto_bot,
+            &lc_handoff,
+            &lc_machine_owner,
+            &lc_machine_peer,
+            &lc_human_custom_wf,
+            &lc_closed,
+            &lc_after,
+        ] {
+            store.upsert_issue_lifecycle(lc).await.unwrap();
+        }
+
+        // Participant records: beatriz is reviewer on #2 (must NOT match author filter),
+        // and co-author on #4 (MUST match author filter).
+        store
+            .upsert_issue_participants(&[
+                IssueParticipantRecord {
+                    repo: "octo/alpha".to_string(),
+                    issue_number: 2,
+                    issue_trace_id: lc_auto_bot.issue_trace_id.clone(),
+                    agent: "octo-agent-beatriz[bot]".to_string(),
+                    role: AgentIssueRole::Reviewer,
+                    first_seen_at: dt("2026-12-13T12:00:00Z"),
+                    last_seen_at: dt("2026-12-13T12:20:00Z"),
+                },
+                IssueParticipantRecord {
+                    repo: "octo/alpha".to_string(),
+                    issue_number: 4,
+                    issue_trace_id: lc_machine_owner.issue_trace_id.clone(),
+                    agent: "octo-agent-beatriz[bot]".to_string(),
+                    role: AgentIssueRole::Author,
+                    first_seen_at: dt("2026-12-13T15:00:00Z"),
+                    last_seen_at: dt("2026-12-13T15:30:00Z"),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let mut custom_wf_event = make_event(
+            "ev-6-sec",
+            "octo/beta",
+            "octo-agent-beatriz[bot]",
+            events::WORK_CLAIMED,
+            Some(6),
+            Some(106),
+            dt("2026-12-14T07:00:00Z"),
+            Map::new(),
+        );
+        custom_wf_event.workflow = WorkflowId::new("security_review").unwrap();
+
+        store
+            .ingest_events(&[
+                make_event(
+                    "ev-3-merged",
+                    "octo/alpha",
+                    "fabrica-agent-1",
+                    events::PR_MERGED,
+                    Some(3),
+                    Some(103),
+                    dt("2026-12-13T15:10:00Z"),
+                    Map::new(),
+                ),
+                make_event(
+                    "ev-5-merged",
+                    "octo/beta",
+                    "fabrica-agent-2",
+                    events::PR_MERGED,
+                    Some(5),
+                    Some(105),
+                    dt("2026-12-14T12:30:02Z"),
+                    Map::new(),
+                ),
+                custom_wf_event,
+            ])
+            .await
+            .unwrap();
+
+        let service = KpisQueryService::new(store);
+        let from = dt("2026-12-13T12:30:00Z");
+        let to = now;
+
+        // 1. All repos/agents/workflows over rolling 24h -> defaults to Hour (25 buckets, 24.0h rate)
+        let all = service
+            .get_kpis_throughput(
+                &ThroughputQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.bucket, ThroughputBucketUnit::Hour);
+        assert_eq!(all.buckets.len(), 25);
+        assert!(all.buckets[0].is_partial);
+        assert!(!all.buckets[1].is_partial);
+        assert!(all.buckets[24].is_partial);
+        // In-range merged PRs: #2(auto), #3(human), #4(auto), #5(auto), #6(human) => 5 total (3 auto, 2 human)
+        assert_eq!(all.total_merged_prs, 5);
+        assert_eq!(all.total_autonomous_merged_prs, 3);
+        assert_eq!(all.total_human_merged_prs, 2);
+        assert!((all.rate_per_bucket - (5.0 / 24.0)).abs() < 1e-9);
+        assert!((all.autonomous_rate_per_bucket - (3.0 / 24.0)).abs() < 1e-9);
+        assert!((all.human_rate_per_bucket - (2.0 / 24.0)).abs() < 1e-9);
+        // Bucket 15:00Z has #3(human) + #4(auto)
+        assert_eq!(all.buckets[3].merged_prs, 2);
+        assert_eq!(all.buckets[3].autonomous_merged_prs, 1);
+        assert_eq!(all.buckets[3].human_merged_prs, 1);
+        // Empty interior bucket is zero-filled
+        assert_eq!(all.buckets[1].merged_prs, 0);
+
+        // 2. Agent filter (beatriz): matches #6 (owner) + #4 (author participant), excludes #2 (reviewer)
+        let beatriz = service
+            .get_kpis_throughput(
+                &ThroughputQuery {
+                    agent: Some("octo-agent-beatriz[bot]".to_string()),
+                    from: Some(from),
+                    to: Some(to),
+                    bucket: Some(ThroughputBucketUnit::Day),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(beatriz.total_merged_prs, 2);
+        assert_eq!(beatriz.total_autonomous_merged_prs, 1);
+        assert_eq!(beatriz.total_human_merged_prs, 1);
+        assert!((beatriz.rate_per_bucket - 2.0).abs() < 1e-9);
+
+        // 3. Workflow filter: feature_delivery includes legacy rows with no events (#2, #4) + default-wf events (#3, #5)
+        //    and excludes security_review-only #6.
+        let fd = service
+            .get_kpis_throughput(
+                &ThroughputQuery {
+                    workflow: Some(WorkflowId::feature_delivery()),
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fd.total_merged_prs, 4);
+        assert_eq!(fd.total_autonomous_merged_prs, 3);
+        assert_eq!(fd.total_human_merged_prs, 1);
+
+        let sec = service
+            .get_kpis_throughput(
+                &ThroughputQuery {
+                    workflow: Some(WorkflowId::new("security_review").unwrap()),
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sec.total_merged_prs, 1);
+        assert_eq!(sec.total_human_merged_prs, 1);
+
+        // 4. Default window when from/to omitted -> [now - 30d, now] with Day bucket
+        let default_win = service
+            .get_kpis_throughput(&ThroughputQuery::default(), now)
+            .await
+            .unwrap();
+        assert_eq!(default_win.bucket, ThroughputBucketUnit::Day);
+        assert_eq!(default_win.from, now - Duration::days(30));
+        assert_eq!(default_win.to, now);
+        assert_eq!(default_win.buckets.len(), 31);
+
+        // 5. Overflow (> 366 buckets) and inverted range return Validation error
+        assert!(matches!(
+            service
+                .get_kpis_throughput(
+                    &ThroughputQuery {
+                        from: Some(now - Duration::days(30)),
+                        to: Some(now),
+                        bucket: Some(ThroughputBucketUnit::Hour),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            TelemetryStoreError::Validation(_)
+        ));
+        assert!(matches!(
+            service
+                .get_kpis_throughput(
+                    &ThroughputQuery {
+                        from: Some(now),
+                        to: Some(from),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            TelemetryStoreError::Validation(_)
+        ));
     }
 }

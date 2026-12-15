@@ -5,7 +5,7 @@ use crate::telemetry::{
     compute_issue_trace_id, deserialize_workflow_or_default, event_fields, events, sha256_hex,
     truncate_error_for_heartbeat,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -940,6 +940,309 @@ pub struct KpisSummaryResponse {
     pub conwip_capacity: ConwipCapacitySummary,
     pub backlog_row_malformed_count: u64,
     pub backlog_prerequisite_anomaly_count: u64,
+}
+
+/// Maximum number of contiguous UTC buckets permitted by `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+pub const MAX_THROUGHPUT_BUCKETS: usize = 366;
+
+/// Default lookback window in days when `from` is omitted on `GET /v1/kpis/throughput`.
+pub const DEFAULT_THROUGHPUT_WINDOW_DAYS: i64 = 30;
+
+/// Time bucket granularity for `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ThroughputBucketUnit {
+    Hour,
+    Day,
+    Week,
+}
+
+impl ThroughputBucketUnit {
+    /// Returns the canonical `snake_case` query/JSON representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+        }
+    }
+
+    /// Returns the fixed UTC duration of one bucket of this granularity.
+    #[must_use]
+    pub const fn duration(self) -> Duration {
+        match self {
+            Self::Hour => Duration::hours(1),
+            Self::Day => Duration::days(1),
+            Self::Week => Duration::days(7),
+        }
+    }
+}
+
+impl fmt::Display for ThroughputBucketUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThroughputBucketUnit {
+    type Err = TelemetryStoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "hour" => Ok(Self::Hour),
+            "day" => Ok(Self::Day),
+            "week" => Ok(Self::Week),
+            other => Err(TelemetryStoreError::Validation(format!(
+                "unknown throughput bucket unit '{other}'; expected one of: hour, day, week"
+            ))),
+        }
+    }
+}
+
+/// Filter and granularity parameters for `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThroughputQuery {
+    pub repo: Option<String>,
+    pub agent: Option<String>,
+    pub workflow: Option<WorkflowId>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub bucket: Option<ThroughputBucketUnit>,
+}
+
+/// Single UTC-aligned half-open time bucket `[bucket_start, bucket_end)` in
+/// `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ThroughputBucket {
+    pub bucket_start: DateTime<Utc>,
+    pub bucket_end: DateTime<Utc>,
+    pub merged_prs: u64,
+    pub autonomous_merged_prs: u64,
+    pub human_merged_prs: u64,
+    pub is_partial: bool,
+}
+
+/// Server-side UTC time-bucketed merge throughput series returned by
+/// `GET /v1/kpis/throughput` (ADR 0018 §3.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ThroughputSeriesResponse {
+    pub bucket: ThroughputBucketUnit,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub total_merged_prs: u64,
+    pub total_autonomous_merged_prs: u64,
+    pub total_human_merged_prs: u64,
+    pub rate_per_bucket: f64,
+    pub autonomous_rate_per_bucket: f64,
+    pub human_rate_per_bucket: f64,
+    pub buckets: Vec<ThroughputBucket>,
+}
+
+/// Lightweight merged-issue projection returned by
+/// [`TelemetryStore::list_merged_issue_throughput_records`] for `GET /v1/kpis/throughput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedIssueThroughputRecord {
+    pub repo: String,
+    pub issue_number: u64,
+    pub issue_trace_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_by: Option<String>,
+    /// Effective merge timestamp (`COALESCE(merged_at, closed_at, updated_at)`).
+    pub effective_merged_at: DateTime<Utc>,
+}
+
+/// Selects the deterministic default [`ThroughputBucketUnit`] for a `[from, to]` span
+/// per ADR 0018 §3.2:
+/// * `<= 48h` -> `Hour`
+/// * `> 48h && <= 45d` -> `Day`
+/// * `> 45d` -> `Week`
+#[must_use]
+pub fn default_throughput_bucket(from: DateTime<Utc>, to: DateTime<Utc>) -> ThroughputBucketUnit {
+    let span = to.signed_duration_since(from);
+    if span <= Duration::hours(48) {
+        ThroughputBucketUnit::Hour
+    } else if span <= Duration::days(45) {
+        ThroughputBucketUnit::Day
+    } else {
+        ThroughputBucketUnit::Week
+    }
+}
+
+/// Floors a UTC timestamp to the start of its UTC-aligned bucket:
+/// * `Hour`: `YYYY-MM-DDTHH:00:00Z`
+/// * `Day`: `YYYY-MM-DDT00:00:00Z`
+/// * `Week`: ISO 8601 week starting Monday `00:00:00Z`
+#[must_use]
+pub fn floor_utc_bucket(ts: DateTime<Utc>, unit: ThroughputBucketUnit) -> DateTime<Utc> {
+    match unit {
+        ThroughputBucketUnit::Hour => ts
+            .date_naive()
+            .and_hms_opt(ts.hour(), 0, 0)
+            .expect("valid hour timestamp")
+            .and_utc(),
+        ThroughputBucketUnit::Day => ts
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("valid midnight timestamp")
+            .and_utc(),
+        ThroughputBucketUnit::Week => {
+            let days_since_monday = i64::from(ts.weekday().num_days_from_monday());
+            let monday = ts.date_naive() - Duration::days(days_since_monday);
+            monday
+                .and_hms_opt(0, 0, 0)
+                .expect("valid Monday midnight timestamp")
+                .and_utc()
+        }
+    }
+}
+
+/// Validates `[from, to]` ordering and enforces the `MAX_THROUGHPUT_BUCKETS` (`366`) ceiling,
+/// returning the exact inclusive count of UTC buckets spanning `floor_utc_bucket(from, unit)`
+/// through `floor_utc_bucket(to, unit)`.
+pub fn validate_throughput_bucket_count(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    unit: ThroughputBucketUnit,
+) -> Result<usize, TelemetryStoreError> {
+    if from > to {
+        return Err(TelemetryStoreError::Validation(
+            "`from` must not be later than `to`".to_string(),
+        ));
+    }
+
+    let first_start = floor_utc_bucket(from, unit);
+    let last_start = floor_utc_bucket(to, unit);
+    let step_secs = unit.duration().num_seconds();
+    let diff_steps = (last_start.signed_duration_since(first_start)).num_seconds() / step_secs;
+    let bucket_count_i64 = diff_steps.checked_add(1).ok_or_else(|| {
+        TelemetryStoreError::Validation(format!(
+            "requested time range exceeds maximum of {MAX_THROUGHPUT_BUCKETS} `{}` buckets",
+            unit.as_str()
+        ))
+    })?;
+
+    let bucket_count = usize::try_from(bucket_count_i64).unwrap_or(usize::MAX);
+    if bucket_count > MAX_THROUGHPUT_BUCKETS {
+        return Err(TelemetryStoreError::Validation(format!(
+            "requested time range spans {bucket_count_i64} `{}` buckets, which exceeds the \
+             maximum of {MAX_THROUGHPUT_BUCKETS}; choose a coarser `bucket` unit or a narrower \
+             `[from, to]` window",
+            unit.as_str()
+        )));
+    }
+
+    Ok(bucket_count)
+}
+
+/// Computes the exact elapsed window duration in bucket units clamped to at least `1.0`
+/// (`max((to - from) / unit_duration, 1.0)`) per ADR 0018 §3.2.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn compute_throughput_window_units(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    unit: ThroughputBucketUnit,
+) -> f64 {
+    let elapsed = to.signed_duration_since(from);
+    let elapsed_secs =
+        elapsed.num_seconds() as f64 + f64::from(elapsed.subsec_nanos()) / 1_000_000_000.0;
+    let unit_secs = unit.duration().num_seconds() as f64;
+    (elapsed_secs / unit_secs).max(1.0)
+}
+
+/// Builds a contiguous, zero-filled [`ThroughputSeriesResponse`] over `[from, to]` inclusive
+/// from `(effective_merged_at, is_human_merged)` samples.
+///
+/// Samples outside `[from, to]` are strictly ignored so merges sharing a boundary UTC clock
+/// bucket never leak into the window. Leading/trailing buckets clipped by `from` or `to` are
+/// marked `is_partial: true`, and headline rates divide by the exact elapsed window duration.
+#[allow(clippy::cast_precision_loss)]
+pub fn build_throughput_series(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    bucket: Option<ThroughputBucketUnit>,
+    samples: &[(DateTime<Utc>, bool)],
+) -> Result<ThroughputSeriesResponse, TelemetryStoreError> {
+    if from > to {
+        return Err(TelemetryStoreError::Validation(
+            "`from` must not be later than `to`".to_string(),
+        ));
+    }
+
+    let unit = bucket.unwrap_or_else(|| default_throughput_bucket(from, to));
+    let bucket_count = validate_throughput_bucket_count(from, to, unit)?;
+    let first_start = floor_utc_bucket(from, unit);
+    let step = unit.duration();
+    let step_secs = step.num_seconds();
+
+    let mut buckets = Vec::with_capacity(bucket_count);
+    for idx in 0..bucket_count {
+        let offset = i64::try_from(idx).expect("idx <= MAX_THROUGHPUT_BUCKETS");
+        let bucket_start = first_start + Duration::seconds(offset * step_secs);
+        let bucket_end = bucket_start + step;
+        let is_partial = from > bucket_start || to < bucket_end;
+        buckets.push(ThroughputBucket {
+            bucket_start,
+            bucket_end,
+            merged_prs: 0,
+            autonomous_merged_prs: 0,
+            human_merged_prs: 0,
+            is_partial,
+        });
+    }
+
+    let mut total_merged_prs: u64 = 0;
+    let mut total_autonomous_merged_prs: u64 = 0;
+    let mut total_human_merged_prs: u64 = 0;
+
+    for &(ts, is_human) in samples {
+        if ts < from || ts > to {
+            continue;
+        }
+        let sample_start = floor_utc_bucket(ts, unit);
+        let idx_i64 = sample_start
+            .signed_duration_since(first_start)
+            .num_seconds()
+            / step_secs;
+        if let Ok(idx) = usize::try_from(idx_i64)
+            && let Some(slot) = buckets.get_mut(idx)
+        {
+            slot.merged_prs = slot.merged_prs.saturating_add(1);
+            total_merged_prs = total_merged_prs.saturating_add(1);
+            if is_human {
+                slot.human_merged_prs = slot.human_merged_prs.saturating_add(1);
+                total_human_merged_prs = total_human_merged_prs.saturating_add(1);
+            } else {
+                slot.autonomous_merged_prs = slot.autonomous_merged_prs.saturating_add(1);
+                total_autonomous_merged_prs = total_autonomous_merged_prs.saturating_add(1);
+            }
+        }
+    }
+
+    let window_units = compute_throughput_window_units(from, to, unit);
+
+    Ok(ThroughputSeriesResponse {
+        bucket: unit,
+        from,
+        to,
+        total_merged_prs,
+        total_autonomous_merged_prs,
+        total_human_merged_prs,
+        rate_per_bucket: (total_merged_prs as f64) / window_units,
+        autonomous_rate_per_bucket: (total_autonomous_merged_prs as f64) / window_units,
+        human_rate_per_bucket: (total_human_merged_prs as f64) / window_units,
+        buckets,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2453,6 +2756,24 @@ pub trait TelemetryStore: Send + Sync {
         query: &'a IssuesQuery,
         pagination: &'a PaginationQuery,
     ) -> BoxFuture<'a, Result<IssuesListResponse, TelemetryStoreError>>;
+
+    /// Lists merged issue lifecycle records whose effective merge timestamp
+    /// (`COALESCE(merged_at, closed_at, updated_at)`) falls within `[from, to]` inclusive,
+    /// optionally filtered by `repo`, author `agent` (`owner_agent` or `issue_participants`
+    /// with `role = 'author'`), and `workflow` (ADR 0018 §3.2).
+    ///
+    /// When `workflow` is `None`, adapters MUST query `issue_lifecycles` directly without
+    /// joining `telemetry_events`. When `workflow` is `Some(w)`, adapters match via
+    /// `telemetry_events.workflow` on `(repo, issue_trace_id)`, treating lifecycle rows with
+    /// no matching `telemetry_events` rows as `feature_delivery`.
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        workflow: Option<&'a WorkflowId>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergedIssueThroughputRecord>, TelemetryStoreError>>;
 
     /// Returns a sorted, deduplicated list of repository slugs observed across
     /// persisted telemetry (`agent_fleet_state`, `issue_lifecycles`, and
@@ -4820,5 +5141,175 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn throughput_helpers_select_default_buckets_floor_utc_and_enforce_ceiling() {
+        // Default bucket thresholds: <= 48h -> Hour, <= 45d -> Day, > 45d -> Week
+        let base = dt("2026-12-01T00:00:00Z");
+        assert_eq!(
+            default_throughput_bucket(base, base),
+            ThroughputBucketUnit::Hour
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::hours(24)),
+            ThroughputBucketUnit::Hour
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::hours(48)),
+            ThroughputBucketUnit::Hour
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::hours(48) + Duration::seconds(1)),
+            ThroughputBucketUnit::Day
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::days(30)),
+            ThroughputBucketUnit::Day
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::days(45)),
+            ThroughputBucketUnit::Day
+        );
+        assert_eq!(
+            default_throughput_bucket(base, base + Duration::days(45) + Duration::seconds(1)),
+            ThroughputBucketUnit::Week
+        );
+
+        // UTC flooring: hour, day, ISO 8601 Monday 00:00:00Z week (including year/leap boundaries)
+        assert_eq!(
+            floor_utc_bucket(dt("2026-12-14T15:42:59.999Z"), ThroughputBucketUnit::Hour),
+            dt("2026-12-14T15:00:00Z")
+        );
+        assert_eq!(
+            floor_utc_bucket(dt("2026-12-14T15:42:59.999Z"), ThroughputBucketUnit::Day),
+            dt("2026-12-14T00:00:00Z")
+        );
+        // 2026-12-14 is Monday; 2026-12-20 is Sunday -> both floor to Monday 2026-12-14T00:00:00Z
+        assert_eq!(
+            floor_utc_bucket(dt("2026-12-14T00:00:00Z"), ThroughputBucketUnit::Week),
+            dt("2026-12-14T00:00:00Z")
+        );
+        assert_eq!(
+            floor_utc_bucket(dt("2026-12-20T23:59:59Z"), ThroughputBucketUnit::Week),
+            dt("2026-12-14T00:00:00Z")
+        );
+        // Year boundary: Thursday 2026-01-01 -> Monday 2025-12-29
+        assert_eq!(
+            floor_utc_bucket(dt("2026-01-01T12:00:00Z"), ThroughputBucketUnit::Week),
+            dt("2025-12-29T00:00:00Z")
+        );
+        // Leap-year boundary: Sunday 2024-03-03 -> Monday 2024-02-26
+        assert_eq!(
+            floor_utc_bucket(dt("2024-03-03T10:00:00Z"), ThroughputBucketUnit::Week),
+            dt("2024-02-26T00:00:00Z")
+        );
+
+        // Ceiling enforcement: 366 days (leap year) allowed, 367 rejected; 30d in hours (721) rejected
+        assert_eq!(
+            validate_throughput_bucket_count(
+                dt("2024-01-01T00:00:00Z"),
+                dt("2024-12-31T23:59:59Z"),
+                ThroughputBucketUnit::Day,
+            )
+            .unwrap(),
+            MAX_THROUGHPUT_BUCKETS
+        );
+        let overflow_days = validate_throughput_bucket_count(
+            dt("2024-01-01T00:00:00Z"),
+            dt("2025-01-01T00:00:00Z"),
+            ThroughputBucketUnit::Day,
+        )
+        .expect_err("367 day buckets must be rejected");
+        assert!(matches!(overflow_days, TelemetryStoreError::Validation(_)));
+
+        let overflow_hours = validate_throughput_bucket_count(
+            dt("2026-12-01T00:00:00Z"),
+            dt("2026-12-31T00:00:00Z"),
+            ThroughputBucketUnit::Hour,
+        )
+        .expect_err("30d in hours must be rejected");
+        assert!(matches!(overflow_hours, TelemetryStoreError::Validation(_)));
+
+        let inverted = validate_throughput_bucket_count(
+            dt("2026-12-02T00:00:00Z"),
+            dt("2026-12-01T00:00:00Z"),
+            ThroughputBucketUnit::Day,
+        )
+        .expect_err("from > to must be rejected");
+        assert!(matches!(inverted, TelemetryStoreError::Validation(_)));
+    }
+
+    #[test]
+    fn build_throughput_series_zero_fills_clips_boundaries_and_uses_exact_elapsed_window_rates() {
+        // Rolling 24h window straddling 25 UTC hour buckets (12:30Z -> next day 12:30Z).
+        let from = dt("2026-12-10T12:30:00Z");
+        let to = dt("2026-12-11T12:30:00Z");
+
+        let samples = vec![
+            // Outside [from, to] in leading partial hour -> must be clipped out
+            (dt("2026-12-10T12:15:00Z"), false),
+            // Inside leading partial hour
+            (dt("2026-12-10T12:30:00Z"), false),
+            // Inside interior full hour
+            (dt("2026-12-10T15:10:00Z"), true),
+            (dt("2026-12-10T15:59:59Z"), false),
+            // Inside trailing partial hour at exact `to`
+            (dt("2026-12-11T12:30:00Z"), true),
+            // Outside [from, to] in trailing partial hour -> must be clipped out
+            (dt("2026-12-11T12:45:00Z"), true),
+        ];
+
+        let hourly = build_throughput_series(from, to, None, &samples).unwrap();
+        assert_eq!(hourly.bucket, ThroughputBucketUnit::Hour);
+        assert_eq!(hourly.buckets.len(), 25);
+        assert!(hourly.buckets[0].is_partial);
+        assert!(!hourly.buckets[1].is_partial);
+        assert!(!hourly.buckets[23].is_partial);
+        assert!(hourly.buckets[24].is_partial);
+
+        // Totals exclude clipped boundary samples (4 in-range: 2 autonomous, 2 human)
+        assert_eq!(hourly.total_merged_prs, 4);
+        assert_eq!(hourly.total_autonomous_merged_prs, 2);
+        assert_eq!(hourly.total_human_merged_prs, 2);
+
+        // Exact elapsed rate divides by 24.0 hours (not 25 partial UTC buckets)
+        assert!((hourly.rate_per_bucket - (4.0 / 24.0)).abs() < 1e-9);
+        assert!((hourly.autonomous_rate_per_bucket - (2.0 / 24.0)).abs() < 1e-9);
+        assert!((hourly.human_rate_per_bucket - (2.0 / 24.0)).abs() < 1e-9);
+
+        // Zero-filled empty buckets exist contiguously
+        assert_eq!(hourly.buckets[0].merged_prs, 1);
+        assert_eq!(hourly.buckets[0].autonomous_merged_prs, 1);
+        assert_eq!(hourly.buckets[1].merged_prs, 0);
+        assert_eq!(hourly.buckets[3].merged_prs, 2);
+        assert_eq!(hourly.buckets[3].autonomous_merged_prs, 1);
+        assert_eq!(hourly.buckets[3].human_merged_prs, 1);
+        assert_eq!(hourly.buckets[24].merged_prs, 1);
+        assert_eq!(hourly.buckets[24].human_merged_prs, 1);
+
+        // Same 24h window viewed by Day divides cleanly by 1.0 day (clamped >= 1.0),
+        // even though it spans 2 partial UTC day buckets.
+        let daily =
+            build_throughput_series(from, to, Some(ThroughputBucketUnit::Day), &samples).unwrap();
+        assert_eq!(daily.bucket, ThroughputBucketUnit::Day);
+        assert_eq!(daily.buckets.len(), 2);
+        assert!(daily.buckets[0].is_partial);
+        assert!(daily.buckets[1].is_partial);
+        assert!((daily.rate_per_bucket - 4.0).abs() < 1e-9);
+
+        // Sub-unit window (10m with Hour) clamps denominator to 1.0
+        let short_from = dt("2026-12-10T12:00:00Z");
+        let short_to = dt("2026-12-10T12:10:00Z");
+        let short_series = build_throughput_series(
+            short_from,
+            short_to,
+            Some(ThroughputBucketUnit::Hour),
+            &[(dt("2026-12-10T12:05:00Z"), false)],
+        )
+        .unwrap();
+        assert_eq!(short_series.buckets.len(), 1);
+        assert!(short_series.buckets[0].is_partial);
+        assert!((short_series.rate_per_bucket - 1.0).abs() < 1e-9);
     }
 }
