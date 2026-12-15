@@ -869,12 +869,24 @@ pub trait GitPostConditionVerifier: Send + Sync {
     ) -> Result<GitWorktreeState, GitVerifyError>;
 }
 
+/// Post-exit Git commit expectation for a `WorkspaceMode::ReadWrite` stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitCommitExpectation {
+    /// At least one new commit must exist ahead of `expected_base_sha`.
+    RequireNewCommits,
+    /// No new commits may be created and HEAD must remain at `expected_base_sha`
+    /// (for example, `ci_fix` reporting `status: "transient_flake"`).
+    ForbidNewCommits,
+    /// Either zero or more commits are acceptable.
+    AllowAny,
+}
+
 /// Verifies ADR 0003 post-exit Git invariants against an inspected [`GitWorktreeState`].
 pub fn check_git_post_conditions(
     stage: Stage,
     expected_base_sha: &str,
     worktree: &GitWorktreeState,
-    require_new_commits: bool,
+    commit_expectation: GitCommitExpectation,
 ) -> Result<(), String> {
     if !worktree.clean {
         return Err(format!(
@@ -895,14 +907,39 @@ pub fn check_git_post_conditions(
             }
         }
         WorkspaceMode::ReadWrite => {
-            if require_new_commits && worktree.commits_ahead_of_base == 0 {
-                return Err(format!(
-                    "stage '{}' reported completion/fix without creating any commit ahead of '{}'",
-                    stage.as_str(),
-                    expected_base_sha
-                ));
+            match commit_expectation {
+                GitCommitExpectation::RequireNewCommits => {
+                    if worktree.commits_ahead_of_base == 0 {
+                        return Err(format!(
+                            "stage '{}' reported completion/fix without creating any commit ahead of '{}'",
+                            stage.as_str(),
+                            expected_base_sha
+                        ));
+                    }
+                }
+                GitCommitExpectation::ForbidNewCommits => {
+                    if worktree.commits_ahead_of_base > 0 {
+                        return Err(format!(
+                            "stage '{}' reported no-commit status but created {} commit(s) ahead of '{}'",
+                            stage.as_str(),
+                            worktree.commits_ahead_of_base,
+                            expected_base_sha
+                        ));
+                    }
+                    if worktree.head_sha != expected_base_sha {
+                        return Err(format!(
+                            "stage '{}' reported no-commit status but moved HEAD from '{}' to '{}'",
+                            stage.as_str(),
+                            expected_base_sha,
+                            worktree.head_sha
+                        ));
+                    }
+                }
+                GitCommitExpectation::AllowAny => {}
             }
-            if stage == Stage::ConflictResolution && require_new_commits {
+            if stage == Stage::ConflictResolution
+                && commit_expectation == GitCommitExpectation::RequireNewCommits
+            {
                 if worktree.has_unmerged_paths {
                     return Err("conflict_resolution left unmerged paths in worktree".to_string());
                 }
@@ -1250,6 +1287,74 @@ mod tests {
         assert_eq!(
             tracker.stdout_usage().and_then(|u| u.premium_requests),
             Some(0.33)
+        );
+    }
+
+    #[test]
+    fn check_git_post_conditions_enforces_forbid_new_commits_invariant() {
+        let base_sha = "a".repeat(40);
+        let moved_sha = "b".repeat(40);
+
+        let unchanged_clean = GitWorktreeState {
+            clean: true,
+            head_sha: base_sha.clone(),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        assert!(
+            check_git_post_conditions(
+                Stage::CiFix,
+                &base_sha,
+                &unchanged_clean,
+                GitCommitExpectation::ForbidNewCommits,
+            )
+            .is_ok()
+        );
+
+        let with_commit = GitWorktreeState {
+            commits_ahead_of_base: 1,
+            head_sha: moved_sha.clone(),
+            ..unchanged_clean.clone()
+        };
+        assert!(
+            check_git_post_conditions(
+                Stage::CiFix,
+                &base_sha,
+                &with_commit,
+                GitCommitExpectation::ForbidNewCommits,
+            )
+            .is_err()
+        );
+
+        let moved_without_ahead = GitWorktreeState {
+            head_sha: moved_sha,
+            commits_ahead_of_base: 0,
+            ..unchanged_clean.clone()
+        };
+        assert!(
+            check_git_post_conditions(
+                Stage::CiFix,
+                &base_sha,
+                &moved_without_ahead,
+                GitCommitExpectation::ForbidNewCommits,
+            )
+            .is_err()
+        );
+
+        let dirty = GitWorktreeState {
+            clean: false,
+            ..unchanged_clean
+        };
+        assert!(
+            check_git_post_conditions(
+                Stage::CiFix,
+                &base_sha,
+                &dirty,
+                GitCommitExpectation::ForbidNewCommits,
+            )
+            .is_err()
         );
     }
 }

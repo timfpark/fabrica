@@ -313,7 +313,7 @@ pub fn immutable_output_contract(stage: Stage) -> String {
   "schema_version": 1,
   "stage": "ci_fix",
   "summary": "Concise <= 500 char summary of CI failure diagnosis and fix.",
-  "status": "fixed | unfixable",
+  "status": "fixed | transient_flake | unfixable",
   "root_cause": "Root cause of the failure.",
   "failing_checks": ["Check name"],
   "changes_summary": "Summary of changes made.",

@@ -247,7 +247,7 @@ impl GitPostConditionVerifier for GitWorktreeVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabrica_core::copilot::check_git_post_conditions;
+    use fabrica_core::copilot::{GitCommitExpectation, check_git_post_conditions};
     use tempfile::tempdir;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -374,18 +374,39 @@ mod tests {
         assert!(state.clean);
         assert_eq!(state.commits_ahead_of_base, 1);
         assert!(state.origin_main_is_ancestor);
-        assert!(check_git_post_conditions(Stage::Implementation, &main_sha, &state, true).is_ok());
+        assert!(
+            check_git_post_conditions(
+                Stage::Implementation,
+                &main_sha,
+                &state,
+                GitCommitExpectation::RequireNewCommits,
+            )
+            .is_ok()
+        );
 
         // Read-only stage detects HEAD drift from main_sha -> ContractViolation
-        assert!(check_git_post_conditions(Stage::Review, &main_sha, &state, false).is_err());
+        assert!(
+            check_git_post_conditions(
+                Stage::Review,
+                &main_sha,
+                &state,
+                GitCommitExpectation::AllowAny,
+            )
+            .is_err()
+        );
 
         // Untracked file makes worktree dirty -> fails both read-only and mutating checks
         std::fs::write(clone.join("dirty.txt"), "untracked").unwrap();
         let dirty_state = verifier.inspect_worktree(&clone, &main_sha).unwrap();
         assert!(!dirty_state.clean);
         assert!(
-            check_git_post_conditions(Stage::Implementation, &main_sha, &dirty_state, true)
-                .is_err()
+            check_git_post_conditions(
+                Stage::Implementation,
+                &main_sha,
+                &dirty_state,
+                GitCommitExpectation::RequireNewCommits,
+            )
+            .is_err()
         );
     }
 
@@ -469,7 +490,13 @@ mod tests {
         assert_eq!(state.commits_ahead_of_base, 1);
         assert!(state.origin_main_is_ancestor);
         assert!(
-            check_git_post_conditions(Stage::ConflictResolution, &master_sha, &state, true).is_ok()
+            check_git_post_conditions(
+                Stage::ConflictResolution,
+                &master_sha,
+                &state,
+                GitCommitExpectation::RequireNewCommits,
+            )
+            .is_ok()
         );
     }
 }

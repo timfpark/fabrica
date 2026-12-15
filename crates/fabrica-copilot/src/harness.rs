@@ -4,10 +4,10 @@ use chrono::Utc;
 use fabrica_core::config::{FabricaConfig, LogLevel};
 use fabrica_core::copilot::{
     CopilotInvocationSpec, CopilotStreamTracker, DEFAULT_TEARDOWN_GRACE_SECONDS,
-    GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals, ObservedCommandEvent,
-    ReadOnlyCredentialProvider, ReadOnlyTokenLease, StageOutcome, StreamObservation,
-    ThrashingAlert, build_copilot_args, build_copilot_child_env, check_git_post_conditions,
-    classify_nonzero_exit, is_otel_enabled_from_env,
+    GitCommitExpectation, GitPostConditionVerifier, IssueCreditBudget, LocalTimingTotals,
+    ObservedCommandEvent, ReadOnlyCredentialProvider, ReadOnlyTokenLease, StageOutcome,
+    StreamObservation, ThrashingAlert, build_copilot_args, build_copilot_child_env,
+    check_git_post_conditions, classify_nonzero_exit, is_otel_enabled_from_env,
 };
 use fabrica_core::output::{
     CiFixStatus, ConflictResolutionStatus, ExtractionSource, FeedbackStatus, ImplementationStatus,
@@ -381,7 +381,7 @@ impl CopilotStageHarness {
         if outcome == StageOutcome::Success
             && let Some(ref parsed) = parsed_output
         {
-            let require_new_commits = output_requires_new_commits(&parsed.output);
+            let commit_expectation = output_commit_expectation(&parsed.output);
             match self
                 .git_verifier
                 .inspect_worktree(&req.workdir, &req.base_sha)
@@ -391,7 +391,7 @@ impl CopilotStageHarness {
                         req.stage,
                         &req.base_sha,
                         &wt_state,
-                        require_new_commits,
+                        commit_expectation,
                     ) {
                         outcome = StageOutcome::ContractViolation;
                         detail = Some(violation);
@@ -1266,17 +1266,32 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
     }
 }
 
-const fn output_requires_new_commits(output: &StageOutput) -> bool {
+const fn output_commit_expectation(output: &StageOutput) -> GitCommitExpectation {
     match output {
-        StageOutput::Implementation(o) => matches!(o.status, ImplementationStatus::Completed),
-        StageOutput::Feedback(o) => {
-            matches!(o.status, FeedbackStatus::Addressed) && o.commits_created
+        StageOutput::Implementation(o) if matches!(o.status, ImplementationStatus::Completed) => {
+            GitCommitExpectation::RequireNewCommits
         }
-        StageOutput::CiFix(o) => matches!(o.status, CiFixStatus::Fixed),
-        StageOutput::ConflictResolution(o) => {
-            matches!(o.status, ConflictResolutionStatus::Resolved)
+        StageOutput::Feedback(o)
+            if matches!(o.status, FeedbackStatus::Addressed) && o.commits_created =>
+        {
+            GitCommitExpectation::RequireNewCommits
         }
-        StageOutput::Readiness(_) | StageOutput::Review(_) | StageOutput::Followup(_) => false,
+        StageOutput::CiFix(o) => match o.status {
+            CiFixStatus::Fixed => GitCommitExpectation::RequireNewCommits,
+            CiFixStatus::TransientFlake => GitCommitExpectation::ForbidNewCommits,
+            CiFixStatus::Unfixable => GitCommitExpectation::AllowAny,
+        },
+        StageOutput::ConflictResolution(o)
+            if matches!(o.status, ConflictResolutionStatus::Resolved) =>
+        {
+            GitCommitExpectation::RequireNewCommits
+        }
+        StageOutput::Implementation(_)
+        | StageOutput::Feedback(_)
+        | StageOutput::ConflictResolution(_)
+        | StageOutput::Readiness(_)
+        | StageOutput::Review(_)
+        | StageOutput::Followup(_) => GitCommitExpectation::AllowAny,
     }
 }
 
@@ -2255,5 +2270,115 @@ exit 0
             warnings[0].fields.get("used_stdout_fallback"),
             Some(&json!(true))
         );
+    }
+
+    #[tokio::test]
+    async fn harness_enforces_git_post_conditions_for_ci_fix_transient_flake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot_home = tmp.path().join("copilot-home");
+        std::fs::create_dir_all(&copilot_home).unwrap();
+        let base_sha = "0123456789abcdef0123456789abcdef01234567".to_string();
+
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot-flake.sh",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"assistant.message","data":{"content":"<!-- fabrica:output:start -->\n{\"schema_version\":1,\"stage\":\"ci_fix\",\"summary\":\"Transient SIGBUS crash did not reproduce\",\"status\":\"transient_flake\",\"root_cause\":\"Vitest worker fork SIGBUS did not reproduce on clean rerun.\"}\n<!-- fabrica:output:end -->"}}'
+exit 0
+"#,
+        );
+
+        let make_req = || {
+            let mut req = base_request(tmp.path().to_path_buf(), copilot_home.clone());
+            req.stage = Stage::CiFix;
+            req.base_sha = base_sha.clone();
+            req
+        };
+        let cfg = FabricaConfig::default();
+
+        // 1. Clean tree with commits_ahead_of_base == 0 and unchanged HEAD -> Success
+        {
+            let harness = CopilotStageHarness::new(
+                Arc::new(RwLock::new(SecretRedactor::new())),
+                Arc::new(CapturingTelemetry::default()),
+                Arc::new(CapturingMetrics::default()),
+                Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+                Arc::new(StaticGitVerifier(GitWorktreeState {
+                    clean: true,
+                    head_sha: base_sha.clone(),
+                    commits_ahead_of_base: 0,
+                    has_unmerged_paths: false,
+                    has_merge_head: false,
+                    origin_main_is_ancestor: true,
+                })),
+            )
+            .with_binaries(fake_copilot.display().to_string(), "gh");
+
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let res = harness
+                .execute_stage(&cfg, &make_req(), &mut budget)
+                .await
+                .unwrap();
+            assert_eq!(res.outcome, StageOutcome::Success);
+            let parsed = res.parsed_output.expect("parsed ci_fix output");
+            assert!(matches!(
+                parsed.output,
+                StageOutput::CiFix(ref o) if o.status == CiFixStatus::TransientFlake
+            ));
+        }
+
+        // 2. commits_ahead_of_base > 0 with status == transient_flake -> ContractViolation
+        {
+            let harness = CopilotStageHarness::new(
+                Arc::new(RwLock::new(SecretRedactor::new())),
+                Arc::new(CapturingTelemetry::default()),
+                Arc::new(CapturingMetrics::default()),
+                Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+                Arc::new(StaticGitVerifier(GitWorktreeState {
+                    clean: true,
+                    head_sha: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
+                    commits_ahead_of_base: 1,
+                    has_unmerged_paths: false,
+                    has_merge_head: false,
+                    origin_main_is_ancestor: true,
+                })),
+            )
+            .with_binaries(fake_copilot.display().to_string(), "gh");
+
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let res = harness
+                .execute_stage(&cfg, &make_req(), &mut budget)
+                .await
+                .unwrap();
+            assert_eq!(res.outcome, StageOutcome::ContractViolation);
+            assert!(res.parsed_output.is_none());
+        }
+
+        // 3. Dirty worktree with status == transient_flake -> ContractViolation
+        {
+            let harness = CopilotStageHarness::new(
+                Arc::new(RwLock::new(SecretRedactor::new())),
+                Arc::new(CapturingTelemetry::default()),
+                Arc::new(CapturingMetrics::default()),
+                Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+                Arc::new(StaticGitVerifier(GitWorktreeState {
+                    clean: false,
+                    head_sha: base_sha.clone(),
+                    commits_ahead_of_base: 0,
+                    has_unmerged_paths: false,
+                    has_merge_head: false,
+                    origin_main_is_ancestor: true,
+                })),
+            )
+            .with_binaries(fake_copilot.display().to_string(), "gh");
+
+            let mut budget = IssueCreditBudget::new(None, 0.0);
+            let res = harness
+                .execute_stage(&cfg, &make_req(), &mut budget)
+                .await
+                .unwrap();
+            assert_eq!(res.outcome, StageOutcome::ContractViolation);
+            assert!(res.parsed_output.is_none());
+        }
     }
 }
