@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -1021,7 +1020,7 @@ trait SpoolIo: Send + Sync + 'static {
     fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()>;
     fn remove_regular_file(&self, path: &Path) -> io::Result<()>;
     fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()>;
-    fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf>;
+    fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>>;
     fn cleanup_stale_tmp_files(&self, path: &Path);
 }
 
@@ -1103,7 +1102,7 @@ impl SpoolIo for OsSpoolIo {
         fs::rename(from, to)
     }
 
-    fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+    fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         list_replaying_files_in_dir(path)
     }
 
@@ -1118,7 +1117,7 @@ enum SpoolReadOutcome<T> {
     Complete {
         records: Vec<T>,
         corrupt_lines: u64,
-        empty_remove_error: Option<io::Error>,
+        remove_errors: Vec<io::Error>,
         active_path: Option<PathBuf>,
     },
     Incomplete {
@@ -1190,7 +1189,7 @@ where
     SpoolReadOutcome::Complete {
         records,
         corrupt_lines,
-        empty_remove_error: None,
+        remove_errors: Vec::new(),
         active_path: None,
     }
 }
@@ -1205,34 +1204,51 @@ where
     T: DeserializeOwned,
     F: FnMut(T) -> T,
 {
+    let stale_replaying = match spool_io.list_replaying_files(path) {
+        Ok(files) => files,
+        Err(err) => {
+            return SpoolReadOutcome::Incomplete {
+                records: Vec::new(),
+                corrupt_lines: 0,
+                reason: "spool_list_error",
+                error: err.to_string(),
+            };
+        }
+    };
     spool_io.cleanup_stale_tmp_files(path);
-    let stale_replaying = spool_io.list_replaying_files(path);
     let (source_path, reader) = match spool_io.open_regular_file(path) {
         Ok(r) => (path.to_path_buf(), r),
         Err(SpoolOpenError::NotFound) => {
-            let Some(recovered_path) = stale_replaying.first().cloned() else {
-                return SpoolReadOutcome::NotFound;
-            };
-            match spool_io.open_regular_file(&recovered_path) {
-                Ok(r) => (recovered_path, r),
-                Err(SpoolOpenError::NotFound) => return SpoolReadOutcome::NotFound,
-                Err(SpoolOpenError::NonRegularFile) => {
-                    return SpoolReadOutcome::Incomplete {
-                        records: Vec::new(),
-                        corrupt_lines: 0,
-                        reason: "spool_non_regular_file",
-                        error: "spool path is not a regular file".to_string(),
-                    };
-                }
-                Err(SpoolOpenError::Io(err)) => {
-                    return SpoolReadOutcome::Incomplete {
-                        records: Vec::new(),
-                        corrupt_lines: 0,
-                        reason: "spool_read_error",
-                        error: err.to_string(),
-                    };
+            let mut recovered = None;
+            for candidate in &stale_replaying {
+                match spool_io.open_regular_file(candidate) {
+                    Ok(r) => {
+                        recovered = Some((candidate.clone(), r));
+                        break;
+                    }
+                    Err(SpoolOpenError::NotFound) => {}
+                    Err(SpoolOpenError::NonRegularFile) => {
+                        return SpoolReadOutcome::Incomplete {
+                            records: Vec::new(),
+                            corrupt_lines: 0,
+                            reason: "spool_non_regular_file",
+                            error: "spool path is not a regular file".to_string(),
+                        };
+                    }
+                    Err(SpoolOpenError::Io(err)) => {
+                        return SpoolReadOutcome::Incomplete {
+                            records: Vec::new(),
+                            corrupt_lines: 0,
+                            reason: "spool_read_error",
+                            error: err.to_string(),
+                        };
+                    }
                 }
             }
+            let Some(found) = recovered else {
+                return SpoolReadOutcome::NotFound;
+            };
+            found
         }
         Err(SpoolOpenError::NonRegularFile) => {
             return SpoolReadOutcome::Incomplete {
@@ -1256,24 +1272,27 @@ where
     if let SpoolReadOutcome::Complete {
         records,
         corrupt_lines,
-        empty_remove_error,
+        remove_errors,
         active_path,
     } = &mut outcome
     {
         if records.is_empty() {
             if let Err(err) = spool_io.remove_regular_file(&source_path) {
-                *empty_remove_error = Some(err);
+                remove_errors.push(err);
             }
             for stale in &stale_replaying {
-                if stale != &source_path {
-                    let _ = spool_io.remove_regular_file(stale);
+                if stale != &source_path
+                    && let Err(err) = spool_io.remove_regular_file(stale)
+                {
+                    remove_errors.push(err);
                 }
             }
         } else {
-            // Isolate the loaded generation under a distinct pair-scoped `.replaying.*` path
-            // so a later stalled asynchronous cleanup thread can never remove a newer
-            // generation persisted to `path` during shutdown.
-            let isolated_path = next_spool_replaying_path(path);
+            // Isolate the loaded generation under a single deterministic pair-scoped `.replaying`
+            // slot so a later stalled asynchronous cleanup thread can never remove a newer
+            // generation persisted to `path` during shutdown, while keeping on-disk replay
+            // storage strictly bounded even if file removals fail across repeated restarts.
+            let isolated_path = spool_replaying_path(path);
             if let Err(err) = spool_io.rename_regular_file(&source_path, &isolated_path) {
                 return SpoolReadOutcome::Incomplete {
                     records: std::mem::take(records),
@@ -1284,13 +1303,79 @@ where
             }
             *active_path = Some(isolated_path.clone());
             for stale in &stale_replaying {
-                if stale != &source_path && stale != &isolated_path {
-                    let _ = spool_io.remove_regular_file(stale);
+                if stale != &source_path
+                    && stale != &isolated_path
+                    && let Err(err) = spool_io.remove_regular_file(stale)
+                {
+                    remove_errors.push(err);
                 }
             }
         }
     }
     outcome
+}
+
+fn interpret_spool_read_outcome<T>(
+    endpoint: &str,
+    outcome: SpoolReadOutcome<T>,
+    warn_sink: &ShipperWarnSink,
+) -> (Vec<T>, SpoolLoadStatus, Option<PathBuf>) {
+    match outcome {
+        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent, None),
+        SpoolReadOutcome::Complete {
+            records,
+            corrupt_lines,
+            remove_errors,
+            active_path,
+        } => {
+            if corrupt_lines > 0 {
+                warn_sink.emit_spool_warning(
+                    "spool_corrupt_lines",
+                    endpoint,
+                    0,
+                    0,
+                    Some(corrupt_lines),
+                    None,
+                );
+            }
+            for err in remove_errors {
+                warn_sink.emit_spool_warning(
+                    "spool_remove_error",
+                    endpoint,
+                    0,
+                    0,
+                    None,
+                    Some(&err.to_string()),
+                );
+            }
+            let status = if records.is_empty() {
+                SpoolLoadStatus::NotPresent
+            } else {
+                SpoolLoadStatus::LoadedComplete
+            };
+            (records, status, active_path)
+        }
+        SpoolReadOutcome::Incomplete {
+            records,
+            corrupt_lines,
+            reason,
+            error,
+        } => {
+            warn_sink.emit_spool_warning(
+                reason,
+                endpoint,
+                0,
+                0,
+                if corrupt_lines > 0 {
+                    Some(corrupt_lines)
+                } else {
+                    None
+                },
+                Some(&error),
+            );
+            (records, SpoolLoadStatus::PreservedIncomplete, None)
+        }
+    }
 }
 
 async fn load_initial_spools(
@@ -1353,119 +1438,10 @@ async fn load_initial_spools(
         }
     };
 
-    let (ev_records, ev_status, ev_active_path) = match ev_outcome {
-        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent, None),
-        SpoolReadOutcome::Complete {
-            records,
-            corrupt_lines,
-            empty_remove_error,
-            active_path,
-        } => {
-            if corrupt_lines > 0 {
-                warn_sink.emit_spool_warning(
-                    "spool_corrupt_lines",
-                    "events",
-                    0,
-                    0,
-                    Some(corrupt_lines),
-                    None,
-                );
-            }
-            if let Some(err) = empty_remove_error {
-                warn_sink.emit_spool_warning(
-                    "spool_remove_error",
-                    "events",
-                    0,
-                    0,
-                    None,
-                    Some(&err.to_string()),
-                );
-            }
-            let status = if records.is_empty() {
-                SpoolLoadStatus::NotPresent
-            } else {
-                SpoolLoadStatus::LoadedComplete
-            };
-            (records, status, active_path)
-        }
-        SpoolReadOutcome::Incomplete {
-            records,
-            corrupt_lines,
-            reason,
-            error,
-        } => {
-            warn_sink.emit_spool_warning(
-                reason,
-                "events",
-                0,
-                0,
-                if corrupt_lines > 0 {
-                    Some(corrupt_lines)
-                } else {
-                    None
-                },
-                Some(&error),
-            );
-            (records, SpoolLoadStatus::PreservedIncomplete, None)
-        }
-    };
-
-    let (met_records, met_status, met_active_path) = match met_outcome {
-        SpoolReadOutcome::NotFound => (Vec::new(), SpoolLoadStatus::NotPresent, None),
-        SpoolReadOutcome::Complete {
-            records,
-            corrupt_lines,
-            empty_remove_error,
-            active_path,
-        } => {
-            if corrupt_lines > 0 {
-                warn_sink.emit_spool_warning(
-                    "spool_corrupt_lines",
-                    "metrics",
-                    0,
-                    0,
-                    Some(corrupt_lines),
-                    None,
-                );
-            }
-            if let Some(err) = empty_remove_error {
-                warn_sink.emit_spool_warning(
-                    "spool_remove_error",
-                    "metrics",
-                    0,
-                    0,
-                    None,
-                    Some(&err.to_string()),
-                );
-            }
-            let status = if records.is_empty() {
-                SpoolLoadStatus::NotPresent
-            } else {
-                SpoolLoadStatus::LoadedComplete
-            };
-            (records, status, active_path)
-        }
-        SpoolReadOutcome::Incomplete {
-            records,
-            corrupt_lines,
-            reason,
-            error,
-        } => {
-            warn_sink.emit_spool_warning(
-                reason,
-                "metrics",
-                0,
-                0,
-                if corrupt_lines > 0 {
-                    Some(corrupt_lines)
-                } else {
-                    None
-                },
-                Some(&error),
-            );
-            (records, SpoolLoadStatus::PreservedIncomplete, None)
-        }
-    };
+    let (ev_records, ev_status, ev_active_path) =
+        interpret_spool_read_outcome("events", ev_outcome, warn_sink);
+    let (met_records, met_status, met_active_path) =
+        interpret_spool_read_outcome("metrics", met_outcome, warn_sink);
 
     let (has_records, warn_payload) = {
         let mut guard = buffers
@@ -1752,54 +1728,83 @@ fn spool_tmp_path(path: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from(&name), |p| p.join(&name))
 }
 
-fn spool_replaying_prefix(path: &Path) -> String {
+fn spool_replaying_name(path: &Path) -> String {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("spool.ndjson");
-    format!(".{file_name}.replaying.")
+    format!(".{file_name}.replaying")
 }
 
-fn next_spool_replaying_path(path: &Path) -> PathBuf {
-    static REPLAY_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = REPLAY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let prefix = spool_replaying_prefix(path);
-    let name = format!("{prefix}{}.{seq}", std::process::id());
+fn spool_replaying_path(path: &Path) -> PathBuf {
+    let name = spool_replaying_name(path);
     path.parent()
         .map_or_else(|| PathBuf::from(&name), |p| p.join(&name))
 }
 
-/// Lists regular isolated `.replaying.*` files belonging exclusively to `path`, ordered
-/// newest first so crash recovery prefers the most recent generation.
-fn list_replaying_files_in_dir(path: &Path) -> Vec<PathBuf> {
+fn spool_replaying_legacy_prefix(path: &Path) -> String {
+    format!("{}.", spool_replaying_name(path))
+}
+
+/// Lists regular isolated replay files belonging exclusively to `path` (both the deterministic
+/// `.replaying` slot and any legacy `.replaying.<pid>.<seq>` files), ordered newest first so
+/// crash recovery prefers the most recent generation. Propagates directory enumeration errors
+/// (other than `NotFound` / `NotADirectory`) so callers preserve unread generations instead of
+/// misclassifying unreadable directories as empty.
+fn list_replaying_files_in_dir(path: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(parent) = path.parent() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let prefix = spool_replaying_prefix(path);
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
+    let exact_slot = spool_replaying_name(path);
+    let legacy_prefix = spool_replaying_legacy_prefix(path);
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
     };
-    let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    let mut found: Vec<(std::time::SystemTime, bool, String, PathBuf)> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        let is_canonical_slot = name == exact_slot;
+        if !is_canonical_slot && !name.starts_with(&legacy_prefix) {
             continue;
         }
         // `DirEntry::file_type` does not follow symlinks; only inspect regular files.
-        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
-            let mtime = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            found.push((mtime, name.to_string(), entry.path()));
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if ft.is_file() {
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if meta.file_type().is_file() {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                found.push((mtime, is_canonical_slot, name.to_string(), entry_path));
+            }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    found.into_iter().map(|(_, _, p)| p).collect()
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    Ok(found.into_iter().map(|(_, _, _, p)| p).collect())
 }
 
 /// Reclaims any stale regular temporary files belonging exclusively to `path`
@@ -2444,7 +2449,7 @@ mod tests {
     use fabrica_core::telemetry::{METRIC_STAGE_DURATION_MS, NoopMetricsSinkPort};
     use std::collections::BTreeMap;
     use std::io::{self, Write};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -3218,13 +3223,17 @@ mod tests {
             .expect("restarted shipper should replay spooled events and metrics")
             .unwrap();
 
-        // Wait briefly for post-delivery spool cleanup (both primary and isolated `.replaying.*`
+        // Wait briefly for post-delivery spool cleanup (both primary and isolated `.replaying`
         // files) before even calling shutdown.
         let deadline = Instant::now() + Duration::from_secs(2);
         while (paths.events_path.exists()
             || paths.metrics_path.exists()
-            || !list_replaying_files_in_dir(&paths.events_path).is_empty()
-            || !list_replaying_files_in_dir(&paths.metrics_path).is_empty())
+            || !list_replaying_files_in_dir(&paths.events_path)
+                .unwrap()
+                .is_empty()
+            || !list_replaying_files_in_dir(&paths.metrics_path)
+                .unwrap()
+                .is_empty())
             && Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -3238,11 +3247,15 @@ mod tests {
             "metrics spool file should be removed once delivered"
         );
         assert!(
-            list_replaying_files_in_dir(&paths.events_path).is_empty(),
+            list_replaying_files_in_dir(&paths.events_path)
+                .unwrap()
+                .is_empty(),
             "isolated events replay spool should be removed once delivered"
         );
         assert!(
-            list_replaying_files_in_dir(&paths.metrics_path).is_empty(),
+            list_replaying_files_in_dir(&paths.metrics_path)
+                .unwrap()
+                .is_empty(),
             "isolated metrics replay spool should be removed once delivered"
         );
 
@@ -3621,7 +3634,7 @@ mod tests {
             OsSpoolIo.rename_regular_file(from, to)
         }
 
-        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+        fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
             OsSpoolIo.list_replaying_files(path)
         }
 
@@ -3662,8 +3675,8 @@ mod tests {
             Ok(())
         }
 
-        fn list_replaying_files(&self, _path: &Path) -> Vec<PathBuf> {
-            Vec::new()
+        fn list_replaying_files(&self, _path: &Path) -> io::Result<Vec<PathBuf>> {
+            Ok(Vec::new())
         }
 
         fn cleanup_stale_tmp_files(&self, _path: &Path) {}
@@ -4445,7 +4458,7 @@ mod tests {
             OsSpoolIo.rename_regular_file(from, to)
         }
 
-        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+        fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
             OsSpoolIo.list_replaying_files(path)
         }
 
@@ -4579,8 +4592,12 @@ mod tests {
             .unwrap();
 
         let cleanup_deadline = Instant::now() + Duration::from_secs(2);
-        while (!list_replaying_files_in_dir(&paths_a.events_path).is_empty()
-            || !list_replaying_files_in_dir(&paths_a.metrics_path).is_empty())
+        while (!list_replaying_files_in_dir(&paths_a.events_path)
+            .unwrap()
+            .is_empty()
+            || !list_replaying_files_in_dir(&paths_a.metrics_path)
+                .unwrap()
+                .is_empty())
             && Instant::now() < cleanup_deadline
         {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -4607,11 +4624,11 @@ mod tests {
         assert!(!paths_a.events_path.exists());
         assert!(!paths_a.metrics_path.exists());
         assert_eq!(
-            list_replaying_files_in_dir(&paths_a.events_path),
+            list_replaying_files_in_dir(&paths_a.events_path).unwrap(),
             Vec::<PathBuf>::new()
         );
         assert_eq!(
-            list_replaying_files_in_dir(&paths_a.metrics_path),
+            list_replaying_files_in_dir(&paths_a.metrics_path).unwrap(),
             Vec::<PathBuf>::new()
         );
 
@@ -4729,9 +4746,11 @@ mod tests {
             .unwrap();
 
         // Because surviving_spooled was accurately 1, delivering batch 1 must have already
-        // cleared the isolated `.replaying.*` spool file even though batch 2 failed with 500.
+        // cleared the isolated `.replaying` spool file even though batch 2 failed with 500.
         assert!(
-            list_replaying_files_in_dir(&paths_b.events_path).is_empty(),
+            list_replaying_files_in_dir(&paths_b.events_path)
+                .unwrap()
+                .is_empty(),
             "isolated spool should be cleared immediately after the 1 surviving spooled record is delivered"
         );
 
@@ -4786,7 +4805,7 @@ mod tests {
             OsSpoolIo.rename_regular_file(from, to)
         }
 
-        fn list_replaying_files(&self, path: &Path) -> Vec<PathBuf> {
+        fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
             OsSpoolIo.list_replaying_files(path)
         }
 
@@ -5000,17 +5019,21 @@ mod tests {
         assert!(!met_disk.contains(&met_gen0_id));
 
         assert!(
-            list_replaying_files_in_dir(&paths.events_path).is_empty(),
+            list_replaying_files_in_dir(&paths.events_path)
+                .unwrap()
+                .is_empty(),
             "released cleanup should remove the retired generation-0 events file"
         );
         assert!(
-            list_replaying_files_in_dir(&paths.metrics_path).is_empty(),
+            list_replaying_files_in_dir(&paths.metrics_path)
+                .unwrap()
+                .is_empty(),
             "released cleanup should remove the retired generation-0 metrics file"
         );
 
-        // Also verify crash-recovery when only an isolated `.replaying.*` file exists on disk
+        // Also verify crash-recovery when only an isolated `.replaying` file exists on disk
         // (e.g., process crashed after startup isolation and before delivery/shutdown).
-        let isolated_events = next_spool_replaying_path(&paths.events_path);
+        let isolated_events = spool_replaying_path(&paths.events_path);
         fs::rename(&paths.events_path, &isolated_events).unwrap();
         fs::remove_file(&paths.metrics_path).unwrap();
 
@@ -5049,7 +5072,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(3), recovery_server)
             .await
-            .expect("restarted shipper must recover and replay isolated .replaying.* spool")
+            .expect("restarted shipper must recover and replay isolated .replaying spool")
             .unwrap();
         shipper_recovery
             .shutdown_and_flush(Duration::from_secs(1))
@@ -5059,7 +5082,538 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].contains(&ev_gen1_id));
         assert_eq!(
-            list_replaying_files_in_dir(&paths.events_path),
+            list_replaying_files_in_dir(&paths.events_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    struct FailingListSpoolIo {
+        error_msg: String,
+    }
+
+    impl SpoolIo for FailingListSpoolIo {
+        fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            OsSpoolIo.open_regular_file(path)
+        }
+
+        fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+            OsSpoolIo.write_atomic(path, lines)
+        }
+
+        fn remove_regular_file(&self, path: &Path) -> io::Result<()> {
+            OsSpoolIo.remove_regular_file(path)
+        }
+
+        fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsSpoolIo.rename_regular_file(from, to)
+        }
+
+        fn list_replaying_files(&self, _path: &Path) -> io::Result<Vec<PathBuf>> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                self.error_msg.clone(),
+            ))
+        }
+
+        fn cleanup_stale_tmp_files(&self, path: &Path) {
+            OsSpoolIo.cleanup_stale_tmp_files(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_preserves_isolated_generation_when_replay_discovery_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let corr = CorrelationContext {
+            agent: "octo-agent-natalia[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-list-error".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+
+        // Verify `list_replaying_files_in_dir` treats missing/non-directory parents as empty,
+        // and propagates genuine enumeration failures.
+        let missing_paths = SpoolPaths::new(&tmp.path().join("does-not-exist"), "octo/demo", "a");
+        assert_eq!(
+            list_replaying_files_in_dir(&missing_paths.events_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        let blocking_file = tmp.path().join("regular-file-parent");
+        fs::write(&blocking_file, b"not-a-dir").unwrap();
+        let non_dir_paths = SpoolPaths::new(&blocking_file, "octo/demo", "a");
+        assert_eq!(
+            list_replaying_files_in_dir(&non_dir_paths.events_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable_dir = tmp.path().join("unreadable-dir");
+            fs::create_dir(&unreadable_dir).unwrap();
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let raw_read_denied = fs::read_dir(&unreadable_dir).is_err();
+            let unreadable_paths = SpoolPaths::new(&unreadable_dir, "octo/demo", "a");
+            let list_result = list_replaying_files_in_dir(&unreadable_paths.events_path);
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            if raw_read_denied {
+                let err =
+                    list_result.expect_err("unreadable spool_dir must propagate read_dir error");
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+
+        // Seed ONLY isolated replay files (simulating a previous runner crash after isolation,
+        // leaving the primary spool paths absent).
+        let isolated_ev = make_record(LogLevel::Info, events::PR_OPENED, "isolated-gen0-event");
+        let isolated_ev_id = isolated_ev.event_id.clone();
+        let isolated_ev_line = format!("{}\n", serde_json::to_string(&isolated_ev).unwrap());
+        let isolated_ev_path = spool_replaying_path(&paths.events_path);
+        fs::write(&isolated_ev_path, &isolated_ev_line).unwrap();
+
+        let mut isolated_met_labels = BTreeMap::new();
+        isolated_met_labels.insert("gen".to_string(), "isolated-gen0-metric".to_string());
+        let isolated_met = MetricRecord::counter(
+            METRIC_STAGE_DURATION_MS,
+            42.0,
+            isolated_met_labels,
+            Utc::now(),
+        );
+        let isolated_met_id = isolated_met.event_id.clone();
+        let isolated_met_line = format!("{}\n", serde_json::to_string(&isolated_met).unwrap());
+        let isolated_met_path = spool_replaying_path(&paths.metrics_path);
+        fs::write(&isolated_met_path, &isolated_met_line).unwrap();
+
+        // Step 1: Transient replay discovery failure while API is offline.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let offline_warns = Arc::new(CaptureSink::default());
+        let offline_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_secs(30),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_millis(500),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: DEFAULT_SPOOL_MAX_BYTES,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+        };
+        let failing_list_io = Arc::new(FailingListSpoolIo {
+            error_msg: "injected transient read_dir failure".to_string(),
+        });
+        let shipper_offline = TelemetryShipper::start_with_spool_io(
+            &offline_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            offline_warns.clone(),
+            corr.clone(),
+            failing_list_io,
+        )
+        .unwrap();
+
+        // Enqueue new live records and shut down while offline. Because replay discovery failed
+        // (PreservedIncomplete), shutdown must NOT write a new primary that would supersede and
+        // delete the unread isolated generation on the next restart.
+        shipper_offline.enqueue_event(&make_record(
+            LogLevel::Info,
+            events::WORK_CLAIMED,
+            "live-during-list-error",
+        ));
+        let mut live_met_labels = BTreeMap::new();
+        live_met_labels.insert("gen".to_string(), "live-during-list-error".to_string());
+        shipper_offline.enqueue_metric(&MetricRecord::counter(
+            METRIC_STAGE_DURATION_MS,
+            7.0,
+            live_met_labels,
+            Utc::now(),
+        ));
+        shipper_offline
+            .shutdown_and_flush(Duration::from_secs(2))
+            .await;
+
+        assert!(
+            !paths.events_path.exists(),
+            "offline shutdown after failed replay discovery must not create a new primary events spool"
+        );
+        assert!(
+            !paths.metrics_path.exists(),
+            "offline shutdown after failed replay discovery must not create a new primary metrics spool"
+        );
+        assert_eq!(
+            fs::read_to_string(&isolated_ev_path).unwrap(),
+            isolated_ev_line,
+            "unread isolated events generation must remain intact"
+        );
+        assert_eq!(
+            fs::read_to_string(&isolated_met_path).unwrap(),
+            isolated_met_line,
+            "unread isolated metrics generation must remain intact"
+        );
+
+        {
+            let warns = offline_warns.0.lock().unwrap();
+            assert_eq!(
+                warns
+                    .iter()
+                    .filter(|r| {
+                        r.event == events::TELEMETRY_SHIP_DROPPED
+                            && r.fields.get("reason") == Some(&json!("spool_list_error"))
+                    })
+                    .count(),
+                2,
+                "expected spool_list_error warnings for both events and metrics"
+            );
+            assert_eq!(
+                warns
+                    .iter()
+                    .filter(|r| {
+                        r.event == events::TELEMETRY_SHIP_DROPPED
+                            && r.fields.get("reason") == Some(&json!("spool_write_skipped"))
+                    })
+                    .count(),
+                2,
+                "expected spool_write_skipped warnings on shutdown for both events and metrics"
+            );
+        }
+
+        // Step 2: Directory listing and API recover — unread isolated generation must be replayed.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                delivered_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":1,\"duplicates\":0,\"rejected\":0}",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let recovery_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ..offline_cfg
+        };
+        let shipper_recovery = TelemetryShipper::start(
+            &recovery_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            corr,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect(
+                "isolated events and metrics must be recovered and delivered once listing succeeds",
+            )
+            .unwrap();
+        shipper_recovery
+            .shutdown_and_flush(Duration::from_secs(1))
+            .await;
+
+        let reqs = delivered.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let ev_req = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /v1/ingest/events "))
+            .expect("recovered events request");
+        assert!(ev_req.contains(&isolated_ev_id));
+        let met_req = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /v1/ingest/metrics "))
+            .expect("recovered metrics request");
+        assert!(met_req.contains(&isolated_met_id));
+
+        assert!(!paths.events_path.exists());
+        assert!(!paths.metrics_path.exists());
+        assert_eq!(
+            list_replaying_files_in_dir(&paths.events_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            list_replaying_files_in_dir(&paths.metrics_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    struct FailingRemoveSpoolIo {
+        error_msg: String,
+    }
+
+    impl SpoolIo for FailingRemoveSpoolIo {
+        fn open_regular_file(&self, path: &Path) -> Result<Box<dyn Read + Send>, SpoolOpenError> {
+            OsSpoolIo.open_regular_file(path)
+        }
+
+        fn write_atomic(&self, path: &Path, lines: &[&str]) -> io::Result<()> {
+            OsSpoolIo.write_atomic(path, lines)
+        }
+
+        fn remove_regular_file(&self, _path: &Path) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                self.error_msg.clone(),
+            ))
+        }
+
+        fn rename_regular_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            OsSpoolIo.rename_regular_file(from, to)
+        }
+
+        fn list_replaying_files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+            OsSpoolIo.list_replaying_files(path)
+        }
+
+        fn cleanup_stale_tmp_files(&self, path: &Path) {
+            OsSpoolIo.cleanup_stale_tmp_files(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_bounds_aggregate_storage_across_restarts_when_removals_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-oscar[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-remove-fail-bound".to_string(),
+            ..Default::default()
+        };
+        let paths = SpoolPaths::new(tmp.path(), &corr.repo, &corr.agent);
+        let pair_stem = spool_file_stem(&corr.repo, &corr.agent);
+
+        let sample_ev_len = serde_json::to_string(&make_record(
+            LogLevel::Info,
+            events::PR_OPENED,
+            "milestone-restart-9",
+        ))
+        .unwrap()
+        .len()
+            + 1;
+        let byte_cap = sample_ev_len * 2 + 40;
+
+        let base_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{dead_addr}"),
+            ingest_token: None,
+            batch_size: 10,
+            flush_interval: Duration::from_secs(30),
+            buffer_capacity: 16,
+            http_timeout: Duration::from_millis(500),
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            drop_warning_interval: Duration::from_secs(60),
+            spool_dir: Some(tmp.path().to_path_buf()),
+            spool_max_bytes: byte_cap,
+            spool_io_timeout: DEFAULT_SPOOL_IO_TIMEOUT,
+        };
+
+        let mut last_milestone_id = String::new();
+        // Simulate 5 consecutive offline restarts where writes and renames succeed but every
+        // `remove_regular_file` fails. Total pair files and aggregate bytes must stay strictly
+        // bounded (at most primary + 1 deterministic `.replaying` slot per endpoint).
+        for restart in 0..5 {
+            let warns = Arc::new(CaptureSink::default());
+            let failing_remove_io = Arc::new(FailingRemoveSpoolIo {
+                error_msg: format!("injected remove failure on restart {restart}"),
+            });
+            let shipper = TelemetryShipper::start_with_spool_io(
+                &base_cfg,
+                Arc::new(RwLock::new(SecretRedactor::new())),
+                warns.clone(),
+                corr.clone(),
+                failing_remove_io,
+            )
+            .unwrap();
+
+            let ms = make_record(
+                LogLevel::Info,
+                events::PR_OPENED,
+                &format!("milestone-restart-{restart}"),
+            );
+            last_milestone_id.clone_from(&ms.event_id);
+            shipper.enqueue_event(&ms);
+            shipper.enqueue_event(&make_record(
+                LogLevel::Info,
+                events::PROMPT_RENDERED,
+                &format!("non-ms-restart-{restart}"),
+            ));
+            let mut met_labels = BTreeMap::new();
+            met_labels.insert("restart".to_string(), restart.to_string());
+            shipper.enqueue_metric(&MetricRecord::counter(
+                METRIC_STAGE_DURATION_MS,
+                f64::from(restart + 1),
+                met_labels,
+                Utc::now(),
+            ));
+            shipper.shutdown_and_flush(Duration::from_secs(2)).await;
+
+            // Every restart after the first attempts to remove the retired replay slot and must
+            // report `spool_remove_error` rather than silently swallowing it.
+            if restart >= 1 {
+                let remove_warns = warns
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| {
+                        r.event == events::TELEMETRY_SHIP_DROPPED
+                            && r.fields.get("reason") == Some(&json!("spool_remove_error"))
+                    })
+                    .count();
+                assert!(
+                    remove_warns >= 2,
+                    "restart {restart} should report spool_remove_error for both events and metrics (got {remove_warns})"
+                );
+            }
+
+            let mut ev_files = 0usize;
+            let mut ev_bytes = 0u64;
+            let mut met_files = 0usize;
+            let mut met_bytes = 0u64;
+            for entry in fs::read_dir(tmp.path()).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.contains(&pair_stem) {
+                    continue;
+                }
+                let size = entry.metadata().unwrap().len();
+                if name.contains(".events.ndjson") {
+                    ev_files += 1;
+                    ev_bytes += size;
+                } else if name.contains(".metrics.ndjson") {
+                    met_files += 1;
+                    met_bytes += size;
+                }
+            }
+            assert!(
+                ev_files <= 2,
+                "restart {restart}: events spool file count ({ev_files}) must stay <= 2 (primary + 1 replay slot)"
+            );
+            assert!(
+                met_files <= 2,
+                "restart {restart}: metrics spool file count ({met_files}) must stay <= 2 (primary + 1 replay slot)"
+            );
+            let max_aggregate = u64::try_from(byte_cap).unwrap() * 2;
+            assert!(
+                ev_bytes <= max_aggregate,
+                "restart {restart}: aggregate events spool bytes ({ev_bytes}) must stay <= {max_aggregate}"
+            );
+            assert!(
+                met_bytes <= max_aggregate,
+                "restart {restart}: aggregate metrics spool bytes ({met_bytes}) must stay <= {max_aggregate}"
+            );
+        }
+
+        // Also verify startup reclamation reports `spool_remove_error` when a stale legacy
+        // `.replaying.<pid>.<seq>` file cannot be deleted alongside an active primary.
+        let legacy_name = format!(
+            "{}99999.1",
+            spool_replaying_legacy_prefix(&paths.events_path)
+        );
+        let legacy_path = tmp.path().join(legacy_name);
+        fs::write(&legacy_path, b"{\"legacy\":true}\n").unwrap();
+
+        let legacy_warns = Arc::new(CaptureSink::default());
+        let shipper_legacy = TelemetryShipper::start_with_spool_io(
+            &base_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            legacy_warns.clone(),
+            corr.clone(),
+            Arc::new(FailingRemoveSpoolIo {
+                error_msg: "injected legacy stale remove failure".to_string(),
+            }),
+        )
+        .unwrap();
+        shipper_legacy
+            .shutdown_and_flush(Duration::from_secs(2))
+            .await;
+        assert!(
+            legacy_warns.0.lock().unwrap().iter().any(|r| {
+                r.event == events::TELEMETRY_SHIP_DROPPED
+                    && r.fields.get("reason") == Some(&json!("spool_remove_error"))
+                    && r.fields
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("injected legacy stale remove failure"))
+            }),
+            "startup failure removing stale legacy replay file must emit spool_remove_error"
+        );
+
+        // Clean recovery once API and removals succeed: latest milestones replay and all files
+        // (including the legacy orphan) are reclaimed cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_srv = delivered.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap();
+                delivered_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"accepted\":2,\"duplicates\":0,\"rejected\":0}",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let recovery_cfg = TelemetryShipperConfig {
+            api_url: format!("http://{addr}"),
+            ..base_cfg
+        };
+        let shipper_online = TelemetryShipper::start(
+            &recovery_cfg,
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CaptureSink::default()),
+            corr,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("surviving spooled milestones and metrics should replay once API returns")
+            .unwrap();
+        shipper_online
+            .shutdown_and_flush(Duration::from_secs(1))
+            .await;
+
+        let reqs = delivered.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| r.contains(&last_milestone_id)),
+            "most recent milestone should survive bounded multi-restart outage"
+        );
+        assert!(!paths.events_path.exists());
+        assert!(!paths.metrics_path.exists());
+        assert!(!legacy_path.exists());
+        assert_eq!(
+            list_replaying_files_in_dir(&paths.events_path).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            list_replaying_files_in_dir(&paths.metrics_path).unwrap(),
             Vec::<PathBuf>::new()
         );
     }
