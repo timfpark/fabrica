@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 const HOLDER_METADATA_FILE: &str = "fabrica-holder";
 const OWNER_METADATA_DIR: &str = "fabrica-worktrees";
+const EPHEMERAL_BRANCH_MARKER: &str = "--fabrica-";
 
 /// Default Git branch name used when no repository default branch is specified or discoverable.
 pub const DEFAULT_BRANCH_NAME: &str = "main";
@@ -541,6 +542,7 @@ pub struct WorktreeGuard {
     repo_root: PathBuf,
     path: PathBuf,
     branch: Option<String>,
+    local_branch: Option<String>,
     base_sha: String,
     metadata_path: Option<PathBuf>,
     reaped_worktrees: Vec<ReapedWorktree>,
@@ -555,6 +557,7 @@ impl WorktreeGuard {
             repo_root,
             path,
             branch: None,
+            local_branch: None,
             base_sha,
             metadata_path: None,
             reaped_worktrees: Vec::new(),
@@ -568,6 +571,7 @@ impl WorktreeGuard {
         repo_root: PathBuf,
         path: PathBuf,
         branch: String,
+        local_branch: String,
         base_sha: String,
         reaped_worktrees: Vec<ReapedWorktree>,
     ) -> Self {
@@ -575,6 +579,7 @@ impl WorktreeGuard {
             repo_root,
             path,
             branch: Some(branch),
+            local_branch: Some(local_branch),
             base_sha,
             metadata_path: None,
             reaped_worktrees,
@@ -588,8 +593,14 @@ impl WorktreeGuard {
         &self.path
     }
 
+    /// Canonical remote target branch name (e.g. `issue/<n>-<slug>` or `<remote_branch>`).
     pub fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
+    }
+
+    /// Ephemeral local Git branch checked out in this worktree (e.g. `<branch>--fabrica-<id>`).
+    pub fn local_branch(&self) -> Option<&str> {
+        self.local_branch.as_deref()
     }
 
     /// Exact base commit SHA recorded when the worktree was created (used for Stage 3/5 invariants).
@@ -648,9 +659,9 @@ impl WorktreeGuard {
         }
 
         if self.branch_created
-            && let Some(branch) = &self.branch
+            && let Some(local_branch) = &self.local_branch
         {
-            let _ = run_git(&self.repo_root, &["branch", "-D", branch]);
+            let _ = run_git(&self.repo_root, &["branch", "-D", local_branch]);
         }
 
         if let Some(meta_path) = &self.metadata_path {
@@ -819,7 +830,7 @@ impl WorktreeManager {
 
         let mut guard =
             WorktreeGuard::armed_detached(self.repo_root.clone(), dir.clone(), String::new());
-        guard.metadata_path = self.write_owner_metadata(&dir, None, None)?;
+        guard.metadata_path = self.write_owner_metadata(&dir, None, None, None)?;
         guard.base_sha = run_git(&dir, &["rev-parse", "HEAD"])?;
         Ok(guard)
     }
@@ -843,12 +854,14 @@ impl WorktreeManager {
         self.create_detached_at_commit(head_sha, &format!("review-pr-{pr_number}"))
     }
 
-    /// Creates a dedicated `issue/<n>-<slug>` feature worktree from `origin/<default_branch>`
+    /// Creates a dedicated feature worktree from `origin/<default_branch>` targeting canonical
+    /// remote branch `issue/<n>-<slug>` on an ephemeral local branch (`<branch>--fabrica-<id>`)
     /// and records the exact `base_sha`.
     ///
-    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target branch
-    /// (dead PID or missing directory), while preserving live sibling-agent and unmanaged/human
-    /// worktrees or branches (returning [`WorktreeError::AlreadyExists`]).
+    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target canonical
+    /// branch (dead PID or missing directory), fails closed with [`WorktreeError::AlreadyExists`]
+    /// if a live Fabrica runner holds it, and leaves unmanaged/human worktrees and local branch
+    /// refs untouched without blocking setup.
     pub fn create_feature_worktree(
         &self,
         issue_number: u64,
@@ -864,32 +877,41 @@ impl WorktreeManager {
         let dir = self.unique_worktree_dir(&format!("issue-{issue_number}"));
 
         let reaped = self.resolve_or_reap_branch_conflict(&branch)?;
+        let local_branch = self.unique_ephemeral_branch(&branch);
         check_path_conflict(&dir)?;
 
         let dir_str = dir.display().to_string();
         if let Err(err) = run_git(
             &self.repo_root,
-            &["worktree", "add", "-b", &branch, &dir_str, &base_sha],
+            &["worktree", "add", "-b", &local_branch, &dir_str, &base_sha],
         ) {
-            return Err(self.classify_worktree_add_error(Some(&branch), &dir, err));
+            return Err(self.classify_worktree_add_error(Some(&local_branch), &dir, err));
         }
 
         let mut guard = WorktreeGuard::armed_branch(
             self.repo_root.clone(),
             dir.clone(),
             branch.clone(),
+            local_branch.clone(),
             base_sha,
             reaped,
         );
-        guard.metadata_path = self.write_owner_metadata(&dir, Some(&branch), Some(issue_number))?;
+        guard.metadata_path = self.write_owner_metadata(
+            &dir,
+            Some(&branch),
+            Some(&local_branch),
+            Some(issue_number),
+        )?;
         Ok(guard)
     }
 
-    /// Reconstructs a local worktree from a remote PR branch after a restart (Stage 1 / Stage 5).
+    /// Reconstructs a local worktree from a remote PR branch after a restart (Stage 1 / Stage 5)
+    /// on an ephemeral local branch (`<remote_branch>--fabrica-<id>`).
     ///
-    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target branch
-    /// (dead PID or missing directory), while preserving live sibling-agent and unmanaged/human
-    /// worktrees or branches (returning [`WorktreeError::AlreadyExists`]).
+    /// Automatically reaps a dead/orphaned Fabrica-owned worktree holding the target canonical
+    /// branch (dead PID or missing directory), fails closed with [`WorktreeError::AlreadyExists`]
+    /// if a live Fabrica runner holds it, and leaves unmanaged/human worktrees and local branch
+    /// refs untouched without blocking reconstruction.
     pub fn reconstruct_remote_pr_worktree(
         &self,
         remote_branch: &str,
@@ -911,6 +933,7 @@ impl WorktreeManager {
         let dir = self.unique_worktree_dir("pr-resume");
 
         let reaped = self.resolve_or_reap_branch_conflict(remote_branch)?;
+        let local_branch = self.unique_ephemeral_branch(remote_branch);
         check_path_conflict(&dir)?;
 
         let dir_str = dir.display().to_string();
@@ -921,23 +944,29 @@ impl WorktreeManager {
                 "add",
                 "--track",
                 "-b",
-                remote_branch,
+                &local_branch,
                 &dir_str,
                 &remote_ref,
             ],
         ) {
-            return Err(self.classify_worktree_add_error(Some(remote_branch), &dir, err));
+            return Err(self.classify_worktree_add_error(Some(&local_branch), &dir, err));
         }
 
         let mut guard = WorktreeGuard::armed_branch(
             self.repo_root.clone(),
             dir.clone(),
             remote_branch.to_string(),
+            local_branch.clone(),
             String::new(),
             reaped,
         );
         let issue_number = parse_issue_number_from_branch(remote_branch);
-        guard.metadata_path = self.write_owner_metadata(&dir, Some(remote_branch), issue_number)?;
+        guard.metadata_path = self.write_owner_metadata(
+            &dir,
+            Some(remote_branch),
+            Some(&local_branch),
+            issue_number,
+        )?;
         let default_remote_ref = origin_branch_ref(&self.default_branch);
         guard.base_sha = run_git(&dir, &["merge-base", &default_remote_ref, "HEAD"])
             .or_else(|_| run_git(&dir, &["rev-parse", "HEAD"]))?;
@@ -948,6 +977,7 @@ impl WorktreeManager {
         &self,
         worktree_path: &Path,
         branch: Option<&str>,
+        local_branch: Option<&str>,
         issue_number: Option<u64>,
     ) -> Result<Option<PathBuf>, WorktreeError> {
         let Some(holder) = &self.holder else {
@@ -964,6 +994,7 @@ impl WorktreeManager {
             run_id: holder.run_id.clone(),
             worktree_path: canonicalize_best_effort(worktree_path),
             branch: branch.map(ToString::to_string),
+            local_branch: local_branch.map(ToString::to_string),
             issue_number,
             created_at: Utc::now(),
         };
@@ -1052,11 +1083,12 @@ impl WorktreeManager {
         }
         let _ = run_git(&self.repo_root, &["worktree", "prune"]);
 
-        if let Some(branch) = &meta.branch
-            && find_worktree_for_branch(&self.repo_root, branch).is_none()
-            && local_branch_exists(&self.repo_root, branch)
+        let branch_to_delete = meta.local_branch.as_deref().or(meta.branch.as_deref());
+        if let Some(local_branch) = branch_to_delete
+            && find_worktree_for_branch(&self.repo_root, local_branch).is_none()
+            && local_branch_exists(&self.repo_root, local_branch)
         {
-            let _ = run_git(&self.repo_root, &["branch", "-D", branch]);
+            let _ = run_git(&self.repo_root, &["branch", "-D", local_branch]);
         }
 
         if let Some(path) = meta_file {
@@ -1084,115 +1116,110 @@ impl WorktreeManager {
         &self,
         branch: &str,
     ) -> Result<Vec<ReapedWorktree>, WorktreeError> {
-        let mut reaped = Vec::new();
+        let worktrees = list_worktree_branches(&self.repo_root);
+        let mut candidates: Vec<(Option<PathBuf>, WorktreeOwnerMetadata)> = Vec::new();
 
-        if let Some(existing_path) = find_worktree_for_branch(&self.repo_root, branch) {
-            if paths_equivalent(&existing_path, &self.repo_root) {
-                return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
-                    branch: Some(branch.to_string()),
-                    existing_worktree_path: Some(existing_path.clone()),
-                    owner: None,
-                    detail: format!(
-                        "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: unknown); left untouched",
-                        existing_path.display()
-                    ),
-                })));
+        // 1. Collect Fabrica JSON owner metadata records matching this canonical branch.
+        for (meta_path, mut meta) in self.load_all_owner_metadata() {
+            let matched_wt_branch = worktrees
+                .iter()
+                .find(|(wt_path, _)| paths_equivalent(wt_path, &meta.worktree_path))
+                .map(|(_, wt_branch)| wt_branch.as_str());
+
+            let matches_canonical = meta.branch.as_deref() == Some(branch)
+                || meta
+                    .local_branch
+                    .as_deref()
+                    .map(canonical_branch_from_local)
+                    == Some(branch)
+                || matched_wt_branch.map(canonical_branch_from_local) == Some(branch);
+
+            if !matches_canonical {
+                continue;
             }
 
-            let matched = self
-                .load_all_owner_metadata()
-                .into_iter()
-                .find(|(_, meta)| paths_equivalent(&meta.worktree_path, &existing_path));
+            if meta.branch.is_none() {
+                meta.branch = Some(branch.to_string());
+            }
+            if meta.local_branch.is_none()
+                && let Some(wt_branch) = matched_wt_branch
+            {
+                meta.local_branch = Some(wt_branch.to_string());
+            }
+            candidates.push((Some(meta_path), meta));
+        }
 
-            let fallback_meta = if matched.is_none() {
-                read_worktree_holder(&existing_path).map(|holder| WorktreeOwnerMetadata {
-                    agent: holder.agent_login,
-                    pid: holder.pid,
-                    run_id: holder.run_id,
-                    worktree_path: existing_path.clone(),
-                    branch: Some(branch.to_string()),
-                    issue_number: parse_issue_number_from_branch(branch),
-                    created_at: Utc::now(),
-                })
-            } else {
-                None
-            };
-
-            let owner_record = matched
-                .map(|(p, mut m)| {
-                    if m.branch.is_none() {
-                        m.branch = Some(branch.to_string());
-                    }
-                    (Some(p), m)
-                })
-                .or_else(|| fallback_meta.map(|m| (None, m)));
-
-            if let Some((meta_file, meta)) = owner_record {
-                if let Some(reason) = self.classify_reap_reason(&meta) {
-                    let entry = self.reap_worktree_entry(meta_file.as_deref(), &meta, reason)?;
-                    reaped.push(entry);
-                } else {
-                    let holder = meta.to_holder();
-                    let detail = format!(
-                        "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: {}); left untouched",
-                        existing_path.display(),
-                        holder.display_summary()
-                    );
-                    return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
+        // 2. Fallback to `<git-dir>/fabrica-holder` on active worktrees whose checked-out branch
+        //    maps to this canonical branch when JSON owner metadata is absent. Unmanaged/human
+        //    worktrees (no metadata and no holder, or the main repo root) are left untouched.
+        for (wt_path, wt_branch) in &worktrees {
+            if paths_equivalent(wt_path, &self.repo_root) {
+                continue;
+            }
+            if canonical_branch_from_local(wt_branch) != branch {
+                continue;
+            }
+            if candidates
+                .iter()
+                .any(|(_, meta)| paths_equivalent(&meta.worktree_path, wt_path))
+            {
+                continue;
+            }
+            if let Some(holder) = read_worktree_holder(wt_path) {
+                candidates.push((
+                    None,
+                    WorktreeOwnerMetadata {
+                        agent: holder.agent_login,
+                        pid: holder.pid,
+                        run_id: holder.run_id,
+                        worktree_path: wt_path.clone(),
                         branch: Some(branch.to_string()),
-                        existing_worktree_path: Some(existing_path),
-                        owner: Some(holder),
-                        detail,
-                    })));
-                }
+                        local_branch: Some(wt_branch.clone()),
+                        issue_number: parse_issue_number_from_branch(branch),
+                        created_at: Utc::now(),
+                    },
+                ));
+            }
+        }
+
+        // 3. Fail closed if any live Fabrica runner holds a worktree for this canonical branch.
+        let mut reapable: Vec<(Option<PathBuf>, WorktreeOwnerMetadata, WorktreeReapReason)> =
+            Vec::new();
+        for (meta_file, meta) in candidates {
+            if let Some(reason) = self.classify_reap_reason(&meta) {
+                reapable.push((meta_file, meta, reason));
             } else {
+                let holder = meta.to_holder();
                 let detail = format!(
-                    "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: unknown); left untouched",
-                    existing_path.display()
+                    "pre-existing branch '{branch}' is already checked out at worktree '{}' (owner: {}); left untouched",
+                    meta.worktree_path.display(),
+                    holder.display_summary()
                 );
                 return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
                     branch: Some(branch.to_string()),
-                    existing_worktree_path: Some(existing_path),
-                    owner: None,
+                    existing_worktree_path: Some(meta.worktree_path),
+                    owner: Some(holder),
                     detail,
                 })));
             }
         }
 
-        if local_branch_exists(&self.repo_root, branch) {
-            let matched = self
-                .load_all_owner_metadata()
-                .into_iter()
-                .find(|(_, meta)| meta.branch.as_deref() == Some(branch));
-
-            if let Some((meta_file, meta)) = matched {
-                if let Some(reason) = self.classify_reap_reason(&meta) {
-                    let entry = self.reap_worktree_entry(Some(&meta_file), &meta, reason)?;
-                    reaped.push(entry);
-                } else {
-                    let holder = meta.to_holder();
-                    let detail = format!(
-                        "pre-existing local branch '{branch}' already exists (owner: {}); left untouched",
-                        holder.display_summary()
-                    );
-                    return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
-                        branch: Some(branch.to_string()),
-                        existing_worktree_path: Some(meta.worktree_path),
-                        owner: Some(holder),
-                        detail,
-                    })));
+        // 4. Reap all dead/orphaned Fabrica-owned entries for this canonical branch.
+        let mut reaped = Vec::new();
+        let mut reaped_paths: Vec<PathBuf> = Vec::new();
+        for (meta_file, meta, reason) in reapable {
+            if reaped_paths
+                .iter()
+                .any(|p| paths_equivalent(p, &meta.worktree_path))
+            {
+                if let Some(path) = meta_file {
+                    let _ = std::fs::remove_file(path);
                 }
-            } else {
-                let detail = format!(
-                    "pre-existing local branch '{branch}' already exists (no attached worktree, owner: unknown); left untouched"
-                );
-                return Err(WorktreeError::AlreadyExists(Box::new(WorktreeConflict {
-                    branch: Some(branch.to_string()),
-                    existing_worktree_path: None,
-                    owner: None,
-                    detail,
-                })));
+                continue;
             }
+            let entry = self.reap_worktree_entry(meta_file.as_deref(), &meta, reason)?;
+            reaped_paths.push(meta.worktree_path);
+            reaped.push(entry);
         }
 
         Ok(reaped)
@@ -1267,6 +1294,32 @@ impl WorktreeManager {
         let short_id = &Uuid::new_v4().simple().to_string()[..8];
         self.base_dir.join(format!("{safe_prefix}-{short_id}"))
     }
+
+    fn unique_ephemeral_branch(&self, canonical_branch: &str) -> String {
+        for _ in 0..8 {
+            let candidate = ephemeral_local_branch_name(canonical_branch);
+            if !local_branch_exists(&self.repo_root, &candidate) {
+                return candidate;
+            }
+        }
+        ephemeral_local_branch_name(canonical_branch)
+    }
+}
+
+fn ephemeral_local_branch_name(canonical_branch: &str) -> String {
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    format!("{canonical_branch}{EPHEMERAL_BRANCH_MARKER}{short_id}")
+}
+
+fn canonical_branch_from_local(local_branch: &str) -> &str {
+    if let Some((prefix, suffix)) = local_branch.rsplit_once(EPHEMERAL_BRANCH_MARKER)
+        && !prefix.is_empty()
+        && suffix.len() == 8
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return prefix;
+    }
+    local_branch
 }
 
 fn check_path_conflict(dir: &Path) -> Result<(), WorktreeError> {
@@ -1331,24 +1384,34 @@ fn local_branch_exists(repo_root: &Path, branch: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Option<PathBuf> {
-    let porcelain = run_git_raw(repo_root, &["worktree", "list", "--porcelain"]).ok()?;
-    let target_ref = format!("refs/heads/{branch}");
+fn list_worktree_branches(repo_root: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(porcelain) = run_git_raw(repo_root, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
     let mut current_path: Option<PathBuf> = None;
 
     for line in porcelain.lines() {
         if let Some(path_str) = line.strip_prefix("worktree ") {
             current_path = Some(PathBuf::from(path_str.trim()));
         } else if let Some(branch_ref) = line.strip_prefix("branch ") {
-            if branch_ref.trim() == target_ref {
-                return current_path;
+            if let Some(short_branch) = branch_ref.trim().strip_prefix("refs/heads/")
+                && let Some(path) = current_path.take()
+            {
+                entries.push((path, short_branch.to_string()));
             }
         } else if line.trim().is_empty() {
             current_path = None;
         }
     }
 
-    None
+    entries
+}
+
+fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Option<PathBuf> {
+    list_worktree_branches(repo_root)
+        .into_iter()
+        .find_map(|(path, wt_branch)| (wt_branch == branch).then_some(path))
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -1443,27 +1506,35 @@ mod tests {
             let guard = mgr.create_feature_worktree(8, "Bootstrap runner").unwrap();
             assert_eq!(guard.base_sha(), main_sha);
             assert_eq!(guard.branch(), Some("issue/8-bootstrap-runner"));
+            let local_branch_name = guard.local_branch().unwrap().to_string();
+            assert!(
+                local_branch_name.starts_with("issue/8-bootstrap-runner--fabrica-"),
+                "expected ephemeral local branch suffix, got {local_branch_name}"
+            );
+            assert_ne!(local_branch_name, "issue/8-bootstrap-runner");
+            assert_eq!(
+                git(guard.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+                local_branch_name
+            );
             std::fs::write(guard.path().join("hello.txt"), "hi\n").unwrap();
             git(guard.path(), &["add", "hello.txt"]);
             git(guard.path(), &["commit", "-m", "feat: add hello"]);
-            git(
-                guard.path(),
-                &["push", "-u", "origin", "issue/8-bootstrap-runner"],
-            );
+            push_branch_with_token(guard.path(), "issue/8-bootstrap-runner", None).unwrap();
             let pr_sha = git(guard.path(), &["rev-parse", "HEAD"]);
             let branch_name = guard.branch().unwrap().to_string();
             let wt_path = guard.path().to_path_buf();
             guard.cleanup().unwrap();
             assert!(!wt_path.exists());
-            let branches = git(&clone, &["branch", "--list", &branch_name]);
+            let branches = git(&clone, &["branch", "--list", &local_branch_name]);
             assert!(
                 branches.is_empty(),
-                "local branch must be deleted on cleanup"
+                "ephemeral local branch must be deleted on cleanup"
             );
 
             // 4. Stage 4 detached worktree at exact PR headRefOid
             let review_guard = mgr.create_detached_at_commit(&pr_sha, "stage4").unwrap();
             assert_eq!(review_guard.base_sha(), pr_sha);
+            assert_eq!(review_guard.local_branch(), None);
             review_guard.verify_clean_and_at_sha(&pr_sha).unwrap();
             review_guard.cleanup().unwrap();
 
@@ -1473,11 +1544,17 @@ mod tests {
         // 5. Reconstruct remote PR branch worktree after simulated restart
         let resumed = mgr.reconstruct_remote_pr_worktree(&pr_branch).unwrap();
         assert_eq!(resumed.branch(), Some(pr_branch.as_str()));
+        let resumed_local_branch = resumed.local_branch().unwrap().to_string();
+        assert!(resumed_local_branch.starts_with(&format!("{pr_branch}--fabrica-")));
         assert_eq!(resumed.base_sha(), main_sha);
         assert!(resumed.path().join("hello.txt").exists());
         let resumed_path = resumed.path().to_path_buf();
         resumed.cleanup().unwrap();
         assert!(!resumed_path.exists());
+        assert_eq!(
+            git(&clone, &["branch", "--list", &resumed_local_branch]),
+            ""
+        );
     }
 
     #[test]
@@ -1507,7 +1584,7 @@ mod tests {
         git(feat.path(), &["commit", "-m", "feat: add shared"]);
         let feat_sha = current_head_sha(feat.path()).unwrap();
         let feat_branch = feat.branch().unwrap().to_string();
-        git(feat.path(), &["push", "-u", "origin", &feat_branch]);
+        push_branch_with_token(feat.path(), &feat_branch, None).unwrap();
 
         // Stage 4 detached review worktree + PR diff snapshot
         let review = mgr
@@ -1611,6 +1688,7 @@ mod tests {
             .unwrap();
         let beta_path = beta_wt.path().to_path_buf();
         let beta_branch = beta_wt.branch().unwrap().to_string();
+        let beta_local_branch = beta_wt.local_branch().unwrap().to_string();
 
         // Owner metadata lives outside the tracked working tree, so the worktree stays clean.
         beta_wt.verify_clean_and_at_sha(beta_wt.base_sha()).unwrap();
@@ -1651,7 +1729,7 @@ mod tests {
             "// beta live work\n"
         );
         assert!(
-            !git(&clone, &["branch", "--list", &beta_branch]).is_empty(),
+            !git(&clone, &["branch", "--list", &beta_local_branch]).is_empty(),
             "peer local branch must survive"
         );
 
@@ -1708,6 +1786,7 @@ mod tests {
             .unwrap();
         let dead_alpha_path = dead_alpha_wt.path().to_path_buf();
         let dead_alpha_branch = dead_alpha_wt.branch().unwrap().to_string();
+        let dead_alpha_local_branch = dead_alpha_wt.local_branch().unwrap().to_string();
         std::mem::forget(dead_alpha_wt); // Simulate SIGKILL (Drop never runs).
 
         // 2. Another crashed sibling agent (agent-beta) also has a dead worktree.
@@ -1726,7 +1805,7 @@ mod tests {
             .create_feature_worktree(91, "Crashed beta work")
             .unwrap();
         let dead_beta_path = dead_beta_wt.path().to_path_buf();
-        let dead_beta_branch = dead_beta_wt.branch().unwrap().to_string();
+        let dead_beta_local_branch = dead_beta_wt.local_branch().unwrap().to_string();
         std::mem::forget(dead_beta_wt);
 
         // 3. A live worktree for agent-alpha also exists (must be preserved).
@@ -1761,13 +1840,19 @@ mod tests {
         assert_eq!(reaped[0].reason, WorktreeReapReason::DeadPid);
 
         assert!(!dead_alpha_path.exists());
-        assert_eq!(git(&clone, &["branch", "--list", &dead_alpha_branch]), "");
+        assert_eq!(
+            git(&clone, &["branch", "--list", &dead_alpha_local_branch]),
+            ""
+        );
         assert!(live_alpha_path.exists(), "live own worktree must survive");
         assert!(
             dead_beta_path.exists(),
             "sibling worktree must not be reaped by another agent's startup pass"
         );
-        assert_ne!(git(&clone, &["branch", "--list", &dead_beta_branch]), "");
+        assert_ne!(
+            git(&clone, &["branch", "--list", &dead_beta_local_branch]),
+            ""
+        );
 
         // Cleanup live_alpha_wt and let beta's startup pass reap dead_beta_wt.
         live_alpha_wt.cleanup().unwrap();
@@ -1775,7 +1860,10 @@ mod tests {
         let beta_reaped = restarted_beta.reap_stale_own_worktrees().unwrap();
         assert_eq!(beta_reaped.len(), 1);
         assert!(!dead_beta_path.exists());
-        assert_eq!(git(&clone, &["branch", "--list", &dead_beta_branch]), "");
+        assert_eq!(
+            git(&clone, &["branch", "--list", &dead_beta_local_branch]),
+            ""
+        );
     }
 
     #[test]
@@ -1891,10 +1979,11 @@ mod tests {
             .create_feature_worktree(96, "Reconstruct after crash")
             .unwrap();
         let pr_branch = seed_wt.branch().unwrap().to_string();
+        let seed_local_branch = seed_wt.local_branch().unwrap().to_string();
         std::fs::write(seed_wt.path().join("pr.txt"), "pushed\n").unwrap();
         git(seed_wt.path(), &["add", "pr.txt"]);
         git(seed_wt.path(), &["commit", "-m", "feat: pushed commit"]);
-        git(seed_wt.path(), &["push", "-u", "origin", &pr_branch]);
+        push_branch_with_token(seed_wt.path(), &pr_branch, None).unwrap();
         let seed_path = seed_wt.path().to_path_buf();
         // Simulate SIGKILL leaving seed_wt + branch + metadata behind.
         std::mem::forget(seed_wt);
@@ -1917,6 +2006,7 @@ mod tests {
             .reconstruct_remote_pr_worktree(&pr_branch)
             .unwrap();
         assert!(!seed_path.exists());
+        assert_eq!(git(&clone, &["branch", "--list", &seed_local_branch]), "");
         assert_eq!(resumed_wt.branch(), Some(pr_branch.as_str()));
         assert_eq!(resumed_wt.reaped_worktrees().len(), 1);
         assert_eq!(
@@ -1927,6 +2017,7 @@ mod tests {
 
         // Now simulate missing-directory orphan (even if PID is live, directory vanished!).
         let vanished_path = resumed_wt.path().to_path_buf();
+        let vanished_local_branch = resumed_wt.local_branch().unwrap().to_string();
         std::mem::forget(resumed_wt);
         std::fs::remove_dir_all(&vanished_path).unwrap();
         git(&clone, &["worktree", "prune"]);
@@ -1934,6 +2025,10 @@ mod tests {
         let resumed_again = resumed_mgr
             .reconstruct_remote_pr_worktree(&pr_branch)
             .unwrap();
+        assert_eq!(
+            git(&clone, &["branch", "--list", &vanished_local_branch]),
+            ""
+        );
         assert_eq!(resumed_again.reaped_worktrees().len(), 1);
         assert_eq!(
             resumed_again.reaped_worktrees()[0].reason,
@@ -1962,6 +2057,7 @@ mod tests {
             ],
         );
         std::fs::write(human_wt.join("notes.txt"), "human wip\n").unwrap();
+        let human_head = git(&human_wt, &["rev-parse", "HEAD"]);
 
         let agent_mgr = WorktreeManager::new(
             &clone,
@@ -1977,17 +2073,28 @@ mod tests {
         // Even if PID liveness returned false for everything, unmanaged worktrees have no metadata.
         .with_pid_liveness_check(|_| false);
 
-        let err = agent_mgr
+        // Agent succeeds on an ephemeral local branch without colliding with or touching human_wt.
+        let agent_wt = agent_mgr
             .create_feature_worktree(97, "Human worktree")
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            WorktreeError::AlreadyExists(ref conflict) if conflict.owner.is_none()
-        ));
+            .unwrap();
+        assert_eq!(agent_wt.branch(), Some(branch.as_str()));
+        let agent_local_branch = agent_wt.local_branch().unwrap().to_string();
+        assert!(agent_local_branch.starts_with(&format!("{branch}--fabrica-")));
+        assert_ne!(agent_local_branch, branch);
+        assert_eq!(agent_wt.reaped_worktrees(), []);
+
+        // Cleanup removes only the agent's ephemeral local branch, leaving human worktree untouched.
+        agent_wt.cleanup().unwrap();
+        assert_eq!(git(&clone, &["branch", "--list", &agent_local_branch]), "");
         assert!(human_wt.exists());
         assert_eq!(
             std::fs::read_to_string(human_wt.join("notes.txt")).unwrap(),
             "human wip\n"
+        );
+        assert_eq!(git(&human_wt, &["rev-parse", "HEAD"]), human_head);
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("refs/heads/{branch}")]),
+            human_head
         );
         git(
             &clone,
@@ -2017,34 +2124,34 @@ mod tests {
         git(&clone, &["push", "-u", "origin", &branch]);
         git(&clone, &["checkout", "main"]);
 
-        // 1. create_feature_worktree must fail without deleting the human's local branch.
-        let setup_err = mgr
-            .create_feature_worktree(74, "human local work")
-            .unwrap_err();
-        assert!(matches!(
-            setup_err,
-            WorktreeError::AlreadyExists(ref conflict)
-                if conflict.branch.as_deref() == Some(branch.as_str())
-                    && conflict.existing_worktree_path.is_none()
-        ));
+        // 1. create_feature_worktree succeeds on an ephemeral local branch and leaves human ref untouched.
+        let setup_local_branch = {
+            let setup_wt = mgr.create_feature_worktree(74, "human local work").unwrap();
+            assert_eq!(setup_wt.branch(), Some(branch.as_str()));
+            let local = setup_wt.local_branch().unwrap().to_string();
+            assert!(local.starts_with(&format!("{branch}--fabrica-")));
+            assert_ne!(local, branch);
+            local
+        }; // RAII Drop cleanup
+        assert_eq!(git(&clone, &["branch", "--list", &setup_local_branch]), "");
         assert_eq!(
             git(&clone, &["rev-parse", &format!("refs/heads/{branch}")]),
             human_sha,
-            "human local branch must remain untouched after failed create_feature_worktree"
+            "human local branch must remain untouched after create_feature_worktree cleanup"
         );
 
-        // 2. reconstruct_remote_pr_worktree must also fail without deleting the local branch.
-        let recon_err = mgr.reconstruct_remote_pr_worktree(&branch).unwrap_err();
-        assert!(matches!(
-            recon_err,
-            WorktreeError::AlreadyExists(ref conflict)
-                if conflict.branch.as_deref() == Some(branch.as_str())
-                    && conflict.existing_worktree_path.is_none()
-        ));
+        // 2. reconstruct_remote_pr_worktree also succeeds and leaves human local branch untouched.
+        let recon_wt = mgr.reconstruct_remote_pr_worktree(&branch).unwrap();
+        assert_eq!(recon_wt.branch(), Some(branch.as_str()));
+        let recon_local_branch = recon_wt.local_branch().unwrap().to_string();
+        assert!(recon_local_branch.starts_with(&format!("{branch}--fabrica-")));
+        assert!(recon_wt.path().join("human.txt").exists());
+        recon_wt.cleanup().unwrap();
+        assert_eq!(git(&clone, &["branch", "--list", &recon_local_branch]), "");
         assert_eq!(
             git(&clone, &["rev-parse", &format!("refs/heads/{branch}")]),
             human_sha,
-            "human local branch must remain untouched after failed reconstruct_remote_pr_worktree"
+            "human local branch must remain untouched after reconstruct_remote_pr_worktree cleanup"
         );
     }
 
@@ -2070,7 +2177,7 @@ mod tests {
             .create_feature_worktree(97, "Container restart feature")
             .unwrap();
         let crashed_feature_path = crashed_feature.path().to_path_buf();
-        let crashed_feature_branch = crashed_feature.branch().unwrap().to_string();
+        let crashed_feature_local_branch = crashed_feature.local_branch().unwrap().to_string();
         std::mem::forget(crashed_feature);
 
         let crashed_detached = crashed_mgr
@@ -2120,7 +2227,7 @@ mod tests {
         assert!(!crashed_feature_path.exists());
         assert!(!crashed_detached_path.exists());
         assert_eq!(
-            git(&clone, &["branch", "--list", &crashed_feature_branch]),
+            git(&clone, &["branch", "--list", &crashed_feature_local_branch]),
             ""
         );
         assert!(
@@ -2195,7 +2302,7 @@ mod tests {
         std::fs::write(orphaned_pr.path().join("pr.txt"), "pushed\n").unwrap();
         git(orphaned_pr.path(), &["add", "pr.txt"]);
         git(orphaned_pr.path(), &["commit", "-m", "feat: pushed pr"]);
-        git(orphaned_pr.path(), &["push", "-u", "origin", &pr_branch]);
+        push_branch_with_token(orphaned_pr.path(), &pr_branch, None).unwrap();
         let orphaned_pr_path = orphaned_pr.path().to_path_buf();
         std::mem::forget(orphaned_pr);
 
@@ -2216,6 +2323,7 @@ mod tests {
             .create_feature_worktree(100, "Holder fallback reap")
             .unwrap();
         let fallback_orphan_path = fallback_orphan.path().to_path_buf();
+        let fallback_orphan_local_branch = fallback_orphan.local_branch().unwrap().to_string();
         std::mem::forget(fallback_orphan);
 
         let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
@@ -2227,6 +2335,10 @@ mod tests {
             .create_feature_worktree(100, "Holder fallback reap")
             .unwrap();
         assert!(!fallback_orphan_path.exists());
+        assert_eq!(
+            git(&clone, &["branch", "--list", &fallback_orphan_local_branch]),
+            ""
+        );
         assert_eq!(recovered_fallback.reaped_worktrees().len(), 1);
         assert_eq!(
             recovered_fallback.reaped_worktrees()[0].reason,
@@ -2374,7 +2486,7 @@ mod tests {
         std::fs::write(feat.path().join("feature.txt"), "feature\n").unwrap();
         git(feat.path(), &["add", "feature.txt"]);
         git(feat.path(), &["commit", "-m", "feat: add feature"]);
-        git(feat.path(), &["push", "-u", "origin", &pr_branch]);
+        push_branch_with_token(feat.path(), &pr_branch, None).unwrap();
         let pr_sha = git(feat.path(), &["rev-parse", "HEAD"]);
         feat.cleanup().unwrap();
 
@@ -2563,7 +2675,7 @@ mod tests {
         git(seed_wt.path(), &["add", "change.txt"]);
         git(seed_wt.path(), &["commit", "-m", "feat: synthetic change"]);
         let pr_sha = git(seed_wt.path(), &["rev-parse", "HEAD"]);
-        git(seed_wt.path(), &["push", "-u", "origin", &pr_branch]);
+        push_branch_with_token(seed_wt.path(), &pr_branch, None).unwrap();
         seed_wt.cleanup().unwrap();
 
         // 1. Without a token provider (local bare remote fallback), fetches succeed cleanly.
@@ -2603,5 +2715,296 @@ mod tests {
         let resumed = mgr.reconstruct_remote_pr_worktree(&pr_branch).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         resumed.cleanup().unwrap();
+    }
+
+    #[test]
+    fn reconstruct_remote_pr_worktree_and_push_succeed_alongside_human_checkout() {
+        let (tmp, origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let agent_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "alpha-run-402".to_string(),
+            pid: std::process::id(),
+        });
+
+        // 1. Seed a remote PR branch on origin.
+        let pr_branch = {
+            let seed_wt = agent_mgr
+                .create_feature_worktree(402, "pr checkout collision")
+                .unwrap();
+            let branch = seed_wt.branch().unwrap().to_string();
+            std::fs::write(seed_wt.path().join("pr.txt"), "v1\n").unwrap();
+            git(seed_wt.path(), &["add", "pr.txt"]);
+            git(seed_wt.path(), &["commit", "-m", "feat: v1"]);
+            push_branch_with_token(seed_wt.path(), &branch, None).unwrap();
+            seed_wt.cleanup().unwrap();
+            branch
+        };
+
+        // 2. Human checks out `refs/heads/<pr_branch>` into an unmanaged worktree.
+        let human_wt = wt_root.path().join("human-pr-review");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--track",
+                "-b",
+                &pr_branch,
+                &human_wt.display().to_string(),
+                &format!("refs/remotes/origin/{pr_branch}"),
+            ],
+        );
+        std::fs::write(human_wt.join("review-notes.txt"), "human review wip\n").unwrap();
+        let human_head_sha = git(&human_wt, &["rev-parse", "HEAD"]);
+
+        // 3. Agent reconstructs the PR worktree and pushes a new commit cleanly.
+        let ephemeral_branch = {
+            let recon = agent_mgr
+                .reconstruct_remote_pr_worktree(&pr_branch)
+                .unwrap();
+            assert_eq!(recon.branch(), Some(pr_branch.as_str()));
+            let local_branch = recon.local_branch().unwrap().to_string();
+            assert!(local_branch.starts_with(&format!("{pr_branch}--fabrica-")));
+            assert_ne!(local_branch, pr_branch);
+            assert_eq!(
+                git(recon.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+                local_branch
+            );
+
+            std::fs::write(recon.path().join("pr.txt"), "v2 from agent\n").unwrap();
+            git(recon.path(), &["add", "pr.txt"]);
+            git(
+                recon.path(),
+                &["commit", "-m", "fix: address review feedback"],
+            );
+            let v2_sha = git(recon.path(), &["rev-parse", "HEAD"]);
+            push_branch_with_token(recon.path(), &pr_branch, None).unwrap();
+
+            assert_eq!(
+                git(
+                    &origin,
+                    &[
+                        "--git-dir=.",
+                        "rev-parse",
+                        &format!("refs/heads/{pr_branch}")
+                    ]
+                ),
+                v2_sha,
+                "push_branch_with_token must advance origin/<remote_branch> from ephemeral local branch"
+            );
+
+            // 4. Non-force push safety: if someone else advances origin/<pr_branch>, agent push fails.
+            let human_clone = tmp.path().join("human-pusher");
+            git(
+                tmp.path(),
+                &[
+                    "clone",
+                    &origin.display().to_string(),
+                    &human_clone.display().to_string(),
+                ],
+            );
+            git(&human_clone, &["config", "user.name", "Synthetic Human"]);
+            git(
+                &human_clone,
+                &["config", "user.email", "human@example.invalid"],
+            );
+            git(
+                &human_clone,
+                &["checkout", "-b", &pr_branch, &format!("origin/{pr_branch}")],
+            );
+            std::fs::write(human_clone.join("human_push.txt"), "newer remote commit\n").unwrap();
+            git(&human_clone, &["add", "human_push.txt"]);
+            git(
+                &human_clone,
+                &["commit", "-m", "feat: human push on remote"],
+            );
+            let remote_head_sha = git(&human_clone, &["rev-parse", "HEAD"]);
+            git(&human_clone, &["push", "origin", &pr_branch]);
+
+            std::fs::write(recon.path().join("diverged.txt"), "agent diverged\n").unwrap();
+            git(recon.path(), &["add", "diverged.txt"]);
+            git(recon.path(), &["commit", "-m", "feat: diverged commit"]);
+            let push_err = push_branch_with_token(recon.path(), &pr_branch, None).unwrap_err();
+            assert!(matches!(push_err, WorktreeError::GitCommand { .. }));
+            assert_eq!(
+                git(
+                    &origin,
+                    &[
+                        "--git-dir=.",
+                        "rev-parse",
+                        &format!("refs/heads/{pr_branch}")
+                    ]
+                ),
+                remote_head_sha,
+                "non-force push must never overwrite newer remote commits"
+            );
+
+            local_branch
+        }; // RAII Drop removes worktree and ephemeral local branch.
+
+        // 5. Ephemeral branch is deleted; human worktree, WIP file, HEAD, and ref remain untouched.
+        assert_eq!(git(&clone, &["branch", "--list", &ephemeral_branch]), "");
+        assert!(human_wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(human_wt.join("review-notes.txt")).unwrap(),
+            "human review wip\n"
+        );
+        assert_eq!(git(&human_wt, &["rev-parse", "HEAD"]), human_head_sha);
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("refs/heads/{pr_branch}")]),
+            human_head_sha
+        );
+
+        // 6. Also verify coexistence when the human checked out `<pr_branch>` in the main repo root.
+        git(
+            &clone,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &human_wt.display().to_string(),
+            ],
+        );
+        git(&clone, &["checkout", &pr_branch]);
+        let recon_main_checkout = agent_mgr
+            .reconstruct_remote_pr_worktree(&pr_branch)
+            .unwrap();
+        assert_eq!(recon_main_checkout.branch(), Some(pr_branch.as_str()));
+        let main_checkout_local = recon_main_checkout.local_branch().unwrap().to_string();
+        recon_main_checkout.cleanup().unwrap();
+        assert_eq!(git(&clone, &["branch", "--list", &main_checkout_local]), "");
+        assert_eq!(
+            git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            pr_branch
+        );
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("refs/heads/{pr_branch}")]),
+            human_head_sha
+        );
+    }
+
+    #[test]
+    fn reaping_dead_fabrica_worktree_supports_legacy_metadata_and_preserves_unmanaged_branch() {
+        let (_tmp, _origin, clone) = init_origin_and_clone();
+        let wt_root = tempdir().unwrap();
+
+        let live_pid = 77_001u32;
+        let dead_pid = 77_999u32;
+
+        // Case A: Dead Fabrica worktree (new metadata with `local_branch`) + coexisting human branch.
+        let crashed_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "crashed-421".to_string(),
+            pid: dead_pid,
+        });
+        let dead_wt = crashed_mgr
+            .create_feature_worktree(421, "cattle with human ref")
+            .unwrap();
+        let branch_a = dead_wt.branch().unwrap().to_string();
+        let dead_local_branch_a = dead_wt.local_branch().unwrap().to_string();
+        let dead_path_a = dead_wt.path().to_path_buf();
+        std::mem::forget(dead_wt);
+
+        // Human creates an unmanaged local branch with the exact canonical name.
+        git(&clone, &["checkout", "-b", &branch_a]);
+        std::fs::write(clone.join("human_a.txt"), "keep\n").unwrap();
+        git(&clone, &["add", "human_a.txt"]);
+        git(&clone, &["commit", "-m", "wip: human branch"]);
+        let human_sha_a = git(&clone, &["rev-parse", "HEAD"]);
+        git(&clone, &["checkout", "main"]);
+
+        let live_mgr = WorktreeManager::new(
+            &clone,
+            fabrica_core::worktree::agent_worktree_base_dir(wt_root.path(), "agent-alpha[bot]"),
+            &[],
+        )
+        .unwrap()
+        .with_holder(WorktreeHolder {
+            agent_login: "agent-alpha[bot]".to_string(),
+            run_id: "live-421".to_string(),
+            pid: live_pid,
+        })
+        .with_pid_liveness_check(move |pid| pid == live_pid);
+
+        let recovered_a = live_mgr
+            .create_feature_worktree(421, "cattle with human ref")
+            .unwrap();
+        assert!(!dead_path_a.exists());
+        assert_eq!(git(&clone, &["branch", "--list", &dead_local_branch_a]), "");
+        assert_eq!(recovered_a.reaped_worktrees().len(), 1);
+        assert_eq!(
+            recovered_a.reaped_worktrees()[0].branch.as_deref(),
+            Some(branch_a.as_str())
+        );
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("refs/heads/{branch_a}")]),
+            human_sha_a,
+            "reaping ephemeral dead worktree must never delete unmanaged canonical local branch"
+        );
+        recovered_a.cleanup().unwrap();
+        assert_eq!(
+            git(&clone, &["rev-parse", &format!("refs/heads/{branch_a}")]),
+            human_sha_a
+        );
+
+        // Case B: Legacy dead Fabrica worktree metadata omitting `local_branch` falls back to `branch`.
+        let branch_b = issue_branch_name(422, "legacy metadata reap");
+        let legacy_wt_path = wt_root.path().join("legacy-wt-422");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch_b,
+                &legacy_wt_path.display().to_string(),
+                "origin/main",
+            ],
+        );
+        let meta_dir = resolve_owner_metadata_dir(&clone).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let legacy_meta = WorktreeOwnerMetadata {
+            agent: "agent-alpha[bot]".to_string(),
+            pid: dead_pid,
+            run_id: "legacy-run-422".to_string(),
+            worktree_path: canonicalize_best_effort(&legacy_wt_path),
+            branch: Some(branch_b.clone()),
+            local_branch: None,
+            issue_number: Some(422),
+            created_at: Utc::now(),
+        };
+        let legacy_meta_json = legacy_meta.to_json().unwrap();
+        assert!(!legacy_meta_json.contains("local_branch"));
+        std::fs::write(meta_dir.join("legacy-422.json"), legacy_meta_json).unwrap();
+
+        let recovered_b = live_mgr
+            .create_feature_worktree(422, "legacy metadata reap")
+            .unwrap();
+        assert!(!legacy_wt_path.exists());
+        assert_eq!(
+            git(&clone, &["branch", "--list", &branch_b]),
+            "",
+            "legacy metadata without local_branch must fall back to deleting canonical branch"
+        );
+        assert_eq!(recovered_b.reaped_worktrees().len(), 1);
+        assert_eq!(
+            recovered_b.reaped_worktrees()[0].reason,
+            WorktreeReapReason::DeadPid
+        );
+        recovered_b.cleanup().unwrap();
     }
 }
