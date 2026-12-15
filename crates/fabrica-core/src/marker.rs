@@ -2868,15 +2868,18 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
                 continue;
             }
 
-            // GFM §4.10 pipe-table delimiter rows start a table and isolate subsequent rows only
-            // when preceded by a single-line pipe-table header with a matching column count;
-            // otherwise keep the line in the current paragraph so multiline code spans stay intact.
+            // GFM §4.10 pipe-table delimiter rows start a table and isolate subsequent rows when
+            // preceded by a pipe-table header line with a matching column count. Matching GitHub's
+            // `cmark-gfm` (`try_opening_table_header` / `row_from_string`), a valid table may
+            // immediately follow prose without a blank line: inspect the final accumulated line as
+            // the candidate header and process preceding prose separately from the header row.
             if let Some(delimiter_cols) = gfm_table_delimiter_column_count(trimmed)
-                && let [header_line] = paragraph.as_slice()
-                && let Some(header_after_indent) = strip_up_to_three_spaces(header_line.text)
-                && gfm_table_header_column_count(header_after_indent) == Some(delimiter_cols)
+                && let Some((header_line, preceding_lines)) = paragraph.split_last()
+                && gfm_table_header_column_count(header_line.text) == Some(delimiter_cols)
             {
-                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+                let header_trimmed = header_line.text.trim_start_matches([' ', '\t']);
+                collect_closing_issues_from_paragraph(preceding_lines, target_repo, &mut issues);
+                collect_closing_issues_from_table_row(header_trimmed, target_repo, &mut issues);
                 paragraph.clear();
                 in_gfm_table = true;
                 prev_line_number = Some(line.span.line_number);
@@ -2884,8 +2887,8 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
             }
 
             if in_gfm_table {
-                if trimmed.contains('|') {
-                    collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
+                if !is_list_item_start(trimmed) {
+                    collect_closing_issues_from_table_row(trimmed, target_repo, &mut issues);
                     prev_line_number = Some(line.span.line_number);
                     continue;
                 }
@@ -2932,13 +2935,47 @@ fn collect_closing_issues_from_paragraph(
         if indented {
             continue;
         }
-        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(sanitized_line) {
-            let repo_matches = caps
-                .get(1)
-                .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
-            if repo_matches && let Ok(num) = caps[2].parse::<u64>() {
-                issues.insert(num);
+        collect_closing_issues_from_sanitized_text(sanitized_line, target_repo, issues);
+    }
+}
+
+/// Parses a single GFM §4.10 table row cell-by-cell (splitting on unescaped `|`) so unmatched
+/// backticks in one cell never pair across cell boundaries to hide a closing reference in another.
+fn collect_closing_issues_from_table_row(
+    after_indent: &str,
+    target_repo: &str,
+    issues: &mut BTreeSet<u64>,
+) {
+    let bytes = after_indent.as_bytes();
+    let mut cell_start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'|' && !is_escaped_pipe(bytes, idx) {
+            let cell = &after_indent[cell_start..idx];
+            if !cell.trim().is_empty() {
+                let sanitized = strip_inline_code_and_html_comments(cell);
+                collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
             }
+            cell_start = idx + 1;
+        }
+    }
+    let tail = &after_indent[cell_start..];
+    if !tail.trim().is_empty() {
+        let sanitized = strip_inline_code_and_html_comments(tail);
+        collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
+    }
+}
+
+fn collect_closing_issues_from_sanitized_text(
+    sanitized: &str,
+    target_repo: &str,
+    issues: &mut BTreeSet<u64>,
+) {
+    for caps in CLOSING_ISSUE_LINK_RE.captures_iter(sanitized) {
+        let repo_matches = caps
+            .get(1)
+            .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
+        if repo_matches && let Ok(num) = caps[2].parse::<u64>() {
+            issues.insert(num);
         }
     }
 }
@@ -5431,10 +5468,11 @@ mod tests {
                 "Closes #99",
                 &trace_line,
             ],
-            // Multi-line paragraph before pipe header + delimiter is not a GFM table.
+            // Multi-line paragraph whose final line before the delimiter has a mismatched column
+            // count (1 vs 2) is not a GFM table, so the multiline code span stays intact.
             vec![
                 "Example: `",
-                "| Col A | Col B |",
+                "| Col A |",
                 "| --- | --- |",
                 "Closes #42",
                 "`",
@@ -5448,6 +5486,33 @@ mod tests {
                 "| ` | a |",
                 "| Closes #99 | b |",
                 "| ` | c |",
+                &trace_line,
+            ],
+            // Valid 2-column GFM pipe table immediately following prose (no blank line) MUST still
+            // be recognized (matching GitHub's `cmark-gfm` `try_opening_table_header`), isolating
+            // table rows so backticks cannot pair across `Closes #99`.
+            vec![
+                "Intro",
+                "| Col A | Col B |",
+                "| --- | --- |",
+                "| ` | a |",
+                "| Closes #99 | b |",
+                "| ` | c |",
+                &trace_line,
+            ],
+            // Preceding prose and table header are processed separately so an unmatched backtick in
+            // prose cannot pair with a backtick in the table header to mask `Closes #99`.
+            vec![
+                "Intro `",
+                "| Col A | Closes #99 ` |",
+                "| --- | --- |",
+                &trace_line,
+            ],
+            // Unmatched backticks in separate cells of the same table row cannot mask `Closes #99`.
+            vec![
+                "| Col A | Col B | Col C |",
+                "| --- | --- | --- |",
+                "| ` | Closes #99 | ` |",
                 &trace_line,
             ],
         ];
@@ -5464,6 +5529,28 @@ mod tests {
                 "expected ScopeMismatch for body:\n{body}"
             );
         }
+
+        // Per GitHub's `cmark-gfm`, a valid 2-column pipe table immediately following prose
+        // interrupts the paragraph before the header, so the unmatched backtick in `Example: \``
+        // does not span across the table to hide `Closes #42`: both #42 and #99 are live closing
+        // references (multi-issue PR, no unambiguous single conflict).
+        let prose_interrupted_by_valid_table = [
+            "Example: `",
+            "| Col A | Col B |",
+            "| --- | --- |",
+            "Closes #42",
+            "`",
+            "Closes #99",
+            &trace_line,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_local_closing_issues(&prose_interrupted_by_valid_table, repo),
+            BTreeSet::from([42, 99])
+        );
+        let multi_issue_ok = verify_trace_anchor(&prose_interrupted_by_valid_table, &ctx, &policy);
+        assert_eq!(multi_issue_ok.rejections, []);
+        assert_eq!(multi_issue_ok.anchor.as_ref().map(|a| a.issue), Some(42));
     }
 
     #[test]
