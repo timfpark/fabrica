@@ -1078,37 +1078,43 @@ pub fn default_throughput_bucket(from: DateTime<Utc>, to: DateTime<Utc>) -> Thro
     }
 }
 
-/// Floors a UTC timestamp to the start of its UTC-aligned bucket:
-/// * `Hour`: `YYYY-MM-DDTHH:00:00Z`
-/// * `Day`: `YYYY-MM-DDT00:00:00Z`
-/// * `Week`: ISO 8601 week starting Monday `00:00:00Z`
+/// Checked version of [`floor_utc_bucket`] that returns `None` when flooring to an ISO 8601
+/// Monday would underflow [`DateTime::<Utc>::MIN_UTC`].
 #[must_use]
-pub fn floor_utc_bucket(ts: DateTime<Utc>, unit: ThroughputBucketUnit) -> DateTime<Utc> {
+pub fn checked_floor_utc_bucket(
+    ts: DateTime<Utc>,
+    unit: ThroughputBucketUnit,
+) -> Option<DateTime<Utc>> {
     match unit {
         ThroughputBucketUnit::Hour => ts
             .date_naive()
             .and_hms_opt(ts.hour(), 0, 0)
-            .expect("valid hour timestamp")
-            .and_utc(),
-        ThroughputBucketUnit::Day => ts
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .expect("valid midnight timestamp")
-            .and_utc(),
+            .map(|dt| dt.and_utc()),
+        ThroughputBucketUnit::Day => ts.date_naive().and_hms_opt(0, 0, 0).map(|dt| dt.and_utc()),
         ThroughputBucketUnit::Week => {
             let days_since_monday = i64::from(ts.weekday().num_days_from_monday());
-            let monday = ts.date_naive() - Duration::days(days_since_monday);
-            monday
-                .and_hms_opt(0, 0, 0)
-                .expect("valid Monday midnight timestamp")
-                .and_utc()
+            let monday = ts
+                .date_naive()
+                .checked_sub_signed(Duration::days(days_since_monday))?;
+            monday.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc())
         }
     }
 }
 
-/// Validates `[from, to]` ordering and enforces the `MAX_THROUGHPUT_BUCKETS` (`366`) ceiling,
-/// returning the exact inclusive count of UTC buckets spanning `floor_utc_bucket(from, unit)`
-/// through `floor_utc_bucket(to, unit)`.
+/// Floors a UTC timestamp to the start of its UTC-aligned bucket:
+/// * `Hour`: `YYYY-MM-DDTHH:00:00Z`
+/// * `Day`: `YYYY-MM-DDT00:00:00Z`
+/// * `Week`: ISO 8601 week starting Monday `00:00:00Z`
+///
+/// Prefer [`checked_floor_utc_bucket`] for untrusted or extreme boundary timestamps.
+#[must_use]
+pub fn floor_utc_bucket(ts: DateTime<Utc>, unit: ThroughputBucketUnit) -> DateTime<Utc> {
+    checked_floor_utc_bucket(ts, unit).expect("timestamp within representable UTC bucket range")
+}
+
+/// Validates `[from, to]` ordering, representable UTC bucket boundaries, and the
+/// `MAX_THROUGHPUT_BUCKETS` (`366`) ceiling, returning the exact inclusive count of UTC buckets
+/// spanning `floor_utc_bucket(from, unit)` through `floor_utc_bucket(to, unit)`.
 pub fn validate_throughput_bucket_count(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -1120,9 +1126,26 @@ pub fn validate_throughput_bucket_count(
         ));
     }
 
-    let first_start = floor_utc_bucket(from, unit);
-    let last_start = floor_utc_bucket(to, unit);
-    let step_secs = unit.duration().num_seconds();
+    let first_start = checked_floor_utc_bucket(from, unit).ok_or_else(|| {
+        TelemetryStoreError::Validation(format!(
+            "`from` timestamp is outside the representable UTC `{}` bucket range",
+            unit.as_str()
+        ))
+    })?;
+    let last_start = checked_floor_utc_bucket(to, unit).ok_or_else(|| {
+        TelemetryStoreError::Validation(format!(
+            "`to` timestamp is outside the representable UTC `{}` bucket range",
+            unit.as_str()
+        ))
+    })?;
+    let step = unit.duration();
+    if last_start.checked_add_signed(step).is_none() {
+        return Err(TelemetryStoreError::Validation(format!(
+            "`to` timestamp is outside the representable UTC `{}` bucket range",
+            unit.as_str()
+        )));
+    }
+    let step_secs = step.num_seconds();
     let diff_steps = (last_start.signed_duration_since(first_start)).num_seconds() / step_secs;
     let bucket_count_i64 = diff_steps.checked_add(1).ok_or_else(|| {
         TelemetryStoreError::Validation(format!(
@@ -1181,15 +1204,39 @@ pub fn build_throughput_series(
 
     let unit = bucket.unwrap_or_else(|| default_throughput_bucket(from, to));
     let bucket_count = validate_throughput_bucket_count(from, to, unit)?;
-    let first_start = floor_utc_bucket(from, unit);
+    let first_start = checked_floor_utc_bucket(from, unit).ok_or_else(|| {
+        TelemetryStoreError::Validation(format!(
+            "`from` timestamp is outside the representable UTC `{}` bucket range",
+            unit.as_str()
+        ))
+    })?;
     let step = unit.duration();
     let step_secs = step.num_seconds();
 
     let mut buckets = Vec::with_capacity(bucket_count);
     for idx in 0..bucket_count {
         let offset = i64::try_from(idx).expect("idx <= MAX_THROUGHPUT_BUCKETS");
-        let bucket_start = first_start + Duration::seconds(offset * step_secs);
-        let bucket_end = bucket_start + step;
+        let delta = offset
+            .checked_mul(step_secs)
+            .and_then(Duration::try_seconds)
+            .ok_or_else(|| {
+                TelemetryStoreError::Validation(format!(
+                    "requested `{}` bucket range overflows UTC timestamp bounds",
+                    unit.as_str()
+                ))
+            })?;
+        let bucket_start = first_start.checked_add_signed(delta).ok_or_else(|| {
+            TelemetryStoreError::Validation(format!(
+                "requested `{}` bucket range overflows UTC timestamp bounds",
+                unit.as_str()
+            ))
+        })?;
+        let bucket_end = bucket_start.checked_add_signed(step).ok_or_else(|| {
+            TelemetryStoreError::Validation(format!(
+                "requested `{}` bucket end overflows UTC timestamp bounds",
+                unit.as_str()
+            ))
+        })?;
         let is_partial = from > bucket_start || to < bucket_end;
         buckets.push(ThroughputBucket {
             bucket_start,
@@ -1209,7 +1256,9 @@ pub fn build_throughput_series(
         if ts < from || ts > to {
             continue;
         }
-        let sample_start = floor_utc_bucket(ts, unit);
+        let Some(sample_start) = checked_floor_utc_bucket(ts, unit) else {
+            continue;
+        };
         let idx_i64 = sample_start
             .signed_duration_since(first_start)
             .num_seconds()
@@ -5311,5 +5360,76 @@ mod tests {
         assert_eq!(short_series.buckets.len(), 1);
         assert!(short_series.buckets[0].is_partial);
         assert!((short_series.rate_per_bucket - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn throughput_helpers_reject_unrepresentable_utc_boundary_timestamps() {
+        // One-bucket windows ending at MAX_UTC must fail with Validation instead of panicking
+        // when computing exclusive `bucket_end`.
+        let max_utc = DateTime::<Utc>::MAX_UTC;
+        for unit in [
+            ThroughputBucketUnit::Hour,
+            ThroughputBucketUnit::Day,
+            ThroughputBucketUnit::Week,
+        ] {
+            let count_err = validate_throughput_bucket_count(max_utc, max_utc, unit)
+                .expect_err("MAX_UTC exclusive bucket_end must fail validation");
+            assert!(
+                matches!(count_err, TelemetryStoreError::Validation(_)),
+                "expected Validation error for MAX_UTC with {unit:?}, got {count_err:?}"
+            );
+
+            let series_err = build_throughput_series(max_utc, max_utc, Some(unit), &[])
+                .expect_err("MAX_UTC build_throughput_series must fail validation");
+            assert!(
+                matches!(series_err, TelemetryStoreError::Validation(_)),
+                "expected Validation error from build_throughput_series for MAX_UTC with {unit:?}, got {series_err:?}"
+            );
+        }
+
+        // The penultimate UTC hour bucket before MAX_UTC has a representable exclusive end
+        // (`+262142-12-31T23:00:00Z`) and must succeed cleanly.
+        let penultimate_hour_start =
+            floor_utc_bucket(max_utc, ThroughputBucketUnit::Hour) - Duration::hours(1);
+        let penultimate_hour_end_sample =
+            penultimate_hour_start + Duration::minutes(59) + Duration::seconds(59);
+        let penultimate = build_throughput_series(
+            penultimate_hour_start,
+            penultimate_hour_end_sample,
+            Some(ThroughputBucketUnit::Hour),
+            &[(penultimate_hour_end_sample, false)],
+        )
+        .expect("penultimate UTC hour bucket should be representable");
+        assert_eq!(penultimate.buckets.len(), 1);
+        assert_eq!(
+            penultimate.buckets[0].bucket_end,
+            floor_utc_bucket(max_utc, ThroughputBucketUnit::Hour)
+        );
+        assert_eq!(penultimate.total_merged_prs, 1);
+
+        // Lower-bound MIN_UTC: Hour and Day flooring never underflow; Week flooring either
+        // returns a valid Monday (if MIN_UTC is Monday) or rejects cleanly with Validation.
+        let min_utc = DateTime::<Utc>::MIN_UTC;
+        let min_hour =
+            build_throughput_series(min_utc, min_utc, Some(ThroughputBucketUnit::Hour), &[])
+                .expect("MIN_UTC hour bucket should be representable");
+        assert_eq!(min_hour.buckets.len(), 1);
+        let min_day =
+            build_throughput_series(min_utc, min_utc, Some(ThroughputBucketUnit::Day), &[])
+                .expect("MIN_UTC day bucket should be representable");
+        assert_eq!(min_day.buckets.len(), 1);
+
+        if min_utc.weekday().num_days_from_monday() > 0 {
+            assert!(checked_floor_utc_bucket(min_utc, ThroughputBucketUnit::Week).is_none());
+            let min_week_err =
+                build_throughput_series(min_utc, min_utc, Some(ThroughputBucketUnit::Week), &[])
+                    .expect_err("non-Monday MIN_UTC week flooring must return Validation");
+            assert!(matches!(min_week_err, TelemetryStoreError::Validation(_)));
+        } else {
+            let min_week =
+                build_throughput_series(min_utc, min_utc, Some(ThroughputBucketUnit::Week), &[])
+                    .expect("Monday MIN_UTC week bucket should be representable");
+            assert_eq!(min_week.buckets.len(), 1);
+        }
     }
 }

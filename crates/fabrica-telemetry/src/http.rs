@@ -2516,7 +2516,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        // Human-merged PR in Dec 12 bucket in octo/beta
+        // Human-merged PR in Dec 12 bucket in octo/beta (default feature_delivery workflow)
         store
             .upsert_issue_lifecycle(&make_merged(
                 "octo/beta",
@@ -2527,6 +2527,43 @@ mod tests {
             ))
             .await
             .unwrap();
+        // Autonomous merge in Dec 10 bucket in octo/alpha under custom `security_review` workflow
+        store
+            .upsert_issue_lifecycle(&make_merged(
+                "octo/alpha",
+                4,
+                "octo-agent-carlos[bot]",
+                "2026-12-10T18:00:00Z",
+                None,
+            ))
+            .await
+            .unwrap();
+        {
+            use fabrica_core::config::LogLevel;
+            use fabrica_core::telemetry::{CorrelationContext, LogRecord, WorkflowId, events};
+
+            let corr = CorrelationContext {
+                agent: "octo-agent-carlos[bot]".to_string(),
+                repo: "octo/alpha".to_string(),
+                run_id: "run-carlos-4".to_string(),
+                issue_number: Some(4),
+                pr_number: Some(104),
+                issue_trace_id: Some("trace-octo/alpha-4".to_string()),
+                ..Default::default()
+            };
+            let mut sec_event = LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &corr,
+                DateTime::parse_from_rfc3339("2026-12-10T17:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                serde_json::Map::new(),
+            );
+            sec_event.event_id = "ev-http-throughput-4-sec".to_string();
+            sec_event.workflow = WorkflowId::new("security_review").unwrap();
+            store.ingest_events(&[sec_event]).await.unwrap();
+        }
 
         let policy = TelemetryAuthConfig {
             ingest_token: Some(SecretString::new("ingest-tok")),
@@ -2559,56 +2596,115 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 200 OK with zero-filled daily buckets, boundary clipping, and exact 2.0-day rate
-        let ok = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/kpis/throughput?from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day")
-                    .header("authorization", "Bearer read-tok")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
-        let body = to_bytes(ok.into_body(), usize::MAX).await.unwrap();
-        let series: ThroughputSeriesResponse = serde_json::from_slice(&body).unwrap();
+        let fetch_series = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header("authorization", "Bearer read-tok")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri}");
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<ThroughputSeriesResponse>(&body).unwrap()
+            }
+        };
+
+        // 200 OK unfiltered: zero-filled daily buckets, boundary clipping (#1 excluded), and exact 2.0-day rate
+        let series = fetch_series(
+            "/v1/kpis/throughput?from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
         assert_eq!(series.bucket, ThroughputBucketUnit::Day);
         assert_eq!(series.buckets.len(), 3);
         assert!(series.buckets[0].is_partial);
         assert!(!series.buckets[1].is_partial);
         assert!(series.buckets[2].is_partial);
-        assert_eq!(series.total_merged_prs, 2);
-        assert_eq!(series.total_autonomous_merged_prs, 1);
+        assert_eq!(series.total_merged_prs, 3);
+        assert_eq!(series.total_autonomous_merged_prs, 2);
         assert_eq!(series.total_human_merged_prs, 1);
-        assert_eq!(series.buckets[0].autonomous_merged_prs, 1);
+        assert_eq!(series.buckets[0].autonomous_merged_prs, 2);
         assert_eq!(series.buckets[1].merged_prs, 0);
         assert_eq!(series.buckets[2].human_merged_prs, 1);
-        assert!((series.rate_per_bucket - 1.0).abs() < 1e-9);
+        assert!((series.rate_per_bucket - 1.5).abs() < 1e-9);
+        assert!((series.autonomous_rate_per_bucket - 1.0).abs() < 1e-9);
+        assert!((series.human_rate_per_bucket - 0.5).abs() < 1e-9);
 
-        // Repo + workflow filter
-        let repo_ok = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/kpis/throughput?repo=octo/alpha&workflow=feature_delivery&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day")
-                    .header("authorization", "Bearer read-tok")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(repo_ok.status(), StatusCode::OK);
-        let repo_body = to_bytes(repo_ok.into_body(), usize::MAX).await.unwrap();
-        let repo_series: ThroughputSeriesResponse = serde_json::from_slice(&repo_body).unwrap();
-        assert_eq!(repo_series.total_merged_prs, 1);
-        assert_eq!(repo_series.total_autonomous_merged_prs, 1);
+        // Independent repo filter (matches #2 + #4, differs from unfiltered 3)
+        let repo_series = fetch_series(
+            "/v1/kpis/throughput?repo=octo/alpha&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(repo_series.total_merged_prs, 2);
+        assert_eq!(repo_series.total_autonomous_merged_prs, 2);
+        assert_eq!(repo_series.total_human_merged_prs, 0);
 
-        // 400 Bad Request cases: overflow (> 366 buckets), inverted range, invalid bucket, invalid workflow
+        // Independent agent filters (differ from unfiltered 3 and from each other)
+        let beatriz_series = fetch_series(
+            "/v1/kpis/throughput?agent=octo-agent-beatriz%5Bbot%5D&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(beatriz_series.total_merged_prs, 1);
+        assert_eq!(beatriz_series.total_autonomous_merged_prs, 0);
+        assert_eq!(beatriz_series.total_human_merged_prs, 1);
+        assert_eq!(beatriz_series.buckets[0].merged_prs, 0);
+        assert_eq!(beatriz_series.buckets[2].human_merged_prs, 1);
+
+        let alejandro_series = fetch_series(
+            "/v1/kpis/throughput?agent=octo-agent-alejandro%5Bbot%5D&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(alejandro_series.total_merged_prs, 1);
+        assert_eq!(alejandro_series.total_autonomous_merged_prs, 1);
+        assert_eq!(alejandro_series.total_human_merged_prs, 0);
+        assert_eq!(alejandro_series.buckets[0].autonomous_merged_prs, 1);
+
+        // Independent workflow filters: custom workflow (#4 only) and default workflow (#2 + #3, excluding #4)
+        let sec_series = fetch_series(
+            "/v1/kpis/throughput?workflow=security_review&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(sec_series.total_merged_prs, 1);
+        assert_eq!(sec_series.total_autonomous_merged_prs, 1);
+        assert_eq!(sec_series.total_human_merged_prs, 0);
+        assert_eq!(sec_series.buckets[0].autonomous_merged_prs, 1);
+        assert_eq!(sec_series.buckets[2].merged_prs, 0);
+
+        let default_wf_series = fetch_series(
+            "/v1/kpis/throughput?workflow=feature_delivery&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(default_wf_series.total_merged_prs, 2);
+        assert_eq!(default_wf_series.total_autonomous_merged_prs, 1);
+        assert_eq!(default_wf_series.total_human_merged_prs, 1);
+
+        // Combined repo + workflow filter (matches only #2)
+        let combined_series = fetch_series(
+            "/v1/kpis/throughput?repo=octo/alpha&workflow=feature_delivery&from=2026-12-10T06:00:00Z&to=2026-12-12T06:00:00Z&bucket=day",
+        )
+        .await;
+        assert_eq!(combined_series.total_merged_prs, 1);
+        assert_eq!(combined_series.total_autonomous_merged_prs, 1);
+        assert_eq!(combined_series.total_human_merged_prs, 0);
+
+        // 400 Bad Request cases: overflow (> 366 buckets), unrepresentable extended-year boundaries,
+        // inverted range, invalid bucket, invalid workflow
         for (uri, expected_code) in [
             (
                 "/v1/kpis/throughput?from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z&bucket=hour",
+                "validation_error",
+            ),
+            (
+                "/v1/kpis/throughput?from=%2B262142-12-31T23:00:00Z&to=%2B262142-12-31T23:59:59Z&bucket=hour",
+                "validation_error",
+            ),
+            (
+                "/v1/kpis/throughput?to=-262143-01-01T00:00:00Z",
                 "validation_error",
             ),
             (

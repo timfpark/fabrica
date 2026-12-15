@@ -380,9 +380,17 @@ impl<S: TelemetryStore + ?Sized> KpisQueryService<S> {
         now: DateTime<Utc>,
     ) -> Result<ThroughputSeriesResponse, TelemetryStoreError> {
         let to = query.to.unwrap_or(now);
-        let from = query
-            .from
-            .unwrap_or_else(|| to - Duration::days(DEFAULT_THROUGHPUT_WINDOW_DAYS));
+        let from = match query.from {
+            Some(from) => from,
+            None => to
+                .checked_sub_signed(Duration::days(DEFAULT_THROUGHPUT_WINDOW_DAYS))
+                .ok_or_else(|| {
+                    TelemetryStoreError::Validation(format!(
+                        "`to` timestamp is too close to the minimum representable UTC timestamp \
+                         for the default {DEFAULT_THROUGHPUT_WINDOW_DAYS}-day lookback window"
+                    ))
+                })?,
+        };
         if from > to {
             return Err(TelemetryStoreError::Validation(
                 "`from` must not be later than `to`".to_string(),
@@ -3345,5 +3353,62 @@ mod tests {
                 .unwrap_err(),
             TelemetryStoreError::Validation(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn throughput_rejects_unrepresentable_boundary_timestamps_without_panicking() {
+        use fabrica_core::telemetry_api::{DEFAULT_THROUGHPUT_WINDOW_DAYS, ThroughputBucketUnit};
+
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = KpisQueryService::new(store);
+        let now = dt("2026-12-14T12:30:00Z");
+
+        // Lower-bound default lookback subtraction underflow: `to` within 30d of MIN_UTC
+        for to_ts in [
+            DateTime::<Utc>::MIN_UTC,
+            DateTime::<Utc>::MIN_UTC + Duration::days(DEFAULT_THROUGHPUT_WINDOW_DAYS - 1),
+        ] {
+            let err = service
+                .get_kpis_throughput(
+                    &ThroughputQuery {
+                        from: None,
+                        to: Some(to_ts),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .await
+                .expect_err("default lookback underflow near MIN_UTC must return Validation");
+            assert!(
+                matches!(err, TelemetryStoreError::Validation(_)),
+                "expected Validation for to={to_ts}, got {err:?}"
+            );
+        }
+
+        // Upper-bound exclusive bucket_end overflow near MAX_UTC (both explicit and default window)
+        let max_utc = DateTime::<Utc>::MAX_UTC;
+        for (from, bucket) in [
+            (Some(max_utc), Some(ThroughputBucketUnit::Hour)),
+            (Some(max_utc), Some(ThroughputBucketUnit::Day)),
+            (Some(max_utc), Some(ThroughputBucketUnit::Week)),
+            (None, None),
+        ] {
+            let err = service
+                .get_kpis_throughput(
+                    &ThroughputQuery {
+                        from,
+                        to: Some(max_utc),
+                        bucket,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .await
+                .expect_err("MAX_UTC bucket end overflow must return Validation");
+            assert!(
+                matches!(err, TelemetryStoreError::Validation(_)),
+                "expected Validation for from={from:?}, bucket={bucket:?}, got {err:?}"
+            );
+        }
     }
 }
