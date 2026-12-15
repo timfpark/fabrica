@@ -32,10 +32,11 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CacheState, CommandSource, CorrelationContext, HeartbeatStatePort, HostProfile, LogRecord,
-    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord,
-    MetricsSinkPort, NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink,
-    bound_command_for_log, compute_issue_trace_id, events,
+    CacheState, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
+    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
+    METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
+    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log, compute_issue_trace_id,
+    events,
 };
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -1295,7 +1296,17 @@ impl IssueAgentRunner {
                     fields,
                 ));
             }
+            let runtime_config_changed = self.config.limits.max_active_backlog_items
+                != refreshed.limits.max_active_backlog_items
+                || self.config.polling.interval_seconds != refreshed.polling.interval_seconds;
             self.config = refreshed;
+            if runtime_config_changed {
+                self.heartbeat
+                    .update_runtime_config(HeartbeatRuntimeConfig {
+                        polling_interval_seconds: self.config.polling.interval_seconds,
+                        max_active_backlog_items: Some(self.config.limits.max_active_backlog_items),
+                    });
+            }
         }
         Ok(())
     }
@@ -2909,20 +2920,32 @@ mod tests {
         }
     }
 
-    struct RecordingHeartbeat(Mutex<Vec<RunnerLiveSnapshot>>);
+    #[derive(Default)]
+    struct RecordingHeartbeat {
+        snapshots: Mutex<Vec<RunnerLiveSnapshot>>,
+        runtime_configs: Mutex<Vec<HeartbeatRuntimeConfig>>,
+    }
 
     impl HeartbeatStatePort for RecordingHeartbeat {
         fn update(&self, snapshot: RunnerLiveSnapshot) {
-            self.0.lock().unwrap().push(snapshot);
+            self.snapshots.lock().unwrap().push(snapshot);
         }
         fn set_last_error(&self, error: Option<String>) {
-            let mut guard = self.0.lock().unwrap();
+            let mut guard = self.snapshots.lock().unwrap();
             let mut next = guard.last().cloned().unwrap_or_default();
             next.last_error = error;
             guard.push(next);
         }
+        fn update_runtime_config(&self, config: HeartbeatRuntimeConfig) {
+            self.runtime_configs.lock().unwrap().push(config);
+        }
         fn snapshot(&self) -> RunnerLiveSnapshot {
-            self.0.lock().unwrap().last().cloned().unwrap_or_default()
+            self.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
@@ -4317,7 +4340,7 @@ mod tests {
         let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "all checks passed")]);
         let runtime = FakeRuntime::new();
         let telemetry = RecordingTelemetry::new();
-        let hb = Arc::new(RecordingHeartbeat(Mutex::new(Vec::new())));
+        let hb = Arc::new(RecordingHeartbeat::default());
 
         let mut runner = make_runner(
             FabricaConfig::default(),
@@ -4408,7 +4431,7 @@ mod tests {
         );
 
         // Heartbeat port observes stage transitions and returns to Idle after cycle completion.
-        let hb_snaps = hb.0.lock().unwrap();
+        let hb_snaps = hb.snapshots.lock().unwrap();
         assert!(hb_snaps.iter().any(|s| {
             s.state == RunnerState::Active
                 && s.stage == Some(Stage::Readiness.into())
@@ -5680,6 +5703,113 @@ mod tests {
         assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
         assert_eq!(runner.config().limits.max_active_backlog_items, 1);
         assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refreshes_heartbeat_runtime_config_when_origin_main_config_changes() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(11, base_issue(11, &[], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([9]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_heartbeat(hb.clone());
+
+        // Cycle 1: reloaded origin/main config updates CONWIP cap (3 -> 1) and polling interval (60 -> 45).
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  interval_seconds: 45\nlimits:\n  max_active_backlog_items: 1\n"
+                .to_string(),
+        );
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![HeartbeatRuntimeConfig {
+                polling_interval_seconds: 45,
+                max_active_backlog_items: Some(1),
+            }]
+        );
+
+        // Cycle 2: reloading identical values must not push a redundant runtime config update.
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(hb.runtime_configs.lock().unwrap().len(), 1);
+
+        // Cycle 3: raising max_active_backlog_items to 5 propagates through HeartbeatStatePort.
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nlimits:\n  max_active_backlog_items: 5\n".to_string());
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![
+                HeartbeatRuntimeConfig {
+                    polling_interval_seconds: 45,
+                    max_active_backlog_items: Some(1),
+                },
+                HeartbeatRuntimeConfig {
+                    polling_interval_seconds: 60,
+                    max_active_backlog_items: Some(5),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_config_path_skips_heartbeat_runtime_config_refresh() {
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 0,
+                active_owner_issues: BTreeSet::new(),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nlimits:\n  max_active_backlog_items: 9\n".to_string());
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let mut ctx = test_ctx();
+        ctx.explicit_config_path = Some(PathBuf::from("/tmp/custom-config.yml"));
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github,
+                backlog,
+                git,
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: RecordingTelemetry::new(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        )
+        .with_heartbeat(hb.clone());
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(runner.config().limits.max_active_backlog_items, 3);
+        assert!(hb.runtime_configs.lock().unwrap().is_empty());
     }
 
     fn make_check(
