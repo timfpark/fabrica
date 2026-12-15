@@ -6,7 +6,9 @@ use fabrica_agent::runner::{CycleOutcome, IssueAgentRunner, RunnerContext, Runne
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
-use fabrica_core::agent::{LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE};
+use fabrica_core::agent::{
+    BacklogTarget, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE,
+};
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogFormat, LogLevel};
 use fabrica_core::copilot::NoReadOnlyCredentialProvider;
 use fabrica_core::output::ReviewVerdict;
@@ -1092,7 +1094,7 @@ fn build_agent_runner_with_branch(
     let ctx = RunnerContext {
         repo: "example-org/example-repo".to_string(),
         default_branch: default_branch.to_string(),
-        backlog_issue_number: 1,
+        backlog_target: BacklogTarget::Issue { issue_number: 1 },
         agent_login: actor_login.to_string(),
         run_id: format!("run-{actor_login}"),
         host_profile: detect_host_profile(),

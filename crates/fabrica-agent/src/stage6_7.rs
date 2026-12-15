@@ -86,7 +86,7 @@ impl IssueAgentRunner {
             .resolve_human_owner(
                 &self.ctx.repo,
                 issue_number,
-                self.ctx.backlog_issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
                 std::slice::from_ref(&self.ctx.agent_login),
             )
             .await?;
@@ -142,7 +142,7 @@ impl IssueAgentRunner {
                 .await?;
         }
 
-        // Update Backlog Issue under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
+        // Update Backlog under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
         let release_mutation =
             BacklogMutation::handoff_human_merge(issue_number, &self.ctx.agent_login, pr_number);
         let _ = self
@@ -150,7 +150,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 &release_mutation,
                 &handoff_corr,
@@ -530,7 +530,7 @@ impl IssueAgentRunner {
             .backlog
             .apply_mutation(
                 &self.ctx.repo,
-                self.ctx.backlog_issue_number,
+                &self.ctx.backlog_target,
                 &self.config,
                 &complete_mutation,
                 &merge_corr,
@@ -886,7 +886,7 @@ impl IssueAgentRunner {
                 .resolve_human_owner(
                     &self.ctx.repo,
                     issue.number,
-                    self.ctx.backlog_issue_number,
+                    self.ctx.backlog_target.issue_number().unwrap_or(0),
                     std::slice::from_ref(&self.ctx.agent_login),
                 )
                 .await

@@ -95,6 +95,50 @@ fn doctor_rejects_disabled_heartbeat_when_telemetry_api_url_configured_and_redac
 }
 
 #[test]
+fn doctor_and_run_reject_native_dependency_source_on_issue_backend() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("native-deps.yml");
+    std::fs::write(
+        &cfg_path,
+        "version: 1\nrepo: acme/demo\nbacklog:\n  backend: issue\n  dependency_source: native\n",
+    )
+    .unwrap();
+
+    let doctor_out = fabrica_bin()
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .expect("run fabrica doctor");
+
+    assert!(!doctor_out.status.success());
+    let stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    let parsed: Value = serde_json::from_str(&stdout).expect("valid doctor JSON");
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "backlog_dependency_source"
+            && c["status"] == "fail"
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("native") && d.contains("blocked_by"))
+    }));
+
+    let run_out = fabrica_bin()
+        .args(["run", "--config", &cfg_path.display().to_string(), "--once"])
+        .output()
+        .expect("run fabrica run");
+    assert!(!run_out.status.success());
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        stderr.contains("backlog_dependency_source") && stderr.contains("native"),
+        "expected startup preflight to report backlog_dependency_source failure, stderr={stderr}"
+    );
+}
+
+#[test]
 fn init_skip_github_dry_run_and_idempotent_scaffolding_work_without_clobbering() {
     let dir = tempdir().unwrap();
 

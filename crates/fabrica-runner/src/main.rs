@@ -19,7 +19,8 @@ use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
 use fabrica_copilot::settings::resolve_copilot_home;
-use fabrica_core::config::{EnvOverrides, LogFormat, LogLevel};
+use fabrica_core::agent::BacklogTarget;
+use fabrica_core::config::{BacklogBackend, DependencySource, EnvOverrides, LogFormat, LogLevel};
 use fabrica_core::copilot::OriginMainReader;
 use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
 use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -302,6 +303,18 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let Some(config) = outcome.config else {
         return ExitCode::FAILURE;
     };
+    if config.backlog.backend == BacklogBackend::ProjectV2 {
+        eprintln!(
+            "fatal_config_error: backlog.backend 'project_v2' is configured, but GitHub Projects v2 runtime adapter is not yet enabled; use backlog.backend 'issue'"
+        );
+        return ExitCode::FAILURE;
+    }
+    if config.backlog.dependency_source == DependencySource::Native {
+        eprintln!(
+            "fatal_config_error: backlog.dependency_source 'native' is configured, but native GitHub blocked_by hydration is not yet enabled; use backlog.dependency_source 'merged' or 'table' until native dependency hydration is implemented (ADR 0019)"
+        );
+        return ExitCode::FAILURE;
+    }
     let Some(target_repo) = outcome.report.target_repo.clone() else {
         eprintln!("fatal_config_error: target repository could not be resolved");
         return ExitCode::FAILURE;
@@ -577,7 +590,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     let runner_ctx = RunnerContext {
         repo: target_repo,
         default_branch: default_branch.clone(),
-        backlog_issue_number,
+        backlog_target: BacklogTarget::Issue {
+            issue_number: backlog_issue_number,
+        },
         agent_login: actor_login.clone(),
         run_id: run_id.clone(),
         host_profile,

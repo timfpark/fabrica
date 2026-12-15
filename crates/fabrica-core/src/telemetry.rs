@@ -879,6 +879,8 @@ pub mod events {
     pub const BACKLOG_SCHEMA_ERROR: &str = "backlog.schema_error";
     pub const BACKLOG_ROW_MALFORMED: &str = "backlog.row_malformed";
     pub const BACKLOG_PREREQUISITE_ANOMALY: &str = "backlog.prerequisite_anomaly";
+    pub const BACKLOG_CAPABILITY_UNAVAILABLE: &str = "backlog.capability_unavailable";
+    pub const BACKLOG_PROJECT_SCAN_TRUNCATED: &str = "backlog.project_scan_truncated";
     pub const BACKLOG_CONFLICT_RETRYING: &str = "backlog.conflict_retrying";
     pub const BACKLOG_CONFLICT_ABORTED: &str = "backlog.conflict_aborted";
     pub const BACKLOG_NOT_OWNED: &str = "backlog.not_owned";
@@ -989,6 +991,123 @@ pub struct RunnerStoppedFields {
     pub reason: RunnerStopReason,
     pub exit_code: i32,
     pub uptime_ms: u64,
+}
+
+/// Native GitHub work-graph capability reported in `backlog.capability_unavailable` events
+/// (ADR 0019 Section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogCapability {
+    SubIssues,
+    BlockedBy,
+    IssueTypes,
+    ProjectV2,
+}
+
+impl BacklogCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubIssues => "sub_issues",
+            Self::BlockedBy => "blocked_by",
+            Self::IssueTypes => "issue_types",
+            Self::ProjectV2 => "project_v2",
+        }
+    }
+}
+
+/// GitHub repository owner type reported in `backlog.capability_unavailable` events
+/// (ADR 0019 Section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RepoOwnerType {
+    User,
+    Organization,
+}
+
+impl RepoOwnerType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "User",
+            Self::Organization => "Organization",
+        }
+    }
+}
+
+/// Structured payload for `backlog.capability_unavailable` (`warn`) events (ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogCapabilityUnavailableFields {
+    pub capability: BacklogCapability,
+    pub repo_owner_type: RepoOwnerType,
+    pub fallback: String,
+    pub details: String,
+}
+
+impl BacklogCapabilityUnavailableFields {
+    pub fn into_fields_map(self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert(
+            "capability".to_string(),
+            Value::String(self.capability.as_str().to_string()),
+        );
+        fields.insert(
+            "repo_owner_type".to_string(),
+            Value::String(self.repo_owner_type.as_str().to_string()),
+        );
+        fields.insert("fallback".to_string(), Value::String(self.fallback));
+        fields.insert("details".to_string(), Value::String(self.details));
+        fields
+    }
+}
+
+/// Structured payload for `backlog.project_scan_truncated` (`warn`) events (ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogProjectScanTruncatedFields {
+    pub project_number: u64,
+    pub scanned_items: usize,
+    pub max_items: u32,
+}
+
+impl BacklogProjectScanTruncatedFields {
+    pub fn into_fields_map(self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert(
+            "project_number".to_string(),
+            Value::from(self.project_number),
+        );
+        fields.insert("scanned_items".to_string(), Value::from(self.scanned_items));
+        fields.insert("max_items".to_string(), Value::from(self.max_items));
+        fields
+    }
+}
+
+/// Optional source attribution on `backlog.prerequisite_anomaly` events (ADR 0019 Section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrerequisiteAnomalySource {
+    Table,
+    NativeBlockedBy,
+}
+
+impl PrerequisiteAnomalySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::NativeBlockedBy => "native_blocked_by",
+        }
+    }
+}
+
+/// Structured payload for `backlog.prerequisite_anomaly` (`warn`) events
+/// (ADR 0004 & ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogPrerequisiteAnomalyFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_issue: Option<u64>,
+    pub prerequisite_ref: String,
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_path: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PrerequisiteAnomalySource>,
 }
 
 /// Mutable live state snapshot shared between `fabrica-agent` and the heartbeat reporter.
@@ -1750,5 +1869,72 @@ mod tests {
         let decoded_legacy: RunnerHeartbeatFields =
             serde_json::from_value(encoded_none).expect("deserialize legacy heartbeat without cap");
         assert_eq!(decoded_legacy.max_active_backlog_items, None);
+    }
+
+    #[test]
+    fn adr_0019_backlog_telemetry_fields_round_trip() {
+        assert_eq!(
+            events::BACKLOG_CAPABILITY_UNAVAILABLE,
+            "backlog.capability_unavailable"
+        );
+        assert_eq!(
+            events::BACKLOG_PROJECT_SCAN_TRUNCATED,
+            "backlog.project_scan_truncated"
+        );
+
+        let cap = BacklogCapabilityUnavailableFields {
+            capability: BacklogCapability::IssueTypes,
+            repo_owner_type: RepoOwnerType::User,
+            fallback: "labels".to_string(),
+            details: "GitHub Issue Types require an organization repository".to_string(),
+        };
+        let cap_val = serde_json::to_value(&cap).unwrap();
+        assert_eq!(cap_val["capability"], "issue_types");
+        assert_eq!(cap_val["repo_owner_type"], "User");
+        assert_eq!(
+            serde_json::from_value::<BacklogCapabilityUnavailableFields>(cap_val).unwrap(),
+            cap
+        );
+        let cap_map = cap.clone().into_fields_map();
+        assert_eq!(
+            serde_json::from_value::<BacklogCapabilityUnavailableFields>(Value::Object(cap_map))
+                .unwrap(),
+            cap
+        );
+
+        let trunc = BacklogProjectScanTruncatedFields {
+            project_number: 9,
+            scanned_items: 250,
+            max_items: 250,
+        };
+        let trunc_map = trunc.clone().into_fields_map();
+        assert_eq!(
+            serde_json::from_value::<BacklogProjectScanTruncatedFields>(Value::Object(trunc_map))
+                .unwrap(),
+            trunc
+        );
+
+        let anomaly_native = BacklogPrerequisiteAnomalyFields {
+            backlog_issue: Some(1),
+            prerequisite_ref: "#42".to_string(),
+            reason_code: "closed_not_planned".to_string(),
+            cycle_path: None,
+            source: Some(PrerequisiteAnomalySource::NativeBlockedBy),
+        };
+        let anomaly_val = serde_json::to_value(&anomaly_native).unwrap();
+        assert_eq!(anomaly_val[event_fields::SOURCE], "native_blocked_by");
+        assert_eq!(
+            serde_json::from_value::<BacklogPrerequisiteAnomalyFields>(anomaly_val).unwrap(),
+            anomaly_native
+        );
+
+        // Legacy prerequisite_anomaly payload without `source` still deserializes cleanly.
+        let legacy_val = serde_json::json!({
+            "backlog_issue": 1,
+            "prerequisite_ref": "#7",
+            "reason_code": "missing_issue"
+        });
+        let legacy: BacklogPrerequisiteAnomalyFields = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy.source, None);
     }
 }
