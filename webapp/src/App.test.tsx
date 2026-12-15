@@ -5,7 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "./api/client";
 import {
@@ -332,26 +332,47 @@ function stubTelemetryFetch(
         );
       }
 
-      if (url.includes("/v1/locks/health")) {
-        const emptyDist: components["schemas"]["DurationDistribution"] = {
-          count: 0,
-          mean_ms: null,
-          p50_ms: null,
-          p90_ms: null,
-          p95_ms: null,
-        };
-        const locksPayload: components["schemas"]["LocksHealthResponse"] = {
-          acquisitions: 0,
-          contention_events: 0,
-          contention_rate: 0,
-          stale_locks_deleted: 0,
-          acquire_exhausted_count: 0,
-          conflict_retries: 0,
-          lock_wait_ms: emptyDist,
-          lock_hold_ms: emptyDist,
+      if (url.includes("/v1/kpis/throughput")) {
+        const throughputPayload: components["schemas"]["ThroughputSeriesResponse"] =
+          {
+            bucket: "hour",
+            from: "2026-12-12T00:00:00Z",
+            to: "2026-12-13T00:00:00Z",
+            total_merged_prs: 0,
+            total_autonomous_merged_prs: 0,
+            total_human_merged_prs: 0,
+            rate_per_bucket: 0,
+            autonomous_rate_per_bucket: 0,
+            human_rate_per_bucket: 0,
+            buckets: [],
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(throughputPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/reviews/effectiveness")) {
+        const reviewsPayload: components["schemas"]["ReviewsEffectivenessResponse"] =
+          {
+            groups: [],
+          };
+        return Promise.resolve(
+          new Response(JSON.stringify(reviewsPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+
+      if (url.includes("/v1/baselines/ci")) {
+        const ciPayload: components["schemas"]["CiBaselinesResponse"] = {
+          groups: [],
         };
         return Promise.resolve(
-          new Response(JSON.stringify(locksPayload), {
+          new Response(JSON.stringify(ciPayload), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
@@ -368,6 +389,20 @@ function LocationProbe() {
     <output data-testid="location-probe">
       {`${location.pathname}${location.search}`}
     </output>
+  );
+}
+
+function HistoryBackButton() {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void navigate(-1);
+      }}
+    >
+      Go back
+    </button>
   );
 }
 
@@ -403,9 +438,16 @@ describe("Observability App shell", () => {
     expect(screen.getByRole("link", { name: "Agents" })).not.toHaveAttribute(
       "aria-current",
     );
-    expect(screen.getByRole("link", { name: "KPIs" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("href", "/kpis");
     expect(screen.getByRole("link", { name: "Issues" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Backlog" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "KPIs" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "Backlog" }),
+    ).not.toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText("sqlite")).toBeInTheDocument();
@@ -574,7 +616,7 @@ describe("Observability App shell", () => {
     );
 
     expect(
-      screen.getByRole("heading", { name: "Engineering KPIs & Baselines" }),
+      screen.getByRole("heading", { name: "Factory Metrics" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Polling")).toBeInTheDocument();
 
@@ -586,17 +628,102 @@ describe("Observability App shell", () => {
     });
   });
 
+  it("redirects /backlog to /kpis with replace while preserving valid global query parameters", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/",
+          "/backlog?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d&extra=drop",
+        ]}
+        initialIndex={1}
+      >
+        <App />
+        <LocationProbe />
+        <HistoryBackButton />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Factory Metrics" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("aria-current", "page");
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?repo=timfpark%2Ffabrica&agent=octo-agent-alejandro%5Bbot%5D&window=7d",
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+
+    // Verify <Navigate replace /> replaced the /backlog entry so back navigation returns to "/".
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(screen.getByTestId("location-probe")).toHaveTextContent("/");
+    expect(
+      screen.getByRole("heading", { name: "Live Agent Fleet" }),
+    ).toBeInTheDocument();
+  });
+
+  it("redirects /backlog preserving custom from/to bounds and stripping invalid query parameters", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/backlog?repo=javascript:alert(1)&from=2026-12-10T00%3A00%3A00Z&to=2026-12-12T00%3A00%3A00Z&bogus=1",
+        ]}
+      >
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Factory Metrics" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/kpis?from=2026-12-10T00%3A00%3A00Z&to=2026-12-12T00%3A00%3A00Z",
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+  });
+
+  it("redirects bare /backlog to /kpis without trailing query string", async () => {
+    stubTelemetryFetch(makeFreshHealth());
+
+    render(
+      <MemoryRouter initialEntries={["/backlog"]}>
+        <App />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { name: "Factory Metrics" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("location-probe")).toHaveTextContent("/kpis");
+
+    await waitFor(() => {
+      expect(screen.getByText("sqlite")).toBeInTheDocument();
+    });
+  });
+
   it("shows offline status and health alert when /v1/health fails", async () => {
     stubTelemetryFetch(new Error("network down"));
 
     render(
-      <MemoryRouter initialEntries={["/backlog"]}>
+      <MemoryRouter initialEntries={["/kpis"]}>
         <App />
       </MemoryRouter>,
     );
 
     expect(
-      screen.getByRole("heading", { name: "Backlog & CONWIP" }),
+      screen.getByRole("heading", { name: "Factory Metrics" }),
     ).toBeInTheDocument();
 
     const alert = await screen.findByRole("alert");

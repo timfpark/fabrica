@@ -66,6 +66,30 @@ function extractRouteAgent(pathname: string): string | null {
   }
 }
 
+/**
+ * Resolves the `agent` query parameter passed to `/v1/stream/events`.
+ * `/kpis` Band 1 (Live Floor Capacity) is repository-wide even when an
+ * analytical `?agent=` filter is active for Bands 2–3, so `/kpis` omits
+ * `agent` from the SSE subscription while all other views preserve it.
+ */
+function resolveEffectiveStreamAgent(
+  pathname: string,
+  filterAgent: string | null,
+): string | null {
+  const routeAgent = extractRouteAgent(pathname);
+  if (routeAgent !== null) {
+    return routeAgent;
+  }
+  const normalizedPath =
+    pathname.length > 1 && pathname.endsWith("/")
+      ? pathname.slice(0, -1)
+      : pathname;
+  if (normalizedPath === "/kpis") {
+    return null;
+  }
+  return filterAgent;
+}
+
 export function ShellProvider({
   streamStatus: streamStatusOverride,
   onRetryStream: onRetryStreamOverride,
@@ -98,8 +122,10 @@ export function ShellProvider({
     applyFleetUpdateRef.current = telemetry.applyFleetUpdate;
   }, [telemetry.applyFleetUpdate]);
 
-  const effectiveStreamAgent =
-    extractRouteAgent(pathname) ?? filterController.filters.agent;
+  const effectiveStreamAgent = resolveEffectiveStreamAgent(
+    pathname,
+    filterController.filters.agent,
+  );
   const initialRepoRef = useRef(filterController.filters.repo);
   const initialAgentRef = useRef(effectiveStreamAgent);
   const initialPathnameRef = useRef(pathname);

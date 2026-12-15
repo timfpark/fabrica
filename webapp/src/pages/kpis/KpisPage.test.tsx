@@ -9,17 +9,100 @@ import {
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/client";
+import {
+  EVENT_SOURCE_CLOSED,
+  EVENT_SOURCE_CONNECTING,
+  EVENT_SOURCE_OPEN,
+  SSE_EVENT_FLEET_UPDATED,
+  SSE_EVENT_LIFECYCLE_UPDATED,
+  SSE_EVENT_TELEMETRY_EVENT,
+} from "../../api/stream";
 import { App } from "../../App";
 
 type HealthResponse = components["schemas"]["HealthResponse"];
 type FleetAgentsResponse = components["schemas"]["FleetAgentsResponse"];
 type KpisSummaryResponse = components["schemas"]["KpisSummaryResponse"];
+type ConwipCapacitySummary = components["schemas"]["ConwipCapacitySummary"];
 type ThroughputSeriesResponse =
   components["schemas"]["ThroughputSeriesResponse"];
 type ReviewsEffectivenessResponse =
   components["schemas"]["ReviewsEffectivenessResponse"];
 type CiBaselinesResponse = components["schemas"]["CiBaselinesResponse"];
 type DurationDistribution = components["schemas"]["DurationDistribution"];
+
+class StubEventSource {
+  static instances: StubEventSource[] = [];
+
+  readonly url: string;
+  readyState: number = EVENT_SOURCE_CONNECTING;
+  closed = false;
+  private readonly listeners = new Map<
+    string,
+    Set<EventListenerOrEventListenerObject>
+  >();
+
+  constructor(url: string) {
+    this.url = url;
+    StubEventSource.instances.push(this);
+    queueMicrotask(() => {
+      if (!this.closed) {
+        this.emitOpen();
+      }
+    });
+  }
+
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+  ): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = EVENT_SOURCE_CLOSED;
+  }
+
+  emitOpen(): void {
+    this.readyState = EVENT_SOURCE_OPEN;
+    this.dispatch("open", new Event("open"));
+  }
+
+  emitNamedEvent(
+    type: string,
+    payload: unknown,
+    lastEventId: string = "",
+  ): void {
+    const event = new MessageEvent(type, {
+      data: JSON.stringify(payload),
+      lastEventId,
+    });
+    this.dispatch(type, event);
+  }
+
+  private dispatch(type: string, event: Event): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) {
+      return;
+    }
+    for (const listener of set) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+  }
+}
 
 function LocationProbe() {
   const location = useLocation();
@@ -94,6 +177,44 @@ function makeFleet(): FleetAgentsResponse {
   };
 }
 
+function makeConwipCapacity(
+  overrides: Partial<ConwipCapacitySummary> = {},
+): ConwipCapacitySummary {
+  return {
+    active_conwip: 4,
+    in_flight_count: 3,
+    awaiting_human_merge_count: 1,
+    escalated_count: 2,
+    max_active_backlog_items: 8,
+    repos_with_cap: 2,
+    repos_total: 2,
+    over_capacity: false,
+    repos: [
+      {
+        repo: "octo/demo",
+        active_conwip: 1,
+        in_flight_count: 1,
+        awaiting_human_merge_count: 0,
+        escalated_count: 0,
+        max_active_backlog_items: 3,
+        cap_conflict: false,
+        over_capacity: false,
+      },
+      {
+        repo: "timfpark/fabrica",
+        active_conwip: 3,
+        in_flight_count: 2,
+        awaiting_human_merge_count: 1,
+        escalated_count: 2,
+        max_active_backlog_items: 5,
+        cap_conflict: false,
+        over_capacity: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
 function makeKpisSummary(
   overrides: Partial<KpisSummaryResponse> = {},
 ): KpisSummaryResponse {
@@ -101,6 +222,7 @@ function makeKpisSummary(
     merged_prs: 12,
     human_merged_prs: 3,
     active_conwip: 2,
+    conwip_capacity: makeConwipCapacity(),
     lead_time_ms: makeDist(7_200_000, {
       count: 12,
       p50_ms: 5_400_000,
@@ -436,6 +558,7 @@ function stubDynamicKpisFetch(
 
 describe("KpisPage (/kpis)", () => {
   afterEach(() => {
+    StubEventSource.instances = [];
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -451,8 +574,11 @@ describe("KpisPage (/kpis)", () => {
     );
 
     expect(
-      screen.getByRole("heading", { name: "Engineering KPIs & Baselines" }),
+      screen.getByRole("heading", { name: "Factory Metrics" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("aria-current", "page");
 
     await waitFor(() => {
       expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
@@ -749,7 +875,11 @@ describe("KpisPage (/kpis)", () => {
     expect(
       within(ciTable).getByRole("columnheader", { name: "p50 delta" }),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Branch context legend")).toBeInTheDocument();
+    const branchLegend = screen.getByRole("list", {
+      name: "Branch context legend",
+    });
+    expect(branchLegend).toBeInTheDocument();
+    expect(within(branchLegend).getAllByRole("listitem")).toHaveLength(2);
 
     expect(screen.getByText("rust-test")).toBeInTheDocument();
     expect(screen.getByText("ubuntu-latest")).toBeInTheDocument();
@@ -1112,12 +1242,14 @@ describe("KpisPage (/kpis)", () => {
     });
     fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
 
+    expect(screen.getByText("Loading live floor capacity")).toBeInTheDocument();
     expect(screen.getByText("Loading engineering KPIs")).toBeInTheDocument();
     expect(screen.getByText("Loading delivery throughput")).toBeInTheDocument();
     expect(
       screen.getByText("Loading review effectiveness"),
     ).toBeInTheDocument();
     expect(screen.getByText("Loading CI baselines")).toBeInTheDocument();
+    expect(screen.queryByTestId("conwip-capacity-bar")).not.toBeInTheDocument();
     expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("throughput-headline-rate"),
@@ -1140,6 +1272,9 @@ describe("KpisPage (/kpis)", () => {
     });
 
     expect(
+      await screen.findByText("Unable to load live floor capacity"),
+    ).toBeInTheDocument();
+    expect(
       await screen.findByText("Unable to load engineering KPIs"),
     ).toBeInTheDocument();
     expect(
@@ -1152,6 +1287,9 @@ describe("KpisPage (/kpis)", () => {
       await screen.findByText("Unable to load CI baselines"),
     ).toBeInTheDocument();
     expect(
+      screen.queryByText("Live floor capacity refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
       screen.queryByText("KPI summary refresh failed"),
     ).not.toBeInTheDocument();
     expect(
@@ -1163,6 +1301,7 @@ describe("KpisPage (/kpis)", () => {
     expect(
       screen.queryByText("CI baselines refresh failed"),
     ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("conwip-capacity-bar")).not.toBeInTheDocument();
     expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("throughput-headline-rate"),
@@ -1840,5 +1979,1207 @@ describe("KpisPage (/kpis)", () => {
     expect(
       screen.queryByText("Unable to load delivery throughput"),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders Band 1 Live Floor Capacity with Live · right now badge, CONWIP gauges, and /issues?status=... click-throughs", async () => {
+    stubKpisFetch();
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const band1 = screen.getByTestId("kpis-band-1");
+    expect(
+      within(band1).getByRole("heading", { name: "Live Floor Capacity" }),
+    ).toBeInTheDocument();
+    expect(within(band1).getByTestId("band1-live-badge")).toHaveTextContent(
+      "Live · right now",
+    );
+    expect(
+      within(band1).queryByTestId("band1-agent-scope-note"),
+    ).not.toBeInTheDocument();
+
+    const aggregate = await within(band1).findByTestId("conwip-aggregate");
+    expect(aggregate).toHaveTextContent("4 / 8");
+    expect(
+      within(aggregate).getByRole("link", { name: /In Flight/i }),
+    ).toHaveAttribute("href", "/issues?status=in_progress,awaiting_review");
+    expect(
+      within(aggregate).getByRole("link", { name: /Held by Human Merge/i }),
+    ).toHaveAttribute("href", "/issues?status=awaiting_human_merge");
+    expect(
+      within(aggregate).getByTestId("conwip-escalated-link"),
+    ).toHaveAttribute("href", "/issues?status=escalated");
+
+    const fabricaRow = within(band1).getByTestId(
+      "conwip-repo-timfpark/fabrica",
+    );
+    expect(fabricaRow).toHaveTextContent("3 / 5");
+    expect(
+      within(fabricaRow).getByRole("link", { name: /In Flight/i }),
+    ).toHaveAttribute(
+      "href",
+      "/issues?status=in_progress,awaiting_review&repo=timfpark%2Ffabrica",
+    );
+
+    // Band 1 appears before Band 2 in DOM order.
+    const band2 = screen.getByTestId("kpis-band-2");
+    expect(
+      band1.compareDocumentPosition(band2) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+    expect(container.querySelectorAll("svg text")).toHaveLength(0);
+  });
+
+  it("renders inline repository-scoped note in Band 1 when ?agent= is active and escapes untrusted agent strings", async () => {
+    const xssAgent = '<script>alert("xss")</script>bot';
+    stubKpisFetch();
+
+    const { container } = render(
+      <MemoryRouter
+        initialEntries={[
+          `/kpis?repo=timfpark/fabrica&agent=${encodeURIComponent(xssAgent)}`,
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const note = await screen.findByTestId("band1-agent-scope-note");
+    expect(note).toHaveTextContent(
+      `Floor capacity is repository-scoped; Band 2–3 metrics are filtered to ${xssAgent}`,
+    );
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("debounces fleet.updated and lifecycle.updated SSE frames (2s) to refresh only Band 1 without conflating Band 2-3 metrics", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+    let throughputCalls = 0;
+    let reviewsCalls = 0;
+    let ciCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        if (kpisSummaryCalls === 1) {
+          return new Response(
+            JSON.stringify(
+              makeKpisSummary({
+                merged_prs: 12,
+                conwip_capacity: makeConwipCapacity({
+                  active_conwip: 2,
+                  in_flight_count: 1,
+                  awaiting_human_merge_count: 1,
+                  escalated_count: 0,
+                  max_active_backlog_items: 5,
+                  repos_with_cap: 1,
+                  repos_total: 1,
+                  repos: [
+                    {
+                      repo: "timfpark/fabrica",
+                      active_conwip: 2,
+                      in_flight_count: 1,
+                      awaiting_human_merge_count: 1,
+                      escalated_count: 0,
+                      max_active_backlog_items: 5,
+                      cap_conflict: false,
+                      over_capacity: false,
+                    },
+                  ],
+                }),
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        // Second call (SSE Band 1 refresh) returns updated live capacity AND a different
+        // merged_prs value to prove Band 2-3 windowed metrics are not conflated/mutated.
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              merged_prs: 99,
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: 4,
+                in_flight_count: 3,
+                awaiting_human_merge_count: 1,
+                escalated_count: 1,
+                max_active_backlog_items: 5,
+                repos_with_cap: 1,
+                repos_total: 1,
+                repos: [
+                  {
+                    repo: "timfpark/fabrica",
+                    active_conwip: 4,
+                    in_flight_count: 3,
+                    awaiting_human_merge_count: 1,
+                    escalated_count: 1,
+                    max_active_backlog_items: 5,
+                    cap_conflict: false,
+                    over_capacity: false,
+                  },
+                ],
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        throughputCalls += 1;
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        reviewsCalls += 1;
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        ciCalls += 1;
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis?repo=timfpark/fabrica"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const fabricaRow = screen.getByTestId("conwip-repo-timfpark/fabrica");
+    expect(fabricaRow).toHaveTextContent("2 / 5");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(kpisSummaryCalls).toBe(1);
+    expect(throughputCalls).toBe(1);
+    expect(reviewsCalls).toBe(1);
+    expect(ciCalls).toBe(1);
+
+    const stream = StubEventSource.instances[0]!;
+    expect(stream).toBeDefined();
+
+    // 1. Out-of-scope repo frame and unrelated telemetry.event frame must NOT trigger a refresh.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        {
+          agent: {
+            ...makeFleet().agents[1]!,
+            repo: "octo/demo",
+          },
+        },
+        "10",
+      );
+      stream.emitNamedEvent(
+        SSE_EVENT_TELEMETRY_EVENT,
+        {
+          event: {
+            event_id: "evt-1",
+            ts: "2026-12-13T10:00:01Z",
+            level: "info",
+            event: "stage.started",
+            repo: "timfpark/fabrica",
+            agent: "octo-agent-alejandro[bot]",
+          },
+        },
+        "11",
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(kpisSummaryCalls).toBe(1);
+
+    // 2. Burst of fleet.updated + lifecycle.updated frames within 2s coalesces into ONE refresh after 2s.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "12",
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(kpisSummaryCalls).toBe(1);
+
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_LIFECYCLE_UPDATED,
+        {
+          lifecycle: {
+            repo: "timfpark/fabrica",
+            issue_number: 387,
+            issue_trace_id: "trace-387",
+            status: "in_progress",
+            rework_cycles: 0,
+            escalation_count: 0,
+            total_ai_credits: 0,
+            updated_at: "2026-12-13T10:00:04Z",
+            participants: [],
+          },
+        },
+        "13",
+      );
+      // 1.5s after the second frame (still inside 2s debounce window) -> no fetch yet.
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(kpisSummaryCalls).toBe(1);
+
+    // Remaining 500ms elapses -> single debounced Band 1 refresh executes.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(kpisSummaryCalls).toBe(2);
+    // Band 1 updated to fresh live capacity.
+    expect(
+      screen.getByTestId("conwip-repo-timfpark/fabrica"),
+    ).toHaveTextContent("4 / 5");
+    expect(
+      within(screen.getByTestId("conwip-repo-timfpark/fabrica")).getByTestId(
+        "conwip-escalated-link",
+      ),
+    ).toHaveTextContent("1");
+    // Band 2-3 windowed metrics and panels were NOT mutated or re-fetched.
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+    expect(throughputCalls).toBe(1);
+    expect(reviewsCalls).toBe(1);
+    expect(ciCalls).toBe(1);
+  });
+
+  it("retains last-known Band 1 capacity under an inline refresh error on SSE refresh failure without disrupting Band 2-3", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        if (kpisSummaryCalls === 2) {
+          return new Response("{}", { status: 503 });
+        }
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+
+    await act(async () => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "20",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+    expect(
+      screen.getByText("Live floor capacity refresh failed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("KPI summary refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // Clicking Retry recovers Band 1 cleanly without touching Band 2-3.
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByTestId("kpis-band-1")).getByRole("button", {
+          name: "Retry",
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.queryByText("Live floor capacity refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+  });
+
+  it("cancels pending Band 1 SSE debounce timers when switching repository scope", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    const kpisSummaryRepos: Array<string | null> = [];
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryRepos.push(url.searchParams.get("repo"));
+        return new Response(JSON.stringify(makeKpisSummary()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(kpisSummaryRepos).toEqual([null]);
+
+    // Queue a debounced SSE refresh for All repositories, then switch to octo/demo after 1s.
+    await act(async () => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "30",
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+
+    // Only the initial All-repos fetch and the new octo/demo scope fetch fired (abandoned timer cancelled).
+    expect(kpisSummaryRepos).toEqual([null, "octo/demo"]);
+  });
+
+  it("subscribes to repository-wide SSE frames on /kpis when ?agent= is active so another agent's capacity change refreshes Band 1 while preserving agent filtering elsewhere", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    const { recordedUrls } = stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        const activeConwip = kpisSummaryCalls === 1 ? 2 : 4;
+        const inFlight = kpisSummaryCalls === 1 ? 1 : 3;
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              merged_prs: kpisSummaryCalls === 1 ? 12 : 99,
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: activeConwip,
+                in_flight_count: inFlight,
+                awaiting_human_merge_count: 1,
+                escalated_count: 0,
+                max_active_backlog_items: 5,
+                repos_with_cap: 1,
+                repos_total: 1,
+                repos: [
+                  {
+                    repo: "timfpark/fabrica",
+                    active_conwip: activeConwip,
+                    in_flight_count: inFlight,
+                    awaiting_human_merge_count: 1,
+                    escalated_count: 0,
+                    max_active_backlog_items: 5,
+                    cap_conflict: false,
+                    over_capacity: false,
+                  },
+                ],
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?repo=timfpark/fabrica&agent=octo-agent-alejandro%5Bbot%5D",
+        ]}
+      >
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(StubEventSource.instances).toHaveLength(1);
+    const kpisStream = StubEventSource.instances[0]!;
+    const kpisStreamUrl = new URL(kpisStream.url, "http://127.0.0.1:5180");
+    expect(kpisStreamUrl.pathname).toBe("/v1/stream/events");
+    expect(kpisStreamUrl.searchParams.get("repo")).toBe("timfpark/fabrica");
+    expect(kpisStreamUrl.searchParams.get("agent")).toBeNull();
+
+    // Analytical Band 2-3 endpoints still preserve the ?agent= filter.
+    for (const pathname of [
+      "/v1/kpis/summary",
+      "/v1/kpis/throughput",
+      "/v1/reviews/effectiveness",
+      "/v1/baselines/ci",
+    ]) {
+      const match = recordedUrls.find((u) => u.pathname === pathname);
+      expect(match?.searchParams.get("agent")).toBe(
+        "octo-agent-alejandro[bot]",
+      );
+    }
+
+    expect(
+      screen.getByTestId("conwip-repo-timfpark/fabrica"),
+    ).toHaveTextContent("2 / 5");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // Capacity change originating from a DIFFERENT agent in the same repo refreshes Band 1.
+    await act(async () => {
+      kpisStream.emitNamedEvent(
+        SSE_EVENT_LIFECYCLE_UPDATED,
+        {
+          lifecycle: {
+            repo: "timfpark/fabrica",
+            issue_number: 410,
+            issue_trace_id: "trace-410",
+            status: "in_progress",
+            owner_agent: "octo-agent-beatriz[bot]",
+            rework_cycles: 0,
+            escalation_count: 0,
+            total_ai_credits: 0,
+            updated_at: "2026-12-13T10:00:01Z",
+            participants: ["octo-agent-beatriz[bot]"],
+          },
+        },
+        "40",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(kpisSummaryCalls).toBe(2);
+    expect(
+      screen.getByTestId("conwip-repo-timfpark/fabrica"),
+    ).toHaveTextContent("4 / 5");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // Navigating to Fleet preserves ?agent= in the SSE subscription for other views.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("link", { name: "Fleet" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(StubEventSource.instances).toHaveLength(2);
+    const fleetStreamUrl = new URL(
+      StubEventSource.instances[1]!.url,
+      "http://127.0.0.1:5180",
+    );
+    expect(fleetStreamUrl.searchParams.get("repo")).toBe("timfpark/fabrica");
+    expect(fleetStreamUrl.searchParams.get("agent")).toBe(
+      "octo-agent-alejandro[bot]",
+    );
+  });
+
+  it("bounds Band 1 SSE refresh max wait during continuous heartbeat traffic before the stream becomes quiet", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        const active =
+          kpisSummaryCalls === 1 ? 2 : kpisSummaryCalls === 2 ? 5 : 6;
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: active,
+                in_flight_count: active,
+                awaiting_human_merge_count: 0,
+                max_active_backlog_items: 8,
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(kpisSummaryCalls).toBe(1);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+
+    const stream = StubEventSource.instances[0]!;
+
+    // Emit matching frames every 1s (shorter than the 2s trailing debounce) for 5s.
+    for (let sec = 0; sec < 4; sec += 1) {
+      await act(async () => {
+        stream.emitNamedEvent(
+          SSE_EVENT_FLEET_UPDATED,
+          { agent: makeFleet().agents[sec % 2]! },
+          String(50 + sec),
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(kpisSummaryCalls).toBe(1);
+    }
+
+    // Emit frame at t=4s and advance to t=5s (max-wait ceiling) while traffic is still continuous.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "54",
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    // Band 1 refreshed at the 5s max-wait bound before the stream went quiet.
+    expect(kpisSummaryCalls).toBe(2);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("5 / 8");
+
+    // One final frame followed by quiet settles via the 2s trailing debounce without double-firing.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[1]! },
+        "55",
+      );
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(kpisSummaryCalls).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(kpisSummaryCalls).toBe(3);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("6 / 8");
+
+    // Advancing past another max-wait window with no new frames causes zero extra fetches.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(kpisSummaryCalls).toBe(3);
+  });
+
+  it("clears previously loaded Band 1 capacity on same-scope SSE HTTP 404 while retaining it on network errors", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        if (kpisSummaryCalls === 2) {
+          return new Response("{}", { status: 404 });
+        }
+        if (kpisSummaryCalls === 4) {
+          return Promise.reject(new Error("network down"));
+        }
+        const active = kpisSummaryCalls === 1 ? 4 : 5;
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: active,
+                in_flight_count: active - 1,
+                awaiting_human_merge_count: 1,
+                max_active_backlog_items: 8,
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // 1. Same-scope SSE refresh returns HTTP 404 -> prior Band 1 capacity MUST be cleared.
+    await act(async () => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "60",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(screen.queryByTestId("conwip-capacity-bar")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("conwip-aggregate")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Live floor capacity refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load live floor capacity"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/HTTP 404/)).toBeInTheDocument();
+    // Band 2-3 windowed metrics remain undisturbed by Band 1 SSE refresh.
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // 2. Clicking Retry recovers Band 1 cleanly.
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByTestId("kpis-band-1")).getByRole("button", {
+          name: "Retry",
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("5 / 8");
+    expect(
+      screen.queryByText("Unable to load live floor capacity"),
+    ).not.toBeInTheDocument();
+
+    // 3. Same-scope SSE network failure retains previous capacity alongside inline notice.
+    await act(async () => {
+      StubEventSource.instances[0]!.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "61",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("5 / 8");
+    expect(
+      screen.getByText("Live floor capacity refresh failed"),
+    ).toBeInTheDocument();
+  });
+
+  it("clears previously loaded Band 1 capacity and Band 2-3 KPI summary when a same-scope full refresh returns HTTP 404", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", undefined);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        if (kpisSummaryCalls === 2) {
+          return new Response("{}", { status: 404 });
+        }
+        return new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              merged_prs: kpisSummaryCalls >= 3 ? 19 : 12,
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: kpisSummaryCalls >= 3 ? 6 : 4,
+                in_flight_count: kpisSummaryCalls >= 3 ? 5 : 3,
+                awaiting_human_merge_count: 1,
+                max_active_backlog_items: 8,
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // Same-scope 60s poll returns HTTP 404 -> both Band 1 capacity and Band 2-3 summary clear immediately.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.queryByTestId("conwip-capacity-bar")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("kpi-merged-prs")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Live floor capacity refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("KPI summary refresh failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load live floor capacity"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to load engineering KPIs"),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/HTTP 404/).length).toBeGreaterThanOrEqual(2);
+
+    // Next 60s poll succeeds -> both Band 1 and Band 2-3 recover cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("6 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("19");
+    expect(
+      screen.queryByText("Unable to load live floor capacity"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Unable to load engineering KPIs"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("coalesces overlapping Band 1 refreshes during sustained SSE traffic and slow summary responses so capacity updates before traffic stops", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let kpisSummaryCalls = 0;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        kpisSummaryCalls += 1;
+        const callNumber = kpisSummaryCalls;
+        const activeByCall: Record<number, number> = {
+          1: 2,
+          2: 5,
+          3: 6,
+          4: 7,
+        };
+        const active = activeByCall[callNumber] ?? 7;
+        const buildResponse = () =>
+          new Response(
+            JSON.stringify(
+              makeKpisSummary({
+                merged_prs: callNumber === 1 ? 12 : 99,
+                conwip_capacity: makeConwipCapacity({
+                  active_conwip: active,
+                  in_flight_count: active,
+                  awaiting_human_merge_count: 0,
+                  max_active_backlog_items: 8,
+                }),
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+
+        if (callNumber === 1) {
+          return buildResponse();
+        }
+        // Delay Band 1 summary responses by 7s (> 5s max-wait bound).
+        return new Promise<Response>((resolve) => {
+          window.setTimeout(() => {
+            resolve(buildResponse());
+          }, 7_000);
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(kpisSummaryCalls).toBe(1);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    const stream = StubEventSource.instances[0]!;
+    const emitHeartbeat = async (seq: number) => {
+      await act(async () => {
+        stream.emitNamedEvent(
+          SSE_EVENT_FLEET_UPDATED,
+          { agent: makeFleet().agents[seq % 2]! },
+          String(100 + seq),
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    };
+
+    // t=0..5s: continuous 1s heartbeats trigger the first Band 1 refresh at the 5s max-wait bound.
+    for (let sec = 0; sec < 5; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(kpisSummaryCalls).toBe(2);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+
+    // t=5..10s: next 5s max-wait fires while call #2 (7s response) is still in flight.
+    // Must coalesce as pending without starting an overlapping call #3 that would invalidate call #2.
+    for (let sec = 5; sec < 10; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(kpisSummaryCalls).toBe(2);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("2 / 8");
+
+    // t=10..12s: heartbeats continue without pause; at t=12s call #2 resolves,
+    // updating Band 1 capacity BEFORE traffic stops and dispatching the coalesced call #3.
+    await emitHeartbeat(10);
+    await emitHeartbeat(11);
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("5 / 8");
+    expect(kpisSummaryCalls).toBe(3);
+    // Band 2-3 windowed metrics remain untouched by Band 1 refreshes.
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+
+    // t=12..19s: traffic remains continuous; call #3 is never invalidated by the t=17s max-wait,
+    // resolves at t=19s to 6 / 8, and kicks off coalesced call #4.
+    for (let sec = 12; sec < 19; sec += 1) {
+      await emitHeartbeat(sec);
+    }
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("6 / 8");
+    expect(kpisSummaryCalls).toBe(4);
+
+    // Stop traffic at t=19s; call #4 resolves at t=26s with no further fetches afterward.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_000);
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("7 / 8");
+    expect(kpisSummaryCalls).toBe(4);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(kpisSummaryCalls).toBe(4);
+    expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");
+  });
+
+  it("discards an in-flight slow Band 1 refresh and cancels its coalesced follow-up when scope changes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+    vi.stubGlobal("EventSource", StubEventSource);
+
+    let allReposSummaryCalls = 0;
+    let demoSummaryCalls = 0;
+    let resolveStaleAllReposConwip: ((response: Response) => void) | null =
+      null;
+
+    stubDynamicKpisFetch((url) => {
+      if (url.pathname === "/v1/kpis/summary") {
+        const repo = url.searchParams.get("repo");
+        if (repo === "octo/demo") {
+          demoSummaryCalls += 1;
+          return new Response(
+            JSON.stringify(
+              makeKpisSummary({
+                conwip_capacity: makeConwipCapacity({
+                  active_conwip: 1,
+                  in_flight_count: 1,
+                  awaiting_human_merge_count: 0,
+                  escalated_count: 0,
+                  max_active_backlog_items: 3,
+                  repos_with_cap: 1,
+                  repos_total: 1,
+                  repos: [
+                    {
+                      repo: "octo/demo",
+                      active_conwip: 1,
+                      in_flight_count: 1,
+                      awaiting_human_merge_count: 0,
+                      escalated_count: 0,
+                      max_active_backlog_items: 3,
+                      cap_conflict: false,
+                      over_capacity: false,
+                    },
+                  ],
+                }),
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+
+        allReposSummaryCalls += 1;
+        if (allReposSummaryCalls === 1) {
+          return new Response(JSON.stringify(makeKpisSummary()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStaleAllReposConwip = resolve;
+        });
+      }
+      if (url.pathname === "/v1/kpis/throughput") {
+        return new Response(JSON.stringify(makeThroughputSeries()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/reviews/effectiveness") {
+        return new Response(JSON.stringify(makeReviewsEffectiveness()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === "/v1/baselines/ci") {
+        return new Response(JSON.stringify(makeCiBaselines()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("conwip-aggregate")).toHaveTextContent("4 / 8");
+
+    const stream = StubEventSource.instances[0]!;
+
+    // Trigger an in-flight Band 1 refresh for All repositories, then queue a pending coalesced refresh.
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[0]! },
+        "200",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(allReposSummaryCalls).toBe(2);
+    expect(resolveStaleAllReposConwip).not.toBeNull();
+
+    await act(async () => {
+      stream.emitNamedEvent(
+        SSE_EVENT_FLEET_UPDATED,
+        { agent: makeFleet().agents[1]! },
+        "201",
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    // Coalesced while request #2 is still in flight.
+    expect(allReposSummaryCalls).toBe(2);
+
+    // Switch scope to octo/demo before the All-repos refresh resolves.
+    const repoSelect = screen.getByRole("combobox", { name: "Repository" });
+    await act(async () => {
+      fireEvent.change(repoSelect, { target: { value: "octo/demo" } });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(demoSummaryCalls).toBe(1);
+    expect(screen.getByTestId("conwip-repo-octo/demo")).toHaveTextContent(
+      "1 / 3",
+    );
+
+    // Late resolution of the superseded All-repos refresh must be discarded and must not launch a follow-up.
+    await act(async () => {
+      resolveStaleAllReposConwip!(
+        new Response(
+          JSON.stringify(
+            makeKpisSummary({
+              conwip_capacity: makeConwipCapacity({
+                active_conwip: 7,
+                in_flight_count: 7,
+                awaiting_human_merge_count: 0,
+                max_active_backlog_items: 8,
+              }),
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(screen.getByTestId("conwip-repo-octo/demo")).toHaveTextContent(
+      "1 / 3",
+    );
+    expect(screen.queryByTestId("conwip-aggregate")).not.toBeInTheDocument();
+    expect(allReposSummaryCalls).toBe(2);
+    expect(demoSummaryCalls).toBe(1);
   });
 });

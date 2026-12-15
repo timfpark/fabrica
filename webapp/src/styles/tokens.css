@@ -14,7 +14,7 @@
 
   --color-text: #0f172a;
   --color-text-secondary: #475569;
-  --color-text-muted: #64748b;
+  --color-text-muted: #57667a;
 
   --color-accent: #4f46e5;
   --color-accent-hover: #4338ca;
@@ -72,6 +72,15 @@
   /* Semantic throughput bar chart tokens (autonomous vs human-merged) */
   --color-throughput-autonomous: #10b981;
   --color-throughput-human: #4f46e5;
+
+  /* Semantic CONWIP capacity gauge tokens */
+  --color-conwip-in-flight: #10b981;
+  --color-conwip-human-merge: #f59e0b;
+  --color-conwip-free: #e2e8f0;
+  --color-conwip-over-cap: #dc2626;
+  --color-conwip-escalated-bg: #fef2f2;
+  --color-conwip-escalated-border: #fecaca;
+  --color-conwip-escalated-text: #b91c1c;
 
   /* Semantic Gantt timeline highlight tokens */
   --color-gantt-human-band: rgba(239, 68, 68, 0.12);
@@ -137,10 +146,10 @@
 
     --color-text: #f3f5f9;
     --color-text-secondary: #b0b9c8;
-    --color-text-muted: #8b95a7;
+    --color-text-muted: #949fb2;
 
-    --color-accent: #7c7ff6;
-    --color-accent-hover: #9093f8;
+    --color-accent: #8b8ef8;
+    --color-accent-hover: #a1a4fa;
     --color-accent-subtle: rgba(124, 127, 246, 0.14);
     --color-accent-border: rgba(124, 127, 246, 0.36);
     --color-focus-ring: #8b8ef8;
@@ -194,12 +203,21 @@
     --color-throughput-autonomous: #34d399;
     --color-throughput-human: #818cf8;
 
+    /* Semantic CONWIP capacity gauge tokens (dark mode) */
+    --color-conwip-in-flight: #34d399;
+    --color-conwip-human-merge: #fbbf24;
+    --color-conwip-free: #252e42;
+    --color-conwip-over-cap: #f87171;
+    --color-conwip-escalated-bg: rgba(239, 68, 68, 0.12);
+    --color-conwip-escalated-border: rgba(248, 113, 113, 0.35);
+    --color-conwip-escalated-text: #fca5a5;
+
     /* Semantic Gantt timeline highlight tokens (dark mode) */
     --color-gantt-human-band: rgba(248, 113, 113, 0.16);
     --color-gantt-handoff: #8b8ef8;
 
     /* Semantic sparkline chart tokens (dark mode) */
-    --color-sparkline-pr: #818cf8;
+    --color-sparkline-pr: #8b8ef8;
     --color-sparkline-main: #34d399;
     --color-sparkline-baseline: #2d374c;
     --color-sparkline-point-fail: #f87171;

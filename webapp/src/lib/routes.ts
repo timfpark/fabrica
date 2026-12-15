@@ -1,7 +1,7 @@
 import { isPositiveInteger, isValidRepoSlug } from "./githubLinks";
 
 export interface NavTabDefinition {
-  readonly id: "fleet" | "agents" | "kpis" | "issues" | "backlog";
+  readonly id: "fleet" | "agents" | "kpis" | "issues";
   readonly label: string;
   readonly to: string;
   readonly supportsAgentFilter: boolean;
@@ -10,14 +10,13 @@ export interface NavTabDefinition {
 export const NAV_TABS: ReadonlyArray<NavTabDefinition> = [
   { id: "fleet", label: "Fleet", to: "/", supportsAgentFilter: true },
   { id: "agents", label: "Agents", to: "/agents", supportsAgentFilter: false },
-  { id: "kpis", label: "KPIs", to: "/kpis", supportsAgentFilter: true },
-  { id: "issues", label: "Issues", to: "/issues", supportsAgentFilter: true },
   {
-    id: "backlog",
-    label: "Backlog",
-    to: "/backlog",
-    supportsAgentFilter: false,
+    id: "kpis",
+    label: "Factory Metrics",
+    to: "/kpis",
+    supportsAgentFilter: true,
   },
+  { id: "issues", label: "Issues", to: "/issues", supportsAgentFilter: true },
 ];
 
 const AGENT_FILTER_ROUTES = new Set(["/", "/kpis", "/issues"]);
@@ -66,6 +65,20 @@ export function buildIssuePath(
     return `${basePath}?${params.toString()}`;
   }
   return basePath;
+}
+
+export type IssuesStatusLinkFilter =
+  "in_progress,awaiting_review" | "awaiting_human_merge" | "escalated";
+
+export function buildIssuesStatusPath(
+  status: IssuesStatusLinkFilter,
+  repo?: string | null,
+): string {
+  const base = `/issues?status=${status}`;
+  if (repo && isValidRepoSlug(repo)) {
+    return `${base}&repo=${encodeURIComponent(repo)}`;
+  }
+  return base;
 }
 
 export function buildTabHref(
