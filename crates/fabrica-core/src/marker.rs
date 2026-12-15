@@ -1558,7 +1558,7 @@ fn verify_tier1_actor(
     })
 }
 
-fn verify_attempt_marker(
+pub(crate) fn verify_attempt_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
@@ -1587,11 +1587,11 @@ fn verify_attempt_marker(
             "fabrica:attempt missing required 'count' field",
         )
     })?;
-    if parse_positive_u64(raw_count).is_none() {
+    if parse_positive_u32(raw_count).is_none() {
         return Err(rejection_for(
             marker,
             MarkerRejectionReason::MissingRequiredField,
-            "fabrica:attempt 'count' must be a positive integer >= 1",
+            "fabrica:attempt 'count' must be a positive 32-bit integer >= 1",
         ));
     }
 
@@ -1711,7 +1711,7 @@ fn verify_attempt_marker(
     Ok(true)
 }
 
-fn verify_review_claim_marker(
+pub(crate) fn verify_review_claim_marker(
     marker: &ParsedMarker,
     ctx: &MarkerVerificationContext<'_>,
     policy: &TrustedActorPolicy,
@@ -3388,6 +3388,14 @@ fn is_valid_snake_slug(s: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn parse_positive_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&n| n >= 1)
 }
 
 fn parse_positive_u64(s: &str) -> Option<u64> {

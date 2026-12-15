@@ -21,6 +21,7 @@ use fabrica_core::convergence::{
     ReviewSubmissionRequest,
 };
 use fabrica_core::copilot::BoxFuture;
+use fabrica_core::marker::ActorUserType;
 use fabrica_core::routing::{HumanOwnerResolution, NEEDS_TRIAGE_LABEL};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
@@ -46,6 +47,21 @@ pub(crate) fn map_issue(raw: GhIssue) -> AgentIssue {
 }
 
 pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
+    let is_fork = match (&raw.head.repo, &raw.base.repo) {
+        (Some(head_repo), Some(base_repo)) => !head_repo
+            .full_name
+            .eq_ignore_ascii_case(&base_repo.full_name),
+        // GitHub returns `head.repo: null` when a contributor deleted their fork repository.
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let (author, author_user_type) = match raw.user {
+        Some(u) => (
+            Some(u.login),
+            u.user_type.as_deref().map(ActorUserType::from_github_str),
+        ),
+        None => (None, None),
+    };
     AgentPullRequest {
         number: raw.number,
         title: raw.title,
@@ -54,7 +70,9 @@ pub(crate) fn map_pr(raw: GhPullRequest) -> AgentPullRequest {
         head_ref: raw.head.ref_name,
         head_sha: raw.head.sha,
         base_ref: raw.base.ref_name,
-        author: raw.user.map(|u| u.login),
+        author,
+        author_user_type,
+        is_fork,
         labels: raw.labels.into_iter().map(|l| l.name).collect(),
         assignees: raw.assignees.into_iter().map(|a| a.login).collect(),
     }
@@ -842,7 +860,8 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                 corr.clone(),
                 self.runtime.clone(),
             )
-            .with_dependency_source(config.backlog.dependency_source);
+            .with_dependency_source(config.backlog.dependency_source)
+            .with_trusted_actor_policy(config.trusted_actor_policy(&self.holder));
             if matches!(mutation, BacklogMutation::Claim { .. }) {
                 coordinator = coordinator.with_claim_conwip(ClaimConwipLimit {
                     max_active_backlog_items: config.limits.max_active_backlog_items as usize,
@@ -1208,5 +1227,54 @@ mod tests {
                 .collect();
             assert_eq!(eligible, expected_eligible, "mismatch for {source}");
         }
+    }
+
+    #[test]
+    fn map_pr_hydrates_author_user_type_and_fork_provenance() {
+        use crate::gh::{GhGitRef, GhGitRefRepo, GhUser};
+
+        let make_raw =
+            |user_type: &str, head_repo: Option<&str>, base_repo: Option<&str>| GhPullRequest {
+                number: 77,
+                title: "feat: test".to_string(),
+                body: Some("Closes #10".to_string()),
+                state: "open".to_string(),
+                user: Some(GhUser {
+                    login: "octo-agent-beatriz[bot]".to_string(),
+                    user_type: Some(user_type.to_string()),
+                }),
+                head: GhGitRef {
+                    ref_name: "issue/10-test".to_string(),
+                    sha: "a".repeat(40),
+                    repo: head_repo.map(|r| GhGitRefRepo {
+                        full_name: r.to_string(),
+                    }),
+                },
+                base: GhGitRef {
+                    ref_name: "main".to_string(),
+                    sha: "b".repeat(40),
+                    repo: base_repo.map(|r| GhGitRefRepo {
+                        full_name: r.to_string(),
+                    }),
+                },
+                labels: vec![],
+                assignees: vec![],
+                mergeable: None,
+                mergeable_state: None,
+                review_decision: None,
+                created_at: None,
+            };
+
+        let same_repo = map_pr(make_raw("Bot", Some("octo/demo"), Some("OCTO/DEMO")));
+        assert_eq!(same_repo.author_user_type, Some(ActorUserType::Bot));
+        assert!(!same_repo.is_fork);
+
+        let fork_pr = map_pr(make_raw("User", Some("outsider/demo"), Some("octo/demo")));
+        assert_eq!(fork_pr.author_user_type, Some(ActorUserType::User));
+        assert!(fork_pr.is_fork);
+
+        // Deleted fork (`head.repo == null` while `base.repo != null`) fails closed as a fork.
+        let deleted_fork = map_pr(make_raw("User", None, Some("octo/demo")));
+        assert!(deleted_fork.is_fork);
     }
 }
