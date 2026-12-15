@@ -36,10 +36,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0004_phase_rework_subtotals",
         sql: include_str!("../migrations/0004_phase_rework_subtotals.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_issue_lifecycle_recency_indexes",
+        sql: include_str!("../migrations/0005_issue_lifecycle_recency_indexes.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 /// Splits a PostgreSQL migration script into individual non-empty SQL statements,
 /// ignoring line comments (`-- ...`) and respecting single-quoted string literals.
@@ -297,6 +302,32 @@ mod tests {
             assert!(
                 m4.sql.contains(col),
                 "0004_phase_rework_subtotals.sql missing column DDL: {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_0005_defines_coalesce_recency_expression_indexes() {
+        let m5 = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 5)
+            .expect("migration v5 present");
+        assert_eq!(m5.name, "0005_issue_lifecycle_recency_indexes");
+        let stmts = split_sql_statements(m5.sql);
+        assert_eq!(stmts.len(), 4);
+        for index_ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_issue_lifecycles_recency",
+            "ON issue_lifecycles ((COALESCE(merged_at, closed_at, updated_at)) DESC, repo ASC, issue_number DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_issue_lifecycles_status_recency",
+            "ON issue_lifecycles (status, (COALESCE(merged_at, closed_at, updated_at)) DESC, repo ASC, issue_number DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_issue_lifecycles_repo_status_recency",
+            "ON issue_lifecycles (repo, status, (COALESCE(merged_at, closed_at, updated_at)) DESC, issue_number DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_issue_lifecycles_repo_recency",
+            "ON issue_lifecycles (repo, (COALESCE(merged_at, closed_at, updated_at)) DESC, issue_number DESC)",
+        ] {
+            assert!(
+                m5.sql.contains(index_ddl),
+                "0005_issue_lifecycle_recency_indexes.sql missing index DDL: {index_ddl}"
             );
         }
     }
