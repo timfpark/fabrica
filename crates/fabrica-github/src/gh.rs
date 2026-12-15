@@ -36,6 +36,51 @@ pub const DEFAULT_MAX_PAGINATION_PAGES: usize = 50;
 /// Maximum number of issue/PR aliases requested in a single GraphQL batch query.
 pub const ISSUE_STATE_BATCH_CHUNK_SIZE: usize = 50;
 
+/// Page size for GraphQL `Issue.blockedBy(first: ...)` hydration (ADR 0019 Section 3).
+pub const BLOCKED_BY_PAGE_SIZE: usize = 25;
+
+/// A single visible native GitHub `blockedBy` issue returned by GraphQL (ADR 0019 Section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeBlockedByNode {
+    pub number: u64,
+    pub state: LiveIssueState,
+    /// `owner/name` of the blocker's repository, when reported by GraphQL.
+    pub repo_name_with_owner: Option<String>,
+}
+
+/// Complete hydrated `blockedBy` snapshot for a single GitHub issue (ADR 0019 Section 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeBlockedBySnapshot {
+    /// Total blocker count reported by GitHub (`blockedBy.totalCount`), including any redacted
+    /// private cross-repository blockers invisible to the runner's token.
+    pub total_count: usize,
+    /// All visible blocker nodes collected across all pages.
+    pub nodes: Vec<NativeBlockedByNode>,
+    /// Whether `pageInfo.hasNextPage` remained `true` (always `false` after full pagination).
+    pub has_next_page: bool,
+}
+
+impl NativeBlockedBySnapshot {
+    /// Number of redacted private cross-repository blockers inferred from
+    /// `!pageInfo.hasNextPage && totalCount > nodes.len()`.
+    #[must_use]
+    pub const fn inaccessible_cross_repo_count(&self) -> usize {
+        if self.has_next_page {
+            0
+        } else {
+            self.total_count.saturating_sub(self.nodes.len())
+        }
+    }
+}
+
+/// Result entry returned by [`GhClient::get_issue_states_batch`] for a single issue/PR number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydratedIssueState {
+    pub state: LiveIssueState,
+    /// Present when `include_blocked_by` was `true` and the item is a GitHub `Issue`.
+    pub blocked_by: Option<NativeBlockedBySnapshot>,
+}
+
 /// Raw subprocess result from invoking `gh`.
 #[derive(Debug, Clone)]
 pub struct GhCommandOutput {
@@ -176,6 +221,8 @@ pub enum GhError {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhIssue {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub number: u64,
     pub title: String,
     #[serde(default)]
@@ -457,6 +504,33 @@ struct GraphqlErrorEnvelope {
 }
 
 #[derive(Debug, Deserialize)]
+struct GraphqlBlockedByRepo {
+    #[serde(rename = "nameWithOwner", default)]
+    name_with_owner: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlBlockedByIssueNode {
+    number: u64,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(rename = "stateReason", default)]
+    state_reason: Option<String>,
+    #[serde(default)]
+    repository: Option<GraphqlBlockedByRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlBlockedByConnection {
+    #[serde(rename = "totalCount", default)]
+    total_count: usize,
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<GraphqlPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GraphqlBlockedByIssueNode>>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GraphqlIssueStateNode {
     #[serde(rename = "__typename", default)]
     typename: Option<String>,
@@ -464,6 +538,8 @@ struct GraphqlIssueStateNode {
     state: Option<String>,
     #[serde(rename = "stateReason", default)]
     state_reason: Option<String>,
+    #[serde(rename = "blockedBy", default)]
+    blocked_by: Option<GraphqlBlockedByConnection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,6 +551,32 @@ struct GraphqlBatchIssueStatesData {
 struct GraphqlBatchIssueStatesResponse {
     #[serde(default)]
     data: Option<GraphqlBatchIssueStatesData>,
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlSingleIssueBlockedByNode {
+    #[serde(rename = "blockedBy", default)]
+    blocked_by: Option<GraphqlBlockedByConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlSingleIssueBlockedByRepo {
+    #[serde(default)]
+    issue: Option<GraphqlSingleIssueBlockedByNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlSingleIssueBlockedByData {
+    #[serde(default)]
+    repository: Option<GraphqlSingleIssueBlockedByRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlSingleIssueBlockedByResponse {
+    #[serde(default)]
+    data: Option<GraphqlSingleIssueBlockedByData>,
     #[serde(default)]
     errors: Vec<GraphqlErrorItem>,
 }
@@ -1151,11 +1253,17 @@ impl<E: GhExecutor> GhClient<E> {
     /// (`ISSUE_STATE_BATCH_CHUNK_SIZE` aliases per request), preserving ADR 0004 classification
     /// semantics for `OPEN`, `CLOSED` (`COMPLETED`, `NOT_PLANNED`, `DUPLICATE`, `null`), missing
     /// or deleted items, and pull requests.
+    ///
+    /// When `include_blocked_by` is `true` (ADR 0019 Section 3), each issue alias also hydrates
+    /// `blockedBy(first: 25)` inside the same batch request and follows bounded cursor pagination
+    /// (`self.max_pagination_pages`, defaulting to `DEFAULT_MAX_PAGINATION_PAGES`) for any issue
+    /// with `pageInfo.hasNextPage == true` so >25 blockers are never silently dropped.
     pub async fn get_issue_states_batch(
         &self,
         repo: &str,
         issue_numbers: &[u64],
-    ) -> Result<HashMap<u64, LiveIssueState>, GhError> {
+        include_blocked_by: bool,
+    ) -> Result<HashMap<u64, HydratedIssueState>, GhError> {
         let (owner, name) = repo
             .split_once('/')
             .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
@@ -1171,7 +1279,13 @@ impl<E: GhExecutor> GhClient<E> {
             // GitHub GraphQL `Int` is a signed 32-bit positive issue number; out-of-range
             // numbers cannot exist and would cause a GraphQL input validation error.
             if num == 0 || i32::try_from(num).is_err() {
-                results.insert(num, LiveIssueState::Missing);
+                results.insert(
+                    num,
+                    HydratedIssueState {
+                        state: LiveIssueState::Missing,
+                        blocked_by: None,
+                    },
+                );
             } else {
                 queryable.push(num);
             }
@@ -1183,10 +1297,17 @@ impl<E: GhExecutor> GhClient<E> {
             let mut fields = String::new();
             for &num in chunk {
                 let alias = format!("i{num}");
-                let _ = writeln!(
-                    fields,
-                    "    {alias}: issueOrPullRequest(number: {num}) {{ __typename ... on Issue {{ state stateReason }} }}"
-                );
+                if include_blocked_by {
+                    let _ = writeln!(
+                        fields,
+                        "    {alias}: issueOrPullRequest(number: {num}) {{ __typename ... on Issue {{ state stateReason blockedBy(first: {BLOCKED_BY_PAGE_SIZE}) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ number state stateReason repository {{ nameWithOwner }} }} }} }} }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        fields,
+                        "    {alias}: issueOrPullRequest(number: {num}) {{ __typename ... on Issue {{ state stateReason }} }}"
+                    );
+                }
                 alias_set.insert(alias.clone());
                 aliases.push((num, alias));
             }
@@ -1254,23 +1375,46 @@ impl<E: GhExecutor> GhClient<E> {
                     })?;
 
             for (num, alias) in aliases {
-                let live_state = match repo_map.get(&alias).and_then(Option::as_ref) {
-                    None => LiveIssueState::Missing,
+                let entry = match repo_map.get(&alias).and_then(Option::as_ref) {
+                    None => HydratedIssueState {
+                        state: LiveIssueState::Missing,
+                        blocked_by: None,
+                    },
                     Some(node) => match node.typename.as_deref() {
-                        Some("PullRequest") => LiveIssueState::PullRequest,
-                        Some("Issue") => match node.state.as_deref() {
-                            Some(s) if s.eq_ignore_ascii_case("closed") => LiveIssueState::Closed {
-                                state_reason: IssueStateReason::from_github_str(
-                                    node.state_reason.as_deref(),
-                                ),
-                            },
-                            Some(s) if s.eq_ignore_ascii_case("open") => LiveIssueState::Open,
-                            other => {
-                                return Err(GhError::Json(self.redact(&format!(
-                                    "unexpected GraphQL Issue state {other:?} for #{num}"
-                                ))));
-                            }
+                        Some("PullRequest") => HydratedIssueState {
+                            state: LiveIssueState::PullRequest,
+                            blocked_by: None,
                         },
+                        Some("Issue") => {
+                            let state = self.parse_graphql_issue_state(
+                                node.state.as_deref(),
+                                node.state_reason.as_deref(),
+                                num,
+                            )?;
+                            let blocked_by = if include_blocked_by {
+                                match &node.blocked_by {
+                                    Some(conn) => {
+                                        let mut seen_nodes = HashSet::new();
+                                        let (snapshot, end_cursor) =
+                                            self.parse_blocked_by_page(conn, &mut seen_nodes)?;
+                                        let hydrated = if snapshot.has_next_page {
+                                            self.paginate_issue_blocked_by(
+                                                owner, name, repo, num, snapshot, seen_nodes,
+                                                end_cursor,
+                                            )
+                                            .await?
+                                        } else {
+                                            snapshot
+                                        };
+                                        Some(hydrated)
+                                    }
+                                    None => Some(NativeBlockedBySnapshot::default()),
+                                }
+                            } else {
+                                None
+                            };
+                            HydratedIssueState { state, blocked_by }
+                        }
                         other => {
                             return Err(GhError::Json(self.redact(&format!(
                                 "unexpected GraphQL __typename {other:?} for #{num}"
@@ -1278,11 +1422,264 @@ impl<E: GhExecutor> GhClient<E> {
                         }
                     },
                 };
-                results.insert(num, live_state);
+                results.insert(num, entry);
             }
         }
 
         Ok(results)
+    }
+
+    fn parse_graphql_issue_state(
+        &self,
+        state: Option<&str>,
+        state_reason: Option<&str>,
+        issue_number: u64,
+    ) -> Result<LiveIssueState, GhError> {
+        match state {
+            Some(s) if s.eq_ignore_ascii_case("closed") => Ok(LiveIssueState::Closed {
+                state_reason: IssueStateReason::from_github_str(state_reason),
+            }),
+            Some(s) if s.eq_ignore_ascii_case("open") => Ok(LiveIssueState::Open),
+            other => Err(GhError::Json(self.redact(&format!(
+                "unexpected GraphQL Issue state {other:?} for #{issue_number}"
+            )))),
+        }
+    }
+
+    fn parse_blocked_by_page(
+        &self,
+        conn: &GraphqlBlockedByConnection,
+        seen_nodes: &mut HashSet<(String, u64)>,
+    ) -> Result<(NativeBlockedBySnapshot, Option<String>), GhError> {
+        let mut nodes = Vec::with_capacity(conn.nodes.len());
+        for raw_node in conn.nodes.iter().flatten() {
+            let repo_name_with_owner = raw_node
+                .repository
+                .as_ref()
+                .and_then(|r| r.name_with_owner.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let dedup_key = (
+                repo_name_with_owner
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                raw_node.number,
+            );
+            if !seen_nodes.insert(dedup_key) {
+                continue;
+            }
+            let state = self.parse_graphql_issue_state(
+                raw_node.state.as_deref(),
+                raw_node.state_reason.as_deref(),
+                raw_node.number,
+            )?;
+            nodes.push(NativeBlockedByNode {
+                number: raw_node.number,
+                state,
+                repo_name_with_owner,
+            });
+        }
+        let has_next_page = conn.page_info.as_ref().is_some_and(|p| p.has_next_page);
+        let end_cursor = conn
+            .page_info
+            .as_ref()
+            .and_then(|p| p.end_cursor.clone())
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        Ok((
+            NativeBlockedBySnapshot {
+                total_count: conn.total_count,
+                nodes,
+                has_next_page,
+            },
+            end_cursor,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn paginate_issue_blocked_by(
+        &self,
+        owner: &str,
+        name: &str,
+        repo: &str,
+        issue_number: u64,
+        mut snapshot: NativeBlockedBySnapshot,
+        mut seen_nodes: HashSet<(String, u64)>,
+        initial_cursor: Option<String>,
+    ) -> Result<NativeBlockedBySnapshot, GhError> {
+        let query = format!(
+            "query($owner: String!, $name: String!, $number: Int!, $after: String) {{
+  repository(owner: $owner, name: $name) {{
+    issue(number: $number) {{
+      blockedBy(first: {BLOCKED_BY_PAGE_SIZE}, after: $after) {{
+        totalCount
+        pageInfo {{
+          hasNextPage
+          endCursor
+        }}
+        nodes {{
+          number
+          state
+          stateReason
+          repository {{
+            nameWithOwner
+          }}
+        }}
+      }}
+    }}
+  }}
+}}"
+        );
+
+        let mut cursor = initial_cursor.ok_or_else(|| {
+            GhError::Pagination(format!(
+                "GraphQL blockedBy returned hasNextPage=true without an endCursor for '{repo}#{issue_number}'"
+            ))
+        })?;
+        let mut seen_cursors = HashSet::new();
+        seen_cursors.insert(cursor.clone());
+        // The initial batch query already fetched page 1.
+        let mut pages_fetched: usize = 1;
+
+        while snapshot.has_next_page {
+            if pages_fetched >= self.max_pagination_pages {
+                return Err(GhError::Pagination(format!(
+                    "pagination safety limit of {} pages exceeded for GraphQL blockedBy on '{repo}#{issue_number}'",
+                    self.max_pagination_pages
+                )));
+            }
+
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                    "number": issue_number,
+                    "after": cursor,
+                }
+            });
+
+            let resp = self
+                .api_request("POST", "/graphql", Some(&payload), false)
+                .await?;
+            let parsed: GraphqlSingleIssueBlockedByResponse = serde_json::from_str(&resp.body)
+                .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+            if !parsed.errors.is_empty() {
+                let is_forbidden = parsed
+                    .errors
+                    .iter()
+                    .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+                let messages: Vec<&str> = parsed
+                    .errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let combined = if messages.is_empty() {
+                    format!(
+                        "GraphQL blockedBy pagination query returned errors for '{repo}#{issue_number}'"
+                    )
+                } else {
+                    messages.join("; ")
+                };
+                return Err(GhError::ApiStatus {
+                    status_code: if is_forbidden { 403 } else { 422 },
+                    message: self.redact(&combined),
+                });
+            }
+
+            let conn = parsed
+                .data
+                .and_then(|d| d.repository)
+                .and_then(|r| r.issue)
+                .and_then(|i| i.blocked_by)
+                .ok_or_else(|| GhError::ApiStatus {
+                    status_code: 404,
+                    message: self.redact(&format!(
+                        "issue '{repo}#{issue_number}' not found while paginating GraphQL blockedBy"
+                    )),
+                })?;
+
+            let (page_snapshot, next_cursor) =
+                self.parse_blocked_by_page(&conn, &mut seen_nodes)?;
+            snapshot.total_count = page_snapshot.total_count;
+            snapshot.nodes.extend(page_snapshot.nodes);
+            snapshot.has_next_page = page_snapshot.has_next_page;
+            pages_fetched += 1;
+
+            if !snapshot.has_next_page {
+                break;
+            }
+
+            let next = next_cursor.ok_or_else(|| {
+                GhError::Pagination(format!(
+                    "GraphQL blockedBy returned hasNextPage=true without an endCursor for '{repo}#{issue_number}'"
+                ))
+            })?;
+            if !seen_cursors.insert(next.clone()) {
+                return Err(GhError::Pagination(self.redact(&format!(
+                    "GraphQL blockedBy pagination loop detected for '{repo}#{issue_number}': repeated cursor '{next}'"
+                ))));
+            }
+            cursor = next;
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Adds a native GitHub `blocked_by` dependency edge via
+    /// `POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by`
+    /// with payload `{"issue_id": blocker_issue_id}` (ADR 0019 Section 3).
+    ///
+    /// Returns `Ok(true)` when the edge was newly created, `Ok(false)` when GitHub reports
+    /// an idempotent duplicate-edge HTTP `422`, and surfaces non-duplicate `422` errors
+    /// (such as cycle rejection or invalid issue IDs).
+    pub async fn add_blocked_by(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        blocker_issue_id: u64,
+    ) -> Result<bool, GhError> {
+        let endpoint = format!("/repos/{repo}/issues/{issue_number}/dependencies/blocked_by");
+        let body = serde_json::json!({ "issue_id": blocker_issue_id });
+        let resp = self
+            .api_request_allowing_statuses("POST", &endpoint, Some(&body), false, &[422])
+            .await?;
+        if resp.status_code == 422 {
+            let lower = resp.body.to_ascii_lowercase();
+            if lower.contains("already") || lower.contains("duplicate") {
+                return Ok(false);
+            }
+            return Err(GhError::ApiStatus {
+                status_code: 422,
+                message: self.redact(&format!(
+                    "GitHub API POST {endpoint} returned HTTP 422: {}",
+                    resp.body.trim()
+                )),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Removes a native GitHub `blocked_by` dependency edge via
+    /// `DELETE /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by/{blocker_issue_id}`
+    /// (ADR 0019 Section 3), treating HTTP `404` idempotently as success (`Ok(false)`).
+    pub async fn remove_blocked_by(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        blocker_issue_id: u64,
+    ) -> Result<bool, GhError> {
+        let endpoint = format!(
+            "/repos/{repo}/issues/{issue_number}/dependencies/blocked_by/{blocker_issue_id}"
+        );
+        let resp = self
+            .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404])
+            .await?;
+        Ok(resp.status_code != 404)
     }
 
     /// Replaces an issue's Markdown body via `PATCH /repos/{owner}/{repo}/issues/{issue_number}`.
@@ -2968,38 +3365,58 @@ X-RateLimit-Remaining: 4990\r\n\
             .get_issue_states_batch(
                 "example-org/example-repo",
                 &[10, 11, 10, 12, 13, 14, 15, 16, 17, 0, u64::MAX],
+                false,
             )
             .await
             .unwrap();
 
-        assert_eq!(states.get(&10), Some(&LiveIssueState::Open));
         assert_eq!(
-            states.get(&11),
+            states.get(&10).map(|e| &e.state),
+            Some(&LiveIssueState::Open)
+        );
+        assert_eq!(
+            states.get(&11).map(|e| &e.state),
             Some(&LiveIssueState::Closed {
                 state_reason: Some(IssueStateReason::Completed),
             })
         );
         assert_eq!(
-            states.get(&12),
+            states.get(&12).map(|e| &e.state),
             Some(&LiveIssueState::Closed { state_reason: None })
         );
         assert_eq!(
-            states.get(&13),
+            states.get(&13).map(|e| &e.state),
             Some(&LiveIssueState::Closed {
                 state_reason: Some(IssueStateReason::NotPlanned),
             })
         );
         assert_eq!(
-            states.get(&14),
+            states.get(&14).map(|e| &e.state),
             Some(&LiveIssueState::Closed {
                 state_reason: Some(IssueStateReason::Duplicate),
             })
         );
-        assert_eq!(states.get(&15), Some(&LiveIssueState::PullRequest));
-        assert_eq!(states.get(&16), Some(&LiveIssueState::Missing));
-        assert_eq!(states.get(&17), Some(&LiveIssueState::Missing));
-        assert_eq!(states.get(&0), Some(&LiveIssueState::Missing));
-        assert_eq!(states.get(&u64::MAX), Some(&LiveIssueState::Missing));
+        assert_eq!(
+            states.get(&15).map(|e| &e.state),
+            Some(&LiveIssueState::PullRequest)
+        );
+        assert_eq!(
+            states.get(&16).map(|e| &e.state),
+            Some(&LiveIssueState::Missing)
+        );
+        assert_eq!(
+            states.get(&17).map(|e| &e.state),
+            Some(&LiveIssueState::Missing)
+        );
+        assert_eq!(
+            states.get(&0).map(|e| &e.state),
+            Some(&LiveIssueState::Missing)
+        );
+        assert_eq!(
+            states.get(&u64::MAX).map(|e| &e.state),
+            Some(&LiveIssueState::Missing)
+        );
+        assert!(states.values().all(|e| e.blocked_by.is_none()));
 
         let calls = client.executor.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -3041,21 +3458,27 @@ X-RateLimit-Remaining: 4990\r\n\
 
         // Empty list makes zero calls.
         let empty = client
-            .get_issue_states_batch("example-org/example-repo", &[])
+            .get_issue_states_batch("example-org/example-repo", &[], false)
             .await
             .unwrap();
         assert!(empty.is_empty());
         assert_eq!(client.executor.calls.lock().unwrap().len(), 0);
 
         let states = client
-            .get_issue_states_batch("example-org/example-repo", &numbers)
+            .get_issue_states_batch("example-org/example-repo", &numbers, false)
             .await
             .unwrap();
         assert_eq!(states.len(), total);
-        assert_eq!(states.get(&1), Some(&LiveIssueState::Open));
-        assert_eq!(states.get(&(total as u64)), Some(&LiveIssueState::Open));
         assert_eq!(
-            states.get(&2),
+            states.get(&1).map(|e| &e.state),
+            Some(&LiveIssueState::Open)
+        );
+        assert_eq!(
+            states.get(&(total as u64)).map(|e| &e.state),
+            Some(&LiveIssueState::Open)
+        );
+        assert_eq!(
+            states.get(&2).map(|e| &e.state),
             Some(&LiveIssueState::Closed {
                 state_reason: Some(IssueStateReason::Completed),
             })
@@ -3110,7 +3533,7 @@ X-RateLimit-Remaining: 4990\r\n\
         let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
 
         let err = client
-            .get_issue_states_batch("example-org/example-repo", &[10])
+            .get_issue_states_batch("example-org/example-repo", &[10], false)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3122,7 +3545,7 @@ X-RateLimit-Remaining: 4990\r\n\
         ));
 
         let err = client
-            .get_issue_states_batch("example-org/example-repo", &[10])
+            .get_issue_states_batch("example-org/example-repo", &[10], false)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3134,7 +3557,7 @@ X-RateLimit-Remaining: 4990\r\n\
         ));
 
         let err = client
-            .get_issue_states_batch("example-org/example-repo", &[10])
+            .get_issue_states_batch("example-org/example-repo", &[10], false)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3146,7 +3569,7 @@ X-RateLimit-Remaining: 4990\r\n\
         ));
 
         let err = client
-            .get_issue_states_batch("example-org/example-repo", &[10])
+            .get_issue_states_batch("example-org/example-repo", &[10], false)
             .await
             .unwrap_err();
         assert!(matches!(err, GhError::Json(_)));
@@ -3993,5 +4416,292 @@ X-RateLimit-Remaining: 4990\r\n\
         assert!(p2_body.contains("- Clean bullet"));
         assert!(!p2_body.contains(secret));
         assert!(p2_body.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_hydrates_blocked_by_and_paginates_over_25_blockers() {
+        // Issue #10 has 27 blockers spanning 2 pages (25 on initial batch page + 2 on page 2,
+        // including 1 duplicate node shifted across pages). Issue #11 has 3 total blockers with
+        // only 1 visible node and 1 redacted null node -> 2 inaccessible cross-repo blockers.
+        let page1_nodes: Vec<serde_json::Value> = (100..125)
+            .map(|n| {
+                serde_json::json!({
+                    "number": n,
+                    "state": "CLOSED",
+                    "stateReason": "COMPLETED",
+                    "repository": { "nameWithOwner": "example-org/example-repo" }
+                })
+            })
+            .collect();
+        let batch_body = serde_json::json!({
+            "data": {
+                "repository": {
+                    "i10": {
+                        "__typename": "Issue",
+                        "state": "OPEN",
+                        "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 27,
+                            "pageInfo": { "hasNextPage": true, "endCursor": "CURSOR_P1" },
+                            "nodes": page1_nodes
+                        }
+                    },
+                    "i11": {
+                        "__typename": "Issue",
+                        "state": "OPEN",
+                        "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 3,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "number": 5,
+                                    "state": "OPEN",
+                                    "stateReason": null,
+                                    "repository": { "nameWithOwner": "other-org/shared-lib" }
+                                },
+                                null
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page2_body = serde_json::json!({
+            "data": {
+                "repository": {
+                    "issue": {
+                        "blockedBy": {
+                            "totalCount": 27,
+                            "pageInfo": { "hasNextPage": false, "endCursor": "CURSOR_P2" },
+                            "nodes": [
+                                // Duplicate shifted from page 1 must be deduplicated cleanly.
+                                {
+                                    "number": 124,
+                                    "state": "CLOSED",
+                                    "stateReason": "COMPLETED",
+                                    "repository": { "nameWithOwner": "example-org/example-repo" }
+                                },
+                                {
+                                    "number": 125,
+                                    "state": "OPEN",
+                                    "stateReason": null,
+                                    "repository": { "nameWithOwner": "example-org/example-repo" }
+                                },
+                                {
+                                    "number": 126,
+                                    "state": "CLOSED",
+                                    "stateReason": "NOT_PLANNED",
+                                    "repository": { "nameWithOwner": "other-org/shared-lib" }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let mock = MockGhExecutor::new(vec![
+            http_200_with_headers("", &batch_body.to_string()),
+            http_200_with_headers("", &page2_body.to_string()),
+        ]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        let states = client
+            .get_issue_states_batch("example-org/example-repo", &[10, 11], true)
+            .await
+            .unwrap();
+
+        let entry10 = states.get(&10).expect("issue #10");
+        assert_eq!(entry10.state, LiveIssueState::Open);
+        let bb10 = entry10.blocked_by.as_ref().expect("blocked_by for #10");
+        assert_eq!(bb10.total_count, 27);
+        assert!(!bb10.has_next_page);
+        assert_eq!(bb10.nodes.len(), 27);
+        assert_eq!(bb10.inaccessible_cross_repo_count(), 0);
+        assert_eq!(bb10.nodes[25].number, 125);
+        assert_eq!(bb10.nodes[25].state, LiveIssueState::Open);
+        assert_eq!(bb10.nodes[26].number, 126);
+        assert_eq!(
+            bb10.nodes[26].repo_name_with_owner.as_deref(),
+            Some("other-org/shared-lib")
+        );
+        assert_eq!(
+            bb10.nodes[26].state,
+            LiveIssueState::Closed {
+                state_reason: Some(IssueStateReason::NotPlanned)
+            }
+        );
+
+        let entry11 = states.get(&11).expect("issue #11");
+        let bb11 = entry11.blocked_by.as_ref().expect("blocked_by for #11");
+        assert_eq!(bb11.total_count, 3);
+        assert_eq!(bb11.nodes.len(), 1);
+        assert_eq!(bb11.inaccessible_cross_repo_count(), 2);
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let first_payload: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_deref().unwrap()).unwrap();
+        let first_query = first_payload["query"].as_str().unwrap();
+        assert!(first_query.contains("blockedBy(first: 25)"));
+        assert!(first_query.contains("totalCount"));
+        assert!(first_query.contains("nameWithOwner"));
+
+        let second_payload: serde_json::Value =
+            serde_json::from_str(calls[1].input_body.as_deref().unwrap()).unwrap();
+        assert_eq!(second_payload["variables"]["number"], serde_json::json!(10));
+        assert_eq!(
+            second_payload["variables"]["after"],
+            serde_json::json!("CURSOR_P1")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_issue_states_batch_blocked_by_pagination_enforces_cap_and_cursor_guards() {
+        // 1. Page cap enforced (max_pagination_pages = 2: batch page 1 + follow-up page 2 still hasNextPage).
+        let batch_has_next = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"i10":{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{"totalCount":60,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#,
+        );
+        let follow_has_next = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"issue":{"blockedBy":{"totalCount":60,"pageInfo":{"hasNextPage":true,"endCursor":"C2"},"nodes":[]}}}}}"#,
+        );
+        let capped = GhClient::with_executor(
+            MockGhExecutor::new(vec![batch_has_next.clone(), follow_has_next]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep()
+        .with_max_pagination_pages(2);
+        let err = capped
+            .get_issue_states_batch("example-org/example-repo", &[10], true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+        assert_eq!(capped.executor.calls.lock().unwrap().len(), 2);
+
+        // 2. Repeated cursor loop rejected immediately.
+        let follow_loop = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"issue":{"blockedBy":{"totalCount":60,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#,
+        );
+        let looped = GhClient::with_executor(
+            MockGhExecutor::new(vec![batch_has_next, follow_loop]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let err = looped
+            .get_issue_states_batch("example-org/example-repo", &[10], true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+
+        // 3. Missing endCursor when hasNextPage is true rejected.
+        let missing_cursor = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"i10":{"__typename":"Issue","state":"OPEN","stateReason":null,"blockedBy":{"totalCount":30,"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[]}}}}}"#,
+        );
+        let missing = GhClient::with_executor(
+            MockGhExecutor::new(vec![missing_cursor]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+        let err = missing
+            .get_issue_states_batch("example-org/example-repo", &[10], true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GhError::Pagination(_)));
+    }
+
+    #[tokio::test]
+    async fn add_blocked_by_and_remove_blocked_by_handle_idempotent_and_error_statuses() {
+        let created = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 201 Created\r\nDate: Mon, 14 Dec 2026 20:00:00 GMT\r\n\r\n{}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let dup_422 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 422 Unprocessable Entity\r\nDate: Mon, 14 Dec 2026 20:00:01 GMT\r\n\r\n{\"message\":\"Blocked by issue already exists\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let cycle_422 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 422 Unprocessable Entity\r\nDate: Mon, 14 Dec 2026 20:00:02 GMT\r\n\r\n{\"message\":\"Cannot add circular dependency\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+        let removed = GhCommandOutput {
+            status_code: 0,
+            stdout: "HTTP/2.0 200 OK\r\nDate: Mon, 14 Dec 2026 20:00:03 GMT\r\n\r\n{}".to_string(),
+            stderr: String::new(),
+        };
+        let missing_404 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 404 Not Found\r\nDate: Mon, 14 Dec 2026 20:00:04 GMT\r\n\r\n{\"message\":\"Not Found\"}"
+                .to_string(),
+            stderr: String::new(),
+        };
+
+        let mock = MockGhExecutor::new(vec![created, dup_422, cycle_422, removed, missing_404]);
+        let client = GhClient::with_executor(mock, None, SecretRedactor::new()).without_sleep();
+
+        assert!(
+            client
+                .add_blocked_by("example-org/example-repo", 42, 9001)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .add_blocked_by("example-org/example-repo", 42, 9001)
+                .await
+                .unwrap()
+        );
+        let err = client
+            .add_blocked_by("example-org/example-repo", 42, 9002)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 422,
+                ..
+            }
+        ));
+
+        assert!(
+            client
+                .remove_blocked_by("example-org/example-repo", 42, 9001)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .remove_blocked_by("example-org/example-repo", 42, 9001)
+                .await
+                .unwrap()
+        );
+
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].args.contains(&"POST".to_string()));
+        assert!(calls[0].args.contains(
+            &"/repos/example-org/example-repo/issues/42/dependencies/blocked_by".to_string()
+        ));
+        let add_body: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_deref().unwrap()).unwrap();
+        assert_eq!(add_body, serde_json::json!({ "issue_id": 9001 }));
+
+        assert!(calls[3].args.contains(&"DELETE".to_string()));
+        assert!(calls[3].args.contains(
+            &"/repos/example-org/example-repo/issues/42/dependencies/blocked_by/9001".to_string()
+        ));
     }
 }

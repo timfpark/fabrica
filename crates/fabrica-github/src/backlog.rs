@@ -1,20 +1,23 @@
 use crate::backlog_lock::{
     BacklogLockClient, BacklogLockLease, LockError, LockRuntime, SystemLockRuntime,
 };
-use crate::gh::{GhClient, GhError, GhExecutor};
+use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
 use fabrica_core::agent::{check_issue_eligible_for_in_lock_claim, find_open_linked_pr};
 use fabrica_core::backlog::{
-    BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, ConflictPrecondition,
-    RowMalformedReason, VerificationOutcome, check_conflict_retry_precondition_with_conwip,
-    patch_backlog_body_for_retry_with_conwip, patch_backlog_body_with_conwip,
-    verify_backlog_mutation, verify_complete_mutation,
+    BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, CompletePatchOptions,
+    ConflictPrecondition, DependencySource, PrerequisiteStateEvaluation, RowMalformedReason,
+    VerificationOutcome, check_conflict_retry_precondition_with_options,
+    evaluate_live_prerequisite_state, is_stale_unblocked, parse_backlog_document,
+    patch_backlog_body_with_complete_options, should_unblock_on_complete, verify_backlog_mutation,
+    verify_complete_mutation_with_source,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
 use serde_json::{Map, json};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 const STAGE6_EXHAUSTION_RETRY_DELAY_SECS: u64 = 10;
@@ -111,6 +114,7 @@ pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRunt
     telemetry: &'a dyn TelemetrySink,
     corr: CorrelationContext,
     claim_conwip_limit: Option<ClaimConwipLimit>,
+    dependency_source: DependencySource,
 }
 
 impl<'a, E: GhExecutor> BacklogCoordinator<'a, E, SystemLockRuntime> {
@@ -179,6 +183,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             telemetry,
             corr,
             claim_conwip_limit: None,
+            dependency_source: DependencySource::Table,
         }
     }
 
@@ -190,22 +195,48 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         self
     }
 
+    /// Configures the ADR 0019 `backlog.dependency_source` (`Merged`, `Table`, or `Native`) used
+    /// for Stage 6/1 completion unblocking and Stage 1 claim conflict retries.
+    #[must_use]
+    pub const fn with_dependency_source(mut self, dependency_source: DependencySource) -> Self {
+        self.dependency_source = dependency_source;
+        self
+    }
+
     pub const fn lock_client(&self) -> &BacklogLockClient<'a, E, R> {
         &self.lock_client
     }
 
-    /// Executes a complete ADR 0004 locked Backlog Issue mutation with guaranteed safe
+    /// Executes a complete ADR 0004 & ADR 0019 locked Backlog Issue mutation with guaranteed safe
     /// SHA-checked lock release on every exit path.
+    ///
+    /// In `DependencySource::Merged` mode for `Complete` / `ReconcileComplete`, prefetches
+    /// dependent rows' native `blockedBy` state before acquiring `refs/fabrica/locks/backlog` so
+    /// critical-section hold time stays minimal. Closed native `blocked_by` edges are never
+    /// deleted.
     pub async fn apply_mutation(
         &self,
         mutation: &BacklogMutation,
     ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
+        let mut prefetched_blocked_by = if self.dependency_source == DependencySource::Merged
+            && matches!(
+                mutation,
+                BacklogMutation::Complete { .. } | BacklogMutation::ReconcileComplete { .. }
+            ) {
+            self.prefetch_merged_complete_native_blockers(mutation.issue_number())
+                .await?
+        } else {
+            HashMap::new()
+        };
+
         let Some(lease) = self.acquire_with_stage_recovery(mutation).await? else {
             return self.handle_acquire_exhausted_fallback(mutation).await;
         };
 
         let mut active_lease = Some(lease);
-        let result = self.apply_mutation_inner(&mut active_lease, mutation).await;
+        let result = self
+            .apply_mutation_inner(&mut active_lease, mutation, &mut prefetched_blocked_by)
+            .await;
 
         // Always execute safe SHA-checked release on every exit path.
         if let Some(remaining_lease) = active_lease.take() {
@@ -216,6 +247,109 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         }
 
         result
+    }
+
+    async fn prefetch_merged_complete_native_blockers(
+        &self,
+        completed_issue: u64,
+    ) -> Result<HashMap<u64, Option<NativeBlockedBySnapshot>>, BacklogCoordinatorError> {
+        let issue = self
+            .gh
+            .get_issue(&self.repo, self.backlog_issue_number)
+            .await?;
+        let body = issue.body.unwrap_or_default();
+        let Ok(doc) = parse_backlog_document(&body, Some(&self.repo)) else {
+            return Ok(HashMap::new());
+        };
+        let candidates: Vec<u64> = doc
+            .valid_rows()
+            .filter(|(_, valid)| {
+                valid.issue_number != completed_issue
+                    && should_unblock_on_complete(valid, completed_issue)
+            })
+            .map(|(_, valid)| valid.issue_number)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let hydrated = self
+            .gh
+            .get_issue_states_batch(&self.repo, &candidates, true)
+            .await?;
+        Ok(hydrated
+            .into_iter()
+            .map(|(num, entry)| (num, entry.blocked_by))
+            .collect())
+    }
+
+    async fn build_complete_options(
+        &self,
+        body: &str,
+        mutation: &BacklogMutation,
+        previously_unblocked: &[u64],
+        prefetched_blocked_by: &mut HashMap<u64, Option<NativeBlockedBySnapshot>>,
+    ) -> Result<CompletePatchOptions, BacklogCoordinatorError> {
+        let (BacklogMutation::Complete { issue_number }
+        | BacklogMutation::ReconcileComplete { issue_number }) = mutation
+        else {
+            return Ok(CompletePatchOptions {
+                dependency_source: self.dependency_source,
+                native_still_blocked_issues: BTreeSet::new(),
+            });
+        };
+
+        if self.dependency_source != DependencySource::Merged {
+            return Ok(CompletePatchOptions {
+                dependency_source: self.dependency_source,
+                native_still_blocked_issues: BTreeSet::new(),
+            });
+        }
+
+        let Ok(doc) = parse_backlog_document(body, Some(&self.repo)) else {
+            return Ok(CompletePatchOptions {
+                dependency_source: self.dependency_source,
+                native_still_blocked_issues: BTreeSet::new(),
+            });
+        };
+
+        let candidates: Vec<u64> = doc
+            .valid_rows()
+            .filter(|(_, valid)| {
+                valid.issue_number != *issue_number
+                    && (should_unblock_on_complete(valid, *issue_number)
+                        || (previously_unblocked.contains(&valid.issue_number)
+                            && is_stale_unblocked(valid)))
+            })
+            .map(|(_, valid)| valid.issue_number)
+            .collect();
+
+        let missing: Vec<u64> = candidates
+            .iter()
+            .copied()
+            .filter(|n| !prefetched_blocked_by.contains_key(n))
+            .collect();
+        if !missing.is_empty() {
+            let hydrated = self
+                .gh
+                .get_issue_states_batch(&self.repo, &missing, true)
+                .await?;
+            for (num, entry) in hydrated {
+                prefetched_blocked_by.insert(num, entry.blocked_by);
+            }
+        }
+
+        let mut native_still_blocked_issues = BTreeSet::new();
+        for dep in candidates {
+            let snapshot = prefetched_blocked_by.get(&dep).and_then(Option::as_ref);
+            if has_unsatisfied_native_blockers(snapshot, &self.repo, *issue_number) {
+                native_still_blocked_issues.insert(dep);
+            }
+        }
+
+        Ok(CompletePatchOptions {
+            dependency_source: self.dependency_source,
+            native_still_blocked_issues,
+        })
     }
 
     async fn acquire_with_stage_recovery(
@@ -256,6 +390,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         &self,
         active_lease: &mut Option<BacklogLockLease>,
         mutation: &BacklogMutation,
+        prefetched_blocked_by: &mut HashMap<u64, Option<NativeBlockedBySnapshot>>,
     ) -> Result<BacklogMutationOutcome, BacklogCoordinatorError> {
         let max_fencing_restarts = self.lock_client.locks_config().max_acquire_attempts.max(1);
         let max_verify_retries = self.lock_client.locks_config().max_verify_retries;
@@ -269,12 +404,17 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 .get_issue_uncached(&self.repo, self.backlog_issue_number)
                 .await?;
             let current_body = backlog_issue.body.unwrap_or_default();
+            let complete_options = self
+                .build_complete_options(&current_body, mutation, &[], prefetched_blocked_by)
+                .await?;
 
-            let patched = match patch_backlog_body_with_conwip(
+            let patched = match patch_backlog_body_with_complete_options(
                 &current_body,
                 Some(&self.repo),
                 mutation,
+                &[],
                 self.claim_conwip_limit,
+                &complete_options,
             ) {
                 Ok(p) => p,
                 Err(BacklogPatchError::SchemaError(err)) => {
@@ -417,11 +557,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                 let verification = match mutation {
                     BacklogMutation::Complete { issue_number }
                     | BacklogMutation::ReconcileComplete { issue_number } => {
-                        verify_complete_mutation(
+                        verify_complete_mutation_with_source(
                             &fresh_body,
                             Some(&self.repo),
                             *issue_number,
                             &unblocked_issues,
+                            self.dependency_source,
                         )
                     }
                     _ => verify_backlog_mutation(&fresh_body, Some(&self.repo), mutation),
@@ -518,11 +659,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                                     let reacquired_verification = match mutation {
                                         BacklogMutation::Complete { issue_number }
                                         | BacklogMutation::ReconcileComplete { issue_number } => {
-                                            verify_complete_mutation(
+                                            verify_complete_mutation_with_source(
                                                 &retry_body,
                                                 Some(&self.repo),
                                                 *issue_number,
                                                 &unblocked_issues,
+                                                self.dependency_source,
                                             )
                                         }
                                         _ => verify_backlog_mutation(
@@ -575,12 +717,21 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                             });
                         }
 
-                        let repatched = patch_backlog_body_for_retry_with_conwip(
+                        let retry_complete_options = self
+                            .build_complete_options(
+                                &retry_body,
+                                mutation,
+                                &unblocked_issues,
+                                prefetched_blocked_by,
+                            )
+                            .await?;
+                        let repatched = patch_backlog_body_with_complete_options(
                             &retry_body,
                             Some(&self.repo),
                             mutation,
                             &unblocked_issues,
                             self.claim_conwip_limit,
+                            &retry_complete_options,
                         )?;
                         for issue in repatched.unblocked_dependent_issues {
                             if !unblocked_issues.contains(&issue) {
@@ -612,11 +763,12 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         mutation: &BacklogMutation,
         verify_attempt: u32,
     ) -> Result<RetryPrecheck, BacklogCoordinatorError> {
-        match check_conflict_retry_precondition_with_conwip(
+        match check_conflict_retry_precondition_with_options(
             body,
             Some(&self.repo),
             mutation,
             self.claim_conwip_limit,
+            self.dependency_source,
         ) {
             ConflictPrecondition::SchemaError(schema_err) => {
                 self.emit_schema_error(&schema_err, Some(mutation.issue_number()));
@@ -653,14 +805,17 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
                     agent,
                 } = mutation
                 {
-                    if !prerequisites.is_empty() {
+                    if !prerequisites.is_empty()
+                        || self.dependency_source != DependencySource::Table
+                    {
                         let mut resolver = PrerequisiteResolver::new(
                             self.gh,
                             &self.repo,
                             self.backlog_issue_number,
                             self.telemetry,
                             self.corr_for(Some(*issue_number)),
-                        );
+                        )
+                        .with_dependency_source(self.dependency_source);
                         let status = resolver
                             .evaluate_prerequisites_for_issue(*issue_number, &prerequisites)
                             .await?;
@@ -1046,6 +1201,35 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
     }
 }
 
+/// Returns `true` when `snapshot` is missing, truncated, contains redacted private cross-repo
+/// blockers, or contains any visible blocker (other than same-repo `completed_issue`) that does
+/// not satisfy ADR 0004's `CLOSED (COMPLETED | null)` rule (ADR 0019 Section 3).
+fn has_unsatisfied_native_blockers(
+    snapshot: Option<&NativeBlockedBySnapshot>,
+    repo: &str,
+    completed_issue: u64,
+) -> bool {
+    let Some(snapshot) = snapshot else {
+        return true;
+    };
+    if snapshot.has_next_page || snapshot.inaccessible_cross_repo_count() > 0 {
+        return true;
+    }
+    for node in &snapshot.nodes {
+        let is_same_repo = node
+            .repo_name_with_owner
+            .as_deref()
+            .is_none_or(|r| r.eq_ignore_ascii_case(repo));
+        if is_same_repo && node.number == completed_issue {
+            continue;
+        }
+        if evaluate_live_prerequisite_state(&node.state) != PrerequisiteStateEvaluation::Satisfied {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,7 +1282,7 @@ mod tests {
                 .map_or_else(String::new, |w| w[1].clone());
             let endpoint = args
                 .iter()
-                .find(|a| a.starts_with("/repos/"))
+                .find(|a| a.starts_with("/repos/") || a.as_str() == "/graphql")
                 .cloned()
                 .unwrap_or_default();
             let body = args
@@ -3669,5 +3853,229 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn stage6_complete_merged_mode_prefetches_before_lock_withholds_unblocking_and_preserves_edges()
+     {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | #19 |
+| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Blocked on prerequisites | #19 |
+| 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | #19 |
+";
+        let expected_after = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | None |
+| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Ready for implementation | None |
+| 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | None |
+";
+        let repo = "example-org/example-repo";
+        let blocked_by_resp = json!({
+            "data": {
+                "repository": {
+                    "i22": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 2,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "number": 19, "state": "CLOSED", "stateReason": "COMPLETED", "repository": { "nameWithOwner": repo } },
+                                { "number": 50, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i23": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                // Even if #19 hasn't propagated as CLOSED yet, #19 is the completed issue.
+                                { "number": 19, "state": "OPEN", "stateReason": null, "repository": { "nameWithOwner": repo } }
+                            ]
+                        }
+                    },
+                    "i24": {
+                        "__typename": "Issue", "state": "OPEN", "stateReason": null,
+                        "blockedBy": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut responses = vec![
+            // Pre-lock read of Backlog Issue #1 + GraphQL blockedBy prefetch BEFORE lock acquire!
+            issue_resp(1, initial_body),
+            http_resp(
+                200,
+                "OK",
+                "Thu, 10 Dec 2026 18:30:00 GMT",
+                &blocked_by_resp.to_string(),
+            ),
+        ];
+        responses.extend(acquire_sequence("lock-sha-1"));
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, expected_after));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            repo,
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_dependency_source(DependencySource::Merged);
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        // Verify GraphQL blockedBy prefetch ran BEFORE lock ref creation!
+        let graphql_idx = calls
+            .iter()
+            .position(|c| c.endpoint == "/graphql")
+            .expect("expected pre-lock GraphQL blockedBy prefetch");
+        let lock_acquire_idx = calls
+            .iter()
+            .position(|c| c.method == "POST" && c.endpoint.ends_with("/git/refs"))
+            .expect("expected lock acquire POST /git/refs");
+        assert!(
+            graphql_idx < lock_acquire_idx,
+            "merged-mode blockedBy prefetch must run before acquiring refs/fabrica/locks/backlog"
+        );
+        // Never delete closed native blocked_by edges!
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.endpoint.contains("/dependencies/blocked_by")),
+            "Stage 6 must never delete native blocked_by edges"
+        );
+
+        let patch = calls
+            .iter()
+            .find(|c| c.method == "PATCH")
+            .expect("expected backlog PATCH");
+        let patched_body = patch.body.as_deref().unwrap();
+        assert!(patched_body.contains(
+            "| 22 | #22 Still blocked by open native | `backlog` | | Blocked on prerequisites | None |"
+        ));
+        assert!(patched_body.contains(
+            "| 23 | #23 Unblocked (only native edge is #19) | `backlog` | | Ready for implementation | None |"
+        ));
+        assert!(patched_body.contains(
+            "| 24 | #24 Still blocked by redacted native | `backlog` | | Blocked on prerequisites | None |"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stage6_complete_native_mode_removes_row_without_rewriting_prerequisites_or_edges() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | PR #40 awaiting checks/review | None |
+| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |
+";
+        let expected_after = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |
+";
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, expected_after));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_dependency_source(DependencySource::Native);
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::complete(19))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }
+        );
+
+        let calls = gh.executor_for_test().calls();
+        assert!(calls.iter().all(|c| c.endpoint != "/graphql"));
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.endpoint.contains("/dependencies/blocked_by"))
+        );
+
+        let patch = calls
+            .iter()
+            .find(|c| c.method == "PATCH")
+            .expect("expected backlog PATCH");
+        assert!(patch.body.as_deref().unwrap().contains(
+            "| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |"
+        ));
     }
 }

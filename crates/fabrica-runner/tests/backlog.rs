@@ -173,7 +173,8 @@ async fn composes_core_github_and_observability_for_stage1_scan_and_locked_stage
 
     // Step 1: Stage 1 read-only scan
     let doc = parse_backlog_document(backlog_before, Some(repo)).unwrap();
-    let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &logger, corr.clone());
+    let mut resolver = PrerequisiteResolver::new(&gh, repo, 1, &logger, corr.clone())
+        .with_dependency_source(fabrica_core::backlog::DependencySource::Table);
     let report = resolver.evaluate_backlog(&doc).await.unwrap();
     assert_eq!(report.active_owner_count, 1);
     assert_eq!(report.eligible_issues, Vec::<u64>::new());

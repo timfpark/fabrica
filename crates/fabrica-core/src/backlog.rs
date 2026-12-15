@@ -2022,6 +2022,20 @@ fn check_owner_fencing(
     }
 }
 
+/// Dependency-source controls for `BacklogMutation::Complete` / `ReconcileComplete`
+/// surgical patching and semantic verification (ADR 0019 Section 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletePatchOptions {
+    /// Active `backlog.dependency_source` mode (`Merged`, `Table`, or `Native`).
+    pub dependency_source: DependencySource,
+    /// Dependent issue numbers known (from pre-lock native `blockedBy` hydration in `Merged`
+    /// mode) to still have at least one unsatisfied native blocker other than the completed
+    /// issue. When `dependency_source == DependencySource::Merged`, these rows still have
+    /// `#<completed>` stripped from their Markdown `Prerequisite` cell, while their `Outcome`
+    /// stays `Blocked on prerequisites` instead of transitioning to `Ready for implementation`.
+    pub native_still_blocked_issues: BTreeSet<u64>,
+}
+
 /// Applies a surgical row patch to `raw_body` and runs the ADR 0004 Section 2 pre-write
 /// invariant self-check before returning.
 pub fn patch_backlog_body(
@@ -2066,6 +2080,31 @@ pub fn patch_backlog_body_for_retry_with_conwip(
     mutation: &BacklogMutation,
     previously_unblocked: &[u64],
     conwip_limit: Option<ClaimConwipLimit>,
+) -> Result<PatchedBacklog, BacklogPatchError> {
+    let default_options = CompletePatchOptions {
+        dependency_source: DependencySource::Table,
+        native_still_blocked_issues: BTreeSet::new(),
+    };
+    patch_backlog_body_with_complete_options(
+        raw_body,
+        repo,
+        mutation,
+        previously_unblocked,
+        conwip_limit,
+        &default_options,
+    )
+}
+
+/// Applies a surgical row patch to `raw_body` with ADR 0019 dependency-source options for
+/// `BacklogMutation::Complete` / `ReconcileComplete` and optional repo-wide CONWIP limit for
+/// `BacklogMutation::Claim`.
+pub fn patch_backlog_body_with_complete_options(
+    raw_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    previously_unblocked: &[u64],
+    conwip_limit: Option<ClaimConwipLimit>,
+    complete_options: &CompletePatchOptions,
 ) -> Result<PatchedBacklog, BacklogPatchError> {
     let doc = parse_backlog_document(raw_body, repo)?;
 
@@ -2157,51 +2196,62 @@ pub fn patch_backlog_body_for_retry_with_conwip(
                 removed_row_index = Some(idx);
             }
 
-            for (idx, row) in doc.rows.iter().enumerate() {
-                if removed_row_index == Some(idx) {
-                    continue;
-                }
-                let Some(valid) = row.as_valid() else {
-                    continue;
-                };
-                if valid.prerequisites.contains(issue_number) {
-                    let remaining: Vec<String> = valid
-                        .prerequisites
-                        .iter()
-                        .copied()
-                        .filter(|&p| p != *issue_number)
-                        .map(|p| format!("#{p}"))
-                        .collect();
-                    let new_prereq = if remaining.is_empty() {
-                        "None".to_string()
-                    } else {
-                        remaining.join(", ")
+            // ADR 0019 Section 3: in `native` mode, remove the completed row only without
+            // rewriting Markdown `Prerequisite` cells.
+            if complete_options.dependency_source != DependencySource::Native {
+                for (idx, row) in doc.rows.iter().enumerate() {
+                    if removed_row_index == Some(idx) {
+                        continue;
+                    }
+                    let Some(valid) = row.as_valid() else {
+                        continue;
                     };
-                    let mut edits = vec![(doc.columns.prerequisite, new_prereq)];
-                    if should_unblock_on_complete(valid, *issue_number) {
-                        edits.push((
+                    let blocked_by_native = complete_options.dependency_source
+                        == DependencySource::Merged
+                        && complete_options
+                            .native_still_blocked_issues
+                            .contains(&valid.issue_number);
+
+                    if valid.prerequisites.contains(issue_number) {
+                        let remaining: Vec<String> = valid
+                            .prerequisites
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != *issue_number)
+                            .map(|p| format!("#{p}"))
+                            .collect();
+                        let new_prereq = if remaining.is_empty() {
+                            "None".to_string()
+                        } else {
+                            remaining.join(", ")
+                        };
+                        let mut edits = vec![(doc.columns.prerequisite, new_prereq)];
+                        if should_unblock_on_complete(valid, *issue_number) && !blocked_by_native {
+                            edits.push((
+                                doc.columns.outcome,
+                                OUTCOME_READY_FOR_IMPLEMENTATION.to_string(),
+                            ));
+                            unblocked_dependent_issues.push(valid.issue_number);
+                        }
+                        let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
+                        replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+                        expected_modified_indices.insert(idx);
+                        updated_dependent_issues.push(valid.issue_number);
+                    } else if previously_unblocked.contains(&valid.issue_number)
+                        && is_stale_unblocked(valid)
+                        && !blocked_by_native
+                    {
+                        let edits = [(
                             doc.columns.outcome,
                             OUTCOME_READY_FOR_IMPLEMENTATION.to_string(),
-                        ));
+                        )];
+                        let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
+                        replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
+                        expected_modified_indices.insert(idx);
+                        updated_dependent_issues.push(valid.issue_number);
                         unblocked_dependent_issues.push(valid.issue_number);
+                        reapplied_unblocked_issues.push(valid.issue_number);
                     }
-                    let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
-                    replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
-                    expected_modified_indices.insert(idx);
-                    updated_dependent_issues.push(valid.issue_number);
-                } else if previously_unblocked.contains(&valid.issue_number)
-                    && is_stale_unblocked(valid)
-                {
-                    let edits = [(
-                        doc.columns.outcome,
-                        OUTCOME_READY_FOR_IMPLEMENTATION.to_string(),
-                    )];
-                    let rewritten = rewrite_row_with_cell_edits(raw_body, &row.raw, &edits);
-                    replacements.push((row.raw.line_start, row.raw.content_end, rewritten));
-                    expected_modified_indices.insert(idx);
-                    updated_dependent_issues.push(valid.issue_number);
-                    unblocked_dependent_issues.push(valid.issue_number);
-                    reapplied_unblocked_issues.push(valid.issue_number);
                 }
             }
         }
@@ -2210,7 +2260,7 @@ pub fn patch_backlog_body_for_retry_with_conwip(
     let candidate = apply_byte_replacements(raw_body, &replacements);
     let changed = candidate != raw_body;
 
-    verify_patch_invariants(
+    verify_patch_invariants_with_source(
         raw_body,
         &doc,
         &candidate,
@@ -2221,6 +2271,7 @@ pub fn patch_backlog_body_for_retry_with_conwip(
             modified_indices: &expected_modified_indices,
             unblocked_dependent_issues: &unblocked_dependent_issues,
         },
+        complete_options.dependency_source,
     )?;
 
     let preserved_malformed_rows = doc
@@ -2245,7 +2296,10 @@ fn is_blocked_on_prerequisites(outcome: &str) -> bool {
         .eq_ignore_ascii_case(OUTCOME_BLOCKED_ON_PREREQUISITES)
 }
 
-fn should_unblock_on_complete(valid: &ValidBacklogRow, completed_issue: u64) -> bool {
+/// Returns `true` when `valid` is an unowned row currently in `Blocked on prerequisites` whose
+/// sole Markdown `Prerequisite` entry is `completed_issue` (ADR 0004 & ADR 0019 Section 3).
+#[must_use]
+pub fn should_unblock_on_complete(valid: &ValidBacklogRow, completed_issue: u64) -> bool {
     // Keep the non-empty guard so this predicate is self-contained and does not vacuously
     // match rows with empty prerequisites.
     valid.owner.is_none()
@@ -2254,7 +2308,10 @@ fn should_unblock_on_complete(valid: &ValidBacklogRow, completed_issue: u64) -> 
         && valid.prerequisites.iter().all(|&p| p == completed_issue)
 }
 
-fn is_stale_unblocked(valid: &ValidBacklogRow) -> bool {
+/// Returns `true` when `valid` is an unowned row with no remaining Markdown prerequisites whose
+/// `Outcome` is still `Blocked on prerequisites`.
+#[must_use]
+pub fn is_stale_unblocked(valid: &ValidBacklogRow) -> bool {
     valid.prerequisites.is_empty()
         && valid.owner.is_none()
         && is_blocked_on_prerequisites(&valid.outcome)
@@ -2317,6 +2374,26 @@ pub fn verify_patch_invariants(
     mutation: &BacklogMutation,
     expectations: &PatchExpectations<'_>,
 ) -> Result<(), BacklogPatchError> {
+    verify_patch_invariants_with_source(
+        original_body,
+        original_doc,
+        candidate_body,
+        repo,
+        mutation,
+        expectations,
+        DependencySource::Table,
+    )
+}
+
+fn verify_patch_invariants_with_source(
+    original_body: &str,
+    original_doc: &BacklogDocument,
+    candidate_body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    expectations: &PatchExpectations<'_>,
+    dependency_source: DependencySource,
+) -> Result<(), BacklogPatchError> {
     let new_doc = parse_backlog_document(candidate_body, repo).map_err(|e| {
         BacklogPatchError::InvariantViolation(format!("re-parse produced schema error: {e}"))
     })?;
@@ -2378,12 +2455,15 @@ pub fn verify_patch_invariants(
     // Confirm semantic verification predicate already holds on the candidate body.
     let verification = match mutation {
         BacklogMutation::Complete { issue_number }
-        | BacklogMutation::ReconcileComplete { issue_number } => verify_complete_mutation(
-            candidate_body,
-            repo,
-            *issue_number,
-            expectations.unblocked_dependent_issues,
-        ),
+        | BacklogMutation::ReconcileComplete { issue_number } => {
+            verify_complete_mutation_with_source(
+                candidate_body,
+                repo,
+                *issue_number,
+                expectations.unblocked_dependent_issues,
+                dependency_source,
+            )
+        }
         _ => verify_backlog_mutation(candidate_body, repo, mutation),
     };
     match verification {
@@ -2499,7 +2579,7 @@ pub fn verify_backlog_mutation(
         }
         BacklogMutation::Complete { issue_number }
         | BacklogMutation::ReconcileComplete { issue_number } => {
-            verify_complete_doc(&doc, *issue_number, &[])
+            verify_complete_doc(&doc, *issue_number, &[], DependencySource::Table)
         }
     }
 }
@@ -2516,22 +2596,53 @@ pub fn verify_complete_mutation(
     issue_number: u64,
     expected_unblocked_issues: &[u64],
 ) -> VerificationOutcome {
+    verify_complete_mutation_with_source(
+        body,
+        repo,
+        issue_number,
+        expected_unblocked_issues,
+        DependencySource::Table,
+    )
+}
+
+/// Evaluates ADR 0004 Section 5 & ADR 0019 Section 3 semantic post-write verification for
+/// `BacklogMutation::Complete` / `ReconcileComplete` under a specific [`DependencySource`].
+///
+/// In `DependencySource::Native`, Markdown `Prerequisite` cells are intentionally left untouched,
+/// so verification checks only that row `#<issue_number>` has been removed.
+#[must_use]
+pub fn verify_complete_mutation_with_source(
+    body: &str,
+    repo: Option<&str>,
+    issue_number: u64,
+    expected_unblocked_issues: &[u64],
+    dependency_source: DependencySource,
+) -> VerificationOutcome {
     let doc = match parse_backlog_document(body, repo) {
         Ok(d) => d,
         Err(e) => return VerificationOutcome::SchemaError(e),
     };
-    verify_complete_doc(&doc, issue_number, expected_unblocked_issues)
+    verify_complete_doc(
+        &doc,
+        issue_number,
+        expected_unblocked_issues,
+        dependency_source,
+    )
 }
 
 fn verify_complete_doc(
     doc: &BacklogDocument,
     issue_number: u64,
     expected_unblocked_issues: &[u64],
+    dependency_source: DependencySource,
 ) -> VerificationOutcome {
     if doc.find_row_by_issue(issue_number).is_some() {
         return VerificationOutcome::Failed {
             details: format!("row #{issue_number} is still present after complete"),
         };
+    }
+    if dependency_source == DependencySource::Native {
+        return VerificationOutcome::Verified;
     }
     for (_, valid) in doc.valid_rows() {
         if valid.prerequisites.contains(&issue_number) {
@@ -2584,6 +2695,24 @@ pub fn check_conflict_retry_precondition_with_conwip(
     mutation: &BacklogMutation,
     conwip_limit: Option<ClaimConwipLimit>,
 ) -> ConflictPrecondition {
+    check_conflict_retry_precondition_with_options(
+        body,
+        repo,
+        mutation,
+        conwip_limit,
+        DependencySource::Table,
+    )
+}
+
+/// Evaluates ADR 0004 Section 5 & ADR 0019 Section 3 precondition re-checks after post-write
+/// verification fails, respecting `dependency_source` for table prerequisite checks.
+pub fn check_conflict_retry_precondition_with_options(
+    body: &str,
+    repo: Option<&str>,
+    mutation: &BacklogMutation,
+    conwip_limit: Option<ClaimConwipLimit>,
+    dependency_source: DependencySource,
+) -> ConflictPrecondition {
     let doc = match parse_backlog_document(body, repo) {
         Ok(d) => d,
         Err(e) => return ConflictPrecondition::SchemaError(e),
@@ -2619,6 +2748,11 @@ pub fn check_conflict_retry_precondition_with_conwip(
                         details: format!("row #{issue_number} was deleted"),
                     };
                 };
+                if dependency_source == DependencySource::Native {
+                    return ConflictPrecondition::CanRetry {
+                        prerequisites: Vec::new(),
+                    };
+                }
                 let cycles =
                     detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
                 if cycles.contains_key(issue_number) {
@@ -3763,5 +3897,101 @@ Footer line.
                 .body
                 .contains("| 45 | #45 Owned by Beatriz | `agent` | | Needs human | None |")
         );
+    }
+
+    #[test]
+    fn complete_merged_mode_withholds_unblocking_when_native_blockers_remain() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | In progress | None |
+| 22 | #22 Still blocked natively | `backlog` | | Blocked on prerequisites | #19 |
+| 23 | #23 Fully unblocked | `backlog` | | Blocked on prerequisites | #19 |
+";
+        let options = CompletePatchOptions {
+            dependency_source: DependencySource::Merged,
+            native_still_blocked_issues: BTreeSet::from([22]),
+        };
+
+        let patched = patch_backlog_body_with_complete_options(
+            body,
+            Some("example-org/example-repo"),
+            &BacklogMutation::complete(19),
+            &[],
+            None,
+            &options,
+        )
+        .unwrap();
+
+        assert!(patched.removed_target_row);
+        assert_eq!(patched.updated_dependent_issues, vec![22, 23]);
+        assert_eq!(patched.unblocked_dependent_issues, vec![23]);
+        assert!(patched.body.contains(
+            "| 22 | #22 Still blocked natively | `backlog` | | Blocked on prerequisites | None |"
+        ));
+        assert!(patched.body.contains(
+            "| 23 | #23 Fully unblocked | `backlog` | | Ready for implementation | None |"
+        ));
+        assert_eq!(
+            verify_complete_mutation_with_source(
+                &patched.body,
+                Some("example-org/example-repo"),
+                19,
+                &patched.unblocked_dependent_issues,
+                DependencySource::Merged,
+            ),
+            VerificationOutcome::Verified
+        );
+    }
+
+    #[test]
+    fn complete_native_mode_removes_row_without_rewriting_markdown_prerequisites() {
+        let body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 19 | #19 Completed story | `backlog` | `@agent-alpha` | In progress | None |
+| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |
+";
+        let options = CompletePatchOptions {
+            dependency_source: DependencySource::Native,
+            native_still_blocked_issues: BTreeSet::new(),
+        };
+
+        let patched = patch_backlog_body_with_complete_options(
+            body,
+            Some("example-org/example-repo"),
+            &BacklogMutation::complete(19),
+            &[],
+            None,
+            &options,
+        )
+        .unwrap();
+
+        assert!(patched.removed_target_row);
+        assert_eq!(patched.updated_dependent_issues, Vec::<u64>::new());
+        assert_eq!(patched.unblocked_dependent_issues, Vec::<u64>::new());
+        assert!(patched.body.contains(
+            "| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |"
+        ));
+        assert_eq!(
+            verify_complete_mutation_with_source(
+                &patched.body,
+                Some("example-org/example-repo"),
+                19,
+                &[],
+                DependencySource::Native,
+            ),
+            VerificationOutcome::Verified
+        );
+        assert!(matches!(
+            verify_complete_mutation_with_source(
+                &patched.body,
+                Some("example-org/example-repo"),
+                19,
+                &[],
+                DependencySource::Table,
+            ),
+            VerificationOutcome::Failed { .. }
+        ));
     }
 }
