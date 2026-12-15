@@ -6,7 +6,8 @@ use crate::telemetry::{
 use crate::telemetry_api::{
     CiWindow, Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
     TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, extract_ci_window,
-    is_pr_review_claim, merge_intervals, ms_to_dt, subtract_intervals, sum_intervals_ms,
+    extract_stage_completed_interval, is_pr_review_claim, merge_intervals, ms_to_dt,
+    subtract_intervals, sum_intervals_ms,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1393,6 +1394,17 @@ pub(crate) fn correlate_local_gate_repairs(runner_events: &[LogRecord]) -> Vec<O
                     }
                 }
             }
+            events::STAGE_COMPLETED => {
+                let stage_str = ev.stage.as_ref().map(StageId::as_str);
+                if stage_str == Some("ci_fix")
+                    && let Some(orig) = in_local_repair
+                        .clone()
+                        .or_else(|| pending_failed_gate.clone())
+                {
+                    in_local_repair = Some(orig.clone());
+                    origins[idx] = Some(orig);
+                }
+            }
             events::PR_OPENED
             | events::CI_FAILURE_CLASSIFIED
             | events::REVIEW_SUBMITTED
@@ -1460,7 +1472,9 @@ fn prepare_events_for_attribution<'a>(
                     && ev.fields.get("to").and_then(Value::as_str) == Some("followup"))
                     || (matches!(
                         ev.event.as_str(),
-                        events::COPILOT_COMPLETED | events::COMMAND_COMPLETED
+                        events::COPILOT_COMPLETED
+                            | events::COMMAND_COMPLETED
+                            | events::STAGE_COMPLETED
                     ) && ev.stage.as_ref().map(StageId::as_str) == Some("followup"));
                 if enters_followup {
                     seen_post_merge_followup = true;
@@ -1479,7 +1493,7 @@ fn prepare_events_for_attribution<'a>(
                         false
                     }
                 }
-                events::COPILOT_COMPLETED | events::COMMAND_COMPLETED => {
+                events::COPILOT_COMPLETED | events::COMMAND_COMPLETED | events::STAGE_COMPLETED => {
                     match ev.stage.as_ref().map(StageId::as_str) {
                         Some("followup") => {
                             seen_post_merge_followup = true;
@@ -2378,32 +2392,43 @@ pub(crate) fn attribute_unit_with_waits(
     }
 
     let loop_active_floor = claim_floor_ms.unwrap_or(i64::MIN);
+    let loop_active_ceil = terminal_ms.map_or(window_end_ms, |t| t.min(window_end_ms));
     let loop_active = merge_intervals(
         prepared_events
             .iter()
             .filter_map(|prep| {
                 let ev = prep.ev;
                 let ev_ms = ev.ts.timestamp_millis();
-                if terminal_ms.is_some_and(|t| ev_ms > t) || ev_ms > window_end_ms {
+                if terminal_ms.is_none() && ev_ms > window_end_ms {
                     return None;
                 }
-                let is_active = match ev.event.as_str() {
-                    events::COPILOT_COMPLETED => true,
+                match ev.event.as_str() {
+                    events::COPILOT_COMPLETED => {
+                        if ev_ms > loop_active_ceil {
+                            return None;
+                        }
+                        Interval::new(event_start_ms(ev), ev_ms)
+                            .and_then(|iv| iv.clamp(loop_active_floor, loop_active_ceil))
+                    }
                     events::COMMAND_COMPLETED => {
+                        if ev_ms > loop_active_ceil {
+                            return None;
+                        }
                         let source = ev
                             .fields
                             .get(event_fields::SOURCE)
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        is_active_command_source(source)
+                        if !is_active_command_source(source) {
+                            return None;
+                        }
+                        Interval::new(event_start_ms(ev), ev_ms)
+                            .and_then(|iv| iv.clamp(loop_active_floor, loop_active_ceil))
                     }
-                    _ => false,
-                };
-                if !is_active {
-                    return None;
+                    events::STAGE_COMPLETED => extract_stage_completed_interval(ev)
+                        .and_then(|iv| iv.clamp(loop_active_floor, loop_active_ceil)),
+                    _ => None,
                 }
-                Interval::new(event_start_ms(ev), ev_ms)
-                    .and_then(|iv| iv.clamp(loop_active_floor, window_end_ms))
             })
             .collect(),
     );
@@ -3680,6 +3705,13 @@ pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopo
                 if is_active_command_source(source)
                     && let Some(iv) = Interval::new(event_start_ms(ev), ev_ms)
                         .and_then(|i| i.clamp(i64::MIN, window_end_ms))
+                {
+                    raw_active.push(iv);
+                }
+            }
+            events::STAGE_COMPLETED => {
+                if let Some(iv) = extract_stage_completed_interval(ev)
+                    .and_then(|i| i.clamp(i64::MIN, window_end_ms))
                 {
                     raw_active.push(iv);
                 }
