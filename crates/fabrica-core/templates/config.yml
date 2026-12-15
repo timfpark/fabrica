@@ -8,6 +8,9 @@ repo: null # Optional owner/name; defaults to local git origin / gh repo view
 runner:
   min_version: null # Optional SemVer floor (e.g., "0.1.0"); startup fails fast if runner is older
 
+agents:
+  trusted_logins: [] # Optional GitHub logins (e.g., "octo-agent-alejandro[bot]") trusted for cross-agent Tier 1 markers (ADR 0016)
+
 backlog:
   label: fabrica:backlog # Used to locate the open central Backlog Issue
   issue: null            # Optional explicit issue number; overrides label lookup

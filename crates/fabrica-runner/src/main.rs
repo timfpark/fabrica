@@ -331,6 +331,19 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     if let Some(warn) = &outcome.report.model_diversity_warning {
         eprintln!("{}", outcome.redactor.redact(&format!("warning: {warn}")));
     }
+    if let Some(check) = outcome
+        .report
+        .checks
+        .iter()
+        .find(|c| c.name == "trusted_agent_logins" && c.status == doctor::CheckStatus::Warn)
+    {
+        eprintln!(
+            "{}",
+            outcome
+                .redactor
+                .redact(&format!("warning: {}", check.detail))
+        );
+    }
 
     if !outcome.report.ok {
         eprintln!("{}", outcome.report.render_pretty(&outcome.redactor));

@@ -1,11 +1,11 @@
-use crate::config_loader::{LoadedConfig, load_config};
+use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::backlog::WorkGraphCapabilities;
 use fabrica_core::config::{
     BacklogBackend, CliOverrides, DependencySource, FabricaConfig, LogFormat, ModelDiversityWarning,
 };
 use fabrica_core::diagnostics::{
-    CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION,
+    CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_bot_login,
     is_default_personal_copilot_home, min_version, parse_copilot_sandbox_settings,
     parse_tool_version, probe_copilot_help, validate_read_only_token,
 };
@@ -242,7 +242,7 @@ where
     let mut diversity_warning: Option<ModelDiversityWarning> = None;
 
     // 1. Load and validate .fabrica/config.yml with strict precedence
-    match load_config(
+    match load_config_with_env(
         repo_root.as_deref(),
         opts.explicit_config.as_deref(),
         Some(&initial_default_branch),
@@ -250,6 +250,7 @@ where
         opts.refresh_remote,
         &opts.cli_overrides,
         git_token_provider.as_ref(),
+        &env_lookup,
     ) {
         Ok(loaded) => {
             if let Ok(mut guard) = shared_redactor.write() {
@@ -470,7 +471,7 @@ where
         if opts.prefer_origin_main
             && opts.explicit_config.is_none()
             && gh_branch != initial_default_branch
-            && let Ok(reloaded) = load_config(
+            && let Ok(reloaded) = load_config_with_env(
                 repo_root.as_deref(),
                 None,
                 Some(&gh_branch),
@@ -478,6 +479,7 @@ where
                 opts.refresh_remote,
                 &opts.cli_overrides,
                 git_token_provider.as_ref(),
+                &env_lookup,
             )
         {
             if let Ok(mut guard) = shared_redactor.write() {
@@ -514,6 +516,10 @@ where
             loaded_config = Some(reloaded.config);
         }
         resolved_default_branch = Some(gh_branch);
+    }
+
+    if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
+        checks.push(evaluate_trusted_agent_logins_check(actor, cfg));
     }
 
     // 7. Central Backlog target discovery and ADR 0019 work-graph capability preflight
@@ -734,6 +740,42 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
     }
 
     out
+}
+
+fn evaluate_trusted_agent_logins_check(actor_login: &str, config: &FabricaConfig) -> CheckResult {
+    let name = "trusted_agent_logins".to_string();
+    let policy = config.trusted_actor_policy(actor_login);
+    let peer_count = policy
+        .trusted_logins()
+        .iter()
+        .filter(|login| !policy.is_self(login))
+        .count();
+
+    if is_bot_login(actor_login) && peer_count == 0 {
+        CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "authenticated as [bot] actor @{actor_login} with no peer logins in agents.trusted_logins; cross-agent [bot] Tier 1 markers (review-claim, review_failure, cross-agent idempotency) will fail closed until agents.trusted_logins, FABRICA_TRUSTED_AGENT_LOGINS (emitted by 'fabrica pool env'), or --trusted-agent-login is configured"
+            ),
+        }
+    } else if peer_count > 0 {
+        CheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "configured {peer_count} trusted peer agent login(s) alongside @{actor_login}"
+            ),
+        }
+    } else {
+        CheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "authenticated as non-[bot] actor @{actor_login} (no explicit agents.trusted_logins peer allowlist required)"
+            ),
+        }
+    }
 }
 
 async fn check_cli_version(
@@ -1707,5 +1749,35 @@ mod tests {
                 .all(|c| c.name != "backlog_dependency_source"),
             "project_v2 should fail only with the backend diagnostic, not probe issue dependency_source"
         );
+    }
+
+    #[test]
+    fn trusted_agent_logins_check_warns_for_bot_without_peers_and_passes_with_peers_or_non_bot() {
+        let empty_cfg = FabricaConfig::default();
+
+        let bot_no_peers =
+            evaluate_trusted_agent_logins_check("acme-agent-alejandro[bot]", &empty_cfg);
+        assert_eq!(bot_no_peers.status, CheckStatus::Warn);
+        assert!(bot_no_peers.detail.contains("agents.trusted_logins"));
+        assert!(bot_no_peers.detail.contains("FABRICA_TRUSTED_AGENT_LOGINS"));
+
+        let mut self_only_cfg = FabricaConfig::default();
+        self_only_cfg.agents.trusted_logins = vec!["acme-agent-alejandro[bot]".to_string()];
+        let bot_self_only =
+            evaluate_trusted_agent_logins_check("Acme-Agent-Alejandro[BOT]", &self_only_cfg);
+        assert_eq!(bot_self_only.status, CheckStatus::Warn);
+
+        let mut pool_cfg = FabricaConfig::default();
+        pool_cfg.agents.trusted_logins = vec![
+            "acme-agent-alejandro[bot]".to_string(),
+            "acme-agent-beatriz[bot]".to_string(),
+        ];
+        let bot_with_peer =
+            evaluate_trusted_agent_logins_check("acme-agent-alejandro[bot]", &pool_cfg);
+        assert_eq!(bot_with_peer.status, CheckStatus::Pass);
+        assert!(bot_with_peer.detail.contains("1 trusted peer"));
+
+        let human_no_peers = evaluate_trusted_agent_logins_check("agent-alpha", &empty_cfg);
+        assert_eq!(human_no_peers.status, CheckStatus::Pass);
     }
 }

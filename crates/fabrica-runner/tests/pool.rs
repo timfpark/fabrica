@@ -183,6 +183,10 @@ fn pool_env_reads_legacy_pool_json_and_emits_shell_and_dotenv() {
     assert!(shell_stdout.contains("export FABRICA_REPO='acme/demo'"));
     assert!(shell_stdout.contains("export FABRICA_AGENT_APP_ID='20001'"));
     assert!(shell_stdout.contains("export FABRICA_GITHUB_READ_APP_ID='10001'"));
+    assert!(
+        shell_stdout.contains("export FABRICA_TRUSTED_AGENT_LOGINS='acme-agent-alejandro[bot]'")
+    );
+    assert!(!shell_stdout.contains("acme-agent-readonly[bot]"));
     assert!(shell_stdout.ends_with("unset GH_TOKEN\n"));
 
     let dotenv_out = fabrica_bin()
@@ -203,6 +207,8 @@ fn pool_env_reads_legacy_pool_json_and_emits_shell_and_dotenv() {
     assert!(dotenv_stdout.contains("FABRICA_REPO=acme/demo\n"));
     assert!(dotenv_stdout.contains("FABRICA_GITHUB_READ_APP_ID=10001\n"));
     assert!(dotenv_stdout.contains("FABRICA_RO_APP_KEY_PATH="));
+    assert!(dotenv_stdout.contains("FABRICA_TRUSTED_AGENT_LOGINS=acme-agent-alejandro[bot]\n"));
+    assert!(!dotenv_stdout.contains("acme-agent-readonly[bot]"));
     assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_ID=20001\n"));
     assert!(dotenv_stdout.contains("FABRICA_ALEJANDRO_APP_KEY_PATH="));
 }
@@ -299,6 +305,7 @@ printf '%s' "$FABRICA_AGENT_APP_ID" > "$OUT_DIR/agent_app_id"
 printf '%s' "$FABRICA_AGENT_APP_KEY_FILE" > "$OUT_DIR/agent_key_file"
 printf '%s' "$FABRICA_GITHUB_READ_APP_ID" > "$OUT_DIR/ro_app_id"
 printf '%s' "$FABRICA_GITHUB_READ_APP_KEY_FILE" > "$OUT_DIR/ro_key_file"
+printf '%s' "$FABRICA_TRUSTED_AGENT_LOGINS" > "$OUT_DIR/trusted_logins"
 printf '%s' "${GH_TOKEN-UNSET}" > "$OUT_DIR/gh_token"
 "#,
         )
@@ -336,6 +343,10 @@ printf '%s' "${GH_TOKEN-UNSET}" > "$OUT_DIR/gh_token"
     assert_eq!(
         std::fs::read_to_string(single_capture.join("ro_key_file")).unwrap(),
         ro_key_str
+    );
+    assert_eq!(
+        std::fs::read_to_string(single_capture.join("trusted_logins")).unwrap(),
+        "acme-agent-alejandro[bot]"
     );
     assert_eq!(
         std::fs::read_to_string(single_capture.join("gh_token")).unwrap(),
@@ -377,6 +388,7 @@ fabrica() {
     printf '%s' "$FABRICA_AGENT_APP_KEY_FILE" > "$OUT_DIR/agent_key_file"
     printf '%s' "$FABRICA_GITHUB_READ_APP_ID" > "$OUT_DIR/ro_app_id"
     printf '%s' "$FABRICA_GITHUB_READ_APP_KEY_FILE" > "$OUT_DIR/ro_key_file"
+    printf '%s' "$FABRICA_TRUSTED_AGENT_LOGINS" > "$OUT_DIR/trusted_logins"
 }
 eval "$EXPORTS"
 "#,
@@ -414,6 +426,10 @@ eval "$EXPORTS"
     assert_eq!(
         std::fs::read_to_string(full_capture.join("ro_key_file")).unwrap(),
         ro_key_str
+    );
+    assert_eq!(
+        std::fs::read_to_string(full_capture.join("trusted_logins")).unwrap(),
+        "acme-agent-alejandro[bot]"
     );
 }
 
@@ -641,6 +657,41 @@ fn pool_provision_dry_run_previews_plan_without_mutating_disk_and_rejects_flag_c
         .output()
         .expect("run conflicting flags");
     assert!(!conflict.status.success());
+}
+
+#[test]
+fn compose_example_forwards_trusted_agent_logins_from_dotenv_with_empty_default() {
+    let compose_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/compose.example.yml");
+    let compose_yaml = std::fs::read_to_string(&compose_path)
+        .expect("deploy/compose.example.yml should be readable");
+
+    assert!(
+        compose_yaml.contains("environment: &fabrica-common-env"),
+        "expected shared &fabrica-common-env anchor in deploy/compose.example.yml"
+    );
+    assert!(
+        compose_yaml.contains("FABRICA_TRUSTED_AGENT_LOGINS: ${FABRICA_TRUSTED_AGENT_LOGINS:-}"),
+        "deploy/compose.example.yml must forward FABRICA_TRUSTED_AGENT_LOGINS with an empty default"
+    );
+    let lines: Vec<&str> = compose_yaml.lines().collect();
+    for agent_service in ["  agent-alejandro:", "  agent-beatriz:", "  agent-carlos:"] {
+        let start = lines
+            .iter()
+            .position(|line| line.trim_end() == agent_service)
+            .unwrap_or_else(|| panic!("missing {agent_service} in deploy/compose.example.yml"));
+        let service_block: Vec<&str> = lines[start + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+            .collect();
+        assert!(
+            service_block
+                .iter()
+                .any(|line| line.trim() == "<<: *fabrica-common-env"),
+            "{agent_service} must inherit *fabrica-common-env so FABRICA_TRUSTED_AGENT_LOGINS reaches the container"
+        );
+    }
 }
 
 #[test]

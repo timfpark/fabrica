@@ -72,6 +72,10 @@ pub struct SharedOverrides {
     /// Override structured log output format (json|pretty).
     #[arg(long)]
     pub log_format: Option<LogFormat>,
+
+    /// Repeatable GitHub login trusted for cross-agent Tier 1 markers (overrides `FABRICA_TRUSTED_AGENT_LOGINS` and `.fabrica/config.yml`).
+    #[arg(long = "trusted-agent-login", value_name = "LOGIN")]
+    pub trusted_agent_logins: Vec<String>,
 }
 
 impl SharedOverrides {
@@ -84,6 +88,8 @@ impl SharedOverrides {
             max_ai_credits: self.max_ai_credits,
             max_credits_per_issue: self.max_credits_per_issue,
             log_format: self.log_format,
+            trusted_agent_logins: (!self.trusted_agent_logins.is_empty())
+                .then(|| self.trusted_agent_logins.clone()),
         }
     }
 }
@@ -497,6 +503,56 @@ mod tests {
         assert!(
             Cli::try_parse_from(["fabrica", "doctor", "--context-tier", "invalid"]).is_err(),
             "invalid context tier must fail CLI parsing"
+        );
+    }
+
+    #[test]
+    fn parses_repeatable_trusted_agent_login_flag_on_run_and_doctor() {
+        let omitted = Cli::try_parse_from(["fabrica", "run"]).expect("run without flag parses");
+        let Command::Run(run_omitted) = omitted.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(
+            run_omitted
+                .overrides
+                .to_cli_overrides()
+                .trusted_agent_logins,
+            None
+        );
+
+        let cli = Cli::try_parse_from([
+            "fabrica",
+            "run",
+            "--trusted-agent-login",
+            "octo-agent-alejandro[bot]",
+            "--trusted-agent-login",
+            "octo-agent-beatriz[bot]",
+        ])
+        .expect("run --trusted-agent-login parses");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(
+            run.overrides.to_cli_overrides().trusted_agent_logins,
+            Some(vec![
+                "octo-agent-alejandro[bot]".to_string(),
+                "octo-agent-beatriz[bot]".to_string(),
+            ])
+        );
+
+        let doc_cli = Cli::try_parse_from([
+            "fabrica",
+            "doctor",
+            "--trusted-agent-login",
+            "octo-agent-carlos[bot]",
+        ])
+        .expect("doctor --trusted-agent-login parses");
+        let Command::Doctor(doc) = doc_cli.command else {
+            panic!("expected Doctor command");
+        };
+        assert_eq!(
+            doc.overrides.to_cli_overrides().trusted_agent_logins,
+            Some(vec!["octo-agent-carlos[bot]".to_string()])
         );
     }
 }
