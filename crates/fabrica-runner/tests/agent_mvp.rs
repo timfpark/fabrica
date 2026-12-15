@@ -918,7 +918,7 @@ exit 1
         .create_feature_worktree(45, "Implement read-only GitHub timeline reconciler")
         .unwrap();
     let beatriz_path = beatriz_wt.path().to_path_buf();
-    let beatriz_branch = beatriz_wt.branch().unwrap().to_string();
+    let beatriz_local_branch = beatriz_wt.local_branch().unwrap().to_string();
     let beatriz_wip = beatriz_path.join("reconciler.rs");
     std::fs::write(&beatriz_wip, "// beatriz live implementation\n").unwrap();
 
@@ -1067,7 +1067,7 @@ exit 1
         "// beatriz live implementation\n"
     );
     assert!(
-        !run_git(&clone, &["branch", "--list", &beatriz_branch]).is_empty(),
+        !run_git(&clone, &["branch", "--list", &beatriz_local_branch]).is_empty(),
         "Beatriz's local branch must survive"
     );
 
