@@ -395,6 +395,20 @@ impl TelemetryStore for InMemoryBaselineStore {
         Box::pin(async { Ok(IssuesListResponse::default()) })
     }
 
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+        _agent: Option<&'a str>,
+        _workflow: Option<&'a WorkflowId>,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> BoxFuture<
+        'a,
+        Result<Vec<fabrica_core::telemetry_api::MergedIssueThroughputRecord>, TelemetryStoreError>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -3830,6 +3844,21 @@ impl<S: TelemetryStore> TelemetryStore for ProjectionCountingStore<S> {
         self.inner.list_issue_lifecycles(query, pagination)
     }
 
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        workflow: Option<&'a WorkflowId>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BoxFuture<
+        'a,
+        Result<Vec<fabrica_core::telemetry_api::MergedIssueThroughputRecord>, TelemetryStoreError>,
+    > {
+        self.inner
+            .list_merged_issue_throughput_records(repo, agent, workflow, from, to)
+    }
+
     fn list_known_repos(&self) -> BoxFuture<'_, Result<Vec<String>, TelemetryStoreError>> {
         self.inner.list_known_repos()
     }
@@ -4203,6 +4232,303 @@ async fn run_atomic_projection_conformance_suite<S: TelemetryStore + 'static>(st
     assert_eq!(participant_calls, 1);
 }
 
+/// Multi-backend conformance suite for `TelemetryStore::list_merged_issue_throughput_records`
+/// and `KpisQueryService::get_kpis_throughput` (ADR 0018 §3.2 / Issue #372).
+async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Arc<S>) {
+    use fabrica_core::telemetry_api::{ThroughputBucketUnit, ThroughputQuery};
+
+    // Window spans Mon 2026-12-07T06:00:00Z through Wed 2026-12-16T18:00:00Z (9.5 days).
+    let from = dt("2026-12-07T06:00:00Z");
+    let to = dt("2026-12-16T18:00:00Z");
+
+    // #101: outside [from, to] in leading boundary day/week bucket (Dec 7 02:00Z < 06:00Z) -> excluded
+    let lc_before = make_lifecycle(
+        "octo/tp-a",
+        101,
+        IssueLifecycleStatus::Merged,
+        Some("octo-agent-alejandro[bot]"),
+        dt("2026-12-07T02:00:00Z"),
+    );
+    // #102: autonomous bot merge in leading partial day/week (Dec 7 10:00Z); legacy (no telemetry_events)
+    let lc_auto_legacy = make_lifecycle(
+        "octo/tp-a",
+        102,
+        IssueLifecycleStatus::Merged,
+        Some("octo-agent-alejandro[bot]"),
+        dt("2026-12-07T10:00:00Z"),
+    );
+    // #103: human merge via handoff_at on Dec 9 14:00Z in feature_delivery workflow
+    let mut lc_human_handoff = make_lifecycle(
+        "octo/tp-a",
+        103,
+        IssueLifecycleStatus::Merged,
+        Some("fabrica-agent-1"),
+        dt("2026-12-09T14:00:00Z"),
+    );
+    lc_human_handoff.handoff_at = Some(dt("2026-12-09T12:00:00Z"));
+    lc_human_handoff.merged_by = Some("fabrica-agent-1".to_string());
+    // #104: autonomous GH_TOKEN machine-user peer merge on Dec 9 16:00Z (merged_by != owner_agent,
+    //       pr.merged event emitted just after `to` -> still autonomous)
+    let mut lc_machine_peer = make_lifecycle(
+        "octo/tp-b",
+        104,
+        IssueLifecycleStatus::Merged,
+        Some("fabrica-agent-1"),
+        dt("2026-12-09T16:00:00Z"),
+    );
+    lc_machine_peer.merged_by = Some("fabrica-agent-2".to_string());
+    // #105: manual human merge on Dec 15 09:00Z in custom workflow `security_review`
+    //       with merged_at = None, closed_at = Some(Dec 15 09:00Z) to exercise COALESCE(merged_at, closed_at, updated_at)
+    let mut lc_human_custom_wf = make_lifecycle(
+        "octo/tp-b",
+        105,
+        IssueLifecycleStatus::Merged,
+        Some("octo-agent-beatriz[bot]"),
+        dt("2026-12-15T09:00:00Z"),
+    );
+    lc_human_custom_wf.merged_at = None;
+    lc_human_custom_wf.closed_at = Some(dt("2026-12-15T09:00:00Z"));
+    lc_human_custom_wf.updated_at = dt("2026-12-18T00:00:00Z"); // outside [from, to] if COALESCE didn't prefer closed_at
+    lc_human_custom_wf.merged_by = Some("maintainer-alice".to_string());
+    // #106: non-merged status inside window -> strictly excluded
+    let lc_in_progress = make_lifecycle(
+        "octo/tp-a",
+        106,
+        IssueLifecycleStatus::InProgress,
+        Some("octo-agent-alejandro[bot]"),
+        dt("2026-12-10T10:00:00Z"),
+    );
+    // #107: outside [from, to] in trailing boundary day/week (Dec 16 20:00Z > 18:00Z) -> excluded
+    let lc_after = make_lifecycle(
+        "octo/tp-a",
+        107,
+        IssueLifecycleStatus::Merged,
+        Some("octo-agent-alejandro[bot]"),
+        dt("2026-12-16T20:00:00Z"),
+    );
+
+    for lc in [
+        &lc_before,
+        &lc_auto_legacy,
+        &lc_human_handoff,
+        &lc_machine_peer,
+        &lc_human_custom_wf,
+        &lc_in_progress,
+        &lc_after,
+    ] {
+        store.upsert_issue_lifecycle(lc).await.unwrap();
+    }
+
+    // Participant roles: beatriz is Reviewer on #102 (excluded by author filter) and Author on #103 (included)
+    store
+        .upsert_issue_participants(&[
+            IssueParticipantRecord {
+                repo: "octo/tp-a".to_string(),
+                issue_number: 102,
+                issue_trace_id: lc_auto_legacy.issue_trace_id.clone(),
+                agent: "octo-agent-beatriz[bot]".to_string(),
+                role: AgentIssueRole::Reviewer,
+                first_seen_at: dt("2026-12-07T09:00:00Z"),
+                last_seen_at: dt("2026-12-07T09:30:00Z"),
+            },
+            IssueParticipantRecord {
+                repo: "octo/tp-a".to_string(),
+                issue_number: 103,
+                issue_trace_id: lc_human_handoff.issue_trace_id.clone(),
+                agent: "octo-agent-beatriz[bot]".to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: dt("2026-12-09T10:00:00Z"),
+                last_seen_at: dt("2026-12-09T11:00:00Z"),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let ev_103 = make_event(
+        "tp-ev-103-merged",
+        events::PR_MERGED,
+        "octo/tp-a",
+        "fabrica-agent-1",
+        dt("2026-12-09T14:00:00Z"),
+        Some(103),
+        None,
+    );
+    let mut ev_104 = make_event(
+        "tp-ev-104-merged",
+        events::PR_MERGED,
+        "octo/tp-b",
+        "fabrica-agent-2",
+        dt("2026-12-16T18:00:05Z"),
+        Some(104),
+        None,
+    );
+    ev_104.pr_number = Some(204);
+    let mut ev_105_sec = make_event(
+        "tp-ev-105-sec",
+        events::WORK_CLAIMED,
+        "octo/tp-b",
+        "octo-agent-beatriz[bot]",
+        dt("2026-12-15T08:00:00Z"),
+        Some(105),
+        Some(Stage::Implementation),
+    );
+    ev_105_sec.workflow = WorkflowId::new("security_review").unwrap();
+    store
+        .ingest_events(&[ev_103, ev_104, ev_105_sec])
+        .await
+        .unwrap();
+
+    // Direct store contract verification: strict boundary clipping + COALESCE(merged_at, closed_at, updated_at)
+    let raw = store
+        .list_merged_issue_throughput_records(None, None, None, from, to)
+        .await
+        .unwrap();
+    let raw_nums: Vec<u64> = raw.iter().map(|r| r.issue_number).collect();
+    assert_eq!(raw_nums, vec![105, 104, 103, 102]);
+    assert_eq!(raw[0].effective_merged_at, dt("2026-12-15T09:00:00Z"));
+
+    let service = KpisQueryService::new(store.clone());
+
+    // 1. Default bucket for 9.5d -> Day (10 contiguous zero-filled UTC days, exact 9.5d denominator)
+    let daily = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(daily.bucket, ThroughputBucketUnit::Day);
+    assert_eq!(daily.buckets.len(), 10);
+    assert!(daily.buckets[0].is_partial);
+    assert!(!daily.buckets[1].is_partial);
+    assert!(daily.buckets[9].is_partial);
+    // In-range: #102(auto), #103(human), #104(auto), #105(human) => 4 total (2 auto, 2 human)
+    assert_eq!(daily.total_merged_prs, 4);
+    assert_eq!(daily.total_autonomous_merged_prs, 2);
+    assert_eq!(daily.total_human_merged_prs, 2);
+    assert!((daily.rate_per_bucket - (4.0 / 9.5)).abs() < 1e-9);
+    // Dec 7 (idx 0): 1 auto; Dec 8 (idx 1): 0; Dec 9 (idx 2): 1 auto + 1 human; Dec 15 (idx 8): 1 human
+    assert_eq!(daily.buckets[0].autonomous_merged_prs, 1);
+    assert_eq!(daily.buckets[1].merged_prs, 0);
+    assert_eq!(daily.buckets[2].merged_prs, 2);
+    assert_eq!(daily.buckets[2].autonomous_merged_prs, 1);
+    assert_eq!(daily.buckets[2].human_merged_prs, 1);
+    assert_eq!(daily.buckets[8].human_merged_prs, 1);
+
+    // 2. ISO 8601 Monday week buckets (Dec 7 Mon and Dec 14 Mon -> 2 partial weeks)
+    let weekly = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                from: Some(from),
+                to: Some(to),
+                bucket: Some(ThroughputBucketUnit::Week),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(weekly.buckets.len(), 2);
+    assert_eq!(weekly.buckets[0].bucket_start, dt("2026-12-07T00:00:00Z"));
+    assert_eq!(weekly.buckets[0].bucket_end, dt("2026-12-14T00:00:00Z"));
+    assert_eq!(weekly.buckets[0].merged_prs, 3);
+    assert_eq!(weekly.buckets[1].bucket_start, dt("2026-12-14T00:00:00Z"));
+    assert_eq!(weekly.buckets[1].merged_prs, 1);
+
+    // 3. Repo filter (octo/tp-a -> #102 auto, #103 human)
+    let repo_a = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                repo: Some("octo/tp-a".to_string()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repo_a.total_merged_prs, 2);
+    assert_eq!(repo_a.total_autonomous_merged_prs, 1);
+    assert_eq!(repo_a.total_human_merged_prs, 1);
+
+    // 4. Author agent filter (beatriz -> #105 owner + #103 author participant; excludes #102 reviewer)
+    let agent_b = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                agent: Some("octo-agent-beatriz[bot]".to_string()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_b.total_merged_prs, 2);
+    assert_eq!(agent_b.total_human_merged_prs, 2);
+
+    // 5. Workflow filter: feature_delivery includes legacy #102 + #103 + #104, excludes security_review #105
+    let wf_default = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                workflow: Some(WorkflowId::feature_delivery()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_default.total_merged_prs, 3);
+    assert_eq!(wf_default.total_autonomous_merged_prs, 2);
+    assert_eq!(wf_default.total_human_merged_prs, 1);
+
+    let wf_sec = service
+        .get_kpis_throughput(
+            &ThroughputQuery {
+                workflow: Some(WorkflowId::new("security_review").unwrap()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_sec.total_merged_prs, 1);
+    assert_eq!(wf_sec.total_human_merged_prs, 1);
+
+    // 6. Overflow (> 366 buckets) and inverted range fail with Validation error
+    assert!(matches!(
+        service
+            .get_kpis_throughput(
+                &ThroughputQuery {
+                    from: Some(dt("2026-11-01T00:00:00Z")),
+                    to: Some(dt("2026-12-01T00:00:00Z")),
+                    bucket: Some(ThroughputBucketUnit::Hour),
+                    ..Default::default()
+                },
+                to,
+            )
+            .await
+            .unwrap_err(),
+        TelemetryStoreError::Validation(_)
+    ));
+    assert!(matches!(
+        store
+            .list_merged_issue_throughput_records(None, None, None, to, from)
+            .await
+            .unwrap_err(),
+        TelemetryStoreError::Validation(_)
+    ));
+}
+
 #[tokio::test]
 async fn sqlite_store_conformance() {
     let store =
@@ -4224,6 +4550,12 @@ async fn sqlite_store_conformance() {
             .expect("open fresh sqlite store for atomic projection suite"),
     );
     run_atomic_projection_conformance_suite(atomic_store).await;
+
+    let throughput_store = Arc::new(
+        SqliteTelemetryStore::open_in_memory()
+            .expect("open fresh sqlite store for throughput suite"),
+    );
+    run_throughput_conformance_suite(throughput_store).await;
 }
 
 struct IsolatedPostgresSchema {
@@ -4314,6 +4646,11 @@ async fn postgres_store_conformance() {
     if let Some(atomic_env) = IsolatedPostgresSchema::setup().await {
         run_atomic_projection_conformance_suite(Arc::new(atomic_env.store.clone())).await;
         atomic_env.teardown().await;
+    }
+
+    if let Some(throughput_env) = IsolatedPostgresSchema::setup().await {
+        run_throughput_conformance_suite(Arc::new(throughput_env.store.clone())).await;
+        throughput_env.teardown().await;
     }
 
     // PostgreSQL-specific commit-safe seq watermark visibility check:

@@ -3,17 +3,17 @@ use fabrica_core::TELEMETRY_SCHEMA_VERSION;
 use fabrica_core::config::LogLevel;
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, HostProfile, LogRecord, MetricKind, MetricRecord, RunnerHeartbeatFields,
-    RunnerState, RunnerStopReason, RunnerStoppedFields, event_fields, events,
-    fields_from_serialize,
+    CorrelationContext, DEFAULT_WORKFLOW, HostProfile, LogRecord, MetricKind, MetricRecord,
+    RunnerHeartbeatFields, RunnerState, RunnerStopReason, RunnerStoppedFields, WorkflowId,
+    event_fields, events, fields_from_serialize,
 };
 use fabrica_core::telemetry_api::{
     AgentFleetStateRecord, AgentIssueRole, AgentRoleFilter, BaselineSourceFilter, BoxFuture,
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
-    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
-    IssueParticipantRecord, IssuesListResponse, IssuesQuery, PaginationQuery,
-    StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore, TelemetryStoreError,
-    TimeRangeQuery, normalize_issue_lifecycle_statuses,
+    IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
+    IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
+    MergedIssueThroughputRecord, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
+    TelemetryStore, TelemetryStoreError, TimeRangeQuery, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, HashSet};
@@ -458,6 +458,87 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 issues: matched,
                 next_cursor,
             })
+        })
+    }
+
+    fn list_merged_issue_throughput_records<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        agent: Option<&'a str>,
+        workflow: Option<&'a WorkflowId>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BoxFuture<'a, Result<Vec<MergedIssueThroughputRecord>, TelemetryStoreError>> {
+        Box::pin(async move {
+            if from > to {
+                return Err(TelemetryStoreError::Validation(
+                    "`from` must not be later than `to`".to_string(),
+                ));
+            }
+            let state = self.inner.lock().unwrap();
+            let mut matched: Vec<MergedIssueThroughputRecord> = state
+                .lifecycles
+                .values()
+                .filter(|item| item.status == IssueLifecycleStatus::Merged)
+                .filter(|item| repo.is_none_or(|r| item.repo == r))
+                .filter(|item| {
+                    let recency = item.effective_recency_at();
+                    recency >= from && recency <= to
+                })
+                .filter(|item| {
+                    let Some(target_agent) = agent else {
+                        return true;
+                    };
+                    item.owner_agent.as_deref() == Some(target_agent)
+                        || state.participants.contains_key(&(
+                            item.repo.clone(),
+                            item.issue_number,
+                            target_agent.to_string(),
+                            AgentIssueRole::Author,
+                        ))
+                })
+                .filter(|item| {
+                    let Some(wf) = workflow else {
+                        return true;
+                    };
+                    if item.issue_trace_id.is_empty() {
+                        return wf.as_str() == DEFAULT_WORKFLOW;
+                    }
+                    let mut has_any = false;
+                    let mut has_match = false;
+                    for ev in &state.events {
+                        if ev.record.repo == item.repo
+                            && ev.record.issue_trace_id.as_deref()
+                                == Some(item.issue_trace_id.as_str())
+                        {
+                            has_any = true;
+                            if &ev.record.workflow == wf {
+                                has_match = true;
+                                break;
+                            }
+                        }
+                    }
+                    has_match || (!has_any && wf.as_str() == DEFAULT_WORKFLOW)
+                })
+                .map(|item| MergedIssueThroughputRecord {
+                    repo: item.repo.clone(),
+                    issue_number: item.issue_number,
+                    issue_trace_id: item.issue_trace_id.clone(),
+                    pr_number: item.pr_number,
+                    owner_agent: item.owner_agent.clone(),
+                    handoff_at: item.handoff_at,
+                    merged_by: item.merged_by.clone(),
+                    effective_merged_at: item.effective_recency_at(),
+                })
+                .collect();
+
+            matched.sort_by(|a, b| {
+                b.effective_merged_at
+                    .cmp(&a.effective_merged_at)
+                    .then_with(|| a.repo.cmp(&b.repo))
+                    .then_with(|| b.issue_number.cmp(&a.issue_number))
+            });
+            Ok(matched)
         })
     }
 

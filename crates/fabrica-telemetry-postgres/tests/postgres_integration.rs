@@ -20,7 +20,10 @@ use fabrica_core::telemetry_api::{
 use fabrica_telemetry_postgres::{
     LATEST_SCHEMA_VERSION, MIGRATIONS, PostgresTelemetryStore, acquire_ingest_seq_lock,
     migrations::split_sql_statements,
-    query::{IssuesCursor, push_list_issue_lifecycles_query},
+    query::{
+        IssuesCursor, push_list_issue_lifecycles_query,
+        push_list_merged_issue_throughput_records_query,
+    },
 };
 use serde_json::{Map, json};
 use sqlx_core::{executor::Executor, query_builder::QueryBuilder, row::Row};
@@ -1126,19 +1129,21 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
         }
     }
 
-    // ADR 0018 §3.2 GET /v1/kpis/throughput access patterns (all-repo and repo-scoped)
-    let tp_all_rows = sqlx_core::query::query(
-        "EXPLAIN SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
-         FROM issue_lifecycles \
-         WHERE status = 'merged' \
-           AND COALESCE(merged_at, closed_at, updated_at) >= $1 \
-           AND COALESCE(merged_at, closed_at, updated_at) <= $2",
-    )
-    .bind(from)
-    .bind(throughput_to)
-    .fetch_all(&mut *tx)
-    .await
-    .expect("EXPLAIN all-repo throughput");
+    // ADR 0018 §3.2 GET /v1/kpis/throughput production SQL access patterns (all-repo and repo-scoped)
+    let mut tp_all_qb = QueryBuilder::<Postgres>::new("EXPLAIN ");
+    push_list_merged_issue_throughput_records_query(
+        &mut tp_all_qb,
+        None,
+        None,
+        None,
+        from,
+        throughput_to,
+    );
+    let tp_all_rows = tp_all_qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .expect("EXPLAIN all-repo throughput");
     let tp_all_plan = tp_all_rows
         .iter()
         .map(|r| r.try_get::<String, _>(0).expect("plan text"))
@@ -1153,20 +1158,20 @@ async fn migration_0005_upgrades_v4_schema_and_indexes_list_issue_lifecycles_que
         "all-repo throughput query should use Index Cond, got:\n{tp_all_plan}"
     );
 
-    let tp_repo_rows = sqlx_core::query::query(
-        "EXPLAIN SELECT COALESCE(merged_at, closed_at, updated_at), handoff_at, merged_by \
-         FROM issue_lifecycles \
-         WHERE repo = $1 \
-           AND status = 'merged' \
-           AND COALESCE(merged_at, closed_at, updated_at) >= $2 \
-           AND COALESCE(merged_at, closed_at, updated_at) <= $3",
-    )
-    .bind("octo/alpha")
-    .bind(from)
-    .bind(throughput_to)
-    .fetch_all(&mut *tx)
-    .await
-    .expect("EXPLAIN repo-scoped throughput");
+    let mut tp_repo_qb = QueryBuilder::<Postgres>::new("EXPLAIN ");
+    push_list_merged_issue_throughput_records_query(
+        &mut tp_repo_qb,
+        Some("octo/alpha"),
+        None,
+        None,
+        from,
+        throughput_to,
+    );
+    let tp_repo_rows = tp_repo_qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .expect("EXPLAIN repo-scoped throughput");
     let tp_repo_plan = tp_repo_rows
         .iter()
         .map(|r| r.try_get::<String, _>(0).expect("plan text"))
