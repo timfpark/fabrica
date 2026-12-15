@@ -32,7 +32,8 @@ fn normalize_repo_path(path: &str) -> String {
 /// Evaluates whether a PR must stop before `gh pr merge` at the Stage 6 human merge gate.
 ///
 /// Triggers when ANY changed path matches a glob in `require_human_paths` (default `.fabrica/**`,
-/// `.github/workflows/**`) OR when either the PR or linked issue carries `require-human-merge`.
+/// `.github/CODEOWNERS`, `.github/workflows/**`) OR when either the PR or linked issue carries
+/// `require-human-merge`.
 pub fn evaluate_human_merge_gate(
     changed_files: &[String],
     require_human_paths: &[String],
