@@ -9,7 +9,7 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
     refresh_pr_body_summary,
 };
-use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
+use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::{
     PrMergeFailureKind, evaluate_human_merge_gate, human_merge_approval_candidates,
@@ -85,19 +85,24 @@ impl IssueAgentRunner {
             .github
             .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
             .await?;
-        let init_counts = compute_pr_attempt_counts(
-            &pr_author,
-            &initial_pr_detail.pr.head_sha,
-            &init_comments,
-            &init_unlabels,
-            &[],
-        );
+        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+        let mut init_corr = base_corr.clone();
+        init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
+        let init_counts = self
+            .evaluate_pr_attempt_counts_verified(
+                pr_number,
+                &pr_author,
+                &initial_pr_detail.pr.head_sha,
+                &init_comments,
+                &init_unlabels,
+                &init_corr,
+            )
+            .await;
         let mut issue_budget = IssueCreditBudget::new(
             self.config.limits.max_credits_per_issue,
             init_counts.cumulative_credits,
         );
 
-        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
         if let Some(limit) = issue_budget.limit()
             && issue_budget.spent() >= limit
         {
@@ -196,13 +201,18 @@ impl IssueAgentRunner {
                 .github
                 .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
                 .await?;
-            let counts = compute_pr_attempt_counts(
-                &pr_author,
-                &current_head_sha,
-                &pr_comments,
-                &unlabel_events,
-                &[],
-            );
+            let mut iter_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+            iter_corr.head_sha = Some(self.redact(&current_head_sha));
+            let counts = self
+                .evaluate_pr_attempt_counts_verified(
+                    pr_number,
+                    &pr_author,
+                    &current_head_sha,
+                    &pr_comments,
+                    &unlabel_events,
+                    &iter_corr,
+                )
+                .await;
             let review_rounds = effective_feedback_review_round(
                 &pr_author,
                 &reviews,

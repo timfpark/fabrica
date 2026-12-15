@@ -1,5 +1,6 @@
 use crate::TELEMETRY_SCHEMA_VERSION;
 use crate::config::{CommandPatternsConfig, LogLevel};
+use crate::marker::{MarkerRejectedEvent, MarkerRejectionDedupKey};
 use crate::secret::SecretRedactor;
 use crate::stage::StageId;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -7,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -891,6 +892,86 @@ pub mod events {
     pub const LOCK_ACQUIRE_EXHAUSTED: &str = "lock.acquire_exhausted";
     pub const MARKER_REJECTED: &str = "marker.rejected";
     pub const WORKTREE_REAPED: &str = "worktree.reaped";
+}
+
+/// Maximum distinct `marker.rejected` deduplication keys retained in a single poll cycle
+/// to bound memory and enforce log-flood resistance on adversarial threads (ADR 0016 Section 4).
+pub const MAX_MARKER_REJECTION_DEDUP_KEYS: usize = 4096;
+
+/// Per-poll-cycle deduplicator for ADR 0016 `marker.rejected` NDJSON warning events, keyed by
+/// `(entity_type, entity_number, comment_id, marker_kind, reason_code)`.
+#[derive(Debug, Clone)]
+pub struct MarkerRejectionDeduplicator {
+    seen: BTreeSet<MarkerRejectionDedupKey>,
+    max_keys: usize,
+}
+
+impl Default for MarkerRejectionDeduplicator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarkerRejectionDeduplicator {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            max_keys: MAX_MARKER_REJECTION_DEDUP_KEYS,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            max_keys,
+        }
+    }
+
+    /// Returns `true` if this rejection key has not been emitted yet in the current poll cycle
+    /// (and the bounded key ceiling has not been reached), recording it so duplicates are
+    /// suppressed until [`Self::clear`] is called.
+    pub fn record_if_new(&mut self, event: &MarkerRejectedEvent) -> bool {
+        let key = event.dedup_key();
+        if self.seen.contains(&key) {
+            return false;
+        }
+        if self.seen.len() >= self.max_keys {
+            return false;
+        }
+        self.seen.insert(key)
+    }
+
+    /// Resets the deduplication window at the start of a new poll cycle.
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Builds a redacted ADR 0016 `marker.rejected` warning [`LogRecord`] carrying all required
+/// structured fields (`marker_kind`, `trust_tier`, `surface`, `entity_type`, `entity_number`,
+/// `comment_id`, `actor`, `reason_code`, `details`).
+#[must_use]
+pub fn build_marker_rejected_record(
+    corr: &CorrelationContext,
+    ts: DateTime<Utc>,
+    event: &MarkerRejectedEvent,
+    redactor: &SecretRedactor,
+) -> LogRecord {
+    let fields = fields_from_serialize(event);
+    let record = LogRecord::new(LogLevel::Warn, events::MARKER_REJECTED, corr, ts, fields);
+    redact_log_record(&record, redactor)
 }
 
 /// Canonical field names shared between telemetry event producers (`fabrica-agent`,
@@ -1952,5 +2033,75 @@ mod tests {
         });
         let legacy: BacklogPrerequisiteAnomalyFields = serde_json::from_value(legacy_val).unwrap();
         assert_eq!(legacy.source, None);
+    }
+
+    #[test]
+    fn marker_rejection_deduplicator_and_redacted_record_enforce_adr0016_contract() {
+        use crate::marker::{
+            MarkerEntityType, MarkerRejectedEvent, MarkerRejectionReason, MarkerSurface, TrustTier,
+        };
+
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&crate::secret::SecretString::new(secret));
+
+        let ev = MarkerRejectedEvent {
+            marker_kind: "review-claim".to_string(),
+            trust_tier: TrustTier::RunnerState,
+            surface: MarkerSurface::PrComment,
+            entity_type: MarkerEntityType::Pr,
+            entity_number: Some(42),
+            comment_id: Some("999".to_string()),
+            actor: "outsider-bot[bot]".to_string(),
+            reason_code: MarkerRejectionReason::UntrustedAuthor,
+            details: format!("rejected marker with leaked token {secret}"),
+        };
+
+        let mut dedup = MarkerRejectionDeduplicator::with_max_keys(2);
+        assert!(dedup.record_if_new(&ev));
+        assert!(
+            !dedup.record_if_new(&ev),
+            "same key must deduplicate within poll cycle"
+        );
+
+        let mut ev_diff_reason = ev.clone();
+        ev_diff_reason.reason_code = MarkerRejectionReason::DuplicateKey;
+        assert!(dedup.record_if_new(&ev_diff_reason));
+
+        // Bounded ceiling suppresses additional distinct keys within the same poll cycle.
+        let mut ev_over_cap = ev.clone();
+        ev_over_cap.comment_id = Some("1000".to_string());
+        assert!(!dedup.record_if_new(&ev_over_cap));
+        assert_eq!(dedup.len(), 2);
+
+        // Resetting for the next poll cycle allows emission again.
+        dedup.clear();
+        assert!(dedup.is_empty());
+        assert!(dedup.record_if_new(&ev));
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-carlos[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-429".to_string(),
+            pr_number: Some(42),
+            ..Default::default()
+        };
+        let ts = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let record = build_marker_rejected_record(&corr, ts, &ev, &redactor);
+        assert_eq!(record.level, LogLevel::Warn);
+        assert_eq!(record.event, events::MARKER_REJECTED);
+        assert_eq!(record.fields["marker_kind"], "review-claim");
+        assert_eq!(record.fields["trust_tier"], "runner_state");
+        assert_eq!(record.fields["surface"], "pr_comment");
+        assert_eq!(record.fields["entity_type"], "pr");
+        assert_eq!(record.fields["entity_number"], 42);
+        assert_eq!(record.fields["comment_id"], "999");
+        assert_eq!(record.fields["actor"], "outsider-bot[bot]");
+        assert_eq!(record.fields["reason_code"], "untrusted_author");
+        let details = record.fields["details"].as_str().unwrap();
+        assert!(!details.contains(secret));
+        assert!(details.contains("[REDACTED]"));
     }
 }

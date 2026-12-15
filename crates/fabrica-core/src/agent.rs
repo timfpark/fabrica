@@ -16,6 +16,10 @@ use crate::copilot::{
     ThrashingAlert,
 };
 use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::marker::{
+    ActorUserType, MarkerActor, TraceVerificationContext, TrustedActorPolicy, VerifiedTraceAnchor,
+    strip_non_executable_markdown, verify_trace_anchor,
+};
 use crate::output::{
     ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
 };
@@ -161,8 +165,24 @@ pub struct AgentPullRequest {
     pub head_sha: String,
     pub base_ref: String,
     pub author: Option<String>,
+    #[serde(default)]
+    pub author_user_type: Option<ActorUserType>,
+    #[serde(default)]
+    pub is_fork: bool,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
+}
+
+impl AgentPullRequest {
+    /// Converts this PR's author metadata into an ADR 0016 [`MarkerActor`].
+    #[must_use]
+    pub fn author_marker_actor(&self) -> MarkerActor {
+        let mut actor = MarkerActor::new(self.author.as_deref().unwrap_or(""));
+        if let Some(user_type) = self.author_user_type {
+            actor = actor.with_user_type(user_type);
+        }
+        actor
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,9 +451,10 @@ pub fn check_issue_eligible_for_in_lock_claim(
     Ok(())
 }
 
-/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
-/// or `<!-- fabrica:trace ... issue=<n> ... -->`.
-pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
+/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`) and
+/// `Closes/Fixes/Resolves #<n>` keywords (excluding `fabrica:trace`, which callers with repo and
+/// trust context verify via [`crate::marker::verify_trace_anchor`]).
+pub fn extract_pr_linked_issues_without_trace(pr: &AgentPullRequest) -> BTreeSet<u64> {
     let mut linked = BTreeSet::new();
 
     if let Some(caps) = ISSUE_BRANCH_PREFIX_RE.captures(pr.head_ref.trim())
@@ -442,14 +463,37 @@ pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
         linked.insert(num);
     }
 
-    if let Some(anchor) = parse_trace_anchor(&pr.body) {
-        linked.insert(anchor.issue);
+    for line in strip_non_executable_markdown(&pr.body) {
+        for caps in ISSUE_LINK_RE.captures_iter(line.text) {
+            if let Ok(num) = caps[1].parse::<u64>() {
+                linked.insert(num);
+            }
+        }
     }
 
-    for caps in ISSUE_LINK_RE.captures_iter(&pr.body) {
-        if let Ok(num) = caps[1].parse::<u64>() {
-            linked.insert(num);
-        }
+    linked
+}
+
+/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`),
+/// `Closes/Fixes/Resolves #<n>`, or a verified `fabrica:trace` anchor.
+pub fn extract_pr_linked_issues_with_verified_trace(
+    pr: &AgentPullRequest,
+    verified_trace: Option<&VerifiedTraceAnchor>,
+) -> BTreeSet<u64> {
+    let mut linked = extract_pr_linked_issues_without_trace(pr);
+    if let Some(anchor) = verified_trace {
+        linked.insert(anchor.issue);
+    }
+    linked
+}
+
+/// Extracts issue numbers linked by a PR via branch name (`issue/<n>-...`), `Closes/Fixes/Resolves #<n>`,
+/// or `<!-- fabrica:trace ... issue=<n> ... -->`.
+pub fn extract_pr_linked_issues(pr: &AgentPullRequest) -> BTreeSet<u64> {
+    let mut linked = extract_pr_linked_issues_without_trace(pr);
+
+    if let Some(anchor) = parse_trace_anchor(&pr.body) {
+        linked.insert(anchor.issue);
     }
 
     linked
@@ -473,24 +517,33 @@ pub fn find_open_linked_pr(
 
 /// Returns `true` when `body` contains an authoritative closing-issue linkage for
 /// `(repo, issue_number)`: either a GitHub closing keyword (`Closes`/`Fixes`/`Resolves`
-/// followed by `#<n>` or `<repo>#<n>`) or a canonical `<!-- fabrica:trace ... issue=<n> ... -->`
-/// anchor outside fenced code blocks.
+/// followed by `#<n>` or `<repo>#<n>`) or an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->`
+/// anchor (with deterministic `trace_id` cryptographic verification and single cardinality).
 #[must_use]
 pub fn pr_body_links_issue_authoritatively(body: &str, repo: &str, issue_number: u64) -> bool {
-    if let Some(anchor) = parse_trace_anchor(body)
+    let pr_author = MarkerActor::new("");
+    let trace_ctx = TraceVerificationContext {
+        repo,
+        backlog_issue: None,
+        is_fork: false,
+        pr_author: &pr_author,
+    };
+    let trace_res = verify_trace_anchor(body, &trace_ctx, &TrustedActorPolicy::default());
+    if let Some(anchor) = trace_res.anchor
         && anchor.issue == issue_number
     {
         return true;
     }
 
     let target_repo = repo.trim();
-    let cleaned = crate::attempt::strip_fenced_code_blocks(body);
-    for caps in CLOSING_ISSUE_LINK_RE.captures_iter(&cleaned) {
-        let repo_matches = caps
-            .get(1)
-            .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
-        if repo_matches && caps[2].parse::<u64>().ok() == Some(issue_number) {
-            return true;
+    for line in strip_non_executable_markdown(body) {
+        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(line.text) {
+            let repo_matches = caps
+                .get(1)
+                .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
+            if repo_matches && caps[2].parse::<u64>().ok() == Some(issue_number) {
+                return true;
+            }
         }
     }
 
@@ -1559,6 +1612,8 @@ mod tests {
             head_sha: "a".repeat(40),
             base_ref: "main".to_string(),
             author: Some("agent-alpha".to_string()),
+            author_user_type: None,
+            is_fork: false,
             labels: vec!["needs-review".to_string()],
             assignees: vec![],
         }
@@ -1677,16 +1732,26 @@ mod tests {
         assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 158));
         assert!(!pr_body_links_issue_authoritatively(body, "octo/demo", 2));
 
-        let trace_body = "<!-- fabrica:trace v=1 issue=45 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99";
+        let valid_trace_id = crate::telemetry::compute_issue_trace_id("octo/demo", 45);
+        let trace_body = format!(
+            "<!-- fabrica:trace v=1 issue=45 trace_id={valid_trace_id} claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99"
+        );
         assert!(pr_body_links_issue_authoritatively(
-            trace_body,
+            &trace_body,
             "octo/demo",
             45
         ));
         assert!(!pr_body_links_issue_authoritatively(
-            trace_body,
+            &trace_body,
             "octo/demo",
             99
+        ));
+        // Forged/mismatched deterministic trace_id must fail closed per ADR 0016.
+        let forged_trace_body = "<!-- fabrica:trace v=1 issue=45 trace_id=abcdef0123456789abcdef0123456789 claimed_at=2026-12-11T10:00:00Z -->\nSummary mentioning #99";
+        assert!(!pr_body_links_issue_authoritatively(
+            forged_trace_body,
+            "octo/demo",
+            45
         ));
     }
 

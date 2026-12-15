@@ -3,11 +3,14 @@ use crate::agent::{
     LABEL_NEEDS_REVIEW, has_any_label_ci,
 };
 use crate::attempt::{
-    AttemptType, AuthorAssociation, MarkerError, PrConversationComment, is_valid_marker_value,
-    is_valid_sha40, latest_author_feedback_marker_at, parse_attempt_markers,
-    strip_fenced_code_blocks,
+    AttemptType, AuthorAssociation, CommentMarkerRejection, MarkerError, PrConversationComment,
+    is_valid_marker_value, is_valid_sha40, latest_author_feedback_marker_at, parse_attempt_markers,
 };
 use crate::diagnostics::is_bot_login;
+use crate::marker::{
+    KnownMarkerKind, MarkerFormatError, MarkerRejection, MarkerRejectionReason, MarkerSurface,
+    ParsedMarker, TrustedActorPolicy, extract_markers, format_kv_marker,
+};
 use crate::output::{
     CiFixOutput, ConflictResolutionOutput, DiffSide, DispositionAction, FeedbackDisposition,
     FeedbackOutput, FindingSeverity, ReviewFinding, ReviewOutput, ReviewVerdict,
@@ -23,11 +26,6 @@ use std::time::Duration;
 
 static DIFF_HUNK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid diff hunk regex")
-});
-
-static REVIEW_CLAIM_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"<!--\s*fabrica:review-claim\s+([^>]*?)-->")
-        .expect("valid review claim marker regex")
 });
 
 const INFRA_FLAKE_LOG_MARKERS: &[&str] = &[
@@ -1215,12 +1213,27 @@ impl ReviewClaimMarker {
         if !is_valid_sha40(&self.sha) {
             return Err(MarkerError::InvalidSha(self.sha.clone()));
         }
-        Ok(format!(
-            "<!-- fabrica:review-claim v=1 agent={} sha={} state={} -->",
-            self.agent,
-            self.sha,
-            self.state.as_str()
-        ))
+        format_kv_marker(
+            "review-claim",
+            1,
+            &[
+                ("agent", &self.agent),
+                ("sha", &self.sha),
+                ("state", self.state.as_str()),
+            ],
+        )
+        .map_err(|err| match err {
+            MarkerFormatError::LineTooLong { len, max } => MarkerError::LineTooLong { len, max },
+            MarkerFormatError::InvalidVersion(v) => MarkerError::InvalidVersion(v),
+            MarkerFormatError::InvalidValue { value, .. } => MarkerError::InvalidFieldValue {
+                field: "agent",
+                value,
+            },
+            other => MarkerError::InvalidFieldValue {
+                field: "review-claim",
+                value: other.to_string(),
+            },
+        })
     }
 }
 
@@ -1233,55 +1246,105 @@ pub struct ActiveReviewClaim {
     pub comment_id: String,
 }
 
-/// Parses canonical `<!-- fabrica:review-claim v=1 ... -->` markers from a PR comment body,
-/// stripping fenced code blocks first so quoted examples cannot spoof claims.
-pub fn parse_review_claim_markers(body: &str) -> Vec<ReviewClaimMarker> {
-    let stripped = strip_fenced_code_blocks(body);
-    let mut out = Vec::new();
-    for caps in REVIEW_CLAIM_MARKER_RE.captures_iter(&stripped) {
-        let inner = &caps[1];
-        let mut version_ok = false;
-        let mut agent: Option<String> = None;
-        let mut sha: Option<String> = None;
-        let mut state: Option<ReviewClaimState> = None;
+/// Result of evaluating active bot review claims alongside ADR 0016 fail-closed marker rejections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveReviewClaimsEvaluation {
+    pub active_claims: Vec<ActiveReviewClaim>,
+    pub rejections: Vec<CommentMarkerRejection>,
+}
 
-        for token in inner.split_whitespace() {
-            let Some((k, v)) = token.split_once('=') else {
-                continue;
-            };
-            match k {
-                "v" if v == "1" => version_ok = true,
-                "agent" if !v.is_empty() => agent = Some(v.to_string()),
-                "sha" if is_valid_sha40(v) => sha = Some(v.to_ascii_lowercase()),
-                "state" => {
-                    state = match v {
-                        "claimed" => Some(ReviewClaimState::Claimed),
-                        "released" => Some(ReviewClaimState::Released),
-                        _ => None,
-                    };
-                }
-                _ => {}
-            }
+fn make_review_claim_rejection(
+    parsed: &ParsedMarker,
+    reason_code: MarkerRejectionReason,
+    details: impl Into<String>,
+) -> MarkerRejection {
+    MarkerRejection {
+        marker_kind: parsed.kind.clone(),
+        trust_tier: parsed.trust_tier,
+        surface: parsed.surface,
+        reason_code,
+        details: details.into(),
+        span: parsed.span,
+    }
+}
+
+fn review_claim_from_parsed(parsed: &ParsedMarker) -> Result<ReviewClaimMarker, MarkerRejection> {
+    let agent = parsed.field("agent").ok_or_else(|| {
+        make_review_claim_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'agent' field",
+        )
+    })?;
+    let sha = parsed.field("sha").ok_or_else(|| {
+        make_review_claim_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'sha' field",
+        )
+    })?;
+    if !is_valid_sha40(sha) {
+        return Err(make_review_claim_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim 'sha' must be 40 lowercase hex characters",
+        ));
+    }
+    let raw_state = parsed.field("state").ok_or_else(|| {
+        make_review_claim_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:review-claim missing required 'state' field",
+        )
+    })?;
+    let state = match raw_state {
+        "claimed" => ReviewClaimState::Claimed,
+        "released" => ReviewClaimState::Released,
+        _ => {
+            return Err(make_review_claim_rejection(
+                parsed,
+                MarkerRejectionReason::MissingRequiredField,
+                "fabrica:review-claim 'state' must be 'claimed' or 'released'",
+            ));
         }
+    };
+    Ok(ReviewClaimMarker {
+        agent: agent.to_string(),
+        sha: sha.to_ascii_lowercase(),
+        state,
+    })
+}
 
-        if version_ok && let (Some(agent), Some(sha), Some(state)) = (agent, sha, state) {
-            out.push(ReviewClaimMarker { agent, sha, state });
+/// Parses canonical standalone `<!-- fabrica:review-claim v=1 ... -->` markers from a PR comment
+/// body via the shared ADR 0016 `fabrica-core::marker` pipeline.
+pub fn parse_review_claim_markers(body: &str) -> Vec<ReviewClaimMarker> {
+    let extracted = extract_markers(body, MarkerSurface::PrComment);
+    let mut out = Vec::new();
+    for parsed in &extracted.markers {
+        if parsed.known_kind != KnownMarkerKind::ReviewClaim {
+            continue;
+        }
+        if let Ok(marker) = review_claim_from_parsed(parsed) {
+            out.push(marker);
         }
     }
     out
 }
 
-/// Computes currently active (unreleased, non-expired) bot review claims for `head_sha`,
-/// ordered deterministically by earliest `claimed_at` (tie-broken by lowest `comment_id`).
-///
-/// Only markers posted by the claiming agent itself (`comment.author == marker.agent`) are honored.
-pub fn active_review_claims(
+/// Evaluates currently active (unreleased, non-expired) bot review claims for `head_sha` under
+/// ADR 0016 trust verification (`is_trusted_runner`, `comment.author == marker.agent`, and
+/// `comment.author != pr_author`), returning both active claims ordered by earliest
+/// `(claimed_at, comment_id)` and all fail-closed marker rejections.
+pub fn evaluate_active_review_claims(
+    pr_author: &str,
     comments: &[PrConversationComment],
     head_sha: &str,
     now: DateTime<Utc>,
     timeout: Duration,
-) -> Vec<ActiveReviewClaim> {
+    policy: &TrustedActorPolicy,
+) -> ActiveReviewClaimsEvaluation {
     let target_sha = head_sha.trim().to_ascii_lowercase();
+    let pr_author_trimmed = pr_author.trim();
     let timeout_chrono = chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::MAX);
 
     let mut ordered: Vec<&PrConversationComment> = comments.iter().collect();
@@ -1292,15 +1355,97 @@ pub fn active_review_claims(
     });
 
     let mut by_agent: BTreeMap<String, Option<ActiveReviewClaim>> = BTreeMap::new();
+    let mut rejections = Vec::new();
 
     for comment in ordered {
-        for marker in parse_review_claim_markers(&comment.body) {
+        let actor = comment.to_marker_actor();
+        let extracted = extract_markers(&comment.body, MarkerSurface::PrComment);
+
+        for rejection in extracted.rejections {
+            rejections.push(CommentMarkerRejection {
+                comment_id: comment.id.clone(),
+                actor_login: comment.author_login.clone(),
+                rejection,
+            });
+        }
+
+        for parsed in &extracted.markers {
+            if parsed.known_kind != KnownMarkerKind::ReviewClaim {
+                continue;
+            }
+
+            // Step 5a: Tier 1 trusted pool verification (`is_trusted_runner`).
+            if let Err(reason_code) = policy.verify_trusted_runner(&actor) {
+                rejections.push(CommentMarkerRejection {
+                    comment_id: comment.id.clone(),
+                    actor_login: comment.author_login.clone(),
+                    rejection: make_review_claim_rejection(
+                        parsed,
+                        reason_code,
+                        format!(
+                            "actor failed {} verification for marker '{}'",
+                            parsed.trust_tier, parsed.kind
+                        ),
+                    ),
+                });
+                continue;
+            }
+
+            // Step 5b: Required/typed fields validation.
+            let marker = match review_claim_from_parsed(parsed) {
+                Ok(m) => m,
+                Err(rejection) => {
+                    rejections.push(CommentMarkerRejection {
+                        comment_id: comment.id.clone(),
+                        actor_login: comment.author_login.clone(),
+                        rejection,
+                    });
+                    continue;
+                }
+            };
+
+            // Step 5c: Actor role checks (`comment.author == marker.agent` and `!= pr.author`).
+            if !comment.author_login.eq_ignore_ascii_case(&marker.agent) {
+                rejections.push(CommentMarkerRejection {
+                    comment_id: comment.id.clone(),
+                    actor_login: comment.author_login.clone(),
+                    rejection: make_review_claim_rejection(
+                        parsed,
+                        MarkerRejectionReason::UntrustedAuthor,
+                        "fabrica:review-claim 'agent' does not match comment author",
+                    ),
+                });
+                continue;
+            }
+            if pr_author_trimmed.is_empty() {
+                rejections.push(CommentMarkerRejection {
+                    comment_id: comment.id.clone(),
+                    actor_login: comment.author_login.clone(),
+                    rejection: make_review_claim_rejection(
+                        parsed,
+                        MarkerRejectionReason::ScopeMismatch,
+                        "missing PR author context for fabrica:review-claim verification",
+                    ),
+                });
+                continue;
+            }
+            if comment.author_login.eq_ignore_ascii_case(pr_author_trimmed) {
+                rejections.push(CommentMarkerRejection {
+                    comment_id: comment.id.clone(),
+                    actor_login: comment.author_login.clone(),
+                    rejection: make_review_claim_rejection(
+                        parsed,
+                        MarkerRejectionReason::UntrustedAuthor,
+                        "fabrica:review-claim author must not equal pr.author",
+                    ),
+                });
+                continue;
+            }
+
             if marker.sha != target_sha {
                 continue;
             }
-            if !comment.author_login.eq_ignore_ascii_case(&marker.agent) {
-                continue;
-            }
+
             let key = marker.agent.to_ascii_lowercase();
             match marker.state {
                 ReviewClaimState::Claimed => {
@@ -1330,18 +1475,39 @@ pub fn active_review_claims(
             .cmp(&b.claimed_at)
             .then_with(|| a.comment_id.cmp(&b.comment_id))
     });
-    active
+    ActiveReviewClaimsEvaluation {
+        active_claims: active,
+        rejections,
+    }
 }
 
-/// Returns `true` if `agent_login` holds the earliest active bot review claim for `head_sha`.
-pub fn verify_bot_review_claim_winner(
-    agent_login: &str,
+/// Computes currently active (unreleased, non-expired) bot review claims for `head_sha`,
+/// ordered deterministically by earliest `claimed_at` (tie-broken by lowest `comment_id`).
+///
+/// Only markers authored by trusted pool runners (`policy.is_trusted_runner`), where
+/// `comment.author == marker.agent` and `comment.author != pr_author`, are honored.
+pub fn active_review_claims(
+    pr_author: &str,
     comments: &[PrConversationComment],
     head_sha: &str,
     now: DateTime<Utc>,
     timeout: Duration,
+    policy: &TrustedActorPolicy,
+) -> Vec<ActiveReviewClaim> {
+    evaluate_active_review_claims(pr_author, comments, head_sha, now, timeout, policy).active_claims
+}
+
+/// Returns `true` if `agent_login` holds the earliest active trusted bot review claim for `head_sha`.
+pub fn verify_bot_review_claim_winner(
+    agent_login: &str,
+    pr_author: &str,
+    comments: &[PrConversationComment],
+    head_sha: &str,
+    now: DateTime<Utc>,
+    timeout: Duration,
+    policy: &TrustedActorPolicy,
 ) -> bool {
-    active_review_claims(comments, head_sha, now, timeout)
+    active_review_claims(pr_author, comments, head_sha, now, timeout, policy)
         .first()
         .is_some_and(|winner| winner.agent.eq_ignore_ascii_case(agent_login))
 }
@@ -2605,6 +2771,7 @@ mod tests {
         let fb_comment = PrConversationComment {
             id: "fb-1".to_string(),
             author_login: "agent-beatriz[bot]".to_string(),
+            author_user_type: None,
             author_association: AuthorAssociation::Contributor,
             created_at: t_fb,
             body: format!(
@@ -2952,6 +3119,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "1".to_string(),
                 author_login: "fabrica-carlos[bot]".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 body: format!("```html\n{claim_carlos}\n```"),
                 created_at: t0 - chrono::Duration::minutes(2),
@@ -2960,6 +3128,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "2".to_string(),
                 author_login: "random-user".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 body: claim_carlos.clone(),
                 created_at: t0 - chrono::Duration::minutes(1),
@@ -2968,6 +3137,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "3".to_string(),
                 author_login: "fabrica-beatriz[bot]".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 body: claim_beatriz,
                 created_at: t0,
@@ -2976,29 +3146,40 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "4".to_string(),
                 author_login: "fabrica-carlos[bot]".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 body: claim_carlos,
                 created_at: t1,
             },
         ];
 
+        let policy = TrustedActorPolicy::new(
+            "fabrica-carlos[bot]",
+            ["fabrica-beatriz[bot]", "fabrica-carlos[bot]"],
+        );
+        let pr_author = "fabrica-alejandro[bot]";
+
         assert!(verify_bot_review_claim_winner(
             "fabrica-beatriz[bot]",
+            pr_author,
             &comments,
             SHA_1,
             t_now,
-            timeout
+            timeout,
+            &policy
         ));
         assert!(!verify_bot_review_claim_winner(
             "fabrica-carlos[bot]",
+            pr_author,
             &comments,
             SHA_1,
             t_now,
-            timeout
+            timeout,
+            &policy
         ));
         // Head SHA change invalidates prior claim
         assert_eq!(
-            active_review_claims(&comments, SHA_2, t_now, timeout),
+            active_review_claims(pr_author, &comments, SHA_2, t_now, timeout, &policy),
             Vec::new()
         );
 
@@ -3007,22 +3188,25 @@ index 1111111..2222222 100644
         with_release.push(PrConversationComment {
             id: "5".to_string(),
             author_login: "fabrica-beatriz[bot]".to_string(),
+            author_user_type: None,
             author_association: AuthorAssociation::None,
             body: release_beatriz,
             created_at: t1 + chrono::Duration::seconds(10),
         });
         assert!(verify_bot_review_claim_winner(
             "fabrica-carlos[bot]",
+            pr_author,
             &with_release,
             SHA_1,
             t_now,
-            timeout
+            timeout,
+            &policy
         ));
 
         // After timeout passes, claim expires
         let t_expired = Utc.with_ymd_and_hms(2026, 12, 11, 10, 30, 0).unwrap();
         assert_eq!(
-            active_review_claims(&with_release, SHA_1, t_expired, timeout),
+            active_review_claims(pr_author, &with_release, SHA_1, t_expired, timeout, &policy),
             Vec::new()
         );
     }
@@ -3260,6 +3444,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c1".to_string(),
                 author_login: "agent-alpha[bot]".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Contributor,
                 created_at: ts("2026-12-10T11:05:00Z"),
                 body: format!(
@@ -3270,6 +3455,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c2".to_string(),
                 author_login: "agent-alpha[bot]".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Contributor,
                 created_at: ts("2026-12-10T11:12:00Z"),
                 body: format!(
@@ -3280,6 +3466,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c3".to_string(),
                 author_login: "human-bob".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: ts("2026-12-10T11:15:00Z"),
                 body: format!("<!-- fabrica:attempt v=1 type=feedback count=2 head={sha_3} -->"),
@@ -3450,6 +3637,7 @@ index 1111111..2222222 100644
         let pr_comments = vec![PrConversationComment {
             id: "c1".to_string(),
             author_login: "agent-author".to_string(),
+            author_user_type: None,
             author_association: AuthorAssociation::Member,
             created_at: t1,
             body: "Synced branch.".to_string(),
@@ -3551,6 +3739,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_claim".to_string(),
                 author_login: "agent-peer-2".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t1,
                 body: format!(
@@ -3561,6 +3750,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_mixed_claim".to_string(),
                 author_login: "agent-author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t2,
                 body: format!(
@@ -3571,6 +3761,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_fb_2".to_string(),
                 author_login: "Agent-Author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t4,
                 body: format!(
@@ -3580,6 +3771,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_fb_1".to_string(),
                 author_login: "agent-author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t3,
                 body: format!(
@@ -3590,6 +3782,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_cifix".to_string(),
                 author_login: "agent-author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t3,
                 body: format!(
@@ -3600,6 +3793,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_fenced".to_string(),
                 author_login: "agent-author".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::Member,
                 created_at: t3,
                 body: format!(
@@ -3610,6 +3804,7 @@ index 1111111..2222222 100644
             PrConversationComment {
                 id: "c_spoof".to_string(),
                 author_login: "other-user".to_string(),
+                author_user_type: None,
                 author_association: AuthorAssociation::None,
                 created_at: t4,
                 body: format!(
@@ -3654,6 +3849,8 @@ index 1111111..2222222 100644
                 head_sha: SHA_1.to_string(),
                 base_ref: "main".to_string(),
                 author: Some("agent-alpha".to_string()),
+                author_user_type: None,
+                is_fork: false,
                 labels: vec![],
                 assignees: vec![],
             },
@@ -3710,5 +3907,145 @@ index 1111111..2222222 100644
                 "GitHub behind/conflicted must sync even when local ancestry claims up-to-date"
             );
         }
+    }
+
+    #[test]
+    fn evaluate_active_review_claims_enforces_trusted_pool_standalone_line_and_role_checks() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap();
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 11, 10, 5, 0).unwrap();
+        let timeout = Duration::from_mins(15);
+
+        let claim = |agent: &str| {
+            ReviewClaimMarker {
+                agent: agent.to_string(),
+                sha: SHA_1.to_string(),
+                state: ReviewClaimState::Claimed,
+            }
+            .format_comment_line()
+            .unwrap()
+        };
+
+        let comments = vec![
+            // Untrusted `[bot]` NOT in `agents.trusted_logins` -> rejected (`UntrustedAuthor`)
+            PrConversationComment {
+                id: "c-rogue-bot".to_string(),
+                author_login: "rogue-bot[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0,
+                body: claim("rogue-bot[bot]"),
+            },
+            // External user without write permission -> rejected (`UntrustedAuthor`)
+            PrConversationComment {
+                id: "c-outsider".to_string(),
+                author_login: "outsider-human".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::User),
+                author_association: AuthorAssociation::None,
+                created_at: t0 + chrono::Duration::seconds(5),
+                body: claim("outsider-human"),
+            },
+            // PR author attempting to self-claim -> rejected (`UntrustedAuthor`)
+            PrConversationComment {
+                id: "c-self-author".to_string(),
+                author_login: "fabrica-alejandro[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0 + chrono::Duration::seconds(10),
+                body: claim("fabrica-alejandro[bot]"),
+            },
+            // Trusted peer spoofing another peer's `agent=` -> rejected (`UntrustedAuthor`)
+            PrConversationComment {
+                id: "c-spoof-agent".to_string(),
+                author_login: "fabrica-carlos[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0 + chrono::Duration::seconds(15),
+                body: claim("fabrica-beatriz[bot]"),
+            },
+            // Inline mid-line prose + blockquote + multi-line comment -> ignored cleanly
+            PrConversationComment {
+                id: "c-non-standalone".to_string(),
+                author_login: "fabrica-carlos[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0 + chrono::Duration::seconds(20),
+                body: format!(
+                    "Please see {} here\n> {}\n<!-- multi\n{}\n-->",
+                    claim("fabrica-carlos[bot]"),
+                    claim("fabrica-carlos[bot]"),
+                    claim("fabrica-carlos[bot]")
+                ),
+            },
+            // Missing `v=1` -> rejected (`MissingRequiredField`)
+            PrConversationComment {
+                id: "c-no-version".to_string(),
+                author_login: "fabrica-carlos[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0 + chrono::Duration::seconds(25),
+                body: format!(
+                    "<!-- fabrica:review-claim agent=fabrica-carlos[bot] sha={SHA_1} state=claimed -->"
+                ),
+            },
+            // Legitimate trusted `[bot]` pool peer claim -> accepted
+            PrConversationComment {
+                id: "c-beatriz-ok".to_string(),
+                author_login: "fabrica-beatriz[bot]".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::Bot),
+                author_association: AuthorAssociation::Contributor,
+                created_at: t0 + chrono::Duration::seconds(30),
+                body: claim("fabrica-beatriz[bot]"),
+            },
+            // Legitimate explicit non-bot `User` peer with live write permission -> accepted
+            PrConversationComment {
+                id: "c-user-write-ok".to_string(),
+                author_login: "gh-token-reviewer".to_string(),
+                author_user_type: Some(crate::marker::ActorUserType::User),
+                author_association: AuthorAssociation::Member,
+                created_at: t0 + chrono::Duration::seconds(35),
+                body: claim("gh-token-reviewer"),
+            },
+        ];
+
+        let policy = TrustedActorPolicy::new(
+            "fabrica-carlos[bot]",
+            ["fabrica-alejandro[bot]", "fabrica-beatriz[bot]"],
+        )
+        .with_write_authorized_logins(["gh-token-reviewer"]);
+
+        let eval = evaluate_active_review_claims(
+            "fabrica-alejandro[bot]",
+            &comments,
+            SHA_1,
+            t_now,
+            timeout,
+            &policy,
+        );
+
+        let active_agents: Vec<&str> = eval
+            .active_claims
+            .iter()
+            .map(|c| c.agent.as_str())
+            .collect();
+        assert_eq!(
+            active_agents,
+            vec!["fabrica-beatriz[bot]", "gh-token-reviewer"]
+        );
+
+        let rejected: Vec<(&str, MarkerRejectionReason)> = eval
+            .rejections
+            .iter()
+            .map(|r| (r.comment_id.as_str(), r.rejection.reason_code))
+            .collect();
+        assert_eq!(
+            rejected,
+            vec![
+                ("c-rogue-bot", MarkerRejectionReason::UntrustedAuthor),
+                ("c-outsider", MarkerRejectionReason::UntrustedAuthor),
+                ("c-self-author", MarkerRejectionReason::UntrustedAuthor),
+                ("c-spoof-agent", MarkerRejectionReason::UntrustedAuthor),
+                ("c-no-version", MarkerRejectionReason::MissingRequiredField),
+            ]
+        );
     }
 }
