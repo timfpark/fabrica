@@ -3362,29 +3362,47 @@ describe("KpisPage (/kpis)", () => {
     // Row 1 (14 reviews, 10 findings, 10 dispositions): preserves percent + count rendering.
     const withDispositionsCells = within(rows[1]!).getAllByRole("cell");
     expect(withDispositionsCells[0]).toHaveTextContent("claude-sonnet-4.6");
-    expect(withDispositionsCells[2]).toHaveTextContent("10");
-    expect(withDispositionsCells[2]).toHaveTextContent("6B / 4NB");
-    expect(withDispositionsCells[3]).toHaveTextContent("70.0%");
-    expect(withDispositionsCells[3]).toHaveTextContent("7");
-    expect(withDispositionsCells[4]).toHaveTextContent("20.0%");
-    expect(withDispositionsCells[4]).toHaveTextContent("2");
-    expect(withDispositionsCells[5]).toHaveTextContent("10.0%");
-    expect(withDispositionsCells[5]).toHaveTextContent("1");
+    expect(
+      within(withDispositionsCells[2]!).getByText("10"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[2]!).getByText("6B / 4NB"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[3]!).getByText("70.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[3]!).getByText("7"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[4]!).getByText("20.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[4]!).getByText("2"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[5]!).getByText("10.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[5]!).getByText("1"),
+    ).toBeInTheDocument();
 
     // Row 2 (13 clean reviews, 0 findings, 0 dispositions): renders n/a + No findings instead of — / 0.
     const zeroFindingsCells = within(rows[2]!).getAllByRole("cell");
     expect(zeroFindingsCells[0]).toHaveTextContent("gpt-5.4");
     expect(zeroFindingsCells[1]).toHaveTextContent("13");
-    expect(zeroFindingsCells[2]).toHaveTextContent("0");
-    expect(zeroFindingsCells[2]).toHaveTextContent("0B / 0NB");
+    expect(within(zeroFindingsCells[2]!).getByText("0")).toBeInTheDocument();
+    expect(
+      within(zeroFindingsCells[2]!).getByText("0B / 0NB"),
+    ).toBeInTheDocument();
     for (const [cellIndex, label] of [
       [3, "Fixed"],
       [4, "Disputed"],
       [5, "Deferred"],
     ] as const) {
       const cell = zeroFindingsCells[cellIndex]!;
-      expect(cell).toHaveTextContent("n/a");
-      expect(cell).toHaveTextContent("No findings");
+      expect(within(cell).getByText("n/a")).toBeInTheDocument();
+      expect(within(cell).getByText("No findings")).toBeInTheDocument();
       expect(cell.textContent).not.toContain("—");
       expect(
         within(cell).getByTitle(
@@ -3396,12 +3414,16 @@ describe("KpisPage (/kpis)", () => {
     // Row 3 (5 reviews, 3 findings raised, 0 dispositions recorded): keeps — / 0 to distinguish missing dispositions.
     const missingDispositionsCells = within(rows[3]!).getAllByRole("cell");
     expect(missingDispositionsCells[0]).toHaveTextContent("gemini-2.5-pro");
-    expect(missingDispositionsCells[2]).toHaveTextContent("3");
-    expect(missingDispositionsCells[2]).toHaveTextContent("2B / 1NB");
+    expect(
+      within(missingDispositionsCells[2]!).getByText("3"),
+    ).toBeInTheDocument();
+    expect(
+      within(missingDispositionsCells[2]!).getByText("2B / 1NB"),
+    ).toBeInTheDocument();
     for (const cellIndex of [3, 4, 5] as const) {
       const cell = missingDispositionsCells[cellIndex]!;
-      expect(cell).toHaveTextContent("—");
-      expect(cell).toHaveTextContent("0");
+      expect(within(cell).getByText("—")).toBeInTheDocument();
+      expect(within(cell).getByText("0")).toBeInTheDocument();
       expect(cell.textContent).not.toContain("No findings");
     }
 
