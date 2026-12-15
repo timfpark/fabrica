@@ -3,6 +3,7 @@ use crate::attempt::{
 };
 use crate::backlog::{
     BacklogMutation, BacklogSchemaError, DependencySource, IssueStateReason, RowMalformedReason,
+    WorkGraphCapabilities,
 };
 pub use crate::backlog::{BacklogTarget, ProjectOwner};
 use crate::config::{FabricaConfig, MergeStrategy};
@@ -27,7 +28,7 @@ use crate::routing::{Actor, HumanOwnerResolution};
 use crate::secret::SecretString;
 use crate::stage::Stage;
 use crate::telemetry::{
-    CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile,
+    CacheState, CommandCategory, CopilotUsage, CorrelationContext, HostProfile, RepoOwnerType,
 };
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -1501,6 +1502,22 @@ pub trait BacklogPort: Send + Sync {
         _owner_login: &'a str,
     ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Probes the target repository's GitHub host for ADR 0019 native work-graph capabilities
+    /// (for example when a config reload transitions `backlog.dependency_source` from `table` to
+    /// `merged` or `native` after startup skipped probing).
+    fn probe_work_graph_capabilities<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, Result<WorkGraphCapabilities, AgentPortError>> {
+        Box::pin(async {
+            Ok(WorkGraphCapabilities {
+                repo_owner_type: RepoOwnerType::User,
+                blocked_by: true,
+                blocked_by_unavailable_reason: None,
+            })
+        })
     }
 }
 

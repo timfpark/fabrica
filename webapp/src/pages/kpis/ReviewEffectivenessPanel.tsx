@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
+import { formatWindowScopeBadge } from "../../charts/throughputGeometry";
 import {
   DataTable,
   dataTableClasses,
@@ -79,6 +80,38 @@ function TwoLineCell({
       <span className={primaryClass}>{primary}</span>
       <span className={secondaryClass}>{secondary}</span>
     </span>
+  );
+}
+
+function DispositionCell({
+  label,
+  rate,
+  count,
+  noFindingsToDisposition,
+}: {
+  readonly label: string;
+  readonly rate: number | null;
+  readonly count: number;
+  readonly noFindingsToDisposition: boolean;
+}) {
+  if (noFindingsToDisposition) {
+    return (
+      <span
+        className={styles["cellStack"]}
+        title={`${label}: not applicable because no findings were raised in this window`}
+      >
+        <span className={styles["cellNotApplicable"]}>n/a</span>
+        <span className={styles["cellSecondary"]}>No findings</span>
+      </span>
+    );
+  }
+  return (
+    <TwoLineCell
+      primary={formatPercent(rate)}
+      secondary={formatInteger(count)}
+      primaryClass={styles["cellPrimary"]}
+      secondaryClass={styles["cellSecondary"]}
+    />
   );
 }
 
@@ -166,11 +199,23 @@ export function ReviewEffectivenessPanel() {
         : [],
     [activeResponse],
   );
+  const windowScopeBadge = useMemo(
+    () => formatWindowScopeBadge(filters),
+    [filters],
+  );
 
   return (
     <Panel
       title="Review Effectiveness & Cross-Model Calibration"
-      subtitle="Peer review outcomes grouped by (author_model, reviewer_model) across Stage 4/5 cycles"
+      subtitle="Peer review outcomes from review.submitted events within the selected time window, grouped by (author_model, reviewer_model) across Stage 4/5 cycles"
+      actions={
+        <span
+          className={styles["windowBadge"]}
+          data-testid="review-effectiveness-window-badge"
+        >
+          {windowScopeBadge}
+        </span>
+      }
       flush
     >
       {isLoading ? (
@@ -212,7 +257,9 @@ export function ReviewEffectivenessPanel() {
               />
             </div>
           ) : (
-            <DataTable caption="Peer review effectiveness grouped by author model and reviewer model">
+            <DataTable
+              caption={`Peer review effectiveness grouped by author model and reviewer model (${windowScopeBadge})`}
+            >
               <thead>
                 <tr>
                   <th scope="col">Author / Reviewer model</th>
@@ -267,27 +314,33 @@ export function ReviewEffectivenessPanel() {
                         />
                       </td>
                       <td className={dataTableClasses.numeric}>
-                        <TwoLineCell
-                          primary={formatPercent(dispositions.fixedRate)}
-                          secondary={formatInteger(group.fixed_count)}
-                          primaryClass={styles["cellPrimary"]}
-                          secondaryClass={styles["cellSecondary"]}
+                        <DispositionCell
+                          label="Fixed"
+                          rate={dispositions.fixedRate}
+                          count={group.fixed_count}
+                          noFindingsToDisposition={
+                            dispositions.noFindingsToDisposition
+                          }
                         />
                       </td>
                       <td className={dataTableClasses.numeric}>
-                        <TwoLineCell
-                          primary={formatPercent(dispositions.disputedRate)}
-                          secondary={formatInteger(group.disputed_count)}
-                          primaryClass={styles["cellPrimary"]}
-                          secondaryClass={styles["cellSecondary"]}
+                        <DispositionCell
+                          label="Disputed"
+                          rate={dispositions.disputedRate}
+                          count={group.disputed_count}
+                          noFindingsToDisposition={
+                            dispositions.noFindingsToDisposition
+                          }
                         />
                       </td>
                       <td className={dataTableClasses.numeric}>
-                        <TwoLineCell
-                          primary={formatPercent(dispositions.deferredRate)}
-                          secondary={formatInteger(group.deferred_count)}
-                          primaryClass={styles["cellPrimary"]}
-                          secondaryClass={styles["cellSecondary"]}
+                        <DispositionCell
+                          label="Deferred"
+                          rate={dispositions.deferredRate}
+                          count={group.deferred_count}
+                          noFindingsToDisposition={
+                            dispositions.noFindingsToDisposition
+                          }
                         />
                       </td>
                       <td className={dataTableClasses.numeric}>

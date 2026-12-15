@@ -662,76 +662,92 @@ export function KpisPage() {
         ) : null}
       </section>
 
-      {summary !== null ? (
-        <Panel
-          title="Escalations & AI Spend"
-          subtitle="Escalation breakdown by reason and AI resource utilization"
-        >
-          <div className={styles["sectionStack"]}>
-            <div>
-              <h3 className={styles["subheading"]}>AI Spend</h3>
-              <KeyValueList
-                items={[
-                  {
-                    label: "Total AI credits",
-                    value: formatCredits(summary.total_ai_credits),
-                    mono: true,
-                  },
-                  {
-                    label: "Credits per merge",
-                    value: formatCredits(summary.credits_per_merge),
-                    mono: true,
-                  },
-                  {
-                    label: "Tokens per merge",
-                    value: formatTokensPerMerge(summary.tokens_per_merge),
-                    mono: true,
-                  },
-                ]}
-              />
-            </div>
+      <section
+        className={styles["bandSection"]}
+        aria-label="Quality, Cost & CI Health"
+        data-testid="kpis-band-3"
+      >
+        <div className={styles["bandHeader"]}>
+          <h2 className={styles["bandTitle"]}>Quality, Cost & CI Health</h2>
+          <span
+            className={styles["windowBadge"]}
+            data-testid="band3-window-badge"
+          >
+            {windowScopeBadge}
+          </span>
+        </div>
 
-            <div>
-              <h3 className={styles["subheading"]}>Escalations by reason</h3>
-              {sortedEscalations.length === 0 ? (
-                <StateNotice
-                  kind="empty"
-                  title="No escalations recorded"
-                  description="Zero human escalations were logged for this scope and time window."
+        {summary !== null ? (
+          <Panel
+            title="Escalations & AI Spend"
+            subtitle="Escalation breakdown by reason and AI resource utilization"
+          >
+            <div className={styles["sectionStack"]}>
+              <div>
+                <h3 className={styles["subheading"]}>AI Spend</h3>
+                <KeyValueList
+                  items={[
+                    {
+                      label: "Total AI credits",
+                      value: formatCredits(summary.total_ai_credits),
+                      mono: true,
+                    },
+                    {
+                      label: "Credits per merge",
+                      value: formatCredits(summary.credits_per_merge),
+                      mono: true,
+                    },
+                    {
+                      label: "Tokens per merge",
+                      value: formatTokensPerMerge(summary.tokens_per_merge),
+                      mono: true,
+                    },
+                  ]}
                 />
-              ) : (
-                <DataTable caption="Escalation counts grouped by reason">
-                  <thead>
-                    <tr>
-                      <th scope="col">Reason</th>
-                      <th scope="col" className={dataTableClasses.numeric}>
-                        Count
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sortedEscalations.map((item) => (
-                      <tr key={item.reason}>
-                        <td>
-                          <span className={styles["reasonCode"]}>
-                            {item.reason}
-                          </span>
-                        </td>
-                        <td className={dataTableClasses.numeric}>
-                          {formatInteger(item.count)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </DataTable>
-              )}
-            </div>
-          </div>
-        </Panel>
-      ) : null}
+              </div>
 
-      <ReviewEffectivenessPanel />
-      <CiBaselinesPanel />
+              <div>
+                <h3 className={styles["subheading"]}>Escalations by reason</h3>
+                {sortedEscalations.length === 0 ? (
+                  <StateNotice
+                    kind="empty"
+                    title="No escalations recorded"
+                    description="Zero human escalations were logged for this scope and time window."
+                  />
+                ) : (
+                  <DataTable caption="Escalation counts grouped by reason">
+                    <thead>
+                      <tr>
+                        <th scope="col">Reason</th>
+                        <th scope="col" className={dataTableClasses.numeric}>
+                          Count
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortedEscalations.map((item) => (
+                        <tr key={item.reason}>
+                          <td>
+                            <span className={styles["reasonCode"]}>
+                              {item.reason}
+                            </span>
+                          </td>
+                          <td className={dataTableClasses.numeric}>
+                            {formatInteger(item.count)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </DataTable>
+                )}
+              </div>
+            </div>
+          </Panel>
+        ) : null}
+
+        <ReviewEffectivenessPanel />
+        <CiBaselinesPanel />
+      </section>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+mod backlog_cli;
 mod cli;
 mod config_loader;
 mod doctor;
@@ -11,10 +12,13 @@ use clap::Parser;
 use cli::{Cli, Command, DoctorArgs, InitArgs, RenderPromptArgs, RunArgs, VersionArgs};
 use config_loader::load_config;
 use doctor::{
-    AgentAppEnvConfig, DoctorOptions, effective_log_format, resolve_agent_app_env, run_doctor,
+    AgentAppEnvConfig, CONFIG_ERROR_EXIT_CODE, DoctorOptions, effective_log_format,
+    resolve_agent_app_env, run_doctor,
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
-use fabrica_agent::runner::{CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts};
+use fabrica_agent::runner::{
+    AgentError, CycleOutcome, IssueAgentRunner, RunnerContext, RunnerPorts,
+};
 use fabrica_agent::runtime::SystemAgentRuntime;
 use fabrica_copilot::agent_adapter::CopilotStageRunner;
 use fabrica_copilot::harness::CopilotStageHarness;
@@ -26,7 +30,8 @@ use fabrica_core::prompt::{PromptContext, PromptOverrides, render_stage_prompt};
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, MetricsSinkPort, RunnerStopReason, TelemetrySink, events,
+    BacklogCapability, BacklogCapabilityUnavailableFields, CorrelationContext, LogRecord,
+    MetricsSinkPort, RunnerStopReason, TelemetrySink, events,
 };
 use fabrica_core::{SUPPORTED_CONFIG_VERSION, TELEMETRY_SCHEMA_VERSION};
 use fabrica_git::agent_adapter::GitWorkspaceAdapter;
@@ -73,6 +78,7 @@ async fn main() -> ExitCode {
         Command::Run(args) => handle_run(&args).await,
         Command::Init(args) => handle_init(&args).await,
         Command::Pool(args) => pool::handle_pool(&args).await,
+        Command::Backlog(args) => backlog_cli::handle_backlog(&args).await,
     }
 }
 
@@ -119,17 +125,48 @@ async fn handle_doctor(args: &DoctorArgs) -> ExitCode {
         args.overrides.log_format,
         outcome.config.as_ref(),
     );
+
+    // Emit once-per-run `backlog.capability_unavailable` on stderr when `merged` falls back to
+    // `table` because native `blocked_by` is unsupported on the target host (ADR 0019 Section 6).
+    if let Some(cfg) = outcome.config.as_ref()
+        && cfg.backlog.dependency_source == DependencySource::Merged
+        && let Some(caps) = outcome.work_graph_capabilities.as_ref()
+        && !caps.blocked_by
+    {
+        let shared_redactor = Arc::new(RwLock::new(outcome.redactor.clone()));
+        let logger = StructuredLogger::stderr(format, cfg.observability.log_level, shared_redactor);
+        let corr = CorrelationContext {
+            agent: outcome
+                .report
+                .actor_login
+                .clone()
+                .unwrap_or_else(|| "doctor".to_string()),
+            repo: outcome.report.target_repo.clone().unwrap_or_default(),
+            run_id: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        let payload = BacklogCapabilityUnavailableFields {
+            capability: BacklogCapability::BlockedBy,
+            repo_owner_type: caps.repo_owner_type,
+            fallback: DependencySource::Table.as_str().to_string(),
+            details: outcome.redactor.redact(caps.blocked_by_reason_or_default()),
+        };
+        logger.emit(LogRecord::new(
+            LogLevel::Warn,
+            events::BACKLOG_CAPABILITY_UNAVAILABLE,
+            &corr,
+            Utc::now(),
+            payload.into_fields_map(),
+        ));
+    }
+
     let rendered = match format {
         LogFormat::Json => outcome.report.render_json(&outcome.redactor),
         LogFormat::Pretty => outcome.report.render_pretty(&outcome.redactor),
     };
     println!("{rendered}");
 
-    if outcome.report.ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    outcome.exit_code()
 }
 
 fn handle_render_prompt(args: &RenderPromptArgs) -> ExitCode {
@@ -310,7 +347,7 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
 
     if !outcome.report.ok {
         eprintln!("{}", outcome.report.render_pretty(&outcome.redactor));
-        return ExitCode::FAILURE;
+        return outcome.exit_code();
     }
 
     let Some(config) = outcome.config else {
@@ -319,12 +356,6 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     if config.backlog.backend == BacklogBackend::ProjectV2 {
         eprintln!(
             "fatal_config_error: backlog.backend 'project_v2' is configured, but GitHub Projects v2 runtime adapter is not yet enabled; use backlog.backend 'issue'"
-        );
-        return ExitCode::FAILURE;
-    }
-    if config.backlog.dependency_source == DependencySource::Native {
-        eprintln!(
-            "fatal_config_error: backlog.dependency_source 'native' is configured, but native GitHub blocked_by hydration is not yet enabled; use backlog.dependency_source 'merged' or 'table' until native dependency hydration is implemented (ADR 0019)"
         );
         return ExitCode::FAILURE;
     }
@@ -661,7 +692,8 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
     };
 
     let mut runner = IssueAgentRunner::new(config, runner_ctx, runner_ports)
-        .with_heartbeat(heartbeat_reporter.clone());
+        .with_heartbeat(heartbeat_reporter.clone())
+        .with_work_graph_capabilities(outcome.work_graph_capabilities);
     let run_result = if args.once {
         runner.run_once().await
     } else if args.exit_on_main_update {
@@ -678,18 +710,9 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
         let _ = handle.await;
     }
 
-    let (stop_reason, exit_code) = match &run_result {
-        Err(_) => (RunnerStopReason::FatalError, 1),
-        Ok(_) if *shutdown_rx.borrow() => (RunnerStopReason::Signal, 0),
-        Ok(CycleOutcome::UpdateAvailable { .. }) => (
-            RunnerStopReason::CompletedOnce,
-            i32::from(UPDATE_AVAILABLE_EXIT_CODE),
-        ),
-        Ok(_) if args.once => (RunnerStopReason::CompletedOnce, 0),
-        Ok(_) => (RunnerStopReason::Signal, 0),
-    };
+    let (stop_reason, exit_code) = classify_run_exit(&run_result, *shutdown_rx.borrow(), args.once);
     let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    heartbeat_reporter.emit_stopped(stop_reason, exit_code, uptime_ms, Utc::now());
+    heartbeat_reporter.emit_stopped(stop_reason, i32::from(exit_code), uptime_ms, Utc::now());
 
     if let Some(shipper) = shipper {
         shipper.shutdown_and_flush(Duration::from_secs(5)).await;
@@ -705,16 +728,44 @@ async fn handle_run(args: &RunArgs) -> ExitCode {
             eprintln!(
                 "origin/{update_default_branch} updated ({short_base} -> {short_remote}); exiting with code {UPDATE_AVAILABLE_EXIT_CODE} for restart."
             );
-            ExitCode::from(UPDATE_AVAILABLE_EXIT_CODE)
+            ExitCode::from(exit_code)
         }
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(exit_code),
+        Err(err @ AgentError::UnsupportedCapability(_)) => {
+            eprintln!(
+                "{}",
+                outcome
+                    .redactor
+                    .redact(&format!("fatal_config_error: {err}"))
+            );
+            ExitCode::from(exit_code)
+        }
         Err(err) => {
             eprintln!(
                 "{}",
                 outcome.redactor.redact(&format!("runner error: {err}"))
             );
-            ExitCode::FAILURE
+            ExitCode::from(exit_code)
         }
+    }
+}
+
+fn classify_run_exit(
+    run_result: &Result<CycleOutcome, AgentError>,
+    shutdown_requested: bool,
+    once: bool,
+) -> (RunnerStopReason, u8) {
+    match run_result {
+        Err(AgentError::UnsupportedCapability(_)) => {
+            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
+        }
+        Err(_) => (RunnerStopReason::FatalError, 1),
+        Ok(_) if shutdown_requested => (RunnerStopReason::Signal, 0),
+        Ok(CycleOutcome::UpdateAvailable { .. }) => {
+            (RunnerStopReason::CompletedOnce, UPDATE_AVAILABLE_EXIT_CODE)
+        }
+        Ok(_) if once => (RunnerStopReason::CompletedOnce, 0),
+        Ok(_) => (RunnerStopReason::Signal, 0),
     }
 }
 
@@ -756,5 +807,91 @@ async fn handle_init(args: &InitArgs) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabrica_core::agent::AgentPortError;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        records: Mutex<Vec<LogRecord>>,
+    }
+
+    impl TelemetrySink for RecordingSink {
+        fn emit(&self, record: LogRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    #[test]
+    fn classify_run_exit_distinguishes_unsupported_capability_from_ordinary_config_errors() {
+        let capability_err: Result<CycleOutcome, AgentError> = Err(
+            AgentError::UnsupportedCapability("blockedBy unsupported".into()),
+        );
+        assert_eq!(
+            classify_run_exit(&capability_err, false, false),
+            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
+        );
+
+        let yaml_err: Result<CycleOutcome, AgentError> =
+            Err(AgentError::FatalConfig("invalid YAML".into()));
+        assert_eq!(
+            classify_run_exit(&yaml_err, false, false),
+            (RunnerStopReason::FatalError, 1)
+        );
+
+        let port_err: Result<CycleOutcome, AgentError> =
+            Err(AgentError::Port(AgentPortError::GitHub("502".into())));
+        assert_eq!(
+            classify_run_exit(&port_err, false, false),
+            (RunnerStopReason::FatalError, 1)
+        );
+
+        let update_available = Ok(CycleOutcome::UpdateAvailable {
+            baseline_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            remote_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        });
+        assert_eq!(
+            classify_run_exit(&update_available, false, false),
+            (RunnerStopReason::CompletedOnce, UPDATE_AVAILABLE_EXIT_CODE)
+        );
+
+        // Verify `runner.stopped` telemetry records matching exit codes for both error kinds.
+        let sink = Arc::new(RecordingSink::default());
+        let reporter = HeartbeatReporter::new(
+            sink.clone(),
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            CorrelationContext {
+                agent: "agent-alpha".into(),
+                repo: "acme/demo".into(),
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            "0.1.0",
+            detect_host_profile(),
+            30,
+            60,
+            Some(2),
+        );
+
+        let (cap_reason, cap_code) = classify_run_exit(&capability_err, false, false);
+        reporter.emit_stopped(cap_reason, i32::from(cap_code), 100, Utc::now());
+
+        let (cfg_reason, cfg_code) = classify_run_exit(&yaml_err, false, false);
+        reporter.emit_stopped(cfg_reason, i32::from(cfg_code), 200, Utc::now());
+
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].event, events::RUNNER_STOPPED);
+        assert_eq!(
+            records[0].fields["exit_code"],
+            json!(i32::from(CONFIG_ERROR_EXIT_CODE))
+        );
+        assert_eq!(records[1].event, events::RUNNER_STOPPED);
+        assert_eq!(records[1].fields["exit_code"], json!(1));
     }
 }

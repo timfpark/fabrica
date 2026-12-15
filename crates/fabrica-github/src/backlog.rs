@@ -9,8 +9,9 @@ use fabrica_core::agent::{
 };
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, CompletePatchOptions,
-    ConflictPrecondition, DependencySource, PrerequisiteStateEvaluation, RowMalformedReason,
-    VerificationOutcome, check_conflict_retry_precondition_with_options,
+    ConflictPrecondition, DependencySource, LiveIssueState, PrerequisiteStateEvaluation,
+    RowMalformedReason, SyncDependenciesReport, SyncDependenciesSummary, SyncDependencyEdgeReport,
+    SyncDependencyStatus, VerificationOutcome, check_conflict_retry_precondition_with_options,
     evaluate_live_prerequisite_state, is_stale_unblocked, parse_backlog_document,
     patch_backlog_body_with_complete_options, should_unblock_on_complete, verify_backlog_mutation,
     verify_complete_mutation_with_source,
@@ -21,7 +22,7 @@ use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
 use serde_json::{Map, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 const STAGE6_EXHAUSTION_RETRY_DELAY_SECS: u64 = 10;
@@ -1315,6 +1316,356 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             fields,
         ));
     }
+}
+
+/// Outcome of running [`sync_backlog_dependencies`] (ADR 0019 Section 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncDependenciesOutcome {
+    pub report: SyncDependenciesReport,
+    /// `true` when the target GitHub host does not support native `blocked_by` (caller exits `78`).
+    pub capability_unsupported: bool,
+}
+
+/// Idempotently backfills native GitHub `blocked_by` links from valid Markdown `Prerequisite`
+/// entries in the central Backlog Issue without mutating Backlog Issue Markdown (ADR 0019 Section 7).
+///
+/// Defaults to dry-run (`apply == false`), reporting missing edges as
+/// [`SyncDependencyStatus::WouldCreate`]. When `apply == true`, creates only missing valid
+/// non-cyclic edges via [`GhClient::add_blocked_by`].
+#[allow(clippy::too_many_lines)]
+pub async fn sync_backlog_dependencies<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    backlog_issue_number: u64,
+    apply: bool,
+) -> SyncDependenciesOutcome {
+    let dry_run = !apply;
+    let error_outcome = |error: String, capability_unsupported: bool| SyncDependenciesOutcome {
+        report: SyncDependenciesReport {
+            ok: false,
+            dry_run,
+            repo: repo.to_string(),
+            backlog_issue: Some(backlog_issue_number),
+            malformed_rows_skipped: 0,
+            edges: Vec::new(),
+            summary: SyncDependenciesSummary::default(),
+            error: Some(error),
+        },
+        capability_unsupported,
+    };
+
+    let caps = match gh.probe_work_graph_capabilities(repo).await {
+        Ok(caps) => caps,
+        Err(err) => {
+            return error_outcome(
+                format!("failed to probe native blocked_by capability on '{repo}': {err}"),
+                false,
+            );
+        }
+    };
+    if !caps.blocked_by {
+        return error_outcome(
+            format!(
+                "native GitHub blocked_by is unavailable on '{repo}' (owner_type={}): {}",
+                caps.repo_owner_type.as_str(),
+                caps.blocked_by_reason_or_default()
+            ),
+            true,
+        );
+    }
+
+    let backlog_issue = match gh.get_issue(repo, backlog_issue_number).await {
+        Ok(issue) => issue,
+        Err(err) => {
+            return error_outcome(
+                format!("failed to fetch central Backlog Issue #{backlog_issue_number}: {err}"),
+                false,
+            );
+        }
+    };
+    let body = backlog_issue.body.unwrap_or_default();
+    let doc = match parse_backlog_document(&body, Some(repo)) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return error_outcome(
+                format!("failed to parse Backlog Issue #{backlog_issue_number}: {err}"),
+                false,
+            );
+        }
+    };
+
+    let malformed_rows_skipped = doc
+        .rows
+        .iter()
+        .filter(|row| row.as_malformed().is_some())
+        .count();
+
+    let mut seen_edges: HashSet<(u64, u64)> = HashSet::new();
+    let mut candidate_edges: Vec<(u64, u64)> = Vec::new();
+    let mut all_issue_numbers: BTreeSet<u64> = BTreeSet::new();
+
+    for (_, valid) in doc.valid_rows() {
+        for &prereq in &valid.prerequisites {
+            if seen_edges.insert((valid.issue_number, prereq)) {
+                candidate_edges.push((valid.issue_number, prereq));
+                all_issue_numbers.insert(valid.issue_number);
+                all_issue_numbers.insert(prereq);
+            }
+        }
+    }
+
+    if candidate_edges.is_empty() {
+        return SyncDependenciesOutcome {
+            report: SyncDependenciesReport {
+                ok: true,
+                dry_run,
+                repo: repo.to_string(),
+                backlog_issue: Some(backlog_issue_number),
+                malformed_rows_skipped,
+                edges: Vec::new(),
+                summary: SyncDependenciesSummary::default(),
+                error: None,
+            },
+            capability_unsupported: false,
+        };
+    }
+
+    let numbers_vec: Vec<u64> = all_issue_numbers.into_iter().collect();
+    let hydrated = match gh.get_issue_states_batch(repo, &numbers_vec, true).await {
+        Ok(map) => map,
+        Err(err) => {
+            return error_outcome(
+                format!("failed to hydrate issue states and blockedBy relationships: {err}"),
+                false,
+            );
+        }
+    };
+
+    let mut existing_native_edges: HashSet<(u64, u64)> = HashSet::new();
+    let mut unified_graph: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+
+    for (&issue_number, entry) in &hydrated {
+        if let Some(snapshot) = &entry.blocked_by {
+            for node in &snapshot.nodes {
+                let same_repo = node
+                    .repo_name_with_owner
+                    .as_deref()
+                    .is_none_or(|r| r.eq_ignore_ascii_case(repo));
+                if same_repo {
+                    existing_native_edges.insert((issue_number, node.number));
+                    unified_graph
+                        .entry(issue_number)
+                        .or_default()
+                        .insert(node.number);
+                }
+            }
+        }
+    }
+
+    let is_existing_issue = |num: u64| -> bool {
+        matches!(
+            hydrated.get(&num).map(|e| &e.state),
+            Some(LiveIssueState::Open | LiveIssueState::Closed { .. })
+        )
+    };
+
+    for &(target, blocker) in &candidate_edges {
+        if target != blocker && is_existing_issue(target) && is_existing_issue(blocker) {
+            unified_graph.entry(target).or_default().insert(blocker);
+        }
+    }
+
+    let mut blocker_ids: HashMap<u64, u64> = HashMap::new();
+    let mut edges = Vec::with_capacity(candidate_edges.len());
+    let mut ok = true;
+
+    for (target, blocker) in candidate_edges {
+        if target == blocker {
+            edges.push(SyncDependencyEdgeReport {
+                issue_number: target,
+                prerequisite_number: blocker,
+                status: SyncDependencyStatus::Skipped,
+                message: "self-referential prerequisite".to_string(),
+            });
+            continue;
+        }
+
+        match hydrated.get(&target).map(|e| &e.state) {
+            Some(LiveIssueState::Missing) | None => {
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Skipped,
+                    message: format!("target issue #{target} not found"),
+                });
+                continue;
+            }
+            Some(LiveIssueState::PullRequest) => {
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Skipped,
+                    message: format!("target #{target} is a pull request, not an issue"),
+                });
+                continue;
+            }
+            Some(LiveIssueState::Open | LiveIssueState::Closed { .. }) => {}
+        }
+
+        match hydrated.get(&blocker).map(|e| &e.state) {
+            Some(LiveIssueState::Missing) | None => {
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Skipped,
+                    message: format!("prerequisite issue #{blocker} not found"),
+                });
+                continue;
+            }
+            Some(LiveIssueState::PullRequest) => {
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Skipped,
+                    message: format!("prerequisite #{blocker} is a pull request, not an issue"),
+                });
+                continue;
+            }
+            Some(LiveIssueState::Open | LiveIssueState::Closed { .. }) => {}
+        }
+
+        if existing_native_edges.contains(&(target, blocker)) {
+            edges.push(SyncDependencyEdgeReport {
+                issue_number: target,
+                prerequisite_number: blocker,
+                status: SyncDependencyStatus::AlreadyExists,
+                message: "native blocked_by link already exists".to_string(),
+            });
+            continue;
+        }
+
+        if graph_can_reach(&unified_graph, blocker, target) {
+            edges.push(SyncDependencyEdgeReport {
+                issue_number: target,
+                prerequisite_number: blocker,
+                status: SyncDependencyStatus::Skipped,
+                message: "would participate in a dependency cycle".to_string(),
+            });
+            continue;
+        }
+
+        if dry_run {
+            edges.push(SyncDependencyEdgeReport {
+                issue_number: target,
+                prerequisite_number: blocker,
+                status: SyncDependencyStatus::WouldCreate,
+                message: "would create native blocked_by link".to_string(),
+            });
+            continue;
+        }
+
+        let blocker_db_id = if let Some(&cached_id) = blocker_ids.get(&blocker) {
+            cached_id
+        } else {
+            match gh.get_issue(repo, blocker).await {
+                Ok(issue) => {
+                    if let Some(id) = issue.id {
+                        blocker_ids.insert(blocker, id);
+                        id
+                    } else {
+                        ok = false;
+                        edges.push(SyncDependencyEdgeReport {
+                            issue_number: target,
+                            prerequisite_number: blocker,
+                            status: SyncDependencyStatus::Failed,
+                            message: format!(
+                                "prerequisite issue #{blocker} response did not include numeric database id"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    ok = false;
+                    edges.push(SyncDependencyEdgeReport {
+                        issue_number: target,
+                        prerequisite_number: blocker,
+                        status: SyncDependencyStatus::Failed,
+                        message: format!(
+                            "failed to resolve database id for prerequisite #{blocker}: {err}"
+                        ),
+                    });
+                    continue;
+                }
+            }
+        };
+
+        match gh.add_blocked_by(repo, target, blocker_db_id).await {
+            Ok(true) => {
+                existing_native_edges.insert((target, blocker));
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Created,
+                    message: "created native blocked_by link".to_string(),
+                });
+            }
+            Ok(false) => {
+                existing_native_edges.insert((target, blocker));
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::AlreadyExists,
+                    message: "native blocked_by link already exists".to_string(),
+                });
+            }
+            Err(err) => {
+                ok = false;
+                edges.push(SyncDependencyEdgeReport {
+                    issue_number: target,
+                    prerequisite_number: blocker,
+                    status: SyncDependencyStatus::Failed,
+                    message: format!("failed to create native blocked_by link: {err}"),
+                });
+            }
+        }
+    }
+
+    let summary = SyncDependenciesSummary::from_edges(&edges);
+    SyncDependenciesOutcome {
+        report: SyncDependenciesReport {
+            ok,
+            dry_run,
+            repo: repo.to_string(),
+            backlog_issue: Some(backlog_issue_number),
+            malformed_rows_skipped,
+            edges,
+            summary,
+            error: None,
+        },
+        capability_unsupported: false,
+    }
+}
+
+fn graph_can_reach(graph: &HashMap<u64, BTreeSet<u64>>, start: u64, goal: u64) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(node) = stack.pop() {
+        if node == goal {
+            return true;
+        }
+        if !visited.insert(node) {
+            continue;
+        }
+        if let Some(neighbors) = graph.get(&node) {
+            for &next in neighbors {
+                if !visited.contains(&next) {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` when `snapshot` is missing, truncated, contains redacted private cross-repo
@@ -4746,6 +5097,187 @@ mod tests {
                 verify_retries: 0,
                 no_op: false,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_backlog_dependencies_dry_run_and_apply_are_idempotent_without_editing_backlog() {
+        let backlog_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 10 | #10 Base | `backlog` | | Ready for implementation | None |
+| 11 | #11 Needs 10 | `backlog` | | Blocked on prerequisites | #10 |
+| 12 | #12 Already linked & missing | `backlog` | | Blocked on prerequisites | #10, #11 |
+| 13 | #13 Cyclic A | `backlog` | | Blocked on prerequisites | #14 |
+| 14 | #14 Cyclic B | `backlog` | | Blocked on prerequisites | #13 |
+| 15 | #15 Missing prereq | `backlog` | | Blocked on prerequisites | #999 |
+| bad | Not a valid row | `backlog` | | | #10 |
+";
+        let probe_ok = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:00:00 GMT",
+            r#"{"data":{"repository":{"owner":{"__typename":"User"},"issues":{"nodes":[{"blockedBy":{"totalCount":1}}]}}}}"#,
+        );
+        let empty_bb = json!({"totalCount": 0, "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []});
+        let batch_resp = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:00:01 GMT",
+            &json!({
+                "data": {
+                    "repository": {
+                        "i10": {"__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_bb},
+                        "i11": {"__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_bb},
+                        "i12": {
+                            "__typename": "Issue",
+                            "state": "OPEN",
+                            "stateReason": null,
+                            "blockedBy": {
+                                "totalCount": 1,
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{
+                                    "number": 10,
+                                    "state": "OPEN",
+                                    "stateReason": null,
+                                    "repository": {"nameWithOwner": "example-org/example-repo"}
+                                }]
+                            }
+                        },
+                        "i13": {"__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_bb},
+                        "i14": {"__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_bb},
+                        "i15": {"__typename": "Issue", "state": "OPEN", "stateReason": null, "blockedBy": empty_bb},
+                        "i999": null
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        // 1. Dry-run makes zero write calls and never mutates the Backlog Issue.
+        let dry_exec = QueueExecutor::new(vec![
+            probe_ok.clone(),
+            issue_resp(1, backlog_body),
+            batch_resp.clone(),
+        ]);
+        let dry_gh = GhClient::with_executor(dry_exec, None, SecretRedactor::new()).without_sleep();
+        let dry_out =
+            sync_backlog_dependencies(&dry_gh, "example-org/example-repo", 1, false).await;
+        assert!(dry_out.report.ok);
+        assert!(dry_out.report.dry_run);
+        assert!(!dry_out.capability_unsupported);
+        assert_eq!(dry_out.report.malformed_rows_skipped, 1);
+        assert_eq!(dry_out.report.summary.total_edges, 6);
+        assert_eq!(dry_out.report.summary.would_create, 2); // 11<-10, 12<-11
+        assert_eq!(dry_out.report.summary.already_exists, 1); // 12<-10
+        assert_eq!(dry_out.report.summary.skipped, 3); // 13<-14, 14<-13, 15<-999
+        assert_eq!(dry_out.report.summary.created, 0);
+        assert_eq!(dry_out.report.summary.failed, 0);
+
+        let dry_calls = dry_gh.executor_for_test().calls();
+        assert!(dry_calls.iter().all(|c| c.method != "PATCH"));
+        assert!(
+            dry_calls
+                .iter()
+                .all(|c| !c.endpoint.contains("/dependencies/blocked_by"))
+        );
+
+        // 2. Apply creates only missing valid non-cyclic edges (#11<-#10 newly created,
+        //    #12<-#11 idempotent duplicate 422), never mutating the Backlog Issue body.
+        let issue_10_meta = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:00:02 GMT",
+            r#"{"id":90010,"number":10,"title":"Base","state":"open","labels":[],"assignees":[]}"#,
+        );
+        let issue_11_meta = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:00:03 GMT",
+            r#"{"id":90011,"number":11,"title":"Needs 10","state":"open","labels":[],"assignees":[]}"#,
+        );
+        let add_created = http_resp(201, "Created", "Tue, 15 Dec 2026 11:00:02 GMT", "{}");
+        let add_dup_422 = GhCommandOutput {
+            status_code: 1,
+            stdout: "HTTP/2.0 422 Unprocessable Entity\r\nDate: Tue, 15 Dec 2026 11:00:03 GMT\r\n\r\n{\"message\":\"Blocked by issue already exists\"}".to_string(),
+            stderr: String::new(),
+        };
+
+        let apply_exec = QueueExecutor::new(vec![
+            probe_ok,
+            issue_resp(1, backlog_body),
+            batch_resp,
+            issue_10_meta,
+            add_created,
+            issue_11_meta,
+            add_dup_422,
+        ]);
+        let apply_gh =
+            GhClient::with_executor(apply_exec, None, SecretRedactor::new()).without_sleep();
+        let apply_out =
+            sync_backlog_dependencies(&apply_gh, "example-org/example-repo", 1, true).await;
+        assert!(apply_out.report.ok);
+        assert!(!apply_out.report.dry_run);
+        assert_eq!(apply_out.report.summary.created, 1);
+        assert_eq!(apply_out.report.summary.already_exists, 2);
+        assert_eq!(apply_out.report.summary.skipped, 3);
+        assert_eq!(apply_out.report.summary.failed, 0);
+
+        let apply_calls = apply_gh.executor_for_test().calls();
+        assert!(
+            apply_calls.iter().all(|c| c.method != "PATCH"),
+            "sync-dependencies must never edit Backlog Issue Markdown"
+        );
+        let add_calls: Vec<_> = apply_calls
+            .iter()
+            .filter(|c| c.endpoint.contains("/dependencies/blocked_by"))
+            .collect();
+        assert_eq!(add_calls.len(), 2);
+        assert_eq!(
+            add_calls[0].endpoint,
+            "/repos/example-org/example-repo/issues/11/dependencies/blocked_by"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(add_calls[0].body.as_deref().unwrap())
+                .unwrap(),
+            json!({"issue_id": 90010})
+        );
+        assert_eq!(
+            add_calls[1].endpoint,
+            "/repos/example-org/example-repo/issues/12/dependencies/blocked_by"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(add_calls[1].body.as_deref().unwrap())
+                .unwrap(),
+            json!({"issue_id": 90011})
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_backlog_dependencies_fails_fast_when_host_lacks_blocked_by() {
+        let undefined_field = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:01:00 GMT",
+            r#"{"errors":[{"type":"undefinedField","path":["query","repository","issues","nodes","blockedBy"],"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#,
+        );
+        let rest_repo = http_resp(
+            200,
+            "OK",
+            "Tue, 15 Dec 2026 11:01:01 GMT",
+            r#"{"default_branch":"main","owner":{"type":"Organization"}}"#,
+        );
+        let exec = QueueExecutor::new(vec![undefined_field, rest_repo]);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+
+        let out = sync_backlog_dependencies(&gh, "acme/legacy-ghes", 1, true).await;
+        assert!(!out.report.ok);
+        assert!(out.capability_unsupported);
+        assert!(
+            out.report
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("blocked_by") && e.contains("Organization"))
         );
     }
 }

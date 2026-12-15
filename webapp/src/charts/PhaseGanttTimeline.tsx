@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { DataTable, dataTableClasses, StateNotice } from "../components";
 import { cx } from "../lib/cx";
 import {
@@ -20,6 +20,8 @@ export interface PhaseGanttTimelineProps {
   readonly phaseSpans: ReadonlyArray<PhaseSpan>;
   readonly entries?: ReadonlyArray<TimelineEntry>;
   readonly traceId?: string;
+  readonly showMinorGaps?: boolean;
+  readonly onShowMinorGapsChange?: (show: boolean) => void;
 }
 
 const BUCKET_CLASS_MAP: Readonly<Record<PhaseBucket, string | undefined>> = {
@@ -78,14 +80,58 @@ export function PhaseGanttTimeline({
   phaseSpans,
   entries = [],
   traceId,
+  showMinorGaps,
+  onShowMinorGapsChange,
 }: PhaseGanttTimelineProps) {
+  const scopeKey = traceId ?? "";
+  const minorGapSummaryId = useId();
+
+  const [internalMinorGapsState, setInternalMinorGapsState] = useState<{
+    readonly scopeKey: string;
+    readonly show: boolean;
+  }>({ scopeKey, show: false });
+
+  const effectiveShowMinorGaps =
+    showMinorGaps ??
+    (internalMinorGapsState.scopeKey === scopeKey
+      ? internalMinorGapsState.show
+      : false);
+
   const layout = useMemo(
-    () => computePhaseGanttLayout(phaseSpans, entries),
-    [phaseSpans, entries],
+    () =>
+      computePhaseGanttLayout(phaseSpans, entries, {
+        hideMinorUnattributedGaps: !effectiveShowMinorGaps,
+      }),
+    [phaseSpans, entries, effectiveShowMinorGaps],
   );
 
-  const [hoveredSpanId, setHoveredSpanId] = useState<string | null>(null);
-  const [pinnedSpanId, setPinnedSpanId] = useState<string | null>(null);
+  const [hoveredSpanState, setHoveredSpanState] = useState<{
+    readonly scopeKey: string;
+    readonly spanId: string | null;
+  }>({ scopeKey, spanId: null });
+  const [pinnedSpanState, setPinnedSpanState] = useState<{
+    readonly scopeKey: string;
+    readonly spanId: string | null;
+  }>({ scopeKey, spanId: null });
+
+  const hoveredSpanId =
+    hoveredSpanState.scopeKey === scopeKey ? hoveredSpanState.spanId : null;
+  const pinnedSpanId =
+    pinnedSpanState.scopeKey === scopeKey ? pinnedSpanState.spanId : null;
+
+  function setHoveredSpanId(spanId: string | null): void {
+    setHoveredSpanState({ scopeKey, spanId });
+  }
+
+  function setPinnedSpanId(
+    updater: string | null | ((current: string | null) => string | null),
+  ): void {
+    setPinnedSpanState((prev) => {
+      const current = prev.scopeKey === scopeKey ? prev.spanId : null;
+      const next = typeof updater === "function" ? updater(current) : updater;
+      return { scopeKey, spanId: next };
+    });
+  }
 
   const activeSpanId = hoveredSpanId ?? pinnedSpanId;
   const activeBar =
@@ -97,10 +143,15 @@ export function PhaseGanttTimeline({
     pinnedSpanId !== null && layout.bars.some((bar) => bar.id === pinnedSpanId);
 
   const svgAriaLabel = useMemo(() => {
-    if (layout.bars.length === 0) {
+    if (layout.totalSpanCount === 0) {
       return "Horizontal wall-clock phase-span timeline: no phase spans recorded";
     }
-    const spanWord = layout.bars.length === 1 ? "span" : "spans";
+    const visibleCount = layout.bars.length;
+    const spanWord = visibleCount === 1 ? "span" : "spans";
+    const hiddenSummary =
+      layout.hiddenMinorGapCount > 0
+        ? ` (${layout.hiddenMinorGapCount} minor unattributed ${layout.hiddenMinorGapCount === 1 ? "gap" : "gaps"} under 1 minute hidden)`
+        : "";
     const pauseSummary =
       layout.humanPauseCount > 0
         ? `, ${layout.humanPauseCount} human ${layout.humanPauseCount === 1 ? "pause" : "pauses"} totaling ${formatDurationMs(layout.humanPauseDurationMs)}`
@@ -109,14 +160,43 @@ export function PhaseGanttTimeline({
       layout.handoffs.length > 0
         ? `, ${layout.handoffs.length} multi-agent ${layout.handoffs.length === 1 ? "handoff" : "handoffs"}`
         : "";
-    return `Horizontal wall-clock phase-span timeline with ${layout.bars.length} ${spanWord} across ${formatDurationMs(layout.totalWallClockMs)}${pauseSummary}${handoffSummary}`;
+    return `Horizontal wall-clock phase-span timeline with ${visibleCount} ${spanWord}${hiddenSummary} across ${formatDurationMs(layout.totalWallClockMs)}${pauseSummary}${handoffSummary}`;
   }, [layout]);
 
   function handleTogglePin(spanId: string): void {
     setPinnedSpanId((current) => (current === spanId ? null : spanId));
   }
 
-  if (layout.bars.length === 0) {
+  function handleToggleMinorGaps(): void {
+    const nextShow = !effectiveShowMinorGaps;
+    if (!nextShow) {
+      setPinnedSpanId((current) => {
+        if (current === null) {
+          return null;
+        }
+        const pinnedBar = layout.bars.find((bar) => bar.id === current);
+        return pinnedBar !== undefined && pinnedBar.isMinorGap ? null : current;
+      });
+      setHoveredSpanState((prev) => {
+        const current = prev.scopeKey === scopeKey ? prev.spanId : null;
+        if (current === null) {
+          return { scopeKey, spanId: null };
+        }
+        const hoveredBar = layout.bars.find((bar) => bar.id === current);
+        return {
+          scopeKey,
+          spanId:
+            hoveredBar !== undefined && hoveredBar.isMinorGap ? null : current,
+        };
+      });
+    }
+    if (showMinorGaps === undefined) {
+      setInternalMinorGapsState({ scopeKey, show: nextShow });
+    }
+    onShowMinorGapsChange?.(nextShow);
+  }
+
+  if (layout.totalSpanCount === 0) {
     return (
       <StateNotice
         kind="empty"
@@ -400,7 +480,9 @@ export function PhaseGanttTimeline({
           ) : (
             <div className={styles["inspectorHeader"]}>
               <span className={styles["inspectorTitle"]}>
-                {`${layout.bars.length} phase ${layout.bars.length === 1 ? "span" : "spans"} · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`}
+                {layout.hiddenMinorGapCount > 0
+                  ? `${layout.bars.length} of ${layout.totalSpanCount} phase ${layout.totalSpanCount === 1 ? "span" : "spans"} shown · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`
+                  : `${layout.bars.length} phase ${layout.bars.length === 1 ? "span" : "spans"} · ${formatDurationMs(layout.totalSpanDurationMs)} total coverage`}
               </span>
               <div className={styles["inspectorMetrics"]}>
                 {traceId !== undefined && traceId.length > 0 ? (
@@ -417,7 +499,9 @@ export function PhaseGanttTimeline({
                   </span>
                 ) : null}
                 <span className={styles["inspectorHint"]}>
-                  Hover, focus, or click a span or table row to inspect
+                  {layout.bars.length === 0 && layout.hiddenMinorGapCount > 0
+                    ? "Reveal minor gaps to inspect hidden spans"
+                    : "Hover, focus, or click a span or table row to inspect"}
                 </span>
               </div>
             </div>
@@ -478,118 +562,160 @@ export function PhaseGanttTimeline({
         ) : null}
       </div>
 
+      {/* Minor unattributed gap (< 1m) opt-in toggle */}
+      {layout.minorGapCount > 0 ? (
+        <div
+          className={styles["minorGapControls"]}
+          data-testid="phase-gantt-minor-gap-controls"
+        >
+          <button
+            type="button"
+            className={cx(
+              styles["minorGapToggleButton"],
+              effectiveShowMinorGaps && styles["minorGapToggleButtonActive"],
+            )}
+            aria-pressed={effectiveShowMinorGaps}
+            aria-describedby={minorGapSummaryId}
+            data-testid="phase-gantt-minor-gap-toggle"
+            onClick={handleToggleMinorGaps}
+          >
+            Show minor gaps (&lt; 1m)
+          </button>
+          <span
+            id={minorGapSummaryId}
+            className={styles["minorGapSummary"]}
+            data-testid="phase-gantt-minor-gap-summary"
+          >
+            {effectiveShowMinorGaps
+              ? `${layout.minorGapCount} shown · ${formatDurationMs(layout.minorGapDurationMs)}`
+              : `${layout.minorGapCount} hidden · ${formatDurationMs(layout.minorGapDurationMs)}`}
+          </span>
+        </div>
+      ) : null}
+
       {/* Companion clickable tabular span list */}
-      <DataTable caption="Wall-clock phase spans">
-        <thead>
-          <tr>
-            <th scope="col" className={dataTableClasses.numeric}>
-              #
-            </th>
-            <th scope="col">Phase</th>
-            <th scope="col">Stage</th>
-            <th scope="col">Window (UTC)</th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Duration
-            </th>
-            <th scope="col" className={dataTableClasses.numeric}>
-              Share
-            </th>
-            <th scope="col">Signals</th>
-          </tr>
-        </thead>
-        <tbody>
-          {layout.bars.map((bar) => {
-            const isActive = activeBar?.id === bar.id;
-            const isPinned = pinnedSpanId === bar.id;
-            return (
-              <tr
-                key={bar.id}
-                className={cx(
-                  styles["spanRow"],
-                  isActive && styles["spanRowActive"],
-                )}
-                data-testid={`gantt-table-row-${bar.index}`}
-                onMouseEnter={() => setHoveredSpanId(bar.id)}
-                onMouseLeave={() => setHoveredSpanId(null)}
-                onClick={() => handleTogglePin(bar.id)}
-              >
-                <td className={dataTableClasses.numeric}>{bar.index + 1}</td>
-                <td>
-                  <button
-                    type="button"
-                    className={styles["spanSelectButton"]}
-                    aria-label={
-                      bar.stageLabel !== null
-                        ? `Inspect span #${bar.index + 1}: ${bar.label} (${bar.stageLabel})`
-                        : `Inspect span #${bar.index + 1}: ${bar.label}`
-                    }
-                    aria-pressed={isPinned}
-                    onFocus={() => setHoveredSpanId(bar.id)}
-                    onBlur={() => setHoveredSpanId(null)}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleTogglePin(bar.id);
-                    }}
-                  >
-                    <span
-                      className={cx(
-                        styles["swatch"],
-                        BUCKET_CLASS_MAP[bar.bucket],
-                      )}
-                      aria-hidden="true"
-                    />
-                    <span>{bar.label}</span>
-                  </button>
-                </td>
-                <td>
-                  {bar.stageLabel !== null ? (
-                    <span className={styles["stagePill"]}>
-                      {bar.stageLabel}
-                    </span>
-                  ) : (
-                    <span className={styles["inspectorHint"]}>—</span>
+      {layout.bars.length === 0 && layout.hiddenMinorGapCount > 0 ? (
+        <StateNotice
+          kind="empty"
+          title="All phase spans are minor unattributed gaps (< 1m)"
+          description={`${layout.hiddenMinorGapCount} minor ${layout.hiddenMinorGapCount === 1 ? "gap" : "gaps"} totaling ${formatDurationMs(layout.hiddenMinorGapDurationMs)} ${layout.hiddenMinorGapCount === 1 ? "is" : "are"} hidden by default. Use "Show minor gaps (< 1m)" above to inspect them.`}
+        />
+      ) : (
+        <DataTable caption="Wall-clock phase spans">
+          <thead>
+            <tr>
+              <th scope="col" className={dataTableClasses.numeric}>
+                #
+              </th>
+              <th scope="col">Phase</th>
+              <th scope="col">Stage</th>
+              <th scope="col">Window (UTC)</th>
+              <th scope="col" className={dataTableClasses.numeric}>
+                Duration
+              </th>
+              <th scope="col" className={dataTableClasses.numeric}>
+                Share
+              </th>
+              <th scope="col">Signals</th>
+            </tr>
+          </thead>
+          <tbody>
+            {layout.bars.map((bar) => {
+              const isActive = activeBar?.id === bar.id;
+              const isPinned = pinnedSpanId === bar.id;
+              return (
+                <tr
+                  key={bar.id}
+                  className={cx(
+                    styles["spanRow"],
+                    isActive && styles["spanRowActive"],
                   )}
-                </td>
-                <td className={styles["monoText"]}>
-                  {`${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`}
-                </td>
-                <td className={dataTableClasses.numeric}>
-                  {formatDurationMs(bar.durationMs)}
-                </td>
-                <td className={dataTableClasses.numeric}>
-                  {formatPercent(bar.share)}
-                </td>
-                <td>
-                  <div className={styles["signalsCell"]}>
-                    {bar.isHumanPause
-                      ? bar.pauseReasons.map((reason) => (
-                          <span key={reason} className={styles["pausePill"]}>
-                            {reason}
-                          </span>
-                        ))
-                      : null}
-                    {bar.agents.map((agent) => (
-                      <span key={agent} className={styles["agentPill"]}>
-                        {agent}
+                  data-testid={`gantt-table-row-${bar.index}`}
+                  onMouseEnter={() => setHoveredSpanId(bar.id)}
+                  onMouseLeave={() => setHoveredSpanId(null)}
+                  onClick={() => handleTogglePin(bar.id)}
+                >
+                  <td className={dataTableClasses.numeric}>{bar.index + 1}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={styles["spanSelectButton"]}
+                      aria-label={
+                        bar.stageLabel !== null
+                          ? `Inspect span #${bar.index + 1}: ${bar.label} (${bar.stageLabel})`
+                          : `Inspect span #${bar.index + 1}: ${bar.label}`
+                      }
+                      aria-pressed={isPinned}
+                      onFocus={() => setHoveredSpanId(bar.id)}
+                      onBlur={() => setHoveredSpanId(null)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleTogglePin(bar.id);
+                      }}
+                    >
+                      <span
+                        className={cx(
+                          styles["swatch"],
+                          BUCKET_CLASS_MAP[bar.bucket],
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span>{bar.label}</span>
+                    </button>
+                  </td>
+                  <td>
+                    {bar.stageLabel !== null ? (
+                      <span className={styles["stagePill"]}>
+                        {bar.stageLabel}
                       </span>
-                    ))}
-                    {bar.handoffs.map((handoff) => (
-                      <span key={handoff.id} className={styles["handoffPill"]}>
-                        {handoff.label}
-                      </span>
-                    ))}
-                    {!bar.isHumanPause &&
-                    bar.agents.length === 0 &&
-                    bar.handoffs.length === 0 ? (
+                    ) : (
                       <span className={styles["inspectorHint"]}>—</span>
-                    ) : null}
-                  </div>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </DataTable>
+                    )}
+                  </td>
+                  <td className={styles["monoText"]}>
+                    {`${formatCompactUtc(bar.startAt)} → ${formatCompactUtc(bar.endAt)}`}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatDurationMs(bar.durationMs)}
+                  </td>
+                  <td className={dataTableClasses.numeric}>
+                    {formatPercent(bar.share)}
+                  </td>
+                  <td>
+                    <div className={styles["signalsCell"]}>
+                      {bar.isHumanPause
+                        ? bar.pauseReasons.map((reason) => (
+                            <span key={reason} className={styles["pausePill"]}>
+                              {reason}
+                            </span>
+                          ))
+                        : null}
+                      {bar.agents.map((agent) => (
+                        <span key={agent} className={styles["agentPill"]}>
+                          {agent}
+                        </span>
+                      ))}
+                      {bar.handoffs.map((handoff) => (
+                        <span
+                          key={handoff.id}
+                          className={styles["handoffPill"]}
+                        >
+                          {handoff.label}
+                        </span>
+                      ))}
+                      {!bar.isHumanPause &&
+                      bar.agents.length === 0 &&
+                      bar.handoffs.length === 0 ? (
+                        <span className={styles["inspectorHint"]}>—</span>
+                      ) : null}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </DataTable>
+      )}
     </div>
   );
 }

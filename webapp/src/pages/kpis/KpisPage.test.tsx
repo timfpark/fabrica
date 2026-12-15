@@ -3182,4 +3182,251 @@ describe("KpisPage (/kpis)", () => {
     expect(allReposSummaryCalls).toBe(2);
     expect(demoSummaryCalls).toBe(1);
   });
+
+  it("renders Band 3 Quality, Cost & CI Health with window scope badges on Band 3 and ReviewEffectivenessPanel across 24h, 7d, 30d, and custom ranges", async () => {
+    stubKpisFetch();
+
+    const { container, unmount } = render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const band2 = screen.getByTestId("kpis-band-2");
+    const band3 = screen.getByTestId("kpis-band-3");
+    expect(
+      band2.compareDocumentPosition(band3) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    expect(
+      within(band3).getByRole("heading", { name: "Quality, Cost & CI Health" }),
+    ).toBeInTheDocument();
+    expect(within(band3).getByTestId("band3-window-badge")).toHaveTextContent(
+      "Window · Last 24h",
+    );
+
+    // Band 3 wraps Escalations & AI Spend, Review Effectiveness, and Rolling CI Baselines.
+    expect(
+      await within(band3).findByRole("heading", {
+        name: "Escalations & AI Spend",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(band3).getByRole("heading", {
+        name: "Review Effectiveness & Cross-Model Calibration",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(band3).getByRole("heading", { name: "Rolling CI Baselines" }),
+    ).toBeInTheDocument();
+
+    // ReviewEffectivenessPanel header badge, subtitle, and table caption reflect the active 24h window.
+    expect(
+      within(band3).getByTestId("review-effectiveness-window-badge"),
+    ).toHaveTextContent("Window · Last 24h");
+    expect(within(band3).getByText(/review\.submitted/)).toBeInTheDocument();
+    expect(
+      await within(band3).findByRole("table", {
+        name: "Peer review effectiveness grouped by author model and reviewer model (Window · Last 24h)",
+      }),
+    ).toBeInTheDocument();
+
+    // Switching to 7d updates Band 3 badge, ReviewEffectivenessPanel badge, and table caption.
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    expect(within(band3).getByTestId("band3-window-badge")).toHaveTextContent(
+      "Window · Last 7d",
+    );
+    expect(
+      within(band3).getByTestId("review-effectiveness-window-badge"),
+    ).toHaveTextContent("Window · Last 7d");
+    expect(
+      await within(band3).findByRole("table", {
+        name: "Peer review effectiveness grouped by author model and reviewer model (Window · Last 7d)",
+      }),
+    ).toBeInTheDocument();
+
+    // Switching to 30d updates both badges and caption.
+    fireEvent.click(screen.getByRole("button", { name: "30d" }));
+    expect(within(band3).getByTestId("band3-window-badge")).toHaveTextContent(
+      "Window · Last 30d",
+    );
+    expect(
+      within(band3).getByTestId("review-effectiveness-window-badge"),
+    ).toHaveTextContent("Window · Last 30d");
+    expect(
+      await within(band3).findByRole("table", {
+        name: "Peer review effectiveness grouped by author model and reviewer model (Window · Last 30d)",
+      }),
+    ).toBeInTheDocument();
+
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+    unmount();
+
+    // Custom time range renders "Window · Custom range" on Band 3 and ReviewEffectivenessPanel.
+    const customRender = render(
+      <MemoryRouter
+        initialEntries={[
+          "/kpis?from=2026-12-01T00:00:00Z&to=2026-12-10T00:00:00Z",
+        ]}
+      >
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const customBand3 = screen.getByTestId("kpis-band-3");
+    expect(
+      within(customBand3).getByTestId("band3-window-badge"),
+    ).toHaveTextContent("Window · Custom range");
+    expect(
+      within(customBand3).getByTestId("review-effectiveness-window-badge"),
+    ).toHaveTextContent("Window · Custom range");
+    expect(
+      await within(customBand3).findByRole("table", {
+        name: "Peer review effectiveness grouped by author model and reviewer model (Window · Custom range)",
+      }),
+    ).toBeInTheDocument();
+    expect(customRender.container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("clarifies zero-finding review disposition cells as n/a (No findings) while preserving percent counts and missing-disposition dashes", async () => {
+    stubKpisFetch({
+      reviews: {
+        groups: [
+          {
+            author_model: "claude-sonnet-4.6",
+            reviewer_model: "gpt-5.4",
+            review_count: 14,
+            blocking_findings: 6,
+            non_blocking_findings: 4,
+            fixed_count: 7,
+            disputed_count: 2,
+            deferred_count: 1,
+            first_pass_approval_rate: 0.714,
+            mean_rework_rounds: 0.36,
+            review_queue_wait_ms: makeDist(420_000, {
+              count: 14,
+              p50_ms: 360_000,
+              p90_ms: 900_000,
+            }),
+          },
+          {
+            author_model: "gpt-5.4",
+            reviewer_model: "claude-opus-4.6",
+            review_count: 13,
+            blocking_findings: 0,
+            non_blocking_findings: 0,
+            fixed_count: 0,
+            disputed_count: 0,
+            deferred_count: 0,
+            first_pass_approval_rate: 1.0,
+            mean_rework_rounds: 0.0,
+            review_queue_wait_ms: makeDist(240_000, {
+              count: 13,
+              p50_ms: 210_000,
+              p90_ms: 480_000,
+            }),
+          },
+          {
+            author_model: "gemini-2.5-pro",
+            reviewer_model: "gpt-5.4",
+            review_count: 5,
+            blocking_findings: 2,
+            non_blocking_findings: 1,
+            fixed_count: 0,
+            disputed_count: 0,
+            deferred_count: 0,
+            first_pass_approval_rate: 0.4,
+            mean_rework_rounds: 0.8,
+            review_queue_wait_ms: makeDist(300_000, {
+              count: 5,
+              p50_ms: 280_000,
+              p90_ms: 600_000,
+            }),
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/kpis"]}>
+        <App streamStatus="live" />
+      </MemoryRouter>,
+    );
+
+    const reviewTable = await screen.findByRole("table", {
+      name: /Peer review effectiveness grouped by author model and reviewer model/,
+    });
+    const rows = within(reviewTable).getAllByRole("row");
+    expect(rows).toHaveLength(4); // header + 3 sorted by review_count desc
+
+    // Row 1 (14 reviews, 10 findings, 10 dispositions): preserves percent + count rendering.
+    const withDispositionsCells = within(rows[1]!).getAllByRole("cell");
+    expect(withDispositionsCells[0]).toHaveTextContent("claude-sonnet-4.6");
+    expect(
+      within(withDispositionsCells[2]!).getByText("10"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[2]!).getByText("6B / 4NB"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[3]!).getByText("70.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[3]!).getByText("7"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[4]!).getByText("20.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[4]!).getByText("2"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[5]!).getByText("10.0%"),
+    ).toBeInTheDocument();
+    expect(
+      within(withDispositionsCells[5]!).getByText("1"),
+    ).toBeInTheDocument();
+
+    // Row 2 (13 clean reviews, 0 findings, 0 dispositions): renders n/a + No findings instead of — / 0.
+    const zeroFindingsCells = within(rows[2]!).getAllByRole("cell");
+    expect(zeroFindingsCells[0]).toHaveTextContent("gpt-5.4");
+    expect(zeroFindingsCells[1]).toHaveTextContent("13");
+    expect(within(zeroFindingsCells[2]!).getByText("0")).toBeInTheDocument();
+    expect(
+      within(zeroFindingsCells[2]!).getByText("0B / 0NB"),
+    ).toBeInTheDocument();
+    for (const [cellIndex, label] of [
+      [3, "Fixed"],
+      [4, "Disputed"],
+      [5, "Deferred"],
+    ] as const) {
+      const cell = zeroFindingsCells[cellIndex]!;
+      expect(within(cell).getByText("n/a")).toBeInTheDocument();
+      expect(within(cell).getByText("No findings")).toBeInTheDocument();
+      expect(cell.textContent).not.toContain("—");
+      expect(
+        within(cell).getByTitle(
+          `${label}: not applicable because no findings were raised in this window`,
+        ),
+      ).toBeInTheDocument();
+    }
+
+    // Row 3 (5 reviews, 3 findings raised, 0 dispositions recorded): keeps — / 0 to distinguish missing dispositions.
+    const missingDispositionsCells = within(rows[3]!).getAllByRole("cell");
+    expect(missingDispositionsCells[0]).toHaveTextContent("gemini-2.5-pro");
+    expect(
+      within(missingDispositionsCells[2]!).getByText("3"),
+    ).toBeInTheDocument();
+    expect(
+      within(missingDispositionsCells[2]!).getByText("2B / 1NB"),
+    ).toBeInTheDocument();
+    for (const cellIndex of [3, 4, 5] as const) {
+      const cell = missingDispositionsCells[cellIndex]!;
+      expect(within(cell).getByText("—")).toBeInTheDocument();
+      expect(within(cell).getByText("0")).toBeInTheDocument();
+      expect(cell.textContent).not.toContain("No findings");
+    }
+
+    expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
 });

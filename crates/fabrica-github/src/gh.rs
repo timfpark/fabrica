@@ -6,7 +6,7 @@ use fabrica_core::agent::{
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
-use fabrica_core::backlog::{IssueStateReason, LiveIssueState};
+use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilities};
 use fabrica_core::config::MergeStrategy;
 use fabrica_core::convergence::{
     CheckRunInfo, PrReview, PrReviewThread, PrReviewThreadComment, ReviewSubmissionOutcome,
@@ -21,6 +21,7 @@ use fabrica_core::marker::ActorUserType;
 use fabrica_core::output::DiffSide;
 use fabrica_core::routing::{Actor, TimelineUnlabelEvent};
 use fabrica_core::secret::{SecretRedactor, SecretString};
+use fabrica_core::telemetry::RepoOwnerType;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -597,6 +598,52 @@ struct GraphqlSingleIssueBlockedByResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphOwner {
+    #[serde(rename = "__typename", default)]
+    typename: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphBlockedByProbe {
+    #[serde(rename = "totalCount", default)]
+    _total_count: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphIssueProbe {
+    #[serde(rename = "blockedBy", default)]
+    blocked_by: Option<GraphqlWorkGraphBlockedByProbe>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphIssuesConnection {
+    #[serde(default)]
+    nodes: Vec<Option<GraphqlWorkGraphIssueProbe>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphRepository {
+    #[serde(default)]
+    owner: Option<GraphqlWorkGraphOwner>,
+    #[serde(default)]
+    issues: Option<GraphqlWorkGraphIssuesConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphProbeData {
+    #[serde(default)]
+    repository: Option<GraphqlWorkGraphRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlWorkGraphProbeResponse {
+    #[serde(default)]
+    data: Option<GraphqlWorkGraphProbeData>,
+    #[serde(default)]
+    errors: Vec<GraphqlErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawTimelineEvent {
     #[serde(default)]
     event: Option<String>,
@@ -611,10 +658,18 @@ struct RawTimelineEvent {
 }
 
 #[derive(Debug, Deserialize)]
+struct RepoOwnerInfo {
+    #[serde(rename = "type", default)]
+    owner_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RepoInfoResponse {
     default_branch: String,
     #[serde(default)]
     has_issues: Option<bool>,
+    #[serde(default)]
+    owner: Option<RepoOwnerInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1699,6 +1754,150 @@ impl<E: GhExecutor> GhClient<E> {
             .api_request_allowing_statuses("DELETE", &endpoint, None, false, &[404])
             .await?;
         Ok(resp.status_code != 404)
+    }
+
+    /// Probes the target repository's GitHub host for native work-graph capabilities
+    /// (currently `Issue.blockedBy` availability and repository owner type per ADR 0019 Section 6).
+    ///
+    /// Returns `Ok(WorkGraphCapabilities { blocked_by: false, .. })` when the host reports that
+    /// GraphQL `Issue.blockedBy` is unsupported or unavailable, while propagating genuine
+    /// transport, authentication, repository-missing, or server errors as `Err(GhError)`.
+    pub async fn probe_work_graph_capabilities(
+        &self,
+        repo: &str,
+    ) -> Result<WorkGraphCapabilities, GhError> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GhError::Json(format!("invalid repo '{repo}', expected owner/name")))?;
+
+        let query = "query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    owner { __typename }\n    issues(first: 1) {\n      nodes {\n        blockedBy(first: 1) { totalCount }\n      }\n    }\n  }\n}";
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": {
+                "owner": owner,
+                "name": name,
+            }
+        });
+
+        let resp = self
+            .api_request("POST", "/graphql", Some(&payload), false)
+            .await?;
+        let parsed: GraphqlWorkGraphProbeResponse = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+
+        let graphql_owner_type = parsed
+            .data
+            .as_ref()
+            .and_then(|d| d.repository.as_ref())
+            .and_then(|r| r.owner.as_ref())
+            .and_then(|o| o.typename.as_deref())
+            .and_then(parse_repo_owner_type);
+
+        if !parsed.errors.is_empty() {
+            if is_blocked_by_capability_error(&parsed.errors) {
+                let messages: Vec<&str> = parsed
+                    .errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let reason = if messages.is_empty() {
+                    "GraphQL Issue.blockedBy is not supported by the target GitHub host".to_string()
+                } else {
+                    self.redact(&messages.join("; "))
+                };
+                let repo_owner_type = match graphql_owner_type {
+                    Some(t) => t,
+                    None => self.resolve_repo_owner_type_best_effort(repo).await,
+                };
+                return Ok(WorkGraphCapabilities {
+                    repo_owner_type,
+                    blocked_by: false,
+                    blocked_by_unavailable_reason: Some(reason),
+                });
+            }
+
+            let is_forbidden = parsed
+                .errors
+                .iter()
+                .any(|e| e.error_type.as_deref() == Some("FORBIDDEN"));
+            let is_not_found = parsed
+                .errors
+                .iter()
+                .any(|e| e.error_type.as_deref() == Some("NOT_FOUND"));
+            let messages: Vec<&str> = parsed
+                .errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .filter(|m| !m.is_empty())
+                .collect();
+            let combined = if messages.is_empty() {
+                "GraphQL work-graph capability probe returned errors".to_string()
+            } else {
+                messages.join("; ")
+            };
+            return Err(GhError::ApiStatus {
+                status_code: if is_forbidden {
+                    403
+                } else if is_not_found {
+                    404
+                } else {
+                    422
+                },
+                message: self.redact(&combined),
+            });
+        }
+
+        let repo_data =
+            parsed
+                .data
+                .and_then(|d| d.repository)
+                .ok_or_else(|| GhError::ApiStatus {
+                    status_code: 404,
+                    message: self.redact(&format!(
+                        "repository '{repo}' not found in GraphQL capability probe response"
+                    )),
+                })?;
+
+        let repo_owner_type = match graphql_owner_type {
+            Some(t) => t,
+            None => self.resolve_repo_owner_type_best_effort(repo).await,
+        };
+
+        let has_null_blocked_by = repo_data
+            .issues
+            .as_ref()
+            .is_some_and(|conn| conn.nodes.iter().flatten().any(|n| n.blocked_by.is_none()));
+        if has_null_blocked_by {
+            return Ok(WorkGraphCapabilities {
+                repo_owner_type,
+                blocked_by: false,
+                blocked_by_unavailable_reason: Some(
+                    "GraphQL Issue.blockedBy returned null on the target repository".to_string(),
+                ),
+            });
+        }
+
+        Ok(WorkGraphCapabilities {
+            repo_owner_type,
+            blocked_by: true,
+            blocked_by_unavailable_reason: None,
+        })
+    }
+
+    async fn resolve_repo_owner_type_best_effort(&self, repo: &str) -> RepoOwnerType {
+        let endpoint = format!("/repos/{repo}");
+        if let Ok(resp) = self.api_request("GET", &endpoint, None, true).await
+            && let Ok(parsed) = serde_json::from_str::<RepoInfoResponse>(&resp.body)
+            && let Some(owner_type) = parsed
+                .owner
+                .as_ref()
+                .and_then(|o| o.owner_type.as_deref())
+                .and_then(parse_repo_owner_type)
+        {
+            return owner_type;
+        }
+        RepoOwnerType::User
     }
 
     /// Replaces an issue's Markdown body via `PATCH /repos/{owner}/{repo}/issues/{issue_number}`.
@@ -2803,6 +3002,63 @@ fn url_encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+fn parse_repo_owner_type(raw: &str) -> Option<RepoOwnerType> {
+    match raw.trim() {
+        s if s.eq_ignore_ascii_case("Organization") => Some(RepoOwnerType::Organization),
+        s if s.eq_ignore_ascii_case("User") => Some(RepoOwnerType::User),
+        _ => None,
+    }
+}
+
+fn is_blocked_by_capability_error(errors: &[GraphqlErrorItem]) -> bool {
+    !errors.is_empty()
+        && errors.iter().all(|err| {
+            let msg_lower = err.message.to_ascii_lowercase();
+            let mentions_blocked_by = msg_lower.contains("blockedby")
+                || msg_lower.contains("blocked_by")
+                || msg_lower.contains("blocked by");
+            let path_mentions_blocked_by = err.path.iter().any(|seg| {
+                seg.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("blockedBy"))
+            });
+            if !(path_mentions_blocked_by || mentions_blocked_by) {
+                return false;
+            }
+
+            let err_type = err.error_type.as_deref();
+            if err_type.is_some_and(|t| t.eq_ignore_ascii_case("undefinedField")) {
+                return true;
+            }
+
+            let is_non_capability_type = err_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("INTERNAL")
+                    || t.eq_ignore_ascii_case("SERVICE_UNAVAILABLE")
+                    || t.eq_ignore_ascii_case("RATE_LIMITED")
+                    || t.eq_ignore_ascii_case("TIMEOUT")
+                    || t.eq_ignore_ascii_case("FORBIDDEN")
+                    || t.eq_ignore_ascii_case("UNAUTHORIZED")
+                    || t.eq_ignore_ascii_case("NOT_FOUND")
+                    || t.eq_ignore_ascii_case("INSUFFICIENT_SCOPES")
+            });
+            if is_non_capability_type {
+                return false;
+            }
+
+            [
+                "doesn't exist",
+                "does not exist",
+                "cannot query field",
+                "unknown field",
+                "not supported",
+                "unsupported",
+                "not implemented",
+                "not enabled",
+            ]
+            .iter()
+            .any(|needle| msg_lower.contains(needle))
+        })
 }
 
 #[cfg(test)]
@@ -4796,5 +5052,205 @@ X-RateLimit-Remaining: 4990\r\n\
         assert!(calls[3].args.contains(
             &"/repos/example-org/example-repo/issues/42/dependencies/blocked_by/9001".to_string()
         ));
+    }
+
+    #[tokio::test]
+    async fn probe_work_graph_capabilities_detects_supported_and_owner_types() {
+        let user_with_issue = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"User"},"issues":{"nodes":[{"blockedBy":{"totalCount":2}}]}}}}"#,
+        );
+        let org_empty_repo = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[]}}}}"#,
+        );
+
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![user_with_issue, org_empty_repo]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+
+        let caps_user = client
+            .probe_work_graph_capabilities("alice/personal-repo")
+            .await
+            .unwrap();
+        assert_eq!(caps_user.repo_owner_type, RepoOwnerType::User);
+        assert!(caps_user.blocked_by);
+        assert!(caps_user.blocked_by_unavailable_reason.is_none());
+
+        let caps_org = client
+            .probe_work_graph_capabilities("acme/org-repo")
+            .await
+            .unwrap();
+        assert_eq!(caps_org.repo_owner_type, RepoOwnerType::Organization);
+        assert!(caps_org.blocked_by);
+        assert!(caps_org.blocked_by_unavailable_reason.is_none());
+        assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn probe_work_graph_capabilities_classifies_unsupported_blocked_by_and_resolves_owner() {
+        let undefined_field = http_200_with_headers(
+            "",
+            r#"{"errors":[{"type":"undefinedField","path":["query","repository","issues","nodes","blockedBy"],"message":"Field 'blockedBy' doesn't exist on type 'Issue'"}]}"#,
+        );
+        let rest_repo_org = http_200_with_headers(
+            "",
+            r#"{"default_branch":"main","owner":{"type":"Organization"}}"#,
+        );
+        let null_blocked_by = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"User"},"issues":{"nodes":[{"blockedBy":null}]}}}}"#,
+        );
+        let feature_not_enabled = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"Issue dependencies are not enabled on this host"}]}"#,
+        );
+
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![
+                undefined_field,
+                rest_repo_org,
+                null_blocked_by,
+                feature_not_enabled,
+            ]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+
+        let caps = client
+            .probe_work_graph_capabilities("acme/legacy-ghes")
+            .await
+            .unwrap();
+        assert_eq!(caps.repo_owner_type, RepoOwnerType::Organization);
+        assert!(!caps.blocked_by);
+        assert!(
+            caps.blocked_by_unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("blockedBy"))
+        );
+
+        let null_caps = client
+            .probe_work_graph_capabilities("alice/null-host")
+            .await
+            .unwrap();
+        assert_eq!(null_caps.repo_owner_type, RepoOwnerType::User);
+        assert!(!null_caps.blocked_by);
+        assert!(
+            null_caps
+                .blocked_by_unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("null"))
+        );
+
+        let disabled_caps = client
+            .probe_work_graph_capabilities("acme/disabled-host")
+            .await
+            .unwrap();
+        assert_eq!(disabled_caps.repo_owner_type, RepoOwnerType::Organization);
+        assert!(!disabled_caps.blocked_by);
+        assert!(
+            disabled_caps
+                .blocked_by_unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("not enabled"))
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_work_graph_capabilities_propagates_non_capability_errors() {
+        let repo_forbidden = http_200_with_headers(
+            "",
+            r#"{"data":null,"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}"#,
+        );
+        let repo_not_found = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository"}]}"#,
+        );
+        let field_timeout = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"TIMEOUT","path":["repository","issues","nodes",0,"blockedBy"],"message":"Resolver timed out"}]}"#,
+        );
+        let field_rate_limited = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"RATE_LIMITED","path":["repository","issues","nodes",0,"blockedBy"],"message":"API rate limit exceeded"}]}"#,
+        );
+        let field_untyped_operational = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"Something went wrong while executing your query"}]}"#,
+        );
+        let field_service_unavailable = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"type":"SERVICE_UNAVAILABLE","path":["repository","issues","nodes",0,"blockedBy"],"message":"blockedBy backend is not available"}]}"#,
+        );
+        let field_untyped_service_unavailable = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"owner":{"__typename":"Organization"},"issues":{"nodes":[{"blockedBy":null}]}}},"errors":[{"path":["repository","issues","nodes",0,"blockedBy"],"message":"blockedBy backend is not available"}]}"#,
+        );
+
+        let client = GhClient::with_executor(
+            MockGhExecutor::new(vec![
+                repo_forbidden,
+                repo_not_found,
+                field_timeout,
+                field_rate_limited,
+                field_untyped_operational,
+                field_service_unavailable,
+                field_untyped_service_unavailable,
+            ]),
+            None,
+            SecretRedactor::new(),
+        )
+        .without_sleep();
+
+        let err = client
+            .probe_work_graph_capabilities("acme/private")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 403,
+                ..
+            }
+        ));
+
+        let err = client
+            .probe_work_graph_capabilities("acme/missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GhError::ApiStatus {
+                status_code: 404,
+                ..
+            }
+        ));
+
+        for repo in [
+            "acme/timeout",
+            "acme/rate-limited",
+            "acme/untyped-operational",
+            "acme/service-unavailable",
+            "acme/untyped-service-unavailable",
+        ] {
+            let err = client
+                .probe_work_graph_capabilities(repo)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    GhError::ApiStatus {
+                        status_code: 422,
+                        ..
+                    }
+                ),
+                "field-scoped operational error on '{repo}' must propagate, got {err:?}"
+            );
+        }
     }
 }
