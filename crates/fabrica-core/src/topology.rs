@@ -1,8 +1,17 @@
+use crate::output::ReviewVerdict;
 use crate::stage::{Stage, StageId};
-use crate::telemetry::{DEFAULT_WORKFLOW, WorkflowId, deserialize_workflow_or_default};
-use crate::telemetry_api::{PhaseBucket, TelemetryStoreError};
+use crate::telemetry::{
+    DEFAULT_WORKFLOW, LogRecord, WorkflowId, deserialize_workflow_or_default, event_fields, events,
+};
+use crate::telemetry_api::{
+    Interval, PhaseBucket, PhaseSpan, StoredGitHubTimelineEvent, TEST_VALIDITY_SOURCE,
+    TelemetryStoreError, collect_human_label_intervals, extract_ci_interval, is_pr_review_claim,
+    merge_intervals, ms_to_dt, subtract_intervals, sum_intervals_ms,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -200,7 +209,7 @@ pub struct TopologyEdgeDescriptor {
 }
 
 /// Classification separating backward PR rework loops from intra-phase retry loops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyLoopKind {
@@ -875,6 +884,2336 @@ pub fn builtin_topology_descriptor(workflow: &WorkflowId) -> Option<TopologyDesc
     }
 }
 
+/// Pure input bundle for [`attribute_workflow_unit`] supporting both `issue`
+/// (`feature_delivery`) and `workflow_run` (`security_review` / custom) workflow units
+/// (ADR 0017 §2).
+#[derive(Debug, Clone)]
+pub struct WorkflowUnitAttributionInput {
+    pub repo: String,
+    pub workflow: WorkflowId,
+    pub unit_key: String,
+    pub issue_number: Option<u64>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub as_of: Option<DateTime<Utc>>,
+    pub runner_events: Vec<LogRecord>,
+    pub github_events: Vec<StoredGitHubTimelineEvent>,
+}
+
+/// Resolved non-overlapping wall-clock intervals shared between [`decompose_issue_timeline`]
+/// and [`attribute_workflow_unit`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResolvedWaitIntervals {
+    pub(crate) active: Vec<Interval>,
+    pub(crate) human: Vec<Interval>,
+    pub(crate) review_queue: Vec<Interval>,
+    pub(crate) ci: Vec<Interval>,
+}
+
+/// Complete per-unit stage, transition, and loop attribution details shared between
+/// [`attribute_workflow_unit`] and [`decompose_issue_timeline`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AttributedUnitDetails {
+    pub(crate) stage_executions: Vec<WorkflowStageExecutionRecord>,
+    pub(crate) transitions: Vec<WorkflowTransitionItem>,
+    pub(crate) loop_cycles: Vec<WorkflowLoopCycleItem>,
+    pub(crate) loop_breakdown: Vec<IssueLoopSummary>,
+    pub(crate) backward_loop_cycles: u32,
+    pub(crate) intra_phase_loop_cycles: u32,
+}
+
+const LOOP_REVIEW_FEEDBACK: &str = "review_feedback";
+const LOOP_CI_FIX: &str = "ci_fix";
+const LOOP_CONFLICT_RESOLUTION: &str = "conflict_resolution";
+const LOOP_LOCAL_CHECK_RETRY: &str = "local_check_retry";
+
+const SECURITY_REVIEW_STARTED: &str = "security_review.started";
+const SECURITY_REVIEW_SCAN_COMPLETED: &str = "security_review.scan_completed";
+const SECURITY_REVIEW_VERIFY_COMPLETED: &str = "security_review.verify_completed";
+const SECURITY_REVIEW_FINDING_FILED: &str = "security_review.finding_filed";
+const SECURITY_REVIEW_FINDING_DEDUPLICATED: &str = "security_review.finding_deduplicated";
+const SECURITY_REVIEW_FINDING_RATE_LIMITED: &str = "security_review.finding_rate_limited";
+const SECURITY_REVIEW_FILING_BLOCKED: &str = "security_review.filing_blocked";
+const SECURITY_REVIEW_COMPLETED: &str = "security_review.completed";
+const SECURITY_REVIEW_FAILED: &str = "security_review.failed";
+
+fn non_empty_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn non_empty_field(ev: &LogRecord, key: &str) -> Option<String> {
+    ev.fields
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(non_empty_str)
+}
+
+fn event_duration_ms(ev: &LogRecord) -> Option<u64> {
+    ev.fields
+        .get(event_fields::DURATION_MS)
+        .and_then(Value::as_u64)
+}
+
+fn event_ai_credits(ev: &LogRecord) -> f64 {
+    ev.fields
+        .get("ai_credits")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn is_active_command_source(source: &str) -> bool {
+    source == "runner_gate" || source == TEST_VALIDITY_SOURCE
+}
+
+fn is_runner_gate_command(ev: &LogRecord) -> bool {
+    ev.event == events::COMMAND_COMPLETED
+        && ev
+            .fields
+            .get(event_fields::SOURCE)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "runner_gate")
+}
+
+fn is_failed_runner_gate(ev: &LogRecord) -> bool {
+    if !is_runner_gate_command(ev) {
+        return false;
+    }
+    let passed_false = ev
+        .fields
+        .get("passed")
+        .and_then(Value::as_bool)
+        .is_some_and(|passed| !passed);
+    let nonzero_exit = ev
+        .fields
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    passed_false || nonzero_exit
+}
+
+fn is_request_changes(ev: &LogRecord) -> bool {
+    ev.event == events::REVIEW_SUBMITTED
+        && ev
+            .fields
+            .get(event_fields::VERDICT)
+            .and_then(Value::as_str)
+            .is_some_and(|v| {
+                v.eq_ignore_ascii_case(ReviewVerdict::RequestChanges.as_str())
+                    || v.eq_ignore_ascii_case("changes_requested")
+            })
+}
+
+fn is_write_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "implementation" | "feedback" | "ci_fix" | "conflict_resolution"
+    )
+}
+
+fn is_main_baseline_ci(ev: &LogRecord) -> bool {
+    ev.fields
+        .get("branch_context")
+        .and_then(Value::as_str)
+        .is_some_and(|b| b.eq_ignore_ascii_case("main_baseline"))
+}
+
+fn event_start_ms(ev: &LogRecord) -> i64 {
+    let ev_ms = ev.ts.timestamp_millis();
+    event_duration_ms(ev).map_or(ev_ms, |dur| {
+        ev_ms.saturating_sub(i64::try_from(dur).unwrap_or(i64::MAX))
+    })
+}
+
+#[derive(Debug, Clone)]
+struct LoopOverlay {
+    interval: Interval,
+    pass_kind: SpanPassKind,
+    loop_id: String,
+    loop_cycle: u32,
+}
+
+/// Builds strictly sorted, mutually non-overlapping post-claim loop overlays on
+/// `[floor_ms, ceil_ms]`. Backward loops always take precedence over nested intra-phase
+/// loops so `PhaseSpan.pass_kind` never double-counts `local_check_retry` inside a
+/// backward-loop stage (`feedback`, `ci_fix`, `conflict_resolution`).
+fn build_post_claim_loop_overlays(
+    loop_cycles: &[WorkflowLoopCycleItem],
+    floor_ms: i64,
+    ceil_ms: i64,
+) -> Vec<LoopOverlay> {
+    let mut backward_overlays: Vec<LoopOverlay> = Vec::new();
+    let mut backward_claimed: Vec<Interval> = Vec::new();
+
+    for cycle in loop_cycles
+        .iter()
+        .filter(|c| c.loop_kind == TopologyLoopKind::Backward)
+    {
+        let Some(clamped) = Interval::new(
+            cycle.started_at.timestamp_millis(),
+            cycle.ended_at.timestamp_millis(),
+        )
+        .and_then(|iv| iv.clamp(floor_ms, ceil_ms)) else {
+            continue;
+        };
+        let remainder = subtract_intervals(&[clamped], &backward_claimed);
+        for piece in remainder {
+            backward_overlays.push(LoopOverlay {
+                interval: piece,
+                pass_kind: SpanPassKind::BackwardLoop,
+                loop_id: cycle.loop_id.clone(),
+                loop_cycle: cycle.cycle_number,
+            });
+        }
+        backward_claimed.push(clamped);
+        backward_claimed = merge_intervals(backward_claimed);
+    }
+
+    let mut all_claimed = backward_claimed;
+    let mut overlays = backward_overlays;
+
+    for cycle in loop_cycles
+        .iter()
+        .filter(|c| c.loop_kind == TopologyLoopKind::IntraPhase)
+    {
+        let Some(clamped) = Interval::new(
+            cycle.started_at.timestamp_millis(),
+            cycle.ended_at.timestamp_millis(),
+        )
+        .and_then(|iv| iv.clamp(floor_ms, ceil_ms)) else {
+            continue;
+        };
+        let remainder = subtract_intervals(&[clamped], &all_claimed);
+        for piece in remainder {
+            overlays.push(LoopOverlay {
+                interval: piece,
+                pass_kind: SpanPassKind::IntraPhaseLoop,
+                loop_id: cycle.loop_id.clone(),
+                loop_cycle: cycle.cycle_number,
+            });
+        }
+        all_claimed.push(clamped);
+        all_claimed = merge_intervals(all_claimed);
+    }
+
+    overlays.sort_by_key(|ov| (ov.interval.start_ms, ov.interval.end_ms));
+    overlays
+}
+
+/// Splits raw 7-bucket spans at `pre_claim_limit_ms` and post-claim loop boundaries, assigning
+/// an orthogonal [`SpanPassKind`], `loop_id`, and `loop_cycle` to every resulting [`PhaseSpan`]
+/// without altering any bucket sum or introducing overlap.
+pub(crate) fn split_spans_with_pass_kind(
+    raw_spans: Vec<(PhaseBucket, Interval, Option<StageId>)>,
+    pre_claim_limit_ms: i64,
+    end_ms: i64,
+    loop_cycles: &[WorkflowLoopCycleItem],
+) -> Vec<PhaseSpan> {
+    let overlays = build_post_claim_loop_overlays(loop_cycles, pre_claim_limit_ms, end_ms);
+    let mut out: Vec<PhaseSpan> = Vec::with_capacity(raw_spans.len() + overlays.len());
+
+    for (bucket, iv, stage) in raw_spans {
+        if let Some(pre) = Interval::new(iv.start_ms, iv.end_ms.min(pre_claim_limit_ms)) {
+            out.push(PhaseSpan {
+                bucket,
+                start_at: ms_to_dt(pre.start_ms),
+                end_at: ms_to_dt(pre.end_ms),
+                duration_ms: pre.duration_ms(),
+                stage: stage.clone(),
+                pass_kind: Some(SpanPassKind::PreClaim),
+                loop_id: None,
+                loop_cycle: None,
+            });
+        }
+
+        if let Some(post) = Interval::new(iv.start_ms.max(pre_claim_limit_ms), iv.end_ms) {
+            let mut cur = post.start_ms;
+            for ov in &overlays {
+                if ov.interval.end_ms <= cur {
+                    continue;
+                }
+                if ov.interval.start_ms >= post.end_ms {
+                    break;
+                }
+                if ov.interval.start_ms > cur {
+                    let first_iv = Interval {
+                        start_ms: cur,
+                        end_ms: ov.interval.start_ms,
+                    };
+                    out.push(PhaseSpan {
+                        bucket,
+                        start_at: ms_to_dt(first_iv.start_ms),
+                        end_at: ms_to_dt(first_iv.end_ms),
+                        duration_ms: first_iv.duration_ms(),
+                        stage: stage.clone(),
+                        pass_kind: Some(SpanPassKind::FirstPass),
+                        loop_id: None,
+                        loop_cycle: None,
+                    });
+                }
+                let seg_start = cur.max(ov.interval.start_ms);
+                let seg_end = post.end_ms.min(ov.interval.end_ms);
+                if let Some(seg_iv) = Interval::new(seg_start, seg_end) {
+                    out.push(PhaseSpan {
+                        bucket,
+                        start_at: ms_to_dt(seg_iv.start_ms),
+                        end_at: ms_to_dt(seg_iv.end_ms),
+                        duration_ms: seg_iv.duration_ms(),
+                        stage: stage.clone(),
+                        pass_kind: Some(ov.pass_kind),
+                        loop_id: Some(ov.loop_id.clone()),
+                        loop_cycle: Some(ov.loop_cycle),
+                    });
+                }
+                cur = seg_end;
+                if cur >= post.end_ms {
+                    break;
+                }
+            }
+            if cur < post.end_ms {
+                let tail_iv = Interval {
+                    start_ms: cur,
+                    end_ms: post.end_ms,
+                };
+                out.push(PhaseSpan {
+                    bucket,
+                    start_at: ms_to_dt(tail_iv.start_ms),
+                    end_at: ms_to_dt(tail_iv.end_ms),
+                    duration_ms: tail_iv.duration_ms(),
+                    stage,
+                    pass_kind: Some(SpanPassKind::FirstPass),
+                    loop_id: None,
+                    loop_cycle: None,
+                });
+            }
+        }
+    }
+
+    out.sort_by_key(|s| (s.start_at, s.end_at));
+    out
+}
+
+#[derive(Debug, Clone)]
+struct OpenBackwardLoop {
+    loop_id: &'static str,
+    cycle_number: u32,
+    trigger_node: String,
+    return_node: &'static str,
+    started_ms: i64,
+    seen_return_stage_work: bool,
+    seen_post_work_verification: bool,
+    agent: Option<String>,
+    model: Option<String>,
+    return_stage_meta_set: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawLoopCycle {
+    loop_id: String,
+    loop_kind: TopologyLoopKind,
+    cycle_number: u32,
+    trigger_node: String,
+    return_node: String,
+    agent: Option<String>,
+    model: Option<String>,
+    started_ms: i64,
+    ended_ms: i64,
+}
+
+fn attribute_feature_delivery_backward_loops(
+    runner_events: &[LogRecord],
+    floor_ms: Option<i64>,
+    terminal_ms: Option<i64>,
+    window_end_ms: i64,
+) -> Vec<RawLoopCycle> {
+    let mut open: Option<OpenBackwardLoop> = None;
+    let mut counters: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut closed: Vec<RawLoopCycle> = Vec::new();
+    let mut last_closed_end_ms: Option<i64> = floor_ms;
+    let mut last_node: Option<String> = None;
+
+    let close_open = |open: &mut Option<OpenBackwardLoop>,
+                      close_ms: i64,
+                      closed: &mut Vec<RawLoopCycle>,
+                      last_closed_end_ms: &mut Option<i64>| {
+        if let Some(cur) = open.take() {
+            let ended_ms = close_ms.min(window_end_ms).max(cur.started_ms);
+            *last_closed_end_ms =
+                Some(last_closed_end_ms.map_or(ended_ms, |prev| prev.max(ended_ms)));
+            closed.push(RawLoopCycle {
+                loop_id: cur.loop_id.to_string(),
+                loop_kind: TopologyLoopKind::Backward,
+                cycle_number: cur.cycle_number,
+                trigger_node: cur.trigger_node,
+                return_node: cur.return_node.to_string(),
+                agent: cur.agent,
+                model: cur.model,
+                started_ms: cur.started_ms,
+                ended_ms,
+            });
+        }
+    };
+
+    let open_or_handoff = |open: &mut Option<OpenBackwardLoop>,
+                           counters: &mut BTreeMap<&'static str, u32>,
+                           closed: &mut Vec<RawLoopCycle>,
+                           last_closed_end_ms: &mut Option<i64>,
+                           loop_id: &'static str,
+                           trigger_node: &str,
+                           return_node: &'static str,
+                           raw_start_ms: i64,
+                           agent: Option<String>,
+                           model: Option<String>,
+                           from_return_stage: bool| {
+        let clamped_trigger = raw_start_ms.min(window_end_ms);
+        if open.is_some() {
+            close_open(open, clamped_trigger, closed, last_closed_end_ms);
+        }
+        let start_ms = last_closed_end_ms
+            .map_or(clamped_trigger, |min_start| clamped_trigger.max(min_start))
+            .min(window_end_ms);
+        let counter = counters.entry(loop_id).or_insert(0);
+        *counter = counter.saturating_add(1);
+        *open = Some(OpenBackwardLoop {
+            loop_id,
+            cycle_number: *counter,
+            trigger_node: trigger_node.to_string(),
+            return_node,
+            started_ms: start_ms,
+            seen_return_stage_work: from_return_stage,
+            seen_post_work_verification: false,
+            agent,
+            model,
+            return_stage_meta_set: from_return_stage,
+        });
+    };
+
+    for ev in runner_events {
+        let ev_ms = ev.ts.timestamp_millis();
+        if terminal_ms.is_some_and(|t| ev_ms > t) {
+            break;
+        }
+        if ev_ms > window_end_ms {
+            break;
+        }
+
+        let ev_agent = non_empty_str(&ev.agent);
+        let ev_model = non_empty_field(ev, "model");
+
+        match ev.event.as_str() {
+            events::REVIEW_SUBMITTED => {
+                if is_request_changes(ev) {
+                    open_or_handoff(
+                        &mut open,
+                        &mut counters,
+                        &mut closed,
+                        &mut last_closed_end_ms,
+                        LOOP_REVIEW_FEEDBACK,
+                        "review",
+                        "feedback",
+                        ev_ms,
+                        ev_agent,
+                        ev_model,
+                        false,
+                    );
+                } else if open
+                    .as_ref()
+                    .is_some_and(|l| l.loop_id == LOOP_REVIEW_FEEDBACK)
+                {
+                    close_open(&mut open, ev_ms, &mut closed, &mut last_closed_end_ms);
+                }
+                last_node = Some("review".to_string());
+            }
+            events::STAGE_TRANSITION => {
+                if let Some(to) = ev.fields.get("to").and_then(Value::as_str) {
+                    match to {
+                        "feedback" => {
+                            let should_open = match &mut open {
+                                Some(cur) if cur.loop_id == LOOP_REVIEW_FEEDBACK => {
+                                    if cur.seen_return_stage_work && cur.seen_post_work_verification
+                                    {
+                                        true
+                                    } else {
+                                        if !cur.return_stage_meta_set
+                                            && let Some(a) = ev_agent.clone()
+                                        {
+                                            cur.agent = Some(a);
+                                        }
+                                        false
+                                    }
+                                }
+                                _ => true,
+                            };
+                            if should_open {
+                                open_or_handoff(
+                                    &mut open,
+                                    &mut counters,
+                                    &mut closed,
+                                    &mut last_closed_end_ms,
+                                    LOOP_REVIEW_FEEDBACK,
+                                    "review",
+                                    "feedback",
+                                    ev_ms,
+                                    ev_agent,
+                                    ev_model,
+                                    false,
+                                );
+                            }
+                        }
+                        "ci_fix" => {
+                            let should_open = match &mut open {
+                                Some(cur) if cur.loop_id == LOOP_CI_FIX => {
+                                    cur.seen_return_stage_work
+                                }
+                                _ => true,
+                            };
+                            if should_open {
+                                open_or_handoff(
+                                    &mut open,
+                                    &mut counters,
+                                    &mut closed,
+                                    &mut last_closed_end_ms,
+                                    LOOP_CI_FIX,
+                                    "remote_ci",
+                                    "ci_fix",
+                                    ev_ms,
+                                    ev_agent,
+                                    ev_model,
+                                    false,
+                                );
+                            }
+                        }
+                        "conflict_resolution" => {
+                            let should_open = match &mut open {
+                                Some(cur) if cur.loop_id == LOOP_CONFLICT_RESOLUTION => {
+                                    cur.seen_return_stage_work
+                                }
+                                _ => true,
+                            };
+                            if should_open {
+                                let explicit_from = ev.fields.get("from").and_then(Value::as_str);
+                                let trigger = if explicit_from == Some("remote_ci")
+                                    || last_node.as_deref() == Some("remote_ci")
+                                {
+                                    "remote_ci"
+                                } else {
+                                    "merge"
+                                };
+                                open_or_handoff(
+                                    &mut open,
+                                    &mut counters,
+                                    &mut closed,
+                                    &mut last_closed_end_ms,
+                                    LOOP_CONFLICT_RESOLUTION,
+                                    trigger,
+                                    "conflict_resolution",
+                                    ev_ms,
+                                    ev_agent,
+                                    ev_model,
+                                    false,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    last_node = Some(to.to_string());
+                }
+            }
+            events::COPILOT_COMPLETED => {
+                if let Some(stage_str) = ev.stage.as_ref().map(StageId::as_str) {
+                    let start_ms = event_start_ms(ev);
+                    let mapped: Option<(&'static str, &str, &'static str)> = match stage_str {
+                        "feedback" => Some((LOOP_REVIEW_FEEDBACK, "review", "feedback")),
+                        "ci_fix" => Some((LOOP_CI_FIX, "remote_ci", "ci_fix")),
+                        "conflict_resolution" => {
+                            let trigger = if last_node.as_deref() == Some("remote_ci") {
+                                "remote_ci"
+                            } else {
+                                "merge"
+                            };
+                            Some((LOOP_CONFLICT_RESOLUTION, trigger, "conflict_resolution"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((loop_id, trigger, return_node)) = mapped {
+                        if let Some(cur) = &mut open
+                            && cur.loop_id == loop_id
+                        {
+                            cur.seen_return_stage_work = true;
+                            if !cur.return_stage_meta_set {
+                                if let Some(a) = ev_agent {
+                                    cur.agent = Some(a);
+                                }
+                                if let Some(m) = ev_model {
+                                    cur.model = Some(m);
+                                }
+                                cur.return_stage_meta_set = true;
+                            }
+                        } else {
+                            open_or_handoff(
+                                &mut open,
+                                &mut counters,
+                                &mut closed,
+                                &mut last_closed_end_ms,
+                                loop_id,
+                                trigger,
+                                return_node,
+                                start_ms,
+                                ev_agent,
+                                ev_model,
+                                true,
+                            );
+                        }
+                    }
+                    last_node = Some(stage_str.to_string());
+                }
+            }
+            events::CI_RUN_COMPLETED => {
+                if !is_main_baseline_ci(ev) {
+                    let ci_end_ms = extract_ci_interval(ev).map_or(ev_ms, |iv| iv.end_ms);
+                    if let Some(cur) = &mut open {
+                        if matches!(cur.loop_id, LOOP_CI_FIX | LOOP_CONFLICT_RESOLUTION)
+                            && ci_end_ms >= cur.started_ms
+                        {
+                            close_open(&mut open, ci_end_ms, &mut closed, &mut last_closed_end_ms);
+                        } else if cur.loop_id == LOOP_REVIEW_FEEDBACK && cur.seen_return_stage_work
+                        {
+                            cur.seen_post_work_verification = true;
+                        }
+                    }
+                    last_node = Some("remote_ci".to_string());
+                }
+            }
+            events::WORK_CLAIMED if is_pr_review_claim(ev) => {
+                if let Some(cur) = &mut open
+                    && cur.loop_id == LOOP_REVIEW_FEEDBACK
+                    && cur.seen_return_stage_work
+                {
+                    cur.seen_post_work_verification = true;
+                }
+                last_node = Some("review".to_string());
+            }
+            events::PR_HANDOFF_HUMAN_MERGE => {
+                close_open(&mut open, ev_ms, &mut closed, &mut last_closed_end_ms);
+                last_node = Some("human_gate".to_string());
+            }
+            events::PR_MERGED | events::PR_MERGED_RECONCILED => {
+                close_open(&mut open, ev_ms, &mut closed, &mut last_closed_end_ms);
+                last_node = Some("merge".to_string());
+            }
+            events::ISSUE_COMPLETED | events::ISSUE_COMPLETED_RECONCILED => {
+                close_open(&mut open, ev_ms, &mut closed, &mut last_closed_end_ms);
+            }
+            events::PR_OPENED => {
+                last_node = Some("remote_ci".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    close_open(
+        &mut open,
+        window_end_ms,
+        &mut closed,
+        &mut last_closed_end_ms,
+    );
+    closed
+}
+
+#[derive(Debug, Clone)]
+struct PendingFailedGate {
+    start_ms: i64,
+    last_work_end_ms: i64,
+    had_corrective_work: bool,
+    gate_agent: Option<String>,
+    corrective_agent: Option<String>,
+    corrective_model: Option<String>,
+    chained_prev_cycle_idx: Option<usize>,
+}
+
+fn attribute_feature_delivery_intra_phase_loops(
+    runner_events: &[LogRecord],
+    floor_ms: Option<i64>,
+    terminal_ms: Option<i64>,
+    window_end_ms: i64,
+) -> Vec<RawLoopCycle> {
+    let mut current_write_stage: Option<String> = None;
+    let mut pending: Option<PendingFailedGate> = None;
+    let mut cycles: Vec<RawLoopCycle> = Vec::new();
+    let mut counter: u32 = 0;
+
+    let finalize_cycle = |pending_gate: PendingFailedGate,
+                          ended_ms: i64,
+                          counter: &mut u32,
+                          cycles: &mut Vec<RawLoopCycle>|
+     -> usize {
+        if let Some(prev_idx) = pending_gate.chained_prev_cycle_idx
+            && let Some(prev) = cycles.get_mut(prev_idx)
+        {
+            prev.ended_ms = prev
+                .ended_ms
+                .min(pending_gate.start_ms)
+                .max(prev.started_ms);
+        }
+        *counter = counter.saturating_add(1);
+        let start = floor_ms.map_or(pending_gate.start_ms, |f| pending_gate.start_ms.max(f));
+        let end = ended_ms.min(window_end_ms).max(start);
+        cycles.push(RawLoopCycle {
+            loop_id: LOOP_LOCAL_CHECK_RETRY.to_string(),
+            loop_kind: TopologyLoopKind::IntraPhase,
+            cycle_number: *counter,
+            trigger_node: "local_checks".to_string(),
+            return_node: "local_checks".to_string(),
+            agent: pending_gate.corrective_agent.or(pending_gate.gate_agent),
+            model: pending_gate.corrective_model,
+            started_ms: start,
+            ended_ms: end,
+        });
+        cycles.len() - 1
+    };
+
+    let flush_pending = |pending: &mut Option<PendingFailedGate>,
+                         counter: &mut u32,
+                         cycles: &mut Vec<RawLoopCycle>| {
+        if let Some(p) = pending.take()
+            && p.had_corrective_work
+        {
+            let end_ms = p.last_work_end_ms;
+            let _ = finalize_cycle(p, end_ms, counter, cycles);
+        }
+    };
+
+    for ev in runner_events {
+        let ev_ms = ev.ts.timestamp_millis();
+        if terminal_ms.is_some_and(|t| ev_ms > t) || ev_ms > window_end_ms {
+            break;
+        }
+
+        match ev.event.as_str() {
+            events::STAGE_TRANSITION => {
+                if let Some(to) = ev.fields.get("to").and_then(Value::as_str)
+                    && current_write_stage.as_deref() != Some(to)
+                {
+                    flush_pending(&mut pending, &mut counter, &mut cycles);
+                    current_write_stage = is_write_stage(to).then(|| to.to_string());
+                }
+            }
+            events::PR_OPENED
+            | events::CI_RUN_COMPLETED
+            | events::REVIEW_SUBMITTED
+            | events::PR_HANDOFF_HUMAN_MERGE
+            | events::PR_MERGED
+            | events::PR_MERGED_RECONCILED
+            | events::ISSUE_COMPLETED
+            | events::ISSUE_COMPLETED_RECONCILED => {
+                flush_pending(&mut pending, &mut counter, &mut cycles);
+                current_write_stage = None;
+            }
+            events::WORK_CLAIMED if is_pr_review_claim(ev) => {
+                flush_pending(&mut pending, &mut counter, &mut cycles);
+                current_write_stage = None;
+            }
+            events::COPILOT_COMPLETED => {
+                if let Some(stage_str) = ev.stage.as_ref().map(StageId::as_str)
+                    && current_write_stage.as_deref() != Some(stage_str)
+                {
+                    flush_pending(&mut pending, &mut counter, &mut cycles);
+                    current_write_stage = is_write_stage(stage_str).then(|| stage_str.to_string());
+                }
+                if current_write_stage.is_some()
+                    && let Some(p) = &mut pending
+                {
+                    p.had_corrective_work = true;
+                    p.last_work_end_ms = ev_ms;
+                    if p.corrective_agent.is_none() {
+                        p.corrective_agent = non_empty_str(&ev.agent);
+                    }
+                    if p.corrective_model.is_none() {
+                        p.corrective_model = non_empty_field(ev, "model");
+                    }
+                }
+            }
+            events::COMMAND_COMPLETED if is_runner_gate_command(ev) => {
+                if let Some(stage_str) = ev.stage.as_ref().map(StageId::as_str)
+                    && current_write_stage.as_deref() != Some(stage_str)
+                {
+                    flush_pending(&mut pending, &mut counter, &mut cycles);
+                    current_write_stage = is_write_stage(stage_str).then(|| stage_str.to_string());
+                }
+                if current_write_stage.is_none() {
+                    continue;
+                }
+
+                let gate_start_ms = event_start_ms(ev);
+                let failed = is_failed_runner_gate(ev);
+
+                if let Some(prev) = pending.take() {
+                    let confirmed_idx = finalize_cycle(prev, ev_ms, &mut counter, &mut cycles);
+                    if failed {
+                        pending = Some(PendingFailedGate {
+                            start_ms: gate_start_ms,
+                            last_work_end_ms: ev_ms,
+                            had_corrective_work: false,
+                            gate_agent: non_empty_str(&ev.agent),
+                            corrective_agent: None,
+                            corrective_model: None,
+                            chained_prev_cycle_idx: Some(confirmed_idx),
+                        });
+                    }
+                } else if failed {
+                    pending = Some(PendingFailedGate {
+                        start_ms: gate_start_ms,
+                        last_work_end_ms: ev_ms,
+                        had_corrective_work: false,
+                        gate_agent: non_empty_str(&ev.agent),
+                        corrective_agent: None,
+                        corrective_model: None,
+                        chained_prev_cycle_idx: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_pending(&mut pending, &mut counter, &mut cycles);
+    cycles
+}
+
+fn loop_summary_rank(loop_id: &str) -> u8 {
+    match loop_id {
+        LOOP_REVIEW_FEEDBACK => 0,
+        LOOP_CI_FIX => 1,
+        LOOP_CONFLICT_RESOLUTION => 2,
+        LOOP_LOCAL_CHECK_RETRY => 3,
+        _ => 4,
+    }
+}
+
+fn classify_visit_pass(
+    started_ms: i64,
+    ended_ms: i64,
+    is_post_merge: bool,
+    pre_claim_limit_ms: Option<i64>,
+    overlays: &[LoopOverlay],
+) -> (SpanPassKind, Option<String>, Option<u32>) {
+    if is_post_merge {
+        return (SpanPassKind::FirstPass, None, None);
+    }
+    if let Some(claim_ms) = pre_claim_limit_ms
+        && ended_ms <= claim_ms
+        && started_ms < claim_ms
+    {
+        return (SpanPassKind::PreClaim, None, None);
+    }
+
+    // Check backward loops first, then surviving intra-phase loops.
+    for target_kind in [SpanPassKind::BackwardLoop, SpanPassKind::IntraPhaseLoop] {
+        let mut best: Option<(u64, &LoopOverlay)> = None;
+        for ov in overlays.iter().filter(|o| o.pass_kind == target_kind) {
+            if started_ms == ended_ms {
+                if started_ms >= ov.interval.start_ms && started_ms < ov.interval.end_ms {
+                    return (ov.pass_kind, Some(ov.loop_id.clone()), Some(ov.loop_cycle));
+                }
+            } else if let Some(overlap) = Interval::new(
+                started_ms.max(ov.interval.start_ms),
+                ended_ms.min(ov.interval.end_ms),
+            ) {
+                let dur = overlap.duration_ms();
+                if best.is_none_or(|(best_dur, _)| dur > best_dur) {
+                    best = Some((dur, ov));
+                }
+            }
+        }
+        if let Some((_, ov)) = best {
+            return (ov.pass_kind, Some(ov.loop_id.clone()), Some(ov.loop_cycle));
+        }
+    }
+
+    (SpanPassKind::FirstPass, None, None)
+}
+
+fn active_loop_at(
+    ts_ms: i64,
+    overlays: &[LoopOverlay],
+    loop_cycles: &[WorkflowLoopCycleItem],
+    preferred_loop_id: Option<&str>,
+) -> (Option<String>, Option<u32>) {
+    if let Some(pref) = preferred_loop_id {
+        // Prefer half-open `[start, end)` match so back-to-back cycles at the exact boundary
+        // millisecond map to the newly opened cycle rather than the just-closed one.
+        if let Some(cycle) = loop_cycles.iter().find(|c| {
+            c.loop_id == pref
+                && ts_ms >= c.started_at.timestamp_millis()
+                && ts_ms < c.ended_at.timestamp_millis()
+        }) {
+            return (Some(cycle.loop_id.clone()), Some(cycle.cycle_number));
+        }
+        // Fallback to inclusive end (for closing events such as `local_checks -> local_checks`
+        // emitted on the completing gate timestamp, or 0ms open cycles).
+        if let Some(cycle) = loop_cycles.iter().rev().find(|c| {
+            c.loop_id == pref
+                && ts_ms >= c.started_at.timestamp_millis()
+                && ts_ms <= c.ended_at.timestamp_millis()
+        }) {
+            return (Some(cycle.loop_id.clone()), Some(cycle.cycle_number));
+        }
+    }
+    for target_kind in [SpanPassKind::BackwardLoop, SpanPassKind::IntraPhaseLoop] {
+        if let Some(ov) = overlays.iter().find(|o| {
+            o.pass_kind == target_kind && ts_ms >= o.interval.start_ms && ts_ms < o.interval.end_ms
+        }) {
+            return (Some(ov.loop_id.clone()), Some(ov.loop_cycle));
+        }
+    }
+    (None, None)
+}
+
+fn classify_transition_edge(
+    descriptor: Option<&TopologyDescriptor>,
+    observed_ordinals: &BTreeMap<String, u32>,
+    from_node: &str,
+    to_node: &str,
+    occurred_ms: i64,
+    overlays: &[LoopOverlay],
+    loop_cycles: &[WorkflowLoopCycleItem],
+) -> (TopologyEdgeKind, Option<String>, Option<u32>) {
+    if let Some(desc) = descriptor
+        && let Some(edge_desc) = desc
+            .edges
+            .iter()
+            .find(|e| e.from == from_node && e.to == to_node)
+    {
+        let (loop_id, loop_cycle) = if let Some(expected_lid) = edge_desc.loop_id.as_deref() {
+            let (matched_id, matched_cycle) =
+                active_loop_at(occurred_ms, overlays, loop_cycles, Some(expected_lid));
+            (
+                matched_id.or_else(|| Some(expected_lid.to_string())),
+                matched_cycle,
+            )
+        } else {
+            (None, None)
+        };
+        return (edge_desc.kind, loop_id, loop_cycle);
+    }
+
+    if to_node == "human_gate" {
+        return (TopologyEdgeKind::Escalation, None, None);
+    }
+    if from_node == to_node {
+        let (lid, lcyc) = active_loop_at(
+            occurred_ms,
+            overlays,
+            loop_cycles,
+            (to_node == "local_checks").then_some(LOOP_LOCAL_CHECK_RETRY),
+        );
+        return (TopologyEdgeKind::IntraPhaseLoop, lid, lcyc);
+    }
+    let rework_loop_id = |node_id: &str| -> Option<&'static str> {
+        match node_id {
+            "feedback" => Some(LOOP_REVIEW_FEEDBACK),
+            "ci_fix" => Some(LOOP_CI_FIX),
+            "conflict_resolution" => Some(LOOP_CONFLICT_RESOLUTION),
+            _ => None,
+        }
+    };
+    if let Some(lid) = rework_loop_id(to_node).or_else(|| rework_loop_id(from_node)) {
+        let (matched_id, matched_cycle) =
+            active_loop_at(occurred_ms, overlays, loop_cycles, Some(lid));
+        return (
+            TopologyEdgeKind::BackwardLoop,
+            matched_id.or_else(|| Some(lid.to_string())),
+            matched_cycle,
+        );
+    }
+
+    let ordinal_of = |node_id: &str| -> Option<u32> {
+        descriptor
+            .and_then(|d| d.nodes.iter().find(|n| n.id == node_id).map(|n| n.ordinal))
+            .or_else(|| observed_ordinals.get(node_id).copied())
+    };
+    if let (Some(from_ord), Some(to_ord)) = (ordinal_of(from_node), ordinal_of(to_node))
+        && to_ord < from_ord
+    {
+        let (lid, lcyc) = active_loop_at(occurred_ms, overlays, loop_cycles, None);
+        return (TopologyEdgeKind::BackwardLoop, lid, lcyc);
+    }
+
+    (TopologyEdgeKind::Forward, None, None)
+}
+
+#[derive(Debug, Clone)]
+struct OpenStageVisit {
+    node_id: String,
+    stage: Option<StageId>,
+    owning_write_stage: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    started_ms: i64,
+    last_event_ms: i64,
+    active_intervals: Vec<Interval>,
+    ai_credits: f64,
+    has_copilot_completed: bool,
+    had_failed_gate: bool,
+    retry_transition_emitted: bool,
+    is_post_merge: bool,
+}
+
+fn finalize_open_visit(
+    visit: OpenStageVisit,
+    close_ms: i64,
+    pre_claim_limit_ms: Option<i64>,
+    overlays: &[LoopOverlay],
+) -> WorkflowStageExecutionRecord {
+    let ended_ms = close_ms.max(visit.started_ms);
+    let clamped_active: Vec<Interval> = visit
+        .active_intervals
+        .into_iter()
+        .filter_map(|iv| iv.clamp(visit.started_ms, ended_ms))
+        .collect();
+    let merged_active = merge_intervals(clamped_active);
+    let active_duration_ms = sum_intervals_ms(&merged_active);
+    let wall_clock_ms = (ended_ms - visit.started_ms).cast_unsigned();
+    let (pass_kind, loop_id, loop_cycle) = classify_visit_pass(
+        visit.started_ms,
+        ended_ms,
+        visit.is_post_merge,
+        pre_claim_limit_ms,
+        overlays,
+    );
+
+    WorkflowStageExecutionRecord {
+        visit_index: 0,
+        node_id: visit.node_id,
+        stage: visit.stage,
+        agent: visit.agent,
+        model: visit.model,
+        pass_kind,
+        loop_id,
+        loop_cycle,
+        started_at: ms_to_dt(visit.started_ms),
+        ended_at: ms_to_dt(ended_ms),
+        wall_clock_ms,
+        active_duration_ms,
+        ai_credits: visit.ai_credits,
+    }
+}
+
+fn record_milestone_visit(
+    node_id: &str,
+    ts_ms: i64,
+    agent: Option<String>,
+    pre_claim_limit_ms: Option<i64>,
+    overlays: &[LoopOverlay],
+) -> WorkflowStageExecutionRecord {
+    let (pass_kind, loop_id, loop_cycle) =
+        classify_visit_pass(ts_ms, ts_ms, false, pre_claim_limit_ms, overlays);
+    WorkflowStageExecutionRecord {
+        visit_index: 0,
+        node_id: node_id.to_string(),
+        stage: None,
+        agent,
+        model: None,
+        pass_kind,
+        loop_id,
+        loop_cycle,
+        started_at: ms_to_dt(ts_ms),
+        ended_at: ms_to_dt(ts_ms),
+        wall_clock_ms: 0,
+        active_duration_ms: 0,
+        ai_credits: 0.0,
+    }
+}
+
+pub(crate) fn attribute_unit_with_waits(
+    workflow: &WorkflowId,
+    runner_events: &[LogRecord],
+    pre_claim_limit_ms: Option<i64>,
+    merged_ms: Option<i64>,
+    terminal_ms: Option<i64>,
+    window_end_ms: i64,
+    waits: &ResolvedWaitIntervals,
+) -> AttributedUnitDetails {
+    let descriptor = builtin_topology_descriptor(workflow);
+    let is_feature_delivery = workflow.as_str() == DEFAULT_WORKFLOW;
+    let is_security_review = workflow.as_str() == SECURITY_REVIEW_WORKFLOW;
+
+    // 1. Attribute loop cycles (backward and intra-phase).
+    let mut raw_loops: Vec<RawLoopCycle> = Vec::new();
+    if is_feature_delivery {
+        raw_loops.extend(attribute_feature_delivery_backward_loops(
+            runner_events,
+            pre_claim_limit_ms,
+            terminal_ms,
+            window_end_ms,
+        ));
+        raw_loops.extend(attribute_feature_delivery_intra_phase_loops(
+            runner_events,
+            pre_claim_limit_ms,
+            terminal_ms,
+            window_end_ms,
+        ));
+    }
+
+    let mut loop_cycles: Vec<WorkflowLoopCycleItem> = raw_loops
+        .into_iter()
+        .map(|raw| {
+            let ended_ms = raw.ended_ms.max(raw.started_ms);
+            let active_in_loop: Vec<Interval> = waits
+                .active
+                .iter()
+                .copied()
+                .filter_map(|iv| iv.clamp(raw.started_ms, ended_ms))
+                .collect();
+            let active_duration_ms = sum_intervals_ms(&active_in_loop);
+            let wall_clock_ms = (ended_ms - raw.started_ms).cast_unsigned();
+            WorkflowLoopCycleItem {
+                loop_id: raw.loop_id,
+                loop_kind: raw.loop_kind,
+                cycle_number: raw.cycle_number,
+                trigger_node: raw.trigger_node,
+                return_node: raw.return_node,
+                agent: raw.agent,
+                model: raw.model,
+                started_at: ms_to_dt(raw.started_ms),
+                ended_at: ms_to_dt(ended_ms),
+                wall_clock_ms,
+                active_duration_ms,
+            }
+        })
+        .collect();
+
+    loop_cycles.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.ended_at.cmp(&b.ended_at))
+            .then_with(|| a.loop_id.cmp(&b.loop_id))
+            .then_with(|| a.cycle_number.cmp(&b.cycle_number))
+    });
+
+    // 2. Summarize loop counts & breakdown.
+    let mut backward_loop_cycles: u32 = 0;
+    let mut intra_phase_loop_cycles: u32 = 0;
+    let mut grouped_loops: BTreeMap<(String, TopologyLoopKind), (u32, u64)> = BTreeMap::new();
+    for cycle in &loop_cycles {
+        match cycle.loop_kind {
+            TopologyLoopKind::Backward => {
+                backward_loop_cycles = backward_loop_cycles.saturating_add(1);
+            }
+            TopologyLoopKind::IntraPhase => {
+                intra_phase_loop_cycles = intra_phase_loop_cycles.saturating_add(1);
+            }
+        }
+        let entry = grouped_loops
+            .entry((cycle.loop_id.clone(), cycle.loop_kind))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(cycle.wall_clock_ms);
+    }
+    let mut loop_breakdown: Vec<IssueLoopSummary> = grouped_loops
+        .into_iter()
+        .map(
+            |((loop_id, kind), (cycles, wall_clock_ms))| IssueLoopSummary {
+                loop_id,
+                kind,
+                cycles,
+                wall_clock_ms,
+            },
+        )
+        .collect();
+    loop_breakdown.sort_by(|a, b| {
+        loop_summary_rank(&a.loop_id)
+            .cmp(&loop_summary_rank(&b.loop_id))
+            .then_with(|| a.loop_id.cmp(&b.loop_id))
+    });
+
+    // 3. Build post-claim loop overlays for stage-visit & transition tagging.
+    let overlay_floor_ms = pre_claim_limit_ms.unwrap_or(i64::MIN);
+    let overlays = build_post_claim_loop_overlays(&loop_cycles, overlay_floor_ms, window_end_ms);
+
+    // 4. Walk runner events to derive stage/gate/milestone visits and directed transitions.
+    let mut stage_executions: Vec<WorkflowStageExecutionRecord> = Vec::new();
+    let mut transitions: Vec<WorkflowTransitionItem> = Vec::new();
+    let mut observed_ordinals: BTreeMap<String, u32> = BTreeMap::new();
+    let mut next_observed_ordinal: u32 = 10;
+
+    let mut current_visit: Option<OpenStageVisit> = None;
+    let mut last_node_id: Option<String> = None;
+    let mut claim_recorded = false;
+    let mut merge_recorded = false;
+    let mut finding_filing_recorded = false;
+
+    // Optional model hints from `security_review.started`.
+    let mut security_scan_model: Option<String> = None;
+    let mut security_verify_model: Option<String> = None;
+
+    let mut register_observed = |node_id: &str, ordinals: &mut BTreeMap<String, u32>| {
+        if !ordinals.contains_key(node_id) {
+            ordinals.insert(node_id.to_string(), next_observed_ordinal);
+            next_observed_ordinal = next_observed_ordinal.saturating_add(10);
+        }
+    };
+
+    let emit_transition = |transitions: &mut Vec<WorkflowTransitionItem>,
+                           ordinals: &BTreeMap<String, u32>,
+                           from_node: &str,
+                           to_node: &str,
+                           occurred_ms: i64,
+                           agent: Option<String>,
+                           model: Option<String>| {
+        let (edge_kind, loop_id, loop_cycle) = classify_transition_edge(
+            descriptor.as_ref(),
+            ordinals,
+            from_node,
+            to_node,
+            occurred_ms,
+            &overlays,
+            &loop_cycles,
+        );
+        transitions.push(WorkflowTransitionItem {
+            transition_index: 0,
+            from_node: from_node.to_string(),
+            to_node: to_node.to_string(),
+            edge_kind,
+            loop_id,
+            loop_cycle,
+            agent,
+            model,
+            occurred_at: ms_to_dt(occurred_ms),
+        });
+    };
+
+    let ensure_merge_milestone = |current_visit: &mut Option<OpenStageVisit>,
+                                  last_node_id: &mut Option<String>,
+                                  merge_recorded: &mut bool,
+                                  stage_executions: &mut Vec<WorkflowStageExecutionRecord>,
+                                  transitions: &mut Vec<WorkflowTransitionItem>,
+                                  ordinals: &BTreeMap<String, u32>,
+                                  at_ms: i64,
+                                  agent: Option<String>| {
+        if *merge_recorded {
+            return;
+        }
+        if let Some(prev) = current_visit.take() {
+            let close_at = if prev.is_post_merge {
+                prev.last_event_ms
+            } else {
+                at_ms
+            };
+            stage_executions.push(finalize_open_visit(
+                prev,
+                close_at,
+                pre_claim_limit_ms,
+                &overlays,
+            ));
+        }
+        if let Some(prev_node) = last_node_id.as_deref()
+            && prev_node != "merge"
+        {
+            emit_transition(
+                transitions,
+                ordinals,
+                prev_node,
+                "merge",
+                at_ms,
+                agent.clone(),
+                None,
+            );
+        }
+        stage_executions.push(record_milestone_visit(
+            "merge",
+            at_ms,
+            agent,
+            pre_claim_limit_ms,
+            &overlays,
+        ));
+        *last_node_id = Some("merge".to_string());
+        *merge_recorded = true;
+    };
+
+    for ev in runner_events {
+        let ev_ms = ev.ts.timestamp_millis();
+        let ev_agent = non_empty_str(&ev.agent);
+        let ev_model = non_empty_field(ev, "model");
+
+        if is_security_review {
+            match ev.event.as_str() {
+                SECURITY_REVIEW_STARTED => {
+                    security_scan_model = non_empty_field(ev, "scan_model");
+                    security_verify_model = non_empty_field(ev, "verify_model");
+                    continue;
+                }
+                SECURITY_REVIEW_SCAN_COMPLETED | SECURITY_REVIEW_VERIFY_COMPLETED => {
+                    let target_node = if ev.event == SECURITY_REVIEW_SCAN_COMPLETED {
+                        "security_scan"
+                    } else {
+                        "security_verify"
+                    };
+                    let fallback_model = if target_node == "security_scan" {
+                        security_scan_model.clone()
+                    } else {
+                        security_verify_model.clone()
+                    };
+                    let start_ms = event_start_ms(ev);
+                    let active_iv = Interval::new(start_ms, ev_ms);
+                    let credits = event_ai_credits(ev);
+
+                    register_observed(target_node, &mut observed_ordinals);
+                    if current_visit
+                        .as_ref()
+                        .is_none_or(|v| v.node_id != target_node)
+                    {
+                        if let Some(prev) = current_visit.take() {
+                            stage_executions
+                                .push(finalize_open_visit(prev, start_ms, None, &overlays));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != target_node
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                target_node,
+                                start_ms,
+                                ev_agent.clone(),
+                                fallback_model.clone(),
+                            );
+                        }
+                        current_visit = Some(OpenStageVisit {
+                            node_id: target_node.to_string(),
+                            stage: StageId::new(target_node).ok(),
+                            owning_write_stage: None,
+                            agent: ev_agent,
+                            model: fallback_model,
+                            started_ms: start_ms,
+                            last_event_ms: ev_ms,
+                            active_intervals: active_iv.into_iter().collect(),
+                            ai_credits: credits,
+                            has_copilot_completed: false,
+                            had_failed_gate: false,
+                            retry_transition_emitted: false,
+                            is_post_merge: false,
+                        });
+                        last_node_id = Some(target_node.to_string());
+                    } else if let Some(cur) = &mut current_visit {
+                        cur.started_ms = cur.started_ms.min(start_ms);
+                        cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                        if !cur.has_copilot_completed {
+                            if let Some(iv) = active_iv {
+                                cur.active_intervals.push(iv);
+                            }
+                            cur.ai_credits += credits;
+                        }
+                        if cur.model.is_none() {
+                            cur.model = fallback_model;
+                        }
+                    }
+                    continue;
+                }
+                SECURITY_REVIEW_FINDING_FILED
+                | SECURITY_REVIEW_FINDING_DEDUPLICATED
+                | SECURITY_REVIEW_FINDING_RATE_LIMITED
+                | SECURITY_REVIEW_FILING_BLOCKED => {
+                    if !finding_filing_recorded {
+                        if let Some(prev) = current_visit.take() {
+                            stage_executions
+                                .push(finalize_open_visit(prev, ev_ms, None, &overlays));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != "finding_filing"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                "finding_filing",
+                                ev_ms,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                        stage_executions.push(record_milestone_visit(
+                            "finding_filing",
+                            ev_ms,
+                            ev_agent,
+                            None,
+                            &overlays,
+                        ));
+                        last_node_id = Some("finding_filing".to_string());
+                        finding_filing_recorded = true;
+                    }
+                    continue;
+                }
+                SECURITY_REVIEW_COMPLETED | SECURITY_REVIEW_FAILED => {
+                    let filed_count = ev
+                        .fields
+                        .get("filed_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if ev.event == SECURITY_REVIEW_COMPLETED
+                        && filed_count > 0
+                        && !finding_filing_recorded
+                    {
+                        if let Some(prev) = current_visit.take() {
+                            stage_executions
+                                .push(finalize_open_visit(prev, ev_ms, None, &overlays));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != "finding_filing"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                "finding_filing",
+                                ev_ms,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                        stage_executions.push(record_milestone_visit(
+                            "finding_filing",
+                            ev_ms,
+                            ev_agent,
+                            None,
+                            &overlays,
+                        ));
+                        last_node_id = Some("finding_filing".to_string());
+                        finding_filing_recorded = true;
+                    } else if let Some(prev) = current_visit.take() {
+                        stage_executions.push(finalize_open_visit(prev, ev_ms, None, &overlays));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        match ev.event.as_str() {
+            events::WORK_CLAIMED if is_feature_delivery => {
+                if is_pr_review_claim(ev) {
+                    let queue_wait = ev
+                        .fields
+                        .get(event_fields::QUEUE_WAIT_MS)
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if queue_wait > 0 {
+                        let q_start =
+                            ev_ms.saturating_sub(i64::try_from(queue_wait).unwrap_or(i64::MAX));
+                        if let Some(prev) = current_visit.take() {
+                            let close_at = q_start.max(prev.started_ms);
+                            stage_executions.push(finalize_open_visit(
+                                prev,
+                                close_at,
+                                pre_claim_limit_ms,
+                                &overlays,
+                            ));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != "review_queue"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                "review_queue",
+                                q_start,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                        emit_transition(
+                            &mut transitions,
+                            &observed_ordinals,
+                            "review_queue",
+                            "review",
+                            ev_ms,
+                            ev_agent.clone(),
+                            None,
+                        );
+                    } else {
+                        if let Some(prev) = current_visit.take() {
+                            stage_executions.push(finalize_open_visit(
+                                prev,
+                                ev_ms,
+                                pre_claim_limit_ms,
+                                &overlays,
+                            ));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != "review"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                "review",
+                                ev_ms,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                    }
+                    current_visit = Some(OpenStageVisit {
+                        node_id: "review".to_string(),
+                        stage: Some(StageId::from(Stage::Review)),
+                        owning_write_stage: None,
+                        agent: ev_agent,
+                        model: None,
+                        started_ms: ev_ms,
+                        last_event_ms: ev_ms,
+                        active_intervals: Vec::new(),
+                        ai_credits: 0.0,
+                        has_copilot_completed: false,
+                        had_failed_gate: false,
+                        retry_transition_emitted: false,
+                        is_post_merge: false,
+                    });
+                    last_node_id = Some("review".to_string());
+                } else if !claim_recorded {
+                    claim_recorded = true;
+                    stage_executions.push(record_milestone_visit(
+                        "claim",
+                        ev_ms,
+                        ev_agent,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                    last_node_id = Some("claim".to_string());
+                }
+            }
+            events::STAGE_TRANSITION => {
+                let Some(to) = ev.fields.get("to").and_then(Value::as_str) else {
+                    continue;
+                };
+                let explicit_from = ev.fields.get("from").and_then(Value::as_str);
+                register_observed(to, &mut observed_ordinals);
+                if let Some(f) = explicit_from {
+                    register_observed(f, &mut observed_ordinals);
+                }
+
+                let is_post_merge = is_feature_delivery
+                    && (to == "followup" || terminal_ms.is_some_and(|t| ev_ms > t));
+                if is_post_merge && let Some(m_ms) = merged_ms {
+                    ensure_merge_milestone(
+                        &mut current_visit,
+                        &mut last_node_id,
+                        &mut merge_recorded,
+                        &mut stage_executions,
+                        &mut transitions,
+                        &observed_ordinals,
+                        m_ms,
+                        ev_agent.clone(),
+                    );
+                }
+
+                // Avoid spurious self-loop when already inside `to` without an explicit `from == to`.
+                if current_visit.as_ref().is_some_and(|v| v.node_id == to)
+                    && explicit_from != Some(to)
+                {
+                    if let Some(cur) = &mut current_visit {
+                        if cur.agent.is_none() {
+                            cur.agent = ev_agent;
+                        }
+                        cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                    }
+                    continue;
+                }
+
+                if let Some(prev) = current_visit.take() {
+                    let close_at = if !prev.is_post_merge && is_post_merge {
+                        terminal_ms.unwrap_or(ev_ms)
+                    } else {
+                        ev_ms
+                    };
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        close_at,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+
+                let from_node = if explicit_from == Some(to) && last_node_id.as_deref() == Some(to)
+                {
+                    Some(to.to_string())
+                } else {
+                    last_node_id
+                        .clone()
+                        .or_else(|| explicit_from.map(str::to_string))
+                };
+                if let Some(from) = from_node
+                    && (from != to || explicit_from == Some(to))
+                {
+                    emit_transition(
+                        &mut transitions,
+                        &observed_ordinals,
+                        &from,
+                        to,
+                        ev_ms,
+                        ev_agent.clone(),
+                        ev_model.clone(),
+                    );
+                }
+
+                if to == "finding_filing" && is_security_review {
+                    stage_executions.push(record_milestone_visit(
+                        "finding_filing",
+                        ev_ms,
+                        ev_agent,
+                        None,
+                        &overlays,
+                    ));
+                    finding_filing_recorded = true;
+                    last_node_id = Some("finding_filing".to_string());
+                } else {
+                    let default_model = if is_security_review {
+                        match to {
+                            "security_scan" => security_scan_model.clone(),
+                            "security_verify" => security_verify_model.clone(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    current_visit = Some(OpenStageVisit {
+                        node_id: to.to_string(),
+                        stage: StageId::new(to).ok(),
+                        owning_write_stage: is_write_stage(to).then(|| to.to_string()),
+                        agent: ev_agent,
+                        model: ev_model.or(default_model),
+                        started_ms: ev_ms,
+                        last_event_ms: ev_ms,
+                        active_intervals: Vec::new(),
+                        ai_credits: 0.0,
+                        has_copilot_completed: false,
+                        had_failed_gate: false,
+                        retry_transition_emitted: false,
+                        is_post_merge,
+                    });
+                    last_node_id = Some(to.to_string());
+                }
+            }
+            events::COPILOT_COMPLETED => {
+                let start_ms = event_start_ms(ev);
+                let active_iv = Interval::new(start_ms, ev_ms);
+                let credits = event_ai_credits(ev);
+                let stage_str = ev.stage.as_ref().map(StageId::as_str);
+
+                if let Some(s) = stage_str {
+                    register_observed(s, &mut observed_ordinals);
+                }
+
+                // Corrective copilot execution during a `local_checks` retry stays inside the
+                // active `local_checks` visit for the same write stage so the topology graph
+                // preserves the `local_checks -> local_checks` intra-phase self-loop.
+                if is_feature_delivery
+                    && let Some(cur) = &mut current_visit
+                    && cur.node_id == "local_checks"
+                    && cur.owning_write_stage.as_deref() == stage_str
+                    && cur.had_failed_gate
+                {
+                    if !cur.retry_transition_emitted {
+                        emit_transition(
+                            &mut transitions,
+                            &observed_ordinals,
+                            "local_checks",
+                            "local_checks",
+                            start_ms,
+                            ev_agent.clone(),
+                            ev_model.clone(),
+                        );
+                        cur.retry_transition_emitted = true;
+                    }
+                    if let Some(iv) = active_iv {
+                        cur.active_intervals.push(iv);
+                    }
+                    cur.started_ms = cur.started_ms.min(start_ms);
+                    cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                    cur.ai_credits += credits;
+                    if cur.agent.is_none() {
+                        cur.agent = ev_agent;
+                    }
+                    if cur.model.is_none() {
+                        cur.model = ev_model;
+                    }
+                    continue;
+                }
+
+                if let Some(s) = stage_str {
+                    let is_post_merge = is_feature_delivery
+                        && (s == "followup" || terminal_ms.is_some_and(|t| start_ms >= t));
+                    if is_post_merge && let Some(m_ms) = merged_ms {
+                        ensure_merge_milestone(
+                            &mut current_visit,
+                            &mut last_node_id,
+                            &mut merge_recorded,
+                            &mut stage_executions,
+                            &mut transitions,
+                            &observed_ordinals,
+                            m_ms,
+                            ev_agent.clone(),
+                        );
+                    }
+
+                    if current_visit.as_ref().is_none_or(|v| v.node_id != s) {
+                        if let Some(prev) = current_visit.take() {
+                            let close_at = if !prev.is_post_merge && is_post_merge {
+                                terminal_ms.unwrap_or(start_ms)
+                            } else {
+                                start_ms
+                            };
+                            stage_executions.push(finalize_open_visit(
+                                prev,
+                                close_at,
+                                pre_claim_limit_ms,
+                                &overlays,
+                            ));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != s
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                s,
+                                start_ms,
+                                ev_agent.clone(),
+                                ev_model.clone(),
+                            );
+                        }
+                        current_visit = Some(OpenStageVisit {
+                            node_id: s.to_string(),
+                            stage: ev.stage.clone(),
+                            owning_write_stage: is_write_stage(s).then(|| s.to_string()),
+                            agent: ev_agent.clone(),
+                            model: ev_model.clone(),
+                            started_ms: start_ms,
+                            last_event_ms: ev_ms,
+                            active_intervals: Vec::new(),
+                            ai_credits: 0.0,
+                            has_copilot_completed: false,
+                            had_failed_gate: false,
+                            retry_transition_emitted: false,
+                            is_post_merge,
+                        });
+                        last_node_id = Some(s.to_string());
+                    }
+
+                    if let Some(cur) = &mut current_visit {
+                        if let Some(iv) = active_iv {
+                            cur.active_intervals.push(iv);
+                        }
+                        cur.started_ms = cur.started_ms.min(start_ms);
+                        cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                        cur.ai_credits += credits;
+                        cur.has_copilot_completed = true;
+                        if cur.agent.is_none() {
+                            cur.agent = ev_agent;
+                        }
+                        if cur.model.is_none() {
+                            cur.model = ev_model;
+                        }
+                    }
+                } else if let Some(cur) = &mut current_visit {
+                    if let Some(iv) = active_iv {
+                        cur.active_intervals.push(iv);
+                    }
+                    cur.started_ms = cur.started_ms.min(start_ms);
+                    cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                    cur.ai_credits += credits;
+                    cur.has_copilot_completed = true;
+                    if cur.model.is_none() {
+                        cur.model = ev_model;
+                    }
+                }
+            }
+            events::COMMAND_COMPLETED => {
+                let source = ev
+                    .fields
+                    .get(event_fields::SOURCE)
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !is_active_command_source(source) {
+                    continue;
+                }
+                let start_ms = event_start_ms(ev);
+                let active_iv = Interval::new(start_ms, ev_ms);
+                let failed_gate = is_failed_runner_gate(ev);
+
+                if is_feature_delivery {
+                    let is_post_merge = terminal_ms.is_some_and(|t| start_ms >= t)
+                        || ev.stage.as_ref().is_some_and(|s| s.as_str() == "followup");
+                    if is_post_merge {
+                        if let Some(cur) = &mut current_visit {
+                            if let Some(iv) = active_iv {
+                                cur.active_intervals.push(iv);
+                            }
+                            cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                        }
+                        continue;
+                    }
+
+                    let owning_write = ev
+                        .stage
+                        .as_ref()
+                        .map(StageId::as_str)
+                        .filter(|s| is_write_stage(s))
+                        .map(str::to_string)
+                        .or_else(|| {
+                            current_visit
+                                .as_ref()
+                                .and_then(|v| v.owning_write_stage.clone())
+                        });
+
+                    if let Some(cur) = &mut current_visit
+                        && cur.node_id == "local_checks"
+                        && (owning_write.is_none() || cur.owning_write_stage == owning_write)
+                    {
+                        if cur.had_failed_gate
+                            && !cur.retry_transition_emitted
+                            && source == "runner_gate"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                "local_checks",
+                                "local_checks",
+                                start_ms,
+                                ev_agent.clone(),
+                                cur.model.clone(),
+                            );
+                        }
+                        if let Some(iv) = active_iv {
+                            cur.active_intervals.push(iv);
+                        }
+                        cur.started_ms = cur.started_ms.min(start_ms);
+                        cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                        if failed_gate {
+                            cur.had_failed_gate = true;
+                            cur.retry_transition_emitted = false;
+                        } else if source == "runner_gate" {
+                            cur.had_failed_gate = false;
+                            cur.retry_transition_emitted = false;
+                        }
+                    } else {
+                        if let Some(prev) = current_visit.take() {
+                            stage_executions.push(finalize_open_visit(
+                                prev,
+                                start_ms,
+                                pre_claim_limit_ms,
+                                &overlays,
+                            ));
+                        }
+                        if let Some(prev_node) = last_node_id.as_deref()
+                            && prev_node != "local_checks"
+                        {
+                            emit_transition(
+                                &mut transitions,
+                                &observed_ordinals,
+                                prev_node,
+                                "local_checks",
+                                start_ms,
+                                ev_agent.clone(),
+                                None,
+                            );
+                        }
+                        current_visit = Some(OpenStageVisit {
+                            node_id: "local_checks".to_string(),
+                            stage: ev.stage.clone(),
+                            owning_write_stage: owning_write,
+                            agent: ev_agent,
+                            model: None,
+                            started_ms: start_ms,
+                            last_event_ms: ev_ms,
+                            active_intervals: active_iv.into_iter().collect(),
+                            ai_credits: 0.0,
+                            has_copilot_completed: false,
+                            had_failed_gate: failed_gate,
+                            retry_transition_emitted: false,
+                            is_post_merge: false,
+                        });
+                        last_node_id = Some("local_checks".to_string());
+                    }
+                } else if let Some(cur) = &mut current_visit {
+                    if let Some(iv) = active_iv {
+                        cur.active_intervals.push(iv);
+                    }
+                    cur.started_ms = cur.started_ms.min(start_ms);
+                    cur.last_event_ms = cur.last_event_ms.max(ev_ms);
+                }
+            }
+            events::PR_OPENED if is_feature_delivery => {
+                if let Some(prev) = current_visit.take() {
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        ev_ms,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+                if let Some(prev_node) = last_node_id.as_deref()
+                    && prev_node != "remote_ci"
+                {
+                    emit_transition(
+                        &mut transitions,
+                        &observed_ordinals,
+                        prev_node,
+                        "remote_ci",
+                        ev_ms,
+                        ev_agent,
+                        None,
+                    );
+                }
+                last_node_id = Some("remote_ci".to_string());
+            }
+            events::CI_RUN_COMPLETED if is_feature_delivery => {
+                if is_main_baseline_ci(ev) {
+                    continue;
+                }
+                let ci_iv = extract_ci_interval(ev);
+                // Ignore belated Tier 2 observations of an earlier commit that finished before
+                // the current active visit began.
+                if let (Some(cur), Some(iv)) = (&current_visit, ci_iv)
+                    && iv.end_ms <= cur.started_ms
+                {
+                    continue;
+                }
+                let ci_start = ci_iv.map_or(ev_ms, |iv| iv.start_ms);
+                if let Some(prev) = current_visit.take() {
+                    let close_at = ci_start.max(prev.started_ms);
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        close_at,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+                if let Some(prev_node) = last_node_id.as_deref()
+                    && prev_node != "remote_ci"
+                {
+                    emit_transition(
+                        &mut transitions,
+                        &observed_ordinals,
+                        prev_node,
+                        "remote_ci",
+                        ci_start,
+                        ev_agent,
+                        None,
+                    );
+                }
+                last_node_id = Some("remote_ci".to_string());
+            }
+            events::REVIEW_SUBMITTED if is_feature_delivery => {
+                if current_visit.as_ref().is_none_or(|v| v.node_id != "review") {
+                    if let Some(prev) = current_visit.take() {
+                        stage_executions.push(finalize_open_visit(
+                            prev,
+                            ev_ms,
+                            pre_claim_limit_ms,
+                            &overlays,
+                        ));
+                    }
+                    if let Some(prev_node) = last_node_id.as_deref()
+                        && prev_node != "review"
+                    {
+                        emit_transition(
+                            &mut transitions,
+                            &observed_ordinals,
+                            prev_node,
+                            "review",
+                            ev_ms,
+                            ev_agent.clone(),
+                            ev_model.clone(),
+                        );
+                    }
+                    last_node_id = Some("review".to_string());
+                } else if let Some(prev) = current_visit.take() {
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        ev_ms,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+            }
+            events::PR_HANDOFF_HUMAN_MERGE | events::ESCALATION_TRIGGERED
+                if is_feature_delivery =>
+            {
+                if let Some(prev) = current_visit.take() {
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        ev_ms,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+                if let Some(prev_node) = last_node_id.as_deref()
+                    && prev_node != "human_gate"
+                {
+                    emit_transition(
+                        &mut transitions,
+                        &observed_ordinals,
+                        prev_node,
+                        "human_gate",
+                        ev_ms,
+                        ev_agent,
+                        None,
+                    );
+                }
+                last_node_id = Some("human_gate".to_string());
+            }
+            events::PR_MERGED | events::PR_MERGED_RECONCILED if is_feature_delivery => {
+                ensure_merge_milestone(
+                    &mut current_visit,
+                    &mut last_node_id,
+                    &mut merge_recorded,
+                    &mut stage_executions,
+                    &mut transitions,
+                    &observed_ordinals,
+                    ev_ms,
+                    ev_agent,
+                );
+            }
+            events::ISSUE_COMPLETED | events::ISSUE_COMPLETED_RECONCILED if is_feature_delivery => {
+                if let Some(prev) = current_visit.take() {
+                    stage_executions.push(finalize_open_visit(
+                        prev,
+                        ev_ms,
+                        pre_claim_limit_ms,
+                        &overlays,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Reconciled GitHub merge milestone when no `pr.merged` runner event was captured.
+    if is_feature_delivery
+        && let Some(m_ms) = merged_ms
+        && !merge_recorded
+    {
+        ensure_merge_milestone(
+            &mut current_visit,
+            &mut last_node_id,
+            &mut merge_recorded,
+            &mut stage_executions,
+            &mut transitions,
+            &observed_ordinals,
+            m_ms,
+            None,
+        );
+    }
+
+    // Close any still-open stage visit cleanly.
+    if let Some(prev) = current_visit.take() {
+        let close_at = if prev.is_post_merge {
+            prev.last_event_ms
+        } else {
+            window_end_ms
+        };
+        stage_executions.push(finalize_open_visit(
+            prev,
+            close_at,
+            pre_claim_limit_ms,
+            &overlays,
+        ));
+    }
+
+    // 5. Append non-overlapping wait-node visits (`remote_ci`, `review_queue`, `human_gate`)
+    //    with `active_duration_ms == 0` per ADR 0017 §2.
+    if is_feature_delivery {
+        let mut raw_wait_spans: Vec<(PhaseBucket, Interval, Option<StageId>)> = Vec::new();
+        for &iv in &waits.ci {
+            raw_wait_spans.push((PhaseBucket::RemoteCiWait, iv, None));
+        }
+        for &iv in &waits.review_queue {
+            raw_wait_spans.push((PhaseBucket::PeerReviewQueueWait, iv, None));
+        }
+        for &iv in &waits.human {
+            raw_wait_spans.push((PhaseBucket::HumanWait, iv, None));
+        }
+        let split_waits = split_spans_with_pass_kind(
+            raw_wait_spans,
+            pre_claim_limit_ms.unwrap_or(i64::MIN),
+            window_end_ms,
+            &loop_cycles,
+        );
+        for span in split_waits {
+            let node_id = match span.bucket {
+                PhaseBucket::RemoteCiWait => "remote_ci",
+                PhaseBucket::PeerReviewQueueWait => "review_queue",
+                PhaseBucket::HumanWait => "human_gate",
+                _ => continue,
+            };
+            stage_executions.push(WorkflowStageExecutionRecord {
+                visit_index: 0,
+                node_id: node_id.to_string(),
+                stage: None,
+                agent: None,
+                model: None,
+                pass_kind: span.pass_kind.unwrap_or(SpanPassKind::FirstPass),
+                loop_id: span.loop_id,
+                loop_cycle: span.loop_cycle,
+                started_at: span.start_at,
+                ended_at: span.end_at,
+                wall_clock_ms: span.duration_ms,
+                active_duration_ms: 0,
+                ai_credits: 0.0,
+            });
+        }
+    }
+
+    // 6. Deterministic sort and sequential 0-based index assignment.
+    stage_executions.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.ended_at.cmp(&b.ended_at))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    for (idx, rec) in stage_executions.iter_mut().enumerate() {
+        rec.visit_index = u32::try_from(idx).unwrap_or(u32::MAX);
+    }
+
+    transitions.sort_by_key(|t| t.occurred_at);
+    for (idx, tr) in transitions.iter_mut().enumerate() {
+        tr.transition_index = u32::try_from(idx).unwrap_or(u32::MAX);
+    }
+
+    AttributedUnitDetails {
+        stage_executions,
+        transitions,
+        loop_cycles,
+        loop_breakdown,
+        backward_loop_cycles,
+        intra_phase_loop_cycles,
+    }
+}
+
+/// Pure, deterministic workflow-unit attribution engine supporting both `issue`
+/// (`feature_delivery`) and `workflow_run` (`security_review` / custom) units (ADR 0017 §2).
+///
+/// Derives per-node `wall_clock_ms` and `active_duration_ms`, directed node-to-node transitions
+/// (linking `stage.transition.from == null` to the most recent prior node in the trace), and
+/// mutually non-overlapping backward (`review_feedback`, `ci_fix`, `conflict_resolution`) and
+/// intra-phase (`local_check_retry`) loop cycles.
+#[must_use]
+pub fn attribute_workflow_unit(input: &WorkflowUnitAttributionInput) -> UnitTopologyProjection {
+    let mut runner_events = input.runner_events.clone();
+    runner_events.sort_by_key(|e| e.ts);
+
+    let mut github_events = input.github_events.clone();
+    github_events.sort_by_key(|e| e.occurred_at);
+
+    let has_runner_telemetry = !runner_events.is_empty();
+    let is_feature_delivery = input.workflow.as_str() == DEFAULT_WORKFLOW;
+    let is_security_review = input.workflow.as_str() == SECURITY_REVIEW_WORKFLOW;
+
+    let merged_ms = input.merged_at.map(|dt| dt.timestamp_millis());
+    let security_terminal_ms = is_security_review
+        .then(|| {
+            runner_events
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(
+                        e.event.as_str(),
+                        SECURITY_REVIEW_COMPLETED | SECURITY_REVIEW_FAILED
+                    )
+                })
+                .map(|e| e.ts.timestamp_millis())
+        })
+        .flatten();
+    let terminal_ms = input
+        .merged_at
+        .or(input.closed_at)
+        .map(|dt| dt.timestamp_millis())
+        .or(security_terminal_ms);
+
+    let latest_event_ms = runner_events
+        .last()
+        .map(|e| e.ts.timestamp_millis())
+        .into_iter()
+        .chain(
+            github_events
+                .last()
+                .map(|e| e.occurred_at.timestamp_millis()),
+        )
+        .max();
+
+    let Some(window_end_ms) = terminal_ms
+        .or_else(|| input.as_of.map(|dt| dt.timestamp_millis()))
+        .or(latest_event_ms)
+    else {
+        return UnitTopologyProjection {
+            repo: input.repo.clone(),
+            workflow: input.workflow.clone(),
+            unit_key: input.unit_key.clone(),
+            issue_number: input.issue_number,
+            has_runner_telemetry,
+            stage_executions: Vec::new(),
+            transitions: Vec::new(),
+            loop_cycles: Vec::new(),
+        };
+    };
+
+    let first_claimed_ms = if is_feature_delivery {
+        runner_events
+            .iter()
+            .find(|e| e.event == events::WORK_CLAIMED)
+            .map(|e| e.ts.timestamp_millis().min(window_end_ms))
+    } else {
+        None
+    };
+
+    let earliest_ms = runner_events
+        .first()
+        .map(|e| e.ts.timestamp_millis())
+        .into_iter()
+        .chain(
+            github_events
+                .first()
+                .map(|e| e.occurred_at.timestamp_millis()),
+        )
+        .min()
+        .unwrap_or(window_end_ms)
+        .min(window_end_ms);
+
+    let triage_end_ms = if is_feature_delivery {
+        github_events
+            .iter()
+            .find(|ev| {
+                ev.event_type.eq_ignore_ascii_case("unlabeled")
+                    && ev
+                        .label_name
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case("needs-triage"))
+            })
+            .map_or(earliest_ms, |ev| {
+                ev.occurred_at
+                    .timestamp_millis()
+                    .clamp(earliest_ms, first_claimed_ms.unwrap_or(window_end_ms))
+            })
+    } else {
+        earliest_ms
+    };
+
+    // Resolve non-overlapping active and wait intervals using the exact same precedence as
+    // `decompose_issue_timeline` (`active > human > review_queue > ci`).
+    let mut raw_active: Vec<Interval> = Vec::new();
+    let mut raw_ci: Vec<Interval> = Vec::new();
+    let mut raw_review_queue: Vec<Interval> = Vec::new();
+    let mut raw_human: Vec<Interval> = Vec::new();
+
+    for ev in &runner_events {
+        let ev_ms = ev.ts.timestamp_millis();
+        match ev.event.as_str() {
+            events::COPILOT_COMPLETED => {
+                if let Some(iv) = Interval::new(event_start_ms(ev), ev_ms)
+                    .and_then(|i| i.clamp(i64::MIN, window_end_ms))
+                {
+                    raw_active.push(iv);
+                }
+            }
+            events::COMMAND_COMPLETED => {
+                let source = ev
+                    .fields
+                    .get(event_fields::SOURCE)
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_active_command_source(source)
+                    && let Some(iv) = Interval::new(event_start_ms(ev), ev_ms)
+                        .and_then(|i| i.clamp(i64::MIN, window_end_ms))
+                {
+                    raw_active.push(iv);
+                }
+            }
+            events::CI_RUN_COMPLETED if is_feature_delivery => {
+                let ci_floor = first_claimed_ms.unwrap_or(earliest_ms);
+                if let Some(iv) =
+                    extract_ci_interval(ev).and_then(|i| i.clamp(ci_floor, window_end_ms))
+                {
+                    raw_ci.push(iv);
+                }
+            }
+            events::WORK_CLAIMED if is_feature_delivery && is_pr_review_claim(ev) => {
+                if let Some(wait_ms) = ev
+                    .fields
+                    .get(event_fields::QUEUE_WAIT_MS)
+                    .and_then(Value::as_u64)
+                {
+                    let start = ev_ms.saturating_sub(i64::try_from(wait_ms).unwrap_or(i64::MAX));
+                    if let Some(iv) = Interval::new(start, ev_ms)
+                        .and_then(|i| i.clamp(triage_end_ms, window_end_ms))
+                    {
+                        raw_review_queue.push(iv);
+                    }
+                }
+            }
+            events::PR_HANDOFF_HUMAN_MERGE if is_feature_delivery => {
+                let merge_end = merged_ms.map_or(window_end_ms, |m| m.min(window_end_ms));
+                if let Some(iv) = Interval::new(ev_ms, merge_end)
+                    .and_then(|i| i.clamp(triage_end_ms, window_end_ms))
+                {
+                    raw_human.push(iv);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if is_feature_delivery {
+        raw_human.extend(collect_human_label_intervals(
+            &github_events,
+            triage_end_ms,
+            window_end_ms,
+        ));
+    }
+
+    let active = merge_intervals(raw_active);
+    let human = subtract_intervals(&merge_intervals(raw_human), &active);
+    let mut claimed = merge_intervals([active.as_slice(), human.as_slice()].concat());
+    let review_queue = subtract_intervals(&merge_intervals(raw_review_queue), &claimed);
+    claimed = merge_intervals([claimed.as_slice(), review_queue.as_slice()].concat());
+    let ci = subtract_intervals(&merge_intervals(raw_ci), &claimed);
+
+    let waits = ResolvedWaitIntervals {
+        active,
+        human,
+        review_queue,
+        ci,
+    };
+
+    let details = attribute_unit_with_waits(
+        &input.workflow,
+        &runner_events,
+        first_claimed_ms,
+        merged_ms,
+        terminal_ms,
+        window_end_ms,
+        &waits,
+    );
+
+    UnitTopologyProjection {
+        repo: input.repo.clone(),
+        workflow: input.workflow.clone(),
+        unit_key: input.unit_key.clone(),
+        issue_number: input.issue_number,
+        has_runner_telemetry,
+        stage_executions: details.stage_executions,
+        transitions: details.transitions,
+        loop_cycles: details.loop_cycles,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,5 +3638,1508 @@ mod tests {
         let _ = WorkflowTransitionItem::schema();
         let _ = WorkflowLoopCycleItem::schema();
         let _ = UnitTopologyProjection::schema();
+    }
+
+    // ---------- ADR 0017 §2 attribution engine tests ----------
+
+    use crate::config::LogLevel;
+    use crate::telemetry::CorrelationContext;
+    use crate::telemetry_api::{TimelineDecompositionInput, decompose_issue_timeline};
+    use serde_json::{Map, json};
+
+    fn dt(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .expect("valid RFC3339 timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn base_corr(
+        agent: &str,
+        stage: Option<StageId>,
+        issue_number: Option<u64>,
+        pr_number: Option<u64>,
+    ) -> CorrelationContext {
+        CorrelationContext {
+            agent: agent.to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-433".to_string(),
+            stage,
+            issue_number,
+            pr_number,
+            ..Default::default()
+        }
+    }
+
+    fn ev(
+        event: &str,
+        corr: &CorrelationContext,
+        ts: &str,
+        fields: serde_json::Value,
+    ) -> LogRecord {
+        let map = match fields {
+            serde_json::Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        LogRecord::new(LogLevel::Info, event, corr, dt(ts), map)
+    }
+
+    fn gh_label(
+        id: &str,
+        issue_number: u64,
+        event_type: &str,
+        label_name: &str,
+        ts: &str,
+    ) -> StoredGitHubTimelineEvent {
+        StoredGitHubTimelineEvent {
+            repo: "octo/demo".to_string(),
+            entity_type: "issue".to_string(),
+            entity_number: issue_number,
+            github_event_id: id.to_string(),
+            event_type: event_type.to_string(),
+            actor: Some("maintainer".to_string()),
+            label_name: Some(label_name.to_string()),
+            pr_number: None,
+            merge_commit_sha: None,
+            state_reason: None,
+            occurred_at: dt(ts),
+        }
+    }
+
+    fn assert_timeline_invariants(b: &TimelinePhaseBreakdown) {
+        let seven_bucket_sum = b.pre_claim_triage_wait_ms
+            + b.pre_claim_backlog_wait_ms
+            + b.active_agent_execution_ms
+            + b.remote_ci_wait_ms
+            + b.peer_review_queue_wait_ms
+            + b.human_wait_ms
+            + b.unattributed_gap_ms;
+        if let Some(lt) = b.lead_time_ms {
+            assert_eq!(
+                seven_bucket_sum, lt,
+                "7-bucket Lead Time sum must equal lead_time_ms"
+            );
+        }
+
+        // All PhaseSpans must be sorted, mutually non-overlapping, have pass_kind, and sum to total tracked wall-clock.
+        for pair in b.spans.windows(2) {
+            assert!(
+                pair[0].end_at <= pair[1].start_at,
+                "overlapping PhaseSpans: {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for span in &b.spans {
+            assert!(
+                span.pass_kind.is_some(),
+                "PhaseSpan missing pass_kind: {span:?}"
+            );
+        }
+        let span_sum: u64 = b.spans.iter().map(|s| s.duration_ms).sum();
+        assert_eq!(span_sum, seven_bucket_sum);
+
+        let pre_claim_span_sum: u64 = b
+            .spans
+            .iter()
+            .filter(|s| s.pass_kind == Some(SpanPassKind::PreClaim))
+            .map(|s| s.duration_ms)
+            .sum();
+        assert_eq!(
+            pre_claim_span_sum + b.first_pass_ms + b.backward_loop_ms + b.intra_phase_loop_ms,
+            seven_bucket_sum,
+            "pre_claim + first_pass + backward_loop + intra_phase_loop must equal total tracked wall clock"
+        );
+
+        if let Some(ct) = b.cycle_time_ms {
+            assert_eq!(
+                b.first_pass_ms + b.backward_loop_ms + b.intra_phase_loop_ms,
+                ct,
+                "post-claim pass partition must equal cycle_time_ms"
+            );
+            let pre_claim_review_queue: u64 = b
+                .spans
+                .iter()
+                .filter(|s| {
+                    s.pass_kind == Some(SpanPassKind::PreClaim)
+                        && s.bucket == PhaseBucket::PeerReviewQueueWait
+                })
+                .map(|s| s.duration_ms)
+                .sum();
+            let post_claim_bucket_sum = b.active_agent_execution_ms
+                + b.remote_ci_wait_ms
+                + (b.peer_review_queue_wait_ms - pre_claim_review_queue)
+                + (b.human_wait_ms - b.pre_claim_human_wait_ms)
+                + b.unattributed_gap_ms;
+            assert_eq!(
+                post_claim_bucket_sum, ct,
+                "post-claim 5-bucket sum (minus pre-claim human/review wait) must equal cycle_time_ms"
+            );
+        }
+
+        // ADR 0018 Option A additive rework sub-totals identity.
+        assert_eq!(
+            b.rework_active_agent_execution_ms
+                + b.rework_remote_ci_wait_ms
+                + b.rework_peer_review_queue_wait_ms,
+            b.rework_ms,
+            "Option A rework sub-totals must sum identically to rework_ms"
+        );
+        assert!(b.rework_active_agent_execution_ms <= b.active_agent_execution_ms);
+        assert!(b.rework_remote_ci_wait_ms <= b.remote_ci_wait_ms);
+        assert!(b.rework_peer_review_queue_wait_ms <= b.peer_review_queue_wait_ms);
+        assert_eq!(b.rework_rounds, b.backward_loop_cycles);
+
+        // Backward loop cycles must be mutually non-overlapping with active_duration_ms <= wall_clock_ms.
+        let backward_cycles: Vec<&WorkflowLoopCycleItem> = b
+            .loop_cycles
+            .iter()
+            .filter(|c| c.loop_kind == TopologyLoopKind::Backward)
+            .collect();
+        for pair in backward_cycles.windows(2) {
+            assert!(
+                pair[0].ended_at <= pair[1].started_at,
+                "backward loop cycles overlap: {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for cycle in &b.loop_cycles {
+            assert!(cycle.active_duration_ms <= cycle.wall_clock_ms);
+        }
+        for exec in &b.stage_executions {
+            assert!(exec.active_duration_ms <= exec.wall_clock_ms);
+        }
+    }
+
+    #[test]
+    fn first_pass_approval_records_zero_loops_links_null_from_and_includes_test_validity_active() {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_claim = base_corr(author, None, Some(433), None);
+        let c_ready = base_corr(author, Some(Stage::Readiness.into()), Some(433), None);
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(433),
+            Some(501),
+        );
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(433), Some(501));
+        let c_follow = base_corr(author, Some(Stage::Followup.into()), Some(433), Some(501));
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_claim,
+                "2026-12-15T10:10:00Z",
+                json!({"tier": 3, "target_type": "issue"}),
+            ),
+            // `from: null` after claim -> must link `claim -> readiness`.
+            ev(
+                events::STAGE_TRANSITION,
+                &c_ready,
+                "2026-12-15T10:10:05Z",
+                json!({"from": null, "to": "readiness"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_ready,
+                "2026-12-15T10:11:05Z",
+                json!({"duration_ms": 60_000, "model": "claude-haiku-4.5", "ai_credits": 0.25}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_impl,
+                "2026-12-15T10:11:05Z",
+                json!({"from": "readiness", "to": "implementation"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:15:05Z",
+                json!({"duration_ms": 240_000, "model": "gemini-4-neon", "ai_credits": 1.75}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:16:05Z",
+                json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
+            ),
+            // ADR 0017 §2: `source == "test_validity"` counts toward active execution without triggering `local_check_retry`.
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:16:35Z",
+                json!({"source": "test_validity", "passed": true, "exit_code": 0, "duration_ms": 30_000}),
+            ),
+            ev(
+                events::PR_OPENED,
+                &c_impl,
+                "2026-12-15T10:16:40Z",
+                json!({}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:20:40Z",
+                json!({
+                    "branch_context": "pr",
+                    "ci_started_at": "2026-12-15T10:16:40Z",
+                    "ci_completed_at": "2026-12-15T10:20:40Z",
+                    "wait_ms": 240_000
+                }),
+            ),
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:22:40Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
+            ),
+            // Cross-agent `from: null` -> already inside `review`, must not emit duplicate self-loop.
+            ev(
+                events::STAGE_TRANSITION,
+                &c_rev,
+                "2026-12-15T10:22:41Z",
+                json!({"from": null, "to": "review"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_rev,
+                "2026-12-15T10:24:40Z",
+                json!({"duration_ms": 119_000, "model": "gpt-5.3-codex", "ai_credits": 0.9}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:24:40Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+            ev(
+                events::PR_MERGED,
+                &c_impl,
+                "2026-12-15T10:25:00Z",
+                json!({}),
+            ),
+            // Post-merge Stage 7 followup after `merged_at` (with `as_of` days later!).
+            ev(
+                events::STAGE_TRANSITION,
+                &c_follow,
+                "2026-12-15T10:25:05Z",
+                json!({"from": null, "to": "followup"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_follow,
+                "2026-12-15T10:27:05Z",
+                json!({"duration_ms": 120_000, "model": "claude-haiku-4.5", "ai_credits": 0.2}),
+            ),
+            ev(
+                events::ISSUE_COMPLETED,
+                &c_follow,
+                "2026-12-15T10:27:10Z",
+                json!({}),
+            ),
+        ];
+
+        let github_events = vec![gh_label(
+            "gh-triage",
+            433,
+            "unlabeled",
+            "needs-triage",
+            "2026-12-15T10:05:00Z",
+        )];
+
+        let breakdown = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:25:00Z")),
+            closed_at: Some(dt("2026-12-15T10:25:00Z")),
+            as_of: Some(dt("2026-12-17T10:25:00Z")),
+            runner_events: runner_events.clone(),
+            github_events: github_events.clone(),
+        });
+
+        assert_timeline_invariants(&breakdown);
+        assert_eq!(breakdown.lead_time_ms, Some(1_500_000)); // 25m
+        assert_eq!(breakdown.cycle_time_ms, Some(900_000)); // 15m (NOT extended by Stage 7!)
+        assert_eq!(breakdown.backward_loop_cycles, 0);
+        assert_eq!(breakdown.intra_phase_loop_cycles, 0);
+        assert_eq!(breakdown.backward_loop_ms, 0);
+        assert_eq!(breakdown.intra_phase_loop_ms, 0);
+        assert_eq!(breakdown.first_pass_ms, 900_000);
+        assert_eq!(breakdown.rework_ms, 0);
+        assert_eq!(breakdown.loop_cycles, Vec::new());
+        assert_eq!(breakdown.loop_breakdown, Vec::new());
+
+        // Active execution includes readiness (60s) + impl (240s) + runner_gate (60s) + test_validity (30s) + review (119s) = 509s.
+        assert_eq!(breakdown.active_agent_execution_ms, 509_000);
+        // Post-merge Stage 7 tracked orthogonally without extending pre-merge cycle_time_ms.
+        assert_eq!(breakdown.post_merge_agent_execution_ms, 120_000);
+
+        let followup = breakdown
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "followup")
+            .expect("followup recorded in stage_executions");
+        assert_eq!(followup.pass_kind, SpanPassKind::FirstPass);
+        assert_eq!(followup.wall_clock_ms, 125_000); // 10:25:05..10:27:10 (NOT days to as_of!)
+        assert_eq!(followup.active_duration_ms, 120_000);
+
+        let local_checks = breakdown
+            .stage_executions
+            .iter()
+            .find(|s| s.node_id == "local_checks")
+            .expect("local_checks visit");
+        assert_eq!(local_checks.active_duration_ms, 90_000); // 60s runner_gate + 30s test_validity
+
+        let edges: Vec<(&str, &str, TopologyEdgeKind)> = breakdown
+            .transitions
+            .iter()
+            .map(|t| (t.from_node.as_str(), t.to_node.as_str(), t.edge_kind))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![
+                ("claim", "readiness", TopologyEdgeKind::Forward),
+                ("readiness", "implementation", TopologyEdgeKind::Forward),
+                ("implementation", "local_checks", TopologyEdgeKind::Forward),
+                ("local_checks", "remote_ci", TopologyEdgeKind::Forward),
+                ("remote_ci", "review_queue", TopologyEdgeKind::Forward),
+                ("review_queue", "review", TopologyEdgeKind::Forward),
+                ("review", "merge", TopologyEdgeKind::Forward),
+                ("merge", "followup", TopologyEdgeKind::Forward),
+            ]
+        );
+
+        // `attribute_workflow_unit` produces matching stage_executions, transitions, and loop_cycles.
+        let projection = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-433".to_string(),
+            issue_number: Some(433),
+            merged_at: Some(dt("2026-12-15T10:25:00Z")),
+            closed_at: Some(dt("2026-12-15T10:25:00Z")),
+            as_of: Some(dt("2026-12-17T10:25:00Z")),
+            runner_events,
+            github_events,
+        });
+        assert!(projection.has_runner_telemetry);
+        assert_eq!(projection.stage_executions, breakdown.stage_executions);
+        assert_eq!(projection.transitions, breakdown.transitions);
+        assert_eq!(projection.loop_cycles, breakdown.loop_cycles);
+    }
+
+    #[test]
+    fn review_feedback_deduplicates_correlated_events_and_tracks_multi_round_cycles() {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(434),
+            Some(502),
+        );
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(434), Some(502));
+        let c_fb = base_corr(author, Some(Stage::Feedback.into()), Some(434), Some(502));
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:10:00Z",
+                json!({"duration_ms": 300_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:13:00Z",
+                json!({"wait_ms": 180_000}),
+            ),
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:15:00Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
+            ),
+            // Round 1: legacy `changes_requested` + correlated `retry.checked` + `stage.transition(from: null, to: "feedback")` + `copilot.completed(feedback)`
+            // MUST count as exactly ONE `review_feedback` cycle!
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:17:00Z",
+                json!({"verdict": "changes_requested"}),
+            ),
+            ev(
+                events::RETRY_CHECKED,
+                &c_fb,
+                "2026-12-15T10:17:05Z",
+                json!({"counter": "feedback", "current": 1, "limit": 3, "exceeded": false}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_fb,
+                "2026-12-15T10:18:00Z",
+                json!({"from": null, "to": "feedback"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:21:00Z",
+                json!({"duration_ms": 180_000, "model": "gemini-4-neon", "ai_credits": 1.1}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:23:00Z",
+                json!({"wait_ms": 120_000}),
+            ),
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:24:00Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 60_000}),
+            ),
+            // Round 2: closes cycle #1 at 10:26:00 and opens cycle #2 at 10:26:00.
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:26:00Z",
+                json!({"verdict": "REQUEST_CHANGES"}),
+            ),
+            ev(
+                events::RETRY_CHECKED,
+                &c_fb,
+                "2026-12-15T10:26:05Z",
+                json!({"counter": "feedback", "current": 2, "limit": 3, "exceeded": false}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_fb,
+                "2026-12-15T10:26:00Z",
+                json!({"from": null, "to": "feedback"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:28:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:30:00Z",
+                json!({"wait_ms": 120_000}),
+            ),
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:31:00Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 60_000}),
+            ),
+            // Final approval closes cycle #2 at 10:33:00.
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:33:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+        ];
+
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:35:00Z")),
+            closed_at: Some(dt("2026-12-15T10:35:00Z")),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.backward_loop_cycles, 2);
+        assert_eq!(b.rework_rounds, 2);
+        assert_eq!(b.intra_phase_loop_cycles, 0);
+        assert_eq!(b.loop_cycles.len(), 2);
+
+        assert_eq!(b.loop_cycles[0].loop_id, "review_feedback");
+        assert_eq!(b.loop_cycles[0].cycle_number, 1);
+        assert_eq!(b.loop_cycles[0].started_at, dt("2026-12-15T10:17:00Z"));
+        assert_eq!(b.loop_cycles[0].ended_at, dt("2026-12-15T10:26:00Z"));
+        assert_eq!(b.loop_cycles[0].wall_clock_ms, 540_000);
+        assert_eq!(b.loop_cycles[0].active_duration_ms, 180_000);
+        assert_eq!(b.loop_cycles[0].agent.as_deref(), Some(author));
+        assert_eq!(b.loop_cycles[0].model.as_deref(), Some("gemini-4-neon"));
+
+        assert_eq!(b.loop_cycles[1].loop_id, "review_feedback");
+        assert_eq!(b.loop_cycles[1].cycle_number, 2);
+        assert_eq!(b.loop_cycles[1].started_at, dt("2026-12-15T10:26:00Z"));
+        assert_eq!(b.loop_cycles[1].ended_at, dt("2026-12-15T10:33:00Z"));
+        assert_eq!(b.loop_cycles[1].wall_clock_ms, 420_000);
+        assert_eq!(b.loop_cycles[1].active_duration_ms, 120_000);
+
+        // Verify boundary transition at 10:26:00 mapped to cycle #2 (not cycle #1).
+        let round2_tr = b
+            .transitions
+            .iter()
+            .filter(|t| t.from_node == "review" && t.to_node == "feedback")
+            .collect::<Vec<_>>();
+        assert_eq!(round2_tr.len(), 2);
+        assert_eq!(round2_tr[0].loop_cycle, Some(1));
+        assert_eq!(round2_tr[1].loop_cycle, Some(2));
+
+        assert_eq!(
+            b.loop_breakdown,
+            vec![IssueLoopSummary {
+                loop_id: "review_feedback".to_string(),
+                kind: TopologyLoopKind::Backward,
+                cycles: 2,
+                wall_clock_ms: 960_000,
+            }]
+        );
+        assert_eq!(b.backward_loop_ms, 960_000);
+        // Option A rework sub-totals: active = 180s + 120s = 300s, ci = 120s + 120s = 240s, review_queue = 60s + 60s = 120s.
+        assert_eq!(b.rework_active_agent_execution_ms, 300_000);
+        assert_eq!(b.rework_remote_ci_wait_ms, 240_000);
+        assert_eq!(b.rework_peer_review_queue_wait_ms, 120_000);
+        assert_eq!(b.rework_ms, 660_000);
+    }
+
+    #[test]
+    fn ci_fix_and_conflict_resolution_loops_close_cleanly_without_contaminating_first_pass_review()
+    {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(435),
+            Some(503),
+        );
+        let c_ci = base_corr(author, Some(Stage::CiFix.into()), Some(435), Some(503));
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(435), Some(503));
+        let c_conf = base_corr(
+            author,
+            Some(Stage::ConflictResolution.into()),
+            Some(435),
+            Some(503),
+        );
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:10:00Z",
+                json!({"duration_ms": 300_000}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:13:00Z",
+                json!({"branch_context": "pr", "wait_ms": 180_000, "outcome": "failed"}),
+            ),
+            ev(
+                events::CI_FAILURE_CLASSIFIED,
+                &c_ci,
+                "2026-12-15T10:13:30Z",
+                json!({"category": "pr_regression"}),
+            ),
+            ev(
+                events::RETRY_CHECKED,
+                &c_ci,
+                "2026-12-15T10:13:35Z",
+                json!({"counter": "ci_fix", "current": 1}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_ci,
+                "2026-12-15T10:14:00Z",
+                json!({"from": "implementation", "to": "ci_fix"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_ci,
+                "2026-12-15T10:16:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            // Verification CI closes `ci_fix` at 10:19:00.
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_ci,
+                "2026-12-15T10:19:00Z",
+                json!({"branch_context": "pr", "wait_ms": 180_000, "outcome": "passed"}),
+            ),
+            // First-pass peer review (10:19..10:23) MUST be `FirstPass`, NOT `BackwardLoop`!
+            ev(
+                events::WORK_CLAIMED,
+                &c_rev,
+                "2026-12-15T10:21:00Z",
+                json!({"tier": 2, "target_type": "pr", "queue_wait_ms": 120_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_rev,
+                "2026-12-15T10:23:00Z",
+                json!({"duration_ms": 120_000, "model": "gpt-5.3-codex"}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:23:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+            // Stage 6 merge divergence triggers `conflict_resolution` at 10:24:00, verified by CI at 10:28:00.
+            ev(
+                events::RETRY_CHECKED,
+                &c_conf,
+                "2026-12-15T10:23:50Z",
+                json!({"counter": "stage6_merge_race", "current": 1}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_conf,
+                "2026-12-15T10:24:00Z",
+                json!({"from": null, "to": "conflict_resolution"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_conf,
+                "2026-12-15T10:26:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_conf,
+                "2026-12-15T10:28:00Z",
+                json!({"branch_context": "pr", "wait_ms": 120_000, "outcome": "passed"}),
+            ),
+            ev(
+                events::PR_MERGED,
+                &c_conf,
+                "2026-12-15T10:30:00Z",
+                json!({}),
+            ),
+        ];
+
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:30:00Z")),
+            closed_at: Some(dt("2026-12-15T10:30:00Z")),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.backward_loop_cycles, 2);
+        assert_eq!(b.loop_cycles.len(), 2);
+
+        assert_eq!(b.loop_cycles[0].loop_id, "ci_fix");
+        assert_eq!(b.loop_cycles[0].trigger_node, "remote_ci");
+        assert_eq!(b.loop_cycles[0].return_node, "ci_fix");
+        assert_eq!(b.loop_cycles[0].wall_clock_ms, 300_000); // 10:14..10:19
+        assert_eq!(b.loop_cycles[0].active_duration_ms, 120_000);
+
+        assert_eq!(b.loop_cycles[1].loop_id, "conflict_resolution");
+        assert_eq!(b.loop_cycles[1].trigger_node, "merge");
+        assert_eq!(b.loop_cycles[1].return_node, "conflict_resolution");
+        assert_eq!(b.loop_cycles[1].wall_clock_ms, 240_000); // 10:24..10:28
+        assert_eq!(b.loop_cycles[1].active_duration_ms, 120_000);
+
+        // First-pass peer review queue (10:19..10:21) and review execution (10:21..10:23) remain FirstPass!
+        assert_eq!(b.rework_peer_review_queue_wait_ms, 0);
+        assert_eq!(b.rework_active_agent_execution_ms, 240_000); // 120s ci_fix + 120s conflict_resolution
+        assert_eq!(b.rework_remote_ci_wait_ms, 300_000); // 180s + 120s
+        assert_eq!(b.rework_ms, 540_000);
+
+        // Transition into ci_fix linked from `remote_ci` despite `stage.transition.from == "implementation"`.
+        assert!(b.transitions.iter().any(|t| {
+            t.from_node == "remote_ci"
+                && t.to_node == "ci_fix"
+                && t.edge_kind == TopologyEdgeKind::BackwardLoop
+                && t.loop_id.as_deref() == Some("ci_fix")
+                && t.loop_cycle == Some(1)
+        }));
+    }
+
+    #[test]
+    fn nested_backward_loops_hand_off_cleanly_without_overlap() {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(436),
+            Some(504),
+        );
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(436), Some(504));
+        let c_fb = base_corr(author, Some(Stage::Feedback.into()), Some(436), Some(504));
+        let c_ci = base_corr(author, Some(Stage::CiFix.into()), Some(436), Some(504));
+        let c_conf = base_corr(
+            author,
+            Some(Stage::ConflictResolution.into()),
+            Some(436),
+            Some(504),
+        );
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:10:00Z",
+                json!({"duration_ms": 300_000}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:12:00Z",
+                json!({"verdict": "REQUEST_CHANGES"}),
+            ),
+            // Outer `review_feedback` #1 starts at 10:12:00.
+            ev(
+                events::STAGE_TRANSITION,
+                &c_fb,
+                "2026-12-15T10:13:00Z",
+                json!({"from": null, "to": "feedback"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:16:00Z",
+                json!({"duration_ms": 180_000}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:19:00Z",
+                json!({"branch_context": "pr", "wait_ms": 180_000, "outcome": "failed"}),
+            ),
+            // Nested `ci_fix` #1 fires at 10:20:00 -> outer `review_feedback` #1 hands off at 10:20:00!
+            ev(
+                events::STAGE_TRANSITION,
+                &c_ci,
+                "2026-12-15T10:20:00Z",
+                json!({"from": "feedback", "to": "ci_fix"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_ci,
+                "2026-12-15T10:22:00Z",
+                json!({"duration_ms": 120_000}),
+            ),
+            // Nested `conflict_resolution` #1 fires at 10:23:00 before CI finishes -> `ci_fix` #1 hands off at 10:23:00!
+            ev(
+                events::STAGE_TRANSITION,
+                &c_conf,
+                "2026-12-15T10:23:00Z",
+                json!({"from": null, "to": "conflict_resolution"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_conf,
+                "2026-12-15T10:25:00Z",
+                json!({"duration_ms": 120_000}),
+            ),
+            ev(
+                events::CI_RUN_COMPLETED,
+                &c_conf,
+                "2026-12-15T10:28:00Z",
+                json!({"branch_context": "pr", "wait_ms": 180_000, "outcome": "passed"}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:30:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+        ];
+
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:32:00Z")),
+            closed_at: Some(dt("2026-12-15T10:32:00Z")),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.backward_loop_cycles, 3);
+        assert_eq!(b.loop_cycles.len(), 3);
+
+        // Strictly contiguous, mutually non-overlapping handoff intervals:
+        // review_feedback [10:12..10:20], ci_fix [10:20..10:23], conflict_resolution [10:23..10:28].
+        assert_eq!(b.loop_cycles[0].loop_id, "review_feedback");
+        assert_eq!(b.loop_cycles[0].started_at, dt("2026-12-15T10:12:00Z"));
+        assert_eq!(b.loop_cycles[0].ended_at, dt("2026-12-15T10:20:00Z"));
+        assert_eq!(b.loop_cycles[0].wall_clock_ms, 480_000);
+
+        assert_eq!(b.loop_cycles[1].loop_id, "ci_fix");
+        assert_eq!(b.loop_cycles[1].started_at, dt("2026-12-15T10:20:00Z"));
+        assert_eq!(b.loop_cycles[1].ended_at, dt("2026-12-15T10:23:00Z"));
+        assert_eq!(b.loop_cycles[1].wall_clock_ms, 180_000);
+
+        assert_eq!(b.loop_cycles[2].loop_id, "conflict_resolution");
+        assert_eq!(b.loop_cycles[2].started_at, dt("2026-12-15T10:23:00Z"));
+        assert_eq!(b.loop_cycles[2].ended_at, dt("2026-12-15T10:28:00Z"));
+        assert_eq!(b.loop_cycles[2].wall_clock_ms, 300_000);
+
+        assert_eq!(b.backward_loop_ms, 480_000 + 180_000 + 300_000);
+        assert_eq!(
+            b.rework_active_agent_execution_ms,
+            180_000 + 120_000 + 120_000
+        );
+        assert_eq!(b.rework_remote_ci_wait_ms, 180_000 + 180_000);
+        assert_eq!(b.rework_ms, 780_000);
+    }
+
+    #[test]
+    fn local_check_retry_separates_initial_implementation_from_nested_feedback_retries() {
+        let author = "octo-agent-alejandro[bot]";
+        let reviewer = "octo-agent-beatriz[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(437),
+            Some(505),
+        );
+        let c_rev = base_corr(reviewer, Some(Stage::Review.into()), Some(437), Some(505));
+        let c_fb = base_corr(author, Some(Stage::Feedback.into()), Some(437), Some(505));
+
+        let runner_events = vec![
+            ev(
+                events::WORK_CLAIMED,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"tier": 3}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_impl,
+                "2026-12-15T10:05:00Z",
+                json!({"from": null, "to": "implementation"}),
+            ),
+            // Initial implementation copilot: 10:05..10:08 (180s) -> FirstPass
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:08:00Z",
+                json!({"duration_ms": 180_000, "model": "gemini-4-neon"}),
+            ),
+            // Two consecutive failed runner_gates in implementation:
+            // Retry #1: [10:08..10:11] (180s: fail 10:08..10:09 + fix 10:09..10:11)
+            // Retry #2: [10:11..10:14] (180s: fail 10:11..10:12 + fix 10:12..10:13 + pass 10:13..10:14)
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:09:00Z",
+                json!({"source": "runner_gate", "passed": false, "exit_code": 1, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:11:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:12:00Z",
+                json!({"source": "runner_gate", "passed": false, "exit_code": 1, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:13:00Z",
+                json!({"duration_ms": 60_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_impl,
+                "2026-12-15T10:14:00Z",
+                json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::PR_OPENED,
+                &c_impl,
+                "2026-12-15T10:14:00Z",
+                json!({}),
+            ),
+            // Review requests changes at 10:16:00 -> opens `review_feedback` #1.
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:16:00Z",
+                json!({"verdict": "REQUEST_CHANGES"}),
+            ),
+            ev(
+                events::STAGE_TRANSITION,
+                &c_fb,
+                "2026-12-15T10:17:00Z",
+                json!({"from": null, "to": "feedback"}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:19:00Z",
+                json!({"duration_ms": 120_000, "model": "gemini-4-neon"}),
+            ),
+            // `local_check_retry` #3 inside `feedback`: [10:19..10:22] (180s).
+            // Must be recorded in `loop_cycles` while PhaseSpan.pass_kind stays `BackwardLoop`!
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:20:00Z",
+                json!({"source": "runner_gate", "passed": false, "exit_code": 1, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::COPILOT_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:21:00Z",
+                json!({"duration_ms": 60_000, "model": "gemini-4-neon"}),
+            ),
+            ev(
+                events::COMMAND_COMPLETED,
+                &c_fb,
+                "2026-12-15T10:22:00Z",
+                json!({"source": "runner_gate", "passed": true, "exit_code": 0, "duration_ms": 60_000}),
+            ),
+            ev(
+                events::REVIEW_SUBMITTED,
+                &c_rev,
+                "2026-12-15T10:25:00Z",
+                json!({"verdict": "APPROVE"}),
+            ),
+        ];
+
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: Some(dt("2026-12-15T10:30:00Z")),
+            closed_at: Some(dt("2026-12-15T10:30:00Z")),
+            as_of: None,
+            runner_events,
+            github_events: Vec::new(),
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.backward_loop_cycles, 1);
+        assert_eq!(b.intra_phase_loop_cycles, 3);
+
+        let local_retries: Vec<&WorkflowLoopCycleItem> = b
+            .loop_cycles
+            .iter()
+            .filter(|c| c.loop_id == "local_check_retry")
+            .collect();
+        assert_eq!(local_retries.len(), 3);
+        assert_eq!(local_retries[0].cycle_number, 1);
+        assert_eq!(local_retries[0].started_at, dt("2026-12-15T10:08:00Z"));
+        assert_eq!(local_retries[0].ended_at, dt("2026-12-15T10:11:00Z"));
+        assert_eq!(local_retries[0].wall_clock_ms, 180_000);
+        assert_eq!(local_retries[1].cycle_number, 2);
+        assert_eq!(local_retries[1].started_at, dt("2026-12-15T10:11:00Z"));
+        assert_eq!(local_retries[1].ended_at, dt("2026-12-15T10:14:00Z"));
+        assert_eq!(local_retries[1].wall_clock_ms, 180_000);
+        assert_eq!(local_retries[2].cycle_number, 3);
+        assert_eq!(local_retries[2].started_at, dt("2026-12-15T10:19:00Z"));
+        assert_eq!(local_retries[2].ended_at, dt("2026-12-15T10:22:00Z"));
+        assert_eq!(local_retries[2].wall_clock_ms, 180_000);
+        assert_eq!(local_retries[2].active_duration_ms, 180_000);
+
+        // Only the two initial-implementation retries appear in `intra_phase_loop_ms` (360s);
+        // the third retry inside `feedback` stays attributed to `BackwardLoop` (`review_feedback` #1)!
+        assert_eq!(b.intra_phase_loop_ms, 360_000);
+        assert_eq!(b.backward_loop_ms, 540_000); // 10:16..10:25
+
+        // Verify PhaseSpans in `implementation` [10:05..10:14] split cleanly into FirstPass + IntraPhaseLoop #1 + #2.
+        let impl_spans: Vec<&PhaseSpan> = b
+            .spans
+            .iter()
+            .filter(|s| s.stage.as_ref().map(StageId::as_str) == Some("implementation"))
+            .collect();
+        assert_eq!(impl_spans.len(), 3);
+        assert_eq!(impl_spans[0].pass_kind, Some(SpanPassKind::FirstPass));
+        assert_eq!(impl_spans[0].duration_ms, 180_000);
+        assert_eq!(impl_spans[1].pass_kind, Some(SpanPassKind::IntraPhaseLoop));
+        assert_eq!(impl_spans[1].loop_id.as_deref(), Some("local_check_retry"));
+        assert_eq!(impl_spans[1].loop_cycle, Some(1));
+        assert_eq!(impl_spans[1].duration_ms, 180_000);
+        assert_eq!(impl_spans[2].pass_kind, Some(SpanPassKind::IntraPhaseLoop));
+        assert_eq!(impl_spans[2].loop_cycle, Some(2));
+        assert_eq!(impl_spans[2].duration_ms, 180_000);
+
+        // Verify ALL feedback spans stay attributed to `BackwardLoop` (`review_feedback` #1), never `IntraPhaseLoop`.
+        let fb_spans: Vec<&PhaseSpan> = b
+            .spans
+            .iter()
+            .filter(|s| s.stage.as_ref().map(StageId::as_str) == Some("feedback"))
+            .collect();
+        assert_eq!(fb_spans.len(), 1);
+        assert_eq!(fb_spans[0].pass_kind, Some(SpanPassKind::BackwardLoop));
+        assert_eq!(fb_spans[0].loop_id.as_deref(), Some("review_feedback"));
+        assert_eq!(fb_spans[0].loop_cycle, Some(1));
+        assert_eq!(fb_spans[0].duration_ms, 300_000); // 10:17..10:22 active = 10:17..10:19 (120s) + 10:19..10:22 (180s)
+
+        // Option A rework strictly excludes the initial `implementation` local_check_retry (360s)
+        // and includes the feedback active time (300s).
+        assert_eq!(b.rework_active_agent_execution_ms, 300_000);
+        assert_eq!(b.rework_ms, 300_000);
+
+        // All 3 `local_checks -> local_checks` transitions carry their exact `loop_cycle`.
+        let retry_trs: Vec<Option<u32>> = b
+            .transitions
+            .iter()
+            .filter(|t| t.from_node == "local_checks" && t.to_node == "local_checks")
+            .map(|t| t.loop_cycle)
+            .collect();
+        assert_eq!(retry_trs, vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn failed_runner_gate_without_follow_up_retry_does_not_open_local_check_retry() {
+        let author = "octo-agent-alejandro[bot]";
+        let c_impl = base_corr(author, Some(Stage::Implementation.into()), Some(438), None);
+
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: Some(dt("2026-12-15T10:15:00Z")),
+            as_of: None,
+            runner_events: vec![
+                ev(
+                    events::WORK_CLAIMED,
+                    &c_impl,
+                    "2026-12-15T10:05:00Z",
+                    json!({"tier": 3}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_impl,
+                    "2026-12-15T10:08:00Z",
+                    json!({"duration_ms": 180_000}),
+                ),
+                ev(
+                    events::COMMAND_COMPLETED,
+                    &c_impl,
+                    "2026-12-15T10:09:00Z",
+                    json!({"source": "runner_gate", "passed": false, "exit_code": 1, "duration_ms": 60_000}),
+                ),
+                ev(
+                    events::ESCALATION_TRIGGERED,
+                    &c_impl,
+                    "2026-12-15T10:09:05Z",
+                    json!({"reason": "max_local_fix_attempts"}),
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.intra_phase_loop_cycles, 0);
+        assert_eq!(b.intra_phase_loop_ms, 0);
+        assert_eq!(b.loop_cycles, Vec::new());
+        assert!(b.transitions.iter().any(|t| {
+            t.from_node == "local_checks"
+                && t.to_node == "human_gate"
+                && t.edge_kind == TopologyEdgeKind::Escalation
+        }));
+    }
+
+    #[test]
+    fn pre_claim_human_wait_and_untracked_issues_preserve_pass_kind_partition() {
+        let author = "octo-agent-alejandro[bot]";
+        let c_impl = base_corr(
+            author,
+            Some(Stage::Implementation.into()),
+            Some(439),
+            Some(506),
+        );
+
+        // Straddling `needs-human`: 10:10..10:40 (pre-claim 20m: 10:10..10:30, post-claim 10m: 10:30..10:40).
+        let b = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: dt("2026-12-15T10:00:00Z"),
+            triage_completed_at: Some(dt("2026-12-15T10:05:00Z")),
+            merged_at: Some(dt("2026-12-15T11:00:00Z")),
+            closed_at: Some(dt("2026-12-15T11:00:00Z")),
+            as_of: None,
+            runner_events: vec![
+                ev(
+                    events::WORK_CLAIMED,
+                    &c_impl,
+                    "2026-12-15T10:30:00Z",
+                    json!({"tier": 3}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_impl,
+                    "2026-12-15T10:50:00Z",
+                    json!({"duration_ms": 600_000}),
+                ),
+            ],
+            github_events: vec![
+                gh_label(
+                    "nh-1",
+                    439,
+                    "labeled",
+                    "needs-human",
+                    "2026-12-15T10:10:00Z",
+                ),
+                gh_label(
+                    "nh-2",
+                    439,
+                    "unlabeled",
+                    "needs-human",
+                    "2026-12-15T10:40:00Z",
+                ),
+            ],
+        });
+
+        assert_timeline_invariants(&b);
+        assert_eq!(b.lead_time_ms, Some(3_600_000)); // 60m
+        assert_eq!(b.cycle_time_ms, Some(1_800_000)); // 30m
+        assert_eq!(b.pre_claim_triage_wait_ms, 300_000); // 5m
+        assert_eq!(b.pre_claim_backlog_wait_ms, 300_000); // 10:05..10:10 = 5m
+        assert_eq!(b.human_wait_ms, 1_800_000); // 30m total
+        assert_eq!(b.pre_claim_human_wait_ms, 1_200_000); // 20m pre-claim
+        assert_eq!(b.first_pass_ms, 1_800_000); // 10m post-claim human + 10m active + 10m gap
+
+        let human_spans: Vec<&PhaseSpan> = b
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::HumanWait)
+            .collect();
+        assert_eq!(human_spans.len(), 2);
+        assert_eq!(human_spans[0].pass_kind, Some(SpanPassKind::PreClaim));
+        assert_eq!(human_spans[0].duration_ms, 1_200_000);
+        assert_eq!(human_spans[1].pass_kind, Some(SpanPassKind::FirstPass));
+        assert_eq!(human_spans[1].duration_ms, 600_000);
+
+        // Untracked GitHub-only issue: `has_runner_telemetry == false`, human_gate preserved as PreClaim.
+        let untracked = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: WorkflowId::feature_delivery(),
+            unit_key: "trace-untracked".to_string(),
+            issue_number: Some(440),
+            merged_at: None,
+            closed_at: Some(dt("2026-12-15T11:00:00Z")),
+            as_of: None,
+            runner_events: Vec::new(),
+            github_events: vec![
+                gh_label(
+                    "nh-u1",
+                    440,
+                    "labeled",
+                    "needs-clarification",
+                    "2026-12-15T10:10:00Z",
+                ),
+                gh_label(
+                    "nh-u2",
+                    440,
+                    "unlabeled",
+                    "needs-clarification",
+                    "2026-12-15T10:40:00Z",
+                ),
+            ],
+        });
+        assert!(!untracked.has_runner_telemetry);
+        assert_eq!(untracked.loop_cycles, Vec::new());
+        assert_eq!(untracked.stage_executions.len(), 1);
+        assert_eq!(untracked.stage_executions[0].node_id, "human_gate");
+        assert_eq!(untracked.stage_executions[0].wall_clock_ms, 1_800_000);
+        assert_eq!(untracked.stage_executions[0].active_duration_ms, 0);
+    }
+
+    #[test]
+    fn security_review_workflow_run_attribution_handles_standard_and_domain_events() {
+        let sr_workflow = WorkflowId::new(SECURITY_REVIEW_WORKFLOW).expect("valid workflow");
+        let agent = "octo-agent-carlos[bot]";
+        let c_base = CorrelationContext {
+            agent: agent.to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "sr-run-1".to_string(),
+            workflow: Some(sr_workflow.clone()),
+            ..Default::default()
+        };
+        let c_scan = CorrelationContext {
+            stage: Some(StageId::new("security_scan").unwrap()),
+            ..c_base.clone()
+        };
+        let c_verify = CorrelationContext {
+            stage: Some(StageId::new("security_verify").unwrap()),
+            ..c_base.clone()
+        };
+
+        // Case 1: Standard `stage.transition` + `copilot.completed` paired with `security_review.*`
+        // (must NOT double-count `ai_credits` or `active_duration_ms`!).
+        let proj = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: sr_workflow.clone(),
+            unit_key: "wf-sec-001".to_string(),
+            issue_number: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(dt("2026-12-16T00:00:00Z")),
+            runner_events: vec![
+                ev(
+                    SECURITY_REVIEW_STARTED,
+                    &c_base,
+                    "2026-12-15T12:00:00Z",
+                    json!({"workflow_run_id": "wf-sec-001", "scan_model": "claude-opus-5.5", "verify_model": "gpt-5.3-codex"}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c_scan,
+                    "2026-12-15T12:00:01Z",
+                    json!({"from": null, "to": "security_scan"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_scan,
+                    "2026-12-15T12:02:01Z",
+                    json!({"duration_ms": 120_000, "model": "claude-opus-5.5", "ai_credits": 3.2}),
+                ),
+                ev(
+                    SECURITY_REVIEW_SCAN_COMPLETED,
+                    &c_scan,
+                    "2026-12-15T12:02:02Z",
+                    json!({"workflow_run_id": "wf-sec-001", "duration_ms": 120_000, "ai_credits": 3.2}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c_verify,
+                    "2026-12-15T12:02:05Z",
+                    json!({"from": null, "to": "security_verify"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &c_verify,
+                    "2026-12-15T12:03:35Z",
+                    json!({"duration_ms": 90_000, "model": "gpt-5.3-codex", "ai_credits": 2.1}),
+                ),
+                ev(
+                    SECURITY_REVIEW_VERIFY_COMPLETED,
+                    &c_verify,
+                    "2026-12-15T12:03:36Z",
+                    json!({"workflow_run_id": "wf-sec-001", "duration_ms": 90_000, "ai_credits": 2.1}),
+                ),
+                ev(
+                    SECURITY_REVIEW_FINDING_FILED,
+                    &c_base,
+                    "2026-12-15T12:03:40Z",
+                    json!({"workflow_run_id": "wf-sec-001", "target_kind": "advisory_draft"}),
+                ),
+                ev(
+                    SECURITY_REVIEW_COMPLETED,
+                    &c_base,
+                    "2026-12-15T12:03:45Z",
+                    json!({"workflow_run_id": "wf-sec-001", "filed_count": 1}),
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert!(proj.has_runner_telemetry);
+        assert_eq!(proj.workflow, sr_workflow);
+        assert_eq!(proj.unit_key, "wf-sec-001");
+        assert_eq!(proj.issue_number, None);
+        assert_eq!(proj.loop_cycles, Vec::new());
+
+        assert_eq!(proj.stage_executions.len(), 3);
+        assert_eq!(proj.stage_executions[0].node_id, "security_scan");
+        assert_eq!(proj.stage_executions[0].wall_clock_ms, 124_000);
+        assert_eq!(proj.stage_executions[0].active_duration_ms, 120_000);
+        assert_eq!(
+            proj.stage_executions[0].model.as_deref(),
+            Some("claude-opus-5.5")
+        );
+        assert!((proj.stage_executions[0].ai_credits - 3.2).abs() < 1e-9);
+
+        assert_eq!(proj.stage_executions[1].node_id, "security_verify");
+        assert_eq!(proj.stage_executions[1].wall_clock_ms, 95_000);
+        assert_eq!(proj.stage_executions[1].active_duration_ms, 90_000);
+        assert_eq!(
+            proj.stage_executions[1].model.as_deref(),
+            Some("gpt-5.3-codex")
+        );
+        assert!((proj.stage_executions[1].ai_credits - 2.1).abs() < 1e-9);
+
+        assert_eq!(proj.stage_executions[2].node_id, "finding_filing");
+        assert_eq!(proj.stage_executions[2].wall_clock_ms, 0);
+        assert_eq!(proj.stage_executions[2].active_duration_ms, 0);
+
+        let tr_pairs: Vec<(&str, &str, TopologyEdgeKind)> = proj
+            .transitions
+            .iter()
+            .map(|t| (t.from_node.as_str(), t.to_node.as_str(), t.edge_kind))
+            .collect();
+        assert_eq!(
+            tr_pairs,
+            vec![
+                (
+                    "security_scan",
+                    "security_verify",
+                    TopologyEdgeKind::Forward
+                ),
+                (
+                    "security_verify",
+                    "finding_filing",
+                    TopologyEdgeKind::Forward
+                ),
+            ]
+        );
+
+        // Case 2: Domain-event-only `security_review.*` stream (no `stage.transition` / `copilot.completed`).
+        let domain_only = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: sr_workflow,
+            unit_key: "wf-sec-002".to_string(),
+            issue_number: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                ev(
+                    SECURITY_REVIEW_STARTED,
+                    &c_base,
+                    "2026-12-15T13:00:00Z",
+                    json!({"scan_model": "claude-opus-5.5", "verify_model": "gpt-5.3-codex"}),
+                ),
+                ev(
+                    SECURITY_REVIEW_SCAN_COMPLETED,
+                    &c_scan,
+                    "2026-12-15T13:02:00Z",
+                    json!({"duration_ms": 100_000, "ai_credits": 2.5}),
+                ),
+                ev(
+                    SECURITY_REVIEW_VERIFY_COMPLETED,
+                    &c_verify,
+                    "2026-12-15T13:03:30Z",
+                    json!({"duration_ms": 80_000, "ai_credits": 1.5}),
+                ),
+                ev(
+                    SECURITY_REVIEW_COMPLETED,
+                    &c_base,
+                    "2026-12-15T13:03:35Z",
+                    json!({"filed_count": 0}),
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+        assert_eq!(domain_only.stage_executions.len(), 2);
+        assert_eq!(domain_only.stage_executions[0].node_id, "security_scan");
+        assert_eq!(domain_only.stage_executions[0].active_duration_ms, 100_000);
+        assert_eq!(
+            domain_only.stage_executions[0].model.as_deref(),
+            Some("claude-opus-5.5")
+        );
+        assert_eq!(domain_only.stage_executions[1].node_id, "security_verify");
+        assert_eq!(domain_only.stage_executions[1].active_duration_ms, 80_000);
+        assert_eq!(
+            domain_only.stage_executions[1].model.as_deref(),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(domain_only.transitions.len(), 1);
+        assert_eq!(domain_only.transitions[0].from_node, "security_scan");
+        assert_eq!(domain_only.transitions[0].to_node, "security_verify");
+    }
+
+    #[test]
+    fn custom_workflow_links_null_from_and_classifies_observed_backward_and_self_transitions() {
+        let wf = WorkflowId::new("signal_synthesis").expect("valid custom workflow");
+        let c = CorrelationContext {
+            agent: "octo-agent-diego[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-custom".to_string(),
+            workflow: Some(wf.clone()),
+            ..Default::default()
+        };
+
+        let proj = attribute_workflow_unit(&WorkflowUnitAttributionInput {
+            repo: "octo/demo".to_string(),
+            workflow: wf,
+            unit_key: "wf-custom-1".to_string(),
+            issue_number: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: None,
+            runner_events: vec![
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c,
+                    "2026-12-15T14:00:00Z",
+                    json!({"from": null, "to": "gather"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &CorrelationContext {
+                        stage: Some(StageId::new("gather").unwrap()),
+                        ..c.clone()
+                    },
+                    "2026-12-15T14:01:00Z",
+                    json!({"duration_ms": 60_000}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c,
+                    "2026-12-15T14:01:00Z",
+                    json!({"from": null, "to": "synthesize"}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c,
+                    "2026-12-15T14:02:00Z",
+                    json!({"from": "synthesize", "to": "synthesize"}),
+                ),
+                ev(
+                    events::STAGE_TRANSITION,
+                    &c,
+                    "2026-12-15T14:03:00Z",
+                    json!({"from": null, "to": "gather"}),
+                ),
+                ev(
+                    events::COPILOT_COMPLETED,
+                    &CorrelationContext {
+                        stage: Some(StageId::new("gather").unwrap()),
+                        ..c
+                    },
+                    "2026-12-15T14:04:00Z",
+                    json!({"duration_ms": 60_000}),
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        let edges: Vec<(&str, &str, TopologyEdgeKind)> = proj
+            .transitions
+            .iter()
+            .map(|t| (t.from_node.as_str(), t.to_node.as_str(), t.edge_kind))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![
+                ("gather", "synthesize", TopologyEdgeKind::Forward),
+                ("synthesize", "synthesize", TopologyEdgeKind::IntraPhaseLoop),
+                ("synthesize", "gather", TopologyEdgeKind::BackwardLoop),
+            ]
+        );
     }
 }
