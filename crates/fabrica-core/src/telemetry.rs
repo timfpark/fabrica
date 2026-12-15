@@ -904,6 +904,9 @@ pub mod event_fields {
     pub const QUEUE_WAIT_MS: &str = "queue_wait_ms";
     pub const VERDICT: &str = "verdict";
     pub const SOURCE: &str = "source";
+    pub const CI_STARTED_AT: &str = "ci_started_at";
+    pub const CI_COMPLETED_AT: &str = "ci_completed_at";
+    pub const HEAD_SHA: &str = "head_sha";
 }
 
 /// Returns `true` if `event` is one of the ADR 0007 milestone events preserved
@@ -1143,11 +1146,21 @@ impl Default for RunnerLiveSnapshot {
     }
 }
 
+/// Runtime runner configuration fields reported on `runner.heartbeat` events that can
+/// change without a process restart when `.fabrica/config.yml` is reloaded from `origin/<default>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatRuntimeConfig {
+    pub polling_interval_seconds: u64,
+    pub max_active_backlog_items: Option<u32>,
+}
+
 /// Outbound port allowing `fabrica-agent` to publish live stage/liveness transitions
-/// to `fabrica-observability`'s heartbeat reporter without crate coupling.
+/// and refreshed runtime configuration to `fabrica-observability`'s heartbeat reporter
+/// without crate coupling.
 pub trait HeartbeatStatePort: Send + Sync {
     fn update(&self, snapshot: RunnerLiveSnapshot);
     fn set_last_error(&self, error: Option<String>);
+    fn update_runtime_config(&self, config: HeartbeatRuntimeConfig);
     fn snapshot(&self) -> RunnerLiveSnapshot;
 }
 
@@ -1158,6 +1171,7 @@ pub struct NoopHeartbeatStatePort;
 impl HeartbeatStatePort for NoopHeartbeatStatePort {
     fn update(&self, _snapshot: RunnerLiveSnapshot) {}
     fn set_last_error(&self, _error: Option<String>) {}
+    fn update_runtime_config(&self, _config: HeartbeatRuntimeConfig) {}
     fn snapshot(&self) -> RunnerLiveSnapshot {
         RunnerLiveSnapshot::default()
     }

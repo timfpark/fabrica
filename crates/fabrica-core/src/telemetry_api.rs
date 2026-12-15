@@ -2023,21 +2023,37 @@ pub fn decompose_issue_timeline(input: &TimelineDecompositionInput) -> TimelineP
                 }
             }
             events::CI_RUN_COMPLETED => {
-                // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks for
-                // legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
-                let wait = ev
-                    .fields
-                    .get(event_fields::WAIT_MS)
-                    .or_else(|| ev.fields.get("ci_wait_ms"))
-                    .or_else(|| ev.fields.get(event_fields::DURATION_MS))
-                    .and_then(serde_json::Value::as_u64);
-                if let Some(wait_ms) = wait
-                    && let Some(window) = post_claim_window
-                {
-                    let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
-                    let start = ev_ms.saturating_sub(wait_i64);
-                    if let Some(iv) = Interval::new(start, ev_ms)
-                        .and_then(|i| i.clamp(window.start_ms, window.end_ms))
+                if let Some(window) = post_claim_window {
+                    let explicit_interval = ev
+                        .fields
+                        .get(event_fields::CI_STARTED_AT)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .zip(
+                            ev.fields
+                                .get(event_fields::CI_COMPLETED_AT)
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+                        )
+                        .and_then(|(start_dt, end_dt)| {
+                            Interval::new(start_dt.timestamp_millis(), end_dt.timestamp_millis())
+                        });
+
+                    let interval = explicit_interval.or_else(|| {
+                        // Canonical field emitted by stage5 is `wait_ms`; keep explicit fallbacks
+                        // for legacy/synthetic payloads (`ci_wait_ms`, `duration_ms`).
+                        let wait_ms = ev
+                            .fields
+                            .get(event_fields::WAIT_MS)
+                            .or_else(|| ev.fields.get("ci_wait_ms"))
+                            .or_else(|| ev.fields.get(event_fields::DURATION_MS))
+                            .and_then(serde_json::Value::as_u64)?;
+                        let wait_i64 = i64::try_from(wait_ms).unwrap_or(i64::MAX);
+                        let start = ev_ms.saturating_sub(wait_i64);
+                        Interval::new(start, ev_ms)
+                    });
+
+                    if let Some(iv) = interval.and_then(|i| i.clamp(window.start_ms, window.end_ms))
                     {
                         raw_ci.push(iv);
                     }
@@ -2259,6 +2275,14 @@ fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> f64 {
 /// projections and rolling command baseline queries per ADR 0010.
 pub const TEST_VALIDITY_SOURCE: &str = "test_validity";
 
+/// Canonical `ci.run.completed` `source` value emitted during Stage 1 Tier 2 peer-review
+/// claiming when reusing already-fetched terminal PR checks.
+///
+/// Excluded from `execution_baselines` projections so Tier 2 observations do not
+/// double-count commits already measured by Stage 5b while still attributing bounced PR
+/// commit CI windows in [`decompose_issue_timeline`].
+pub const TIER2_REVIEW_CLAIM_SOURCE: &str = "tier2_review_claim";
+
 /// Canonical `execution_baselines.source` values matched by
 /// [`BaselineSourceFilter::CommandFamily`].
 ///
@@ -2329,7 +2353,9 @@ pub fn compute_host_profile_hash(profile: &HostProfile) -> String {
 /// into a normalized [`ExecutionBaselineRecord`] for rolling baseline storage and queries.
 ///
 /// Per ADR 0010, `command.completed` events with `source == "test_validity"` are excluded
-/// and return `None`.
+/// and return `None`. `ci.run.completed` events with `source == "tier2_review_claim"` are
+/// likewise excluded so Stage 1 Tier 2 peer-review observations do not double-count
+/// `execution_baselines` rows for commits measured by Stage 5b.
 ///
 /// For `ci.run.completed` (`source = "ci_run"`), [`ExecutionBaselineRecord::duration_ms`] records
 /// aggregate CI wall-clock wait time (`wait_ms`, falling back to `ci_wait_ms` and then
@@ -2477,6 +2503,12 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
 }
 
 fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
+    if baseline_str_field(record, event_fields::SOURCE).as_deref()
+        == Some(TIER2_REVIEW_CLAIM_SOURCE)
+    {
+        return None;
+    }
+
     let duration_ms = record
         .fields
         .get(event_fields::WAIT_MS)
@@ -4281,6 +4313,404 @@ mod tests {
             ),
             straddled.lead_time_ms
         );
+    }
+
+    #[test]
+    fn timeline_decomposition_prefers_explicit_ci_interval_over_event_ts_fallback() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:40:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-465".to_string(),
+            stage: Some(StageId::from(Stage::CiFix)),
+            issue_number: Some(465),
+            pr_number: Some(470),
+            ..Default::default()
+        };
+
+        // PR CI ran 10:08..10:12 (4m) but ci.run.completed was emitted at 10:30 after 18m idle.
+        // Even with a deliberately larger legacy wait_ms, explicit [ci_started_at, ci_completed_at]
+        // must govern interval placement and Option A rework attribution.
+        let mut pr_ci_fields = Map::new();
+        pr_ci_fields.insert("branch_context".to_string(), json!("pr"));
+        pr_ci_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:08:00.000Z"),
+        );
+        pr_ci_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:12:00.000Z"),
+        );
+        pr_ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(1_320_000u64));
+
+        let mut req_changes = Map::new();
+        req_changes.insert(event_fields::VERDICT.to_string(), json!("request_changes"));
+
+        // Post-rework main_baseline wait: 10:31..10:34 (3m).
+        let mut main_ci_fields = Map::new();
+        main_ci_fields.insert("branch_context".to_string(), json!("main_baseline"));
+        main_ci_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:31:00.000Z"),
+        );
+        main_ci_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:34:00.000Z"),
+        );
+        main_ci_fields.insert(event_fields::WAIT_MS.to_string(), json!(180_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::REVIEW_SUBMITTED,
+                    &corr,
+                    dt("2026-12-11T10:20:00Z"),
+                    req_changes,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:30:00Z"),
+                    pr_ci_fields,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:34:00Z"),
+                    main_ci_fields,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.remote_ci_wait_ms, 420_000);
+        // Only the 10:31..10:34 span falls after first rework at 10:20; 10:08..10:12 is first-pass.
+        assert_eq!(result.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(result.rework_ms, 180_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+        assert_eq!(
+            result.rework_ms,
+            result.rework_active_agent_execution_ms
+                + result.rework_remote_ci_wait_ms
+                + result.rework_peer_review_queue_wait_ms
+        );
+
+        let ci_spans: Vec<_> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::RemoteCiWait)
+            .collect();
+        assert_eq!(ci_spans.len(), 2);
+        assert_eq!(ci_spans[0].start_at, dt("2026-12-11T10:08:00Z"));
+        assert_eq!(ci_spans[0].end_at, dt("2026-12-11T10:12:00Z"));
+        assert_eq!(ci_spans[1].start_at, dt("2026-12-11T10:31:00Z"));
+        assert_eq!(ci_spans[1].end_at, dt("2026-12-11T10:34:00Z"));
+    }
+
+    #[test]
+    fn timeline_decomposition_falls_back_to_wait_ms_for_legacy_or_invalid_ci_timestamps() {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:30:00Z");
+
+        let corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-465-legacy".to_string(),
+            stage: Some(StageId::from(Stage::CiFix)),
+            issue_number: Some(465),
+            pr_number: Some(471),
+            ..Default::default()
+        };
+
+        // 1. Legacy record without ci_started_at/ci_completed_at: [10:13..10:15] (120s)
+        let mut legacy = Map::new();
+        legacy.insert(event_fields::WAIT_MS.to_string(), json!(120_000u64));
+
+        // 2. Malformed ci_started_at -> fallback [10:19..10:20] (60s)
+        let mut malformed = Map::new();
+        malformed.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("not-a-timestamp"),
+        );
+        malformed.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:20:00Z"),
+        );
+        malformed.insert(event_fields::WAIT_MS.to_string(), json!(60_000u64));
+
+        // 3. Inverted ci_completed_at <= ci_started_at -> fallback [10:24..10:25] (60s)
+        let mut inverted = Map::new();
+        inverted.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:25:00Z"),
+        );
+        inverted.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:24:00Z"),
+        );
+        inverted.insert(event_fields::WAIT_MS.to_string(), json!(60_000u64));
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:15:00Z"),
+                    legacy,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:20:00Z"),
+                    malformed,
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::CI_RUN_COMPLETED,
+                    &corr,
+                    dt("2026-12-11T10:25:00Z"),
+                    inverted,
+                ),
+            ],
+            github_events: Vec::new(),
+        });
+
+        assert_eq!(result.remote_ci_wait_ms, 240_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+    }
+
+    #[test]
+    fn timeline_decomposition_attributes_tier2_bounced_pr_ci_and_deduplicates_stage5b_and_baselines()
+     {
+        let created = dt("2026-12-11T10:00:00Z");
+        let claimed = dt("2026-12-11T10:05:00Z");
+        let merged = dt("2026-12-11T10:30:00Z");
+        let sha_v1 = "a".repeat(40);
+        let sha_v2 = "b".repeat(40);
+
+        let author_corr = CorrelationContext {
+            agent: "octo-agent-alejandro[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-466-author".to_string(),
+            stage: Some(StageId::from(Stage::CiFix)),
+            issue_number: Some(466),
+            pr_number: Some(472),
+            head_sha: Some(sha_v2.clone()),
+            ..Default::default()
+        };
+        let reviewer_corr_v1 = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-466-reviewer-1".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(466),
+            pr_number: Some(472),
+            head_sha: Some(sha_v1),
+            ..Default::default()
+        };
+        let reviewer_corr_v2 = CorrelationContext {
+            agent: "octo-agent-beatriz[bot]".to_string(),
+            repo: "octo/demo".to_string(),
+            run_id: "run-466-reviewer-2".to_string(),
+            stage: Some(StageId::from(Stage::Review)),
+            issue_number: Some(466),
+            pr_number: Some(472),
+            head_sha: Some(sha_v2),
+            ..Default::default()
+        };
+
+        // Commit v1: CI ran 10:08:00..10:10:47 (167s), claimed in Tier 2 at 10:12:00 (73s queue wait),
+        // then bounced in Stage 4 with REQUEST_CHANGES at 10:14:00 (Stage 5b never ran on v1).
+        let mut tier2_v1_fields = Map::new();
+        tier2_v1_fields.insert("branch_context".to_string(), json!("pr"));
+        tier2_v1_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:08:00.000Z"),
+        );
+        tier2_v1_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:10:47.000Z"),
+        );
+        tier2_v1_fields.insert(event_fields::WAIT_MS.to_string(), json!(167_000u64));
+        tier2_v1_fields.insert("outcome".to_string(), json!("passed"));
+        tier2_v1_fields.insert("check_count".to_string(), json!(2u64));
+        tier2_v1_fields.insert("failed_count".to_string(), json!(0u64));
+        tier2_v1_fields.insert(
+            event_fields::SOURCE.to_string(),
+            json!(TIER2_REVIEW_CLAIM_SOURCE),
+        );
+        let mut tier2_v1_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &reviewer_corr_v1,
+            dt("2026-12-11T10:12:00Z"),
+            tier2_v1_fields,
+        );
+        tier2_v1_ev.event_id = "ev-tier2-v1".to_string();
+
+        let mut tier2_claim_v1 = Map::new();
+        tier2_claim_v1.insert("tier".to_string(), json!(2u64));
+        tier2_claim_v1.insert("target_type".to_string(), json!("pr"));
+        tier2_claim_v1.insert("target_number".to_string(), json!(472u64));
+        tier2_claim_v1.insert(event_fields::QUEUE_WAIT_MS.to_string(), json!(73_000u64));
+
+        let mut req_changes = Map::new();
+        req_changes.insert(
+            event_fields::VERDICT.to_string(),
+            json!(ReviewVerdict::RequestChanges.as_str()),
+        );
+
+        // Commit v2: CI ran 10:18:00..10:21:00 (180s), observed by BOTH Tier 2 and Stage 5b.
+        let mut tier2_v2_fields = Map::new();
+        tier2_v2_fields.insert("branch_context".to_string(), json!("pr"));
+        tier2_v2_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:18:00.000Z"),
+        );
+        tier2_v2_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:21:00.000Z"),
+        );
+        tier2_v2_fields.insert(event_fields::WAIT_MS.to_string(), json!(180_000u64));
+        tier2_v2_fields.insert("outcome".to_string(), json!("passed"));
+        tier2_v2_fields.insert(
+            event_fields::SOURCE.to_string(),
+            json!(TIER2_REVIEW_CLAIM_SOURCE),
+        );
+        let mut tier2_v2_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &reviewer_corr_v2,
+            dt("2026-12-11T10:22:00Z"),
+            tier2_v2_fields,
+        );
+        tier2_v2_ev.event_id = "ev-tier2-v2".to_string();
+
+        let mut stage5b_v2_fields = Map::new();
+        stage5b_v2_fields.insert("branch_context".to_string(), json!("pr"));
+        stage5b_v2_fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!("2026-12-11T10:18:00.000Z"),
+        );
+        stage5b_v2_fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!("2026-12-11T10:21:00.000Z"),
+        );
+        stage5b_v2_fields.insert(event_fields::WAIT_MS.to_string(), json!(180_000u64));
+        stage5b_v2_fields.insert("outcome".to_string(), json!("passed"));
+        let mut stage5b_v2_ev = LogRecord::new(
+            LogLevel::Info,
+            events::CI_RUN_COMPLETED,
+            &author_corr,
+            dt("2026-12-11T10:26:00Z"),
+            stage5b_v2_fields,
+        );
+        stage5b_v2_ev.event_id = "ev-stage5b-v2".to_string();
+
+        let result = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: created,
+            triage_completed_at: None,
+            merged_at: Some(merged),
+            closed_at: Some(merged),
+            as_of: None,
+            runner_events: vec![
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &author_corr,
+                    claimed,
+                    Map::new(),
+                ),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::WORK_CLAIMED,
+                    &reviewer_corr_v1,
+                    dt("2026-12-11T10:12:00Z"),
+                    tier2_claim_v1,
+                ),
+                tier2_v1_ev.clone(),
+                LogRecord::new(
+                    LogLevel::Info,
+                    events::REVIEW_SUBMITTED,
+                    &reviewer_corr_v1,
+                    dt("2026-12-11T10:14:00Z"),
+                    req_changes,
+                ),
+                tier2_v2_ev.clone(),
+                stage5b_v2_ev.clone(),
+            ],
+            github_events: Vec::new(),
+        });
+
+        // 167s (bounced v1 from Tier 2) + 180s (deduplicated v2 from Tier 2 + Stage 5b) = 347s.
+        assert_eq!(result.remote_ci_wait_ms, 347_000);
+        assert_eq!(result.peer_review_queue_wait_ms, 73_000);
+        assert_eq!(result.rework_remote_ci_wait_ms, 180_000);
+        assert_eq!(Some(sum_seven_buckets(&result)), result.lead_time_ms);
+
+        let ci_spans: Vec<_> = result
+            .spans
+            .iter()
+            .filter(|s| s.bucket == PhaseBucket::RemoteCiWait)
+            .collect();
+        assert_eq!(ci_spans.len(), 2);
+        assert_eq!(ci_spans[0].start_at, dt("2026-12-11T10:08:00Z"));
+        assert_eq!(ci_spans[0].end_at, dt("2026-12-11T10:10:47Z"));
+        assert_eq!(ci_spans[1].start_at, dt("2026-12-11T10:18:00Z"));
+        assert_eq!(ci_spans[1].end_at, dt("2026-12-11T10:21:00Z"));
+
+        // Bounced v1 CI window must not appear in unattributed_gap.
+        assert!(
+            !result.spans.iter().any(|s| {
+                s.bucket == PhaseBucket::UnattributedGap
+                    && s.start_at < dt("2026-12-11T10:10:47Z")
+                    && s.end_at > dt("2026-12-11T10:08:00Z")
+            }),
+            "v1 CI window must be attributed to remote_ci_wait rather than unattributed_gap"
+        );
+
+        // Tier 2 ci.run.completed observations must not project into execution_baselines,
+        // preventing double-counting alongside Stage 5b.
+        assert!(project_execution_baseline(&tier2_v1_ev).is_none());
+        assert!(project_execution_baseline(&tier2_v2_ev).is_none());
+        let baselines = project_execution_baselines(&[tier2_v1_ev, tier2_v2_ev, stage5b_v2_ev]);
+        assert_eq!(baselines.len(), 1);
+        assert_eq!(baselines[0].event_id, "ev-stage5b-v2");
+        assert_eq!(baselines[0].source, "ci_run");
+        assert_eq!(baselines[0].duration_ms, 180_000);
     }
 
     #[test]

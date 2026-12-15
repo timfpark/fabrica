@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentRuntimePort, BacklogMutationStatus, BacklogPort,
     BacklogScanResult, BacklogTarget, ClosedBacklogItem, GitHubAgentPort, GitWorkspacePort,
@@ -15,10 +15,10 @@ use fabrica_core::attempt::AttemptMarker;
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::config::{CliOverrides, EnvOverrides, FabricaConfig, LogLevel};
 use fabrica_core::convergence::{
-    CiCheckStatus, ReviewClaimMarker, ReviewClaimState, active_review_claims,
+    CheckRunInfo, CiCheckStatus, ReviewClaimMarker, ReviewClaimState, active_review_claims,
     count_distinct_peer_approvals, find_timed_out_pr_assignees, has_peer_active_approval,
-    is_authored_pr_actionable, is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    summarize_check_runs, verify_bot_review_claim_winner,
+    is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
+    is_peer_pr_candidate_for_tier2, summarize_check_runs, verify_bot_review_claim_winner,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -32,11 +32,13 @@ use fabrica_core::prompt::{
 use fabrica_core::secret::{SecretRedactor, SecretString};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CacheState, CommandSource, CorrelationContext, HeartbeatStatePort, HostProfile, LogRecord,
-    METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT, METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord,
-    MetricsSinkPort, NoopHeartbeatStatePort, RunnerLiveSnapshot, RunnerState, TelemetrySink,
-    bound_command_for_log, compute_issue_trace_id, events,
+    CacheState, CommandSource, CorrelationContext, HeartbeatRuntimeConfig, HeartbeatStatePort,
+    HostProfile, LogRecord, METRIC_COMMAND_DURATION_MS, METRIC_ESCALATION_COUNT,
+    METRIC_REVIEW_QUEUE_WAIT_MS, MetricRecord, MetricsSinkPort, NoopHeartbeatStatePort,
+    RunnerLiveSnapshot, RunnerState, TelemetrySink, bound_command_for_log, compute_issue_trace_id,
+    event_fields, events,
 };
+use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -870,6 +872,12 @@ impl IssueAgentRunner {
             let issue_num = Self::resolve_pr_issue_number(&verified_detail.pr);
             let corr = self.pr_corr(issue_num, verified_detail.pr.number, Some(Stage::Review));
             self.emit_work_claimed_pr(&corr, 2, verified_detail.pr.number, queue_wait_ms);
+            self.emit_tier2_ci_run_completed(
+                &corr,
+                &candidate_pr.head_sha,
+                &verified_detail.pr.head_sha,
+                &pr_checks,
+            );
             return Box::pin(self.execute_stage4_peer_review(verified_detail.pr)).await;
         }
 
@@ -1295,7 +1303,17 @@ impl IssueAgentRunner {
                     fields,
                 ));
             }
+            let runtime_config_changed = self.config.limits.max_active_backlog_items
+                != refreshed.limits.max_active_backlog_items
+                || self.config.polling.interval_seconds != refreshed.polling.interval_seconds;
             self.config = refreshed;
+            if runtime_config_changed {
+                self.heartbeat
+                    .update_runtime_config(HeartbeatRuntimeConfig {
+                        polling_interval_seconds: self.config.polling.interval_seconds,
+                        max_active_backlog_items: Some(self.config.limits.max_active_backlog_items),
+                    });
+            }
         }
         Ok(())
     }
@@ -2557,6 +2575,95 @@ impl IssueAgentRunner {
         ));
     }
 
+    fn emit_tier2_ci_run_completed(
+        &self,
+        corr: &CorrelationContext,
+        candidate_head_sha: &str,
+        verified_head_sha: &str,
+        pr_checks: &[CheckRunInfo],
+    ) {
+        if pr_checks.is_empty() || !verified_head_sha.eq_ignore_ascii_case(candidate_head_sha) {
+            return;
+        }
+
+        let mut ci_started_at: Option<DateTime<Utc>> = None;
+        let mut ci_completed_at: Option<DateTime<Utc>> = None;
+        for check in pr_checks {
+            if !is_check_completed(check) {
+                continue;
+            }
+            let (Some(start), Some(end)) = (check.started_at, check.completed_at) else {
+                continue;
+            };
+            if end < start {
+                continue;
+            }
+            ci_started_at = Some(ci_started_at.map_or(start, |cur| cur.min(start)));
+            ci_completed_at = Some(ci_completed_at.map_or(end, |cur| cur.max(end)));
+        }
+
+        let (Some(ci_start), Some(ci_end)) = (ci_started_at, ci_completed_at) else {
+            return;
+        };
+        let Ok(wait_ms) = u64::try_from(ci_end.signed_duration_since(ci_start).num_milliseconds())
+        else {
+            return;
+        };
+
+        let summary = summarize_check_runs(pr_checks);
+        let outcome_str = match summary.status {
+            CiCheckStatus::Passed => "passed",
+            CiCheckStatus::Failed => {
+                let all_cancelled = !summary.failed_checks.is_empty()
+                    && summary.failed_checks.iter().all(|c| {
+                        c.conclusion
+                            .as_deref()
+                            .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
+                    });
+                if all_cancelled { "cancelled" } else { "failed" }
+            }
+            CiCheckStatus::Pending => "failed",
+        };
+        let level = if summary.status == CiCheckStatus::Passed {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+
+        let mut record_corr = corr.clone();
+        record_corr.head_sha = Some(verified_head_sha.to_string());
+
+        let mut fields = Map::new();
+        fields.insert("branch_context".to_string(), json!("pr"));
+        fields.insert(
+            event_fields::CI_STARTED_AT.to_string(),
+            json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        );
+        fields.insert(
+            event_fields::CI_COMPLETED_AT.to_string(),
+            json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        );
+        fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
+        fields.insert("check_count".to_string(), json!(summary.total_checks));
+        fields.insert(
+            "failed_count".to_string(),
+            json!(summary.failed_checks.len()),
+        );
+        fields.insert(
+            event_fields::SOURCE.to_string(),
+            json!(TIER2_REVIEW_CLAIM_SOURCE),
+        );
+
+        self.ports.telemetry.emit(LogRecord::new(
+            level,
+            events::CI_RUN_COMPLETED,
+            &record_corr,
+            self.ports.runtime.now_utc(),
+            fields,
+        ));
+    }
+
     pub(crate) fn emit_budget_exceeded(
         &self,
         corr: &CorrelationContext,
@@ -2872,7 +2979,9 @@ mod tests {
     };
     use fabrica_core::prompt::{PromptOverrides, ScopedGuideSources};
     use fabrica_core::routing::{Actor, HumanOwnerResolution, HumanOwnerSource};
-    use fabrica_core::telemetry::{CommandCategory, CopilotUsage, NoopMetricsSinkPort};
+    use fabrica_core::telemetry::{
+        CommandCategory, CopilotUsage, NoopMetricsSinkPort, event_fields,
+    };
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::Path;
     use std::sync::Mutex;
@@ -2909,20 +3018,32 @@ mod tests {
         }
     }
 
-    struct RecordingHeartbeat(Mutex<Vec<RunnerLiveSnapshot>>);
+    #[derive(Default)]
+    struct RecordingHeartbeat {
+        snapshots: Mutex<Vec<RunnerLiveSnapshot>>,
+        runtime_configs: Mutex<Vec<HeartbeatRuntimeConfig>>,
+    }
 
     impl HeartbeatStatePort for RecordingHeartbeat {
         fn update(&self, snapshot: RunnerLiveSnapshot) {
-            self.0.lock().unwrap().push(snapshot);
+            self.snapshots.lock().unwrap().push(snapshot);
         }
         fn set_last_error(&self, error: Option<String>) {
-            let mut guard = self.0.lock().unwrap();
+            let mut guard = self.snapshots.lock().unwrap();
             let mut next = guard.last().cloned().unwrap_or_default();
             next.last_error = error;
             guard.push(next);
         }
+        fn update_runtime_config(&self, config: HeartbeatRuntimeConfig) {
+            self.runtime_configs.lock().unwrap().push(config);
+        }
         fn snapshot(&self) -> RunnerLiveSnapshot {
-            self.0.lock().unwrap().last().cloned().unwrap_or_default()
+            self.snapshots
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
@@ -4329,7 +4450,7 @@ mod tests {
         let checks = FakeLocalChecks::new(vec![gate_result(true, 0, "all checks passed")]);
         let runtime = FakeRuntime::new();
         let telemetry = RecordingTelemetry::new();
-        let hb = Arc::new(RecordingHeartbeat(Mutex::new(Vec::new())));
+        let hb = Arc::new(RecordingHeartbeat::default());
 
         let mut runner = make_runner(
             FabricaConfig::default(),
@@ -4420,7 +4541,7 @@ mod tests {
         );
 
         // Heartbeat port observes stage transitions and returns to Idle after cycle completion.
-        let hb_snaps = hb.0.lock().unwrap();
+        let hb_snaps = hb.snapshots.lock().unwrap();
         assert!(hb_snaps.iter().any(|s| {
             s.state == RunnerState::Active
                 && s.stage == Some(Stage::Readiness.into())
@@ -5694,6 +5815,113 @@ mod tests {
         assert!(backlog.recorded_mutations.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn refreshes_heartbeat_runtime_config_when_origin_main_config_changes() {
+        let mut gh_state = FakeGitHubState::default();
+        gh_state.issues.insert(11, base_issue(11, &[], &[]));
+        let github = FakeGitHub::new(gh_state);
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 1,
+                active_owner_issues: BTreeSet::from([9]),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github,
+            backlog,
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            RecordingTelemetry::new(),
+        )
+        .with_heartbeat(hb.clone());
+
+        // Cycle 1: reloaded origin/main config updates CONWIP cap (3 -> 1) and polling interval (60 -> 45).
+        *git.refreshed_config_yaml.lock().unwrap() = Some(
+            "version: 1\npolling:\n  interval_seconds: 45\nlimits:\n  max_active_backlog_items: 1\n"
+                .to_string(),
+        );
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![HeartbeatRuntimeConfig {
+                polling_interval_seconds: 45,
+                max_active_backlog_items: Some(1),
+            }]
+        );
+
+        // Cycle 2: reloading identical values must not push a redundant runtime config update.
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(hb.runtime_configs.lock().unwrap().len(), 1);
+
+        // Cycle 3: raising max_active_backlog_items to 5 propagates through HeartbeatStatePort.
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nlimits:\n  max_active_backlog_items: 5\n".to_string());
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(
+            *hb.runtime_configs.lock().unwrap(),
+            vec![
+                HeartbeatRuntimeConfig {
+                    polling_interval_seconds: 45,
+                    max_active_backlog_items: Some(1),
+                },
+                HeartbeatRuntimeConfig {
+                    polling_interval_seconds: 60,
+                    max_active_backlog_items: Some(5),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_config_path_skips_heartbeat_runtime_config_refresh() {
+        let github = FakeGitHub::new(FakeGitHubState::default());
+        let backlog = FakeBacklog::new(
+            BacklogScanSnapshot {
+                active_owner_count: 0,
+                active_owner_issues: BTreeSet::new(),
+                eligible_items: vec![],
+                closed_items: vec![],
+                malformed_row_count: 0,
+            },
+            vec![],
+        );
+        let git = FakeGitWorkspace::new();
+        *git.refreshed_config_yaml.lock().unwrap() =
+            Some("version: 1\nlimits:\n  max_active_backlog_items: 9\n".to_string());
+        let hb = Arc::new(RecordingHeartbeat::default());
+        let mut ctx = test_ctx();
+        ctx.explicit_config_path = Some(PathBuf::from("/tmp/custom-config.yml"));
+        let mut runner = IssueAgentRunner::new(
+            FabricaConfig::default(),
+            ctx,
+            RunnerPorts {
+                github,
+                backlog,
+                git,
+                stage_runner: FakeStageRunner::new(vec![]),
+                local_checks: FakeLocalChecks::new(vec![]),
+                runtime: FakeRuntime::new(),
+                telemetry: RecordingTelemetry::new(),
+                metrics: RecordingTelemetry::new(),
+                redactor: Arc::new(RwLock::new(SecretRedactor::new())),
+            },
+        )
+        .with_heartbeat(hb.clone());
+
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(runner.config().limits.max_active_backlog_items, 3);
+        assert!(hb.runtime_configs.lock().unwrap().is_empty());
+    }
+
     fn make_check(
         id: u64,
         name: &str,
@@ -5893,6 +6121,221 @@ mod tests {
             &ingest_json,
         )
         .expect("review.submitted telemetry batch must deserialize cleanly as IngestEventsRequest");
+    }
+
+    #[tokio::test]
+    async fn tier2_claim_emits_ci_run_completed_from_fetched_pr_checks_without_extra_api_calls() {
+        // 1. Terminal checks with valid started_at/completed_at emit ci.run.completed with exact
+        //    min(started_at), max(completed_at), wait_ms, head_sha, and source="tier2_review_claim"
+        //    at zero extra GitHub API cost.
+        {
+            let sha = "c".repeat(40);
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-beta"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                52,
+                12,
+                "agent-beta",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let mut check1 = make_check(301, "Rust CI", "completed", Some("success"), Some(101));
+            check1.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 42, 27).unwrap());
+            check1.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 44, 10).unwrap());
+
+            let mut check2 = make_check(302, "Webapp CI", "completed", Some("success"), Some(102));
+            check2.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 42, 30).unwrap());
+            check2.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 45, 14).unwrap());
+
+            gh_state
+                .check_runs
+                .insert(sha.clone(), vec![check1, check2]);
+
+            let github = FakeGitHub::new(gh_state);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::Review);
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "Needs fix.".to_string(),
+                        verdict: ReviewVerdict::RequestChanges,
+                        review_body: "Please address finding.".to_string(),
+                        findings: vec![ReviewFinding {
+                            severity: FindingSeverity::Blocking,
+                            path: "src/lib.rs".to_string(),
+                            line: 2,
+                            end_line: None,
+                            side: DiffSide::Right,
+                            comment: "Handle edge case.".to_string(),
+                            suggestion: None,
+                        }],
+                    }),
+                    0.3,
+                ))
+            })]);
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    pr_number: 52,
+                    verdict: ReviewVerdict::RequestChanges,
+                    needs_review_removed: true,
+                }
+            );
+
+            // Reused pr_checks from Tier 2 without any extra get_check_runs call.
+            assert_eq!(github.0.lock().unwrap().check_runs_calls, vec![sha.clone()]);
+
+            let ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| e.event == events::CI_RUN_COMPLETED)
+                .collect();
+            assert_eq!(ci_events.len(), 1);
+            let ev = &ci_events[0];
+            let ev_json = serde_json::to_value(ev).unwrap();
+            assert_eq!(ev.issue_number, Some(12));
+            assert_eq!(ev.pr_number, Some(52));
+            assert_eq!(ev.head_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(ev_json.get(event_fields::HEAD_SHA), Some(&json!(sha)));
+            assert_eq!(ev.fields.get("branch_context"), Some(&json!("pr")));
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T14:42:27.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T14:45:14.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(167_000u64))
+            );
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(2)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            assert_eq!(
+                ev.fields.get(event_fields::SOURCE),
+                Some(&json!(TIER2_REVIEW_CLAIM_SOURCE))
+            );
+
+            // Tier 2 observation must not emit METRIC_CI_WAIT_MS to avoid double-counting Stage 5b.
+            assert!(
+                !telemetry
+                    .metrics
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS)
+            );
+        }
+
+        // 2. Checks lacking valid (started_at, completed_at) bounds do not emit ci.run.completed.
+        {
+            let sha = "d".repeat(40);
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-beta"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                53,
+                13,
+                "agent-beta",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+
+            let mut missing_end =
+                make_check(303, "Rust CI", "completed", Some("success"), Some(103));
+            missing_end.completed_at = None;
+            let mut inverted =
+                make_check(304, "Webapp CI", "completed", Some("success"), Some(104));
+            inverted.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap());
+            inverted.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 49, 0).unwrap());
+
+            gh_state
+                .check_runs
+                .insert(sha.clone(), vec![missing_end, inverted]);
+
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+                Ok(ok_stage_result(
+                    StageOutput::Review(ReviewOutput {
+                        schema_version: 1,
+                        stage: Stage::Review,
+                        summary: "LGTM".to_string(),
+                        verdict: ReviewVerdict::Approve,
+                        review_body: "LGTM".to_string(),
+                        findings: vec![],
+                    }),
+                    0.2,
+                ))
+            })]);
+
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                stages,
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PeerReviewSubmitted {
+                    pr_number: 53,
+                    verdict: ReviewVerdict::Approve,
+                    needs_review_removed: true,
+                }
+            );
+            assert!(
+                !telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::CI_RUN_COMPLETED)
+            );
+        }
     }
 
     #[tokio::test]
@@ -9973,6 +10416,773 @@ mod tests {
                 g.posted_comments
                     .iter()
                     .any(|(_, body)| body.contains("HTTP 503 Service Unavailable"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_watch_pr_ci_bounds_wait_ms_to_check_completion_and_emits_ci_timestamps() {
+        let sha = "e".repeat(40);
+
+        // 1. Already-terminal checks completed 20m before watch_start (15:00:00Z):
+        //    check1 14:35..14:38, check2 14:36..14:40 -> ci_started_at=14:35, ci_completed_at=14:40,
+        //    wait_ms=300_000 (5m), NOT 1_500_000 (25m).
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(95, 12, "agent-alpha", &sha, &[], &[])];
+
+            let mut check1 = make_check(201, "Rust CI", "completed", Some("success"), Some(960));
+            check1.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap());
+            check1.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 38, 0).unwrap());
+
+            let mut check2 = make_check(202, "Webapp CI", "completed", Some("success"), Some(961));
+            check2.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 36, 0).unwrap());
+            check2.completed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 40, 0).unwrap());
+
+            gh_state
+                .check_runs
+                .insert(sha.clone(), vec![check1, check2]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 95,
+                    head_sha: sha.clone(),
+                }
+            );
+
+            let ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| e.event == events::CI_RUN_COMPLETED)
+                .collect();
+            assert_eq!(ci_events.len(), 1);
+            let ev = &ci_events[0];
+            let ev_json = serde_json::to_value(ev).unwrap();
+            assert_eq!(ev.head_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(ev_json.get(event_fields::HEAD_SHA), Some(&json!(sha)));
+            assert_eq!(ev.fields.get("branch_context"), Some(&json!("pr")));
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T14:35:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T14:40:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(300_000u64))
+            );
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(2)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+        }
+
+        // 2. When check completed_at is unavailable, ci_end falls back to now (15:00:00Z).
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(96, 12, "agent-alpha", &sha, &[], &[])];
+
+            let mut check = make_check(203, "Rust CI", "completed", Some("success"), Some(962));
+            check.started_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 58, 0).unwrap());
+            check.completed_at = None;
+
+            gh_state.check_runs.insert(sha.clone(), vec![check]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 96,
+                    head_sha: sha.clone(),
+                }
+            );
+
+            let ci_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| e.event == events::CI_RUN_COMPLETED)
+                .collect();
+            assert_eq!(ci_events.len(), 1);
+            let ev = &ci_events[0];
+            let ev_json = serde_json::to_value(ev).unwrap();
+            assert_eq!(ev.head_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(ev_json.get(event_fields::HEAD_SHA), Some(&json!(sha)));
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T14:58:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:00:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(120_000u64))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage5b_main_baseline_wait_emits_ci_run_completed_only_when_polling_waits() {
+        let sha_fail = "f".repeat(40);
+        let sha_fixed = "a".repeat(40);
+
+        // 1. main check is pending across 2 polls (2 * 30s = 60s) then passes -> emits
+        //    ci.run.completed with branch_context="main_baseline", wait_ms=60_000, outcome="passed".
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                97,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    210,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(970),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![make_check(211, "Rust CI", "in_progress", None, Some(971))],
+                    vec![make_check(211, "Rust CI", "in_progress", None, Some(971))],
+                    vec![make_check(
+                        211,
+                        "Rust CI",
+                        "completed",
+                        Some("success"),
+                        Some(971),
+                    )],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(970, "assertion failed: left != right".to_string());
+
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed failing assertion.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Off-by-one".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: Some("Fixed bound".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 180;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 97,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T15:00:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:01:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(60_000u64))
+            );
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("passed")
+            );
+        }
+
+        // 2. main check is already terminal on first poll (no sleep) -> does NOT emit a
+        //    main_baseline ci.run.completed event.
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                98,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    212,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(972),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(
+                    213,
+                    "Rust CI",
+                    "completed",
+                    Some("success"),
+                    Some(973),
+                )],
+            );
+            gh_state
+                .failed_run_logs
+                .insert(972, "assertion failed: left != right".to_string());
+
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed failing assertion.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Off-by-one".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: Some("Fixed bound".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 98,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events, [] as [LogRecord; 0]);
+        }
+
+        // 3. main check stays pending until ci_timeout_seconds -> emits main_baseline
+        //    ci.run.completed with ADR 0003 terminal outcome="failed", timed_out=true, and wait_ms.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(99, 12, "agent-alpha", &sha_fail, &[], &[])];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    214,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(974),
+                )],
+            );
+            gh_state.check_runs.insert(
+                "main".to_string(),
+                vec![make_check(215, "Rust CI", "in_progress", None, Some(975))],
+            );
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_failure_unknown".to_string(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(
+                ev.fields.get(event_fields::CI_STARTED_AT),
+                Some(&json!("2026-12-10T15:00:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::CI_COMPLETED_AT),
+                Some(&json!("2026-12-10T15:01:00.000Z"))
+            );
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(60_000u64))
+            );
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("failed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(true)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("failed")
+            );
+        }
+
+        // 4. matching main check passes while an unrelated main check remains in_progress ->
+        //    emits outcome="passed", timed_out=false derived from the relevant baseline check
+        //    (never "pending").
+        {
+            let mut gh_state = FakeGitHubState::default();
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                100,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    216,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(976),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![
+                        make_check(217, "Rust CI", "in_progress", None, Some(977)),
+                        make_check(218, "Docs Lint", "in_progress", None, Some(978)),
+                    ],
+                    vec![
+                        make_check(217, "Rust CI", "completed", Some("success"), Some(977)),
+                        make_check(218, "Docs Lint", "in_progress", None, Some(978)),
+                    ],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(976, "assertion failed: left != right".to_string());
+
+            let git = FakeGitWorkspace::new();
+            *git.head_shas.lock().unwrap() = VecDeque::from([
+                sha_fail.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+                sha_fixed.clone(),
+            ]);
+            let telemetry = RecordingTelemetry::new();
+            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+                assert_eq!(req.stage, Stage::CiFix);
+                Ok(ok_stage_result(
+                    StageOutput::CiFix(CiFixOutput {
+                        schema_version: 1,
+                        stage: Stage::CiFix,
+                        summary: "Fixed failing assertion.".to_string(),
+                        status: CiFixStatus::Fixed,
+                        root_cause: Some("Off-by-one".to_string()),
+                        failing_checks: vec!["Rust CI".to_string()],
+                        changes_summary: Some("Fixed bound".to_string()),
+                        tests_run: vec![],
+                        blocking_reason: None,
+                    }),
+                    0.3,
+                ))
+            })]);
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 180;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git,
+                stages,
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::PrAwaitingReview {
+                    issue_number: 12,
+                    pr_number: 100,
+                    head_sha: sha_fixed.clone(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(
+                ev.fields.get(event_fields::WAIT_MS),
+                Some(&json!(30_000u64))
+            );
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("passed")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(0)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("passed")
+            );
+        }
+
+        // 5. matching main check is cancelled while an unrelated main check remains in_progress ->
+        //    emits outcome="cancelled", timed_out=false derived from the relevant baseline check.
+        {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(12, base_issue(12, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(
+                101,
+                12,
+                "agent-alpha",
+                &sha_fail,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )];
+            gh_state.check_runs.insert(
+                sha_fail.clone(),
+                vec![make_check(
+                    219,
+                    "Rust CI",
+                    "completed",
+                    Some("failure"),
+                    Some(979),
+                )],
+            );
+            gh_state.check_runs_sequence.insert(
+                "main".to_string(),
+                VecDeque::from([
+                    vec![
+                        make_check(220, "Rust CI", "in_progress", None, Some(980)),
+                        make_check(221, "Docs Lint", "in_progress", None, Some(981)),
+                    ],
+                    vec![
+                        make_check(220, "Rust CI", "completed", Some("cancelled"), Some(980)),
+                        make_check(221, "Docs Lint", "in_progress", None, Some(981)),
+                    ],
+                ]),
+            );
+            gh_state
+                .failed_run_logs
+                .insert(979, "assertion failed: left != right".to_string());
+
+            let telemetry = RecordingTelemetry::new();
+            let mut cfg = FabricaConfig::default();
+            cfg.polling.ci_timeout_seconds = 60;
+            cfg.polling.ci_poll_interval_seconds = 30;
+            let mut runner = make_runner(
+                cfg,
+                FakeGitHub::new(gh_state),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([12]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    reason_code: "ci_inherited_from_main".to_string(),
+                }
+            );
+
+            let baseline_events: Vec<_> = telemetry
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e.event == events::CI_RUN_COMPLETED
+                        && e.fields.get("branch_context") == Some(&json!("main_baseline"))
+                })
+                .collect();
+            assert_eq!(baseline_events.len(), 1);
+            let ev = &baseline_events[0];
+            assert_eq!(ev.fields.get("outcome"), Some(&json!("cancelled")));
+            assert_eq!(ev.fields.get("timed_out"), Some(&json!(false)));
+            assert_eq!(ev.fields.get("check_count"), Some(&json!(1)));
+            assert_eq!(ev.fields.get("failed_count"), Some(&json!(1)));
+            let baseline_metrics: Vec<_> = telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    m.name == fabrica_core::telemetry::METRIC_CI_WAIT_MS
+                        && m.labels.get("branch_context").map(String::as_str)
+                            == Some("main_baseline")
+                })
+                .cloned()
+                .collect();
+            assert_eq!(baseline_metrics.len(), 1);
+            assert_eq!(
+                baseline_metrics[0]
+                    .labels
+                    .get("outcome")
+                    .map(String::as_str),
+                Some("cancelled")
             );
         }
     }
