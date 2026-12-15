@@ -325,6 +325,18 @@ impl GhExecutor for MultiAgentMockGh {
         if method == "POST" && endpoint == "/graphql" {
             let payload = input.clone().unwrap_or_default();
             let query = payload["query"].as_str().unwrap_or("");
+            if query.contains("owner { __typename }") && query.contains("blockedBy") {
+                return Ok(http_ok(json!({
+                    "data": {
+                        "repository": {
+                            "owner": { "__typename": "Organization" },
+                            "issues": {
+                                "nodes": [{ "blockedBy": { "totalCount": 0 } }]
+                            }
+                        }
+                    }
+                })));
+            }
             if query.contains("reviewThreads") {
                 let pr_num = payload["variables"]["number"].as_u64().unwrap_or(0);
                 let nodes = st.threads.get(&pr_num).cloned().unwrap_or_default();
