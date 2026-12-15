@@ -1176,14 +1176,7 @@ impl IssueAgentRunner {
                     reconciled_any = true;
                     if !no_op {
                         let mut fields = Map::new();
-                        match &self.ctx.backlog_target {
-                            BacklogTarget::Issue { issue_number } => {
-                                fields.insert("backlog_issue".to_string(), json!(issue_number));
-                            }
-                            BacklogTarget::ProjectV2 { number, .. } => {
-                                fields.insert("project_number".to_string(), json!(number));
-                            }
-                        }
+                        self.ctx.backlog_target.insert_telemetry_fields(&mut fields);
                         fields.insert("had_owner".to_string(), json!(item.had_owner));
                         fields.insert("previous_outcome".to_string(), json!(item.outcome));
                         fields.insert("state_reason".to_string(), json!(live_issue.state_reason));
@@ -12638,6 +12631,7 @@ mod tests {
             .find(|r| r.event == events::BACKLOG_RECONCILED)
             .expect("expected backlog.reconciled event");
         assert_eq!(reconciled.issue_number, Some(39));
+        assert_eq!(reconciled.fields["backlog_issue"], json!(1));
         assert_eq!(reconciled.fields["had_owner"], json!(false));
         assert_eq!(
             reconciled.fields["previous_outcome"],

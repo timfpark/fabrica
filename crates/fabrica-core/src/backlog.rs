@@ -58,6 +58,21 @@ impl BacklogTarget {
             Self::ProjectV2 { .. } => None,
         }
     }
+
+    /// Returns the canonical NDJSON telemetry key/value pair identifying this backlog target so
+    /// backend-agnostic callers do not match on target variants.
+    pub const fn telemetry_field(&self) -> (&'static str, u64) {
+        match self {
+            Self::Issue { issue_number } => ("backlog_issue", *issue_number),
+            Self::ProjectV2 { number, .. } => ("project_number", *number),
+        }
+    }
+
+    /// Inserts the canonical NDJSON telemetry field identifying this backlog target into `fields`.
+    pub fn insert_telemetry_fields(&self, fields: &mut serde_json::Map<String, serde_json::Value>) {
+        let (key, value) = self.telemetry_field();
+        fields.insert(key.to_string(), serde_json::Value::from(value));
+    }
 }
 
 impl fmt::Display for BacklogTarget {
@@ -3227,15 +3242,23 @@ Footer line.
 
         // Hybrid cycle: #10 -> #11 (table), #11 -> #12 (native), #12 -> #10 (native),
         // #25 -> #10 (table transitive), #26 -> #12 (native transitive),
-        // #40 -> #41 (table) -> #42 (native) (acyclic)
+        // #40 -> #41 (duplicated across table+native) -> #42 (native) (acyclic)
         let table_edges = BTreeMap::from([(10, vec![11]), (25, vec![10]), (40, vec![41])]);
         let native_edges = BTreeMap::from([
-            (10, vec![11]), // duplicate edge across table+native should deduplicate cleanly
             (11, vec![12]),
             (12, vec![10]),
             (26, vec![12]),
+            (40, vec![41]), // duplicate acyclic edge across table+native should deduplicate cleanly
             (41, vec![42]),
         ]);
+        assert!(
+            detect_prerequisite_cycles(&table_edges, &BTreeMap::new()).is_empty(),
+            "table_edges alone must be acyclic"
+        );
+        assert!(
+            detect_prerequisite_cycles(&BTreeMap::new(), &native_edges).is_empty(),
+            "native_edges alone must be acyclic"
+        );
         let hybrid_cycles = detect_prerequisite_cycles(&table_edges, &native_edges);
         assert_eq!(hybrid_cycles[&10].cycle_path, vec![10, 11, 12, 10]);
         assert_eq!(hybrid_cycles[&11].cycle_path, vec![10, 11, 12, 10]);
@@ -3253,6 +3276,10 @@ Footer line.
     fn backlog_target_dependency_source_and_prerequisite_ref_round_trip() {
         let issue_target = BacklogTarget::Issue { issue_number: 42 };
         assert_eq!(issue_target.issue_number(), Some(42));
+        assert_eq!(issue_target.telemetry_field(), ("backlog_issue", 42));
+        let mut issue_fields = serde_json::Map::new();
+        issue_target.insert_telemetry_fields(&mut issue_fields);
+        assert_eq!(issue_fields["backlog_issue"], serde_json::json!(42));
         assert_eq!(issue_target.to_string(), "issue #42");
         let issue_json = serde_json::to_string(&issue_target).unwrap();
         assert_eq!(
@@ -3265,6 +3292,10 @@ Footer line.
             number: 7,
         };
         assert_eq!(project_target.issue_number(), None);
+        assert_eq!(project_target.telemetry_field(), ("project_number", 7));
+        let mut project_fields = serde_json::Map::new();
+        project_target.insert_telemetry_fields(&mut project_fields);
+        assert_eq!(project_fields["project_number"], serde_json::json!(7));
         assert_eq!(project_target.to_string(), "project_v2 org/example-org#7");
         assert_eq!(
             ProjectOwner::User("example-user".to_string()).owner_type_str(),
