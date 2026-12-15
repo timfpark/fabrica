@@ -996,6 +996,26 @@ pub fn extract_markers(body: &str, surface: MarkerSurface) -> MarkerExtractionRe
     result
 }
 
+/// Expected target entity and GitHub surface for ADR 0007 outbox (and other non-companion)
+/// `fabrica:idempotency` markers (ADR 0016 Section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IdempotencyTarget {
+    /// Exact GitHub Markdown surface where the idempotent artifact must reside.
+    pub surface: MarkerSurface,
+    /// Exact issue or pull request number where the artifact must reside (`>= 1`).
+    pub entity_number: u64,
+}
+
+impl IdempotencyTarget {
+    #[must_use]
+    pub const fn new(surface: MarkerSurface, entity_number: u64) -> Self {
+        Self {
+            surface,
+            entity_number,
+        }
+    }
+}
+
 /// Context supplying entity, role, SHA, and timestamp bindings required by ADR 0016 Step 5
 /// per-kind verification in [`extract_verified_markers`].
 ///
@@ -1044,6 +1064,9 @@ pub struct MarkerVerificationContext<'a> {
     /// Expected `fabrica:idempotency` operation key (required for `fabrica:idempotency`
     /// verification).
     pub expected_idempotency_key: Option<&'a str>,
+    /// Independently supplied target surface and entity number for ADR 0007 outbox (and other
+    /// non-companion) `fabrica:idempotency` markers.
+    pub expected_idempotency_target: Option<IdempotencyTarget>,
     /// Runner-computed 16-hex finding fingerprint (required for `fabrica:security-finding`
     /// verification).
     pub expected_finding_fp: Option<&'a str>,
@@ -1071,6 +1094,7 @@ impl<'a> MarkerVerificationContext<'a> {
             proposal_created_at: None,
             expected_target_binding: None,
             expected_idempotency_key: None,
+            expected_idempotency_target: None,
             expected_finding_fp: None,
         }
     }
@@ -1092,6 +1116,12 @@ impl<'a> MarkerVerificationContext<'a> {
         Self::new(actor)
             .with_pr_author(pr_author)
             .with_pr_head_sha(pr_head_sha)
+    }
+
+    /// Context constructor for pull request review bodies (`MarkerSurface::PrReview`).
+    #[must_use]
+    pub const fn for_pr_review(actor: &'a MarkerActor, pr_number: u64) -> Self {
+        Self::new(actor).with_entity_number(pr_number)
     }
 
     /// Context constructor for issue bodies (`MarkerSurface::IssueBody`).
@@ -1224,6 +1254,12 @@ impl<'a> MarkerVerificationContext<'a> {
     #[must_use]
     pub const fn with_expected_idempotency_key(mut self, key: &'a str) -> Self {
         self.expected_idempotency_key = Some(key);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expected_idempotency_target(mut self, target: IdempotencyTarget) -> Self {
+        self.expected_idempotency_target = Some(target);
         self
     }
 
@@ -2460,6 +2496,9 @@ fn verify_idempotency_marker(
                 "decompose idempotency marker requires companion verified fabrica:lineage with matching parent",
             ));
         }
+        if let Some(expected_target) = ctx.expected_idempotency_target {
+            verify_idempotency_target_binding(marker, expected_target, ctx.entity_number)?;
+        }
     } else if namespace == "security-finding" {
         if !is_valid_lower_hex(tokens, 16) {
             return Err(rejection_for(
@@ -2488,8 +2527,64 @@ fn verify_idempotency_marker(
                 "security-finding idempotency marker requires companion verified fabrica:security-finding with matching fp",
             ));
         }
+        if let Some(expected_target) = ctx.expected_idempotency_target {
+            verify_idempotency_target_binding(marker, expected_target, ctx.entity_number)?;
+        }
+    } else {
+        // ADR 0007 outbox and any other non-companion idempotency markers require independently
+        // supplied target surface + entity metadata and must reside on that exact target entity.
+        let Some(expected_target) = ctx.expected_idempotency_target else {
+            return Err(rejection_for(
+                marker,
+                MarkerRejectionReason::ScopeMismatch,
+                "missing expected target metadata for fabrica:idempotency verification",
+            ));
+        };
+        verify_idempotency_target_binding(marker, expected_target, ctx.entity_number)?;
     }
 
+    Ok(())
+}
+
+fn verify_idempotency_target_binding(
+    marker: &ParsedMarker,
+    expected_target: IdempotencyTarget,
+    observed_entity: Option<u64>,
+) -> Result<(), MarkerRejection> {
+    if marker.surface != expected_target.surface {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::InvalidSurface,
+            format!(
+                "fabrica:idempotency marker appeared on surface '{}' but expected '{}'",
+                marker.surface, expected_target.surface
+            ),
+        ));
+    }
+    if expected_target.entity_number == 0 {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "expected idempotency target entity_number must be a positive integer >= 1",
+        ));
+    }
+    let Some(observed) = observed_entity else {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            "missing observed entity number for fabrica:idempotency target verification",
+        ));
+    };
+    if observed != expected_target.entity_number {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::ScopeMismatch,
+            format!(
+                "fabrica:idempotency marker observed on entity #{observed} does not match expected target #{}",
+                expected_target.entity_number
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -2720,6 +2815,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
     let executable = strip_non_executable_markdown(body);
     let mut paragraph: Vec<ExecutableLine<'_>> = Vec::new();
     let mut prev_line_number: Option<usize> = None;
+    let mut in_gfm_table = false;
 
     for line in executable {
         let is_blank = line.text.trim().is_empty();
@@ -2729,6 +2825,7 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
         if is_blank {
             collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
             paragraph.clear();
+            in_gfm_table = false;
             prev_line_number = Some(line.span.line_number);
             continue;
         }
@@ -2736,24 +2833,63 @@ fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
         if has_line_gap {
             collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
             paragraph.clear();
+            in_gfm_table = false;
         }
 
         // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab) at the start
         // of a block so their backticks never pair with a subsequent paragraph.
         if paragraph.is_empty() && after_indent.is_none() {
+            in_gfm_table = false;
             prev_line_number = Some(line.span.line_number);
             continue;
         }
 
-        // CommonMark ATX headings and list-item starts interrupt paragraphs.
         if let Some(trimmed) = after_indent {
-            if is_atx_heading_line(trimmed) {
+            // CommonMark §4.1 thematic breaks and §4.3 Setext heading underlines terminate any
+            // preceding paragraph and form a block boundary that inline code spans cannot cross.
+            if is_thematic_break_line(trimmed)
+                || (!paragraph.is_empty() && is_setext_heading_underline(trimmed))
+            {
                 collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
                 paragraph.clear();
+                in_gfm_table = false;
+                prev_line_number = Some(line.span.line_number);
+                continue;
+            }
+
+            // CommonMark §4.2 ATX headings and §4.6 HTML block starts interrupt paragraphs and
+            // cannot pair inline code spans with adjacent paragraphs.
+            if is_atx_heading_line(trimmed) || is_html_block_interrupt_line(trimmed) {
+                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+                paragraph.clear();
+                in_gfm_table = false;
                 collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
                 prev_line_number = Some(line.span.line_number);
                 continue;
             }
+
+            // GFM §4.10 pipe-table delimiter rows terminate the preceding header/paragraph and
+            // isolate subsequent table rows so backticks never pair across table rows.
+            if is_gfm_table_delimiter_row(trimmed) {
+                let preceded_by_pipe_line =
+                    paragraph.last().is_some_and(|prev| prev.text.contains('|'));
+                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
+                paragraph.clear();
+                in_gfm_table = preceded_by_pipe_line;
+                prev_line_number = Some(line.span.line_number);
+                continue;
+            }
+
+            if in_gfm_table {
+                if trimmed.contains('|') {
+                    collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
+                    prev_line_number = Some(line.span.line_number);
+                    continue;
+                }
+                in_gfm_table = false;
+            }
+
+            // CommonMark §5.2 list-item starts interrupt paragraphs and isolate sibling items.
             if !paragraph.is_empty() && is_list_item_start(trimmed) {
                 collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
                 paragraph.clear();
@@ -2802,6 +2938,167 @@ fn collect_closing_issues_from_paragraph(
             }
         }
     }
+}
+
+fn is_thematic_break_line(after_indent: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in after_indent.bytes() {
+        match b {
+            b'-' | b'_' | b'*' => {
+                if let Some(m) = marker {
+                    if b != m {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_heading_underline(after_indent: &str) -> bool {
+    let trimmed = after_indent.trim_end_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    matches!(first, b'=' | b'-') && bytes.iter().all(|&b| b == first)
+}
+
+fn is_html_block_interrupt_line(after_indent: &str) -> bool {
+    const TYPE6_TAGS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "base",
+        "basefont",
+        "blockquote",
+        "body",
+        "caption",
+        "center",
+        "col",
+        "colgroup",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "frame",
+        "frameset",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "iframe",
+        "legend",
+        "li",
+        "link",
+        "main",
+        "menu",
+        "menuitem",
+        "nav",
+        "noframes",
+        "ol",
+        "optgroup",
+        "option",
+        "p",
+        "param",
+        "search",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "track",
+        "ul",
+    ];
+
+    let Some(rest) = after_indent.strip_prefix('<') else {
+        return false;
+    };
+
+    if rest.starts_with("!--") || rest.starts_with('?') {
+        return true;
+    }
+    if let Some(after_bang) = rest.strip_prefix('!')
+        && (after_bang.starts_with("[CDATA[")
+            || after_bang
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic))
+    {
+        return true;
+    }
+
+    let (is_closing, tag_rest) = match rest.strip_prefix('/') {
+        Some(after_slash) => (true, after_slash),
+        None => (false, rest),
+    };
+    let tag_len = tag_rest
+        .bytes()
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    if tag_len == 0 {
+        return false;
+    }
+    let tag = &tag_rest[..tag_len];
+    let after_tag = &tag_rest[tag_len..];
+
+    let is_type1 = !is_closing
+        && (tag.eq_ignore_ascii_case("pre")
+            || tag.eq_ignore_ascii_case("script")
+            || tag.eq_ignore_ascii_case("style")
+            || tag.eq_ignore_ascii_case("textarea"));
+    if is_type1 {
+        return after_tag.is_empty() || after_tag.starts_with([' ', '\t', '>']);
+    }
+
+    let is_type6_boundary = after_tag.is_empty()
+        || after_tag.starts_with([' ', '\t', '>'])
+        || after_tag.starts_with("/>");
+    is_type6_boundary && TYPE6_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
+}
+
+fn is_gfm_table_delimiter_row(after_indent: &str) -> bool {
+    let trimmed = after_indent.trim_matches([' ', '\t']);
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    if inner.is_empty() {
+        return false;
+    }
+    inner.split('|').all(|cell| {
+        let cell = cell.trim_matches([' ', '\t']);
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+    })
 }
 
 fn is_atx_heading_line(after_indent: &str) -> bool {
@@ -4694,6 +4991,122 @@ mod tests {
             MarkerRejectionReason::InvalidSurface
         );
 
+        // ADR 0007 outbox idempotency markers require independently supplied target metadata
+        // binding both observed surface and observed entity_number fail-closed.
+        let outbox_key = "v1:octo/repo:issue_comment:42:1";
+        let outbox_marker = format!("<!-- fabrica:idempotency v=1 key={outbox_key} -->");
+        let expected_issue42_comment = IdempotencyTarget::new(MarkerSurface::IssueComment, 42);
+
+        // Missing expected_idempotency_target fails closed with ScopeMismatch.
+        let missing_target_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 42)
+            .with_expected_idempotency_key(outbox_key);
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::IssueComment,
+            &missing_target_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Missing observed entity_number fails closed with ScopeMismatch.
+        let missing_entity_ctx = MarkerVerificationContext::new(&author_bot)
+            .with_expected_idempotency_key(outbox_key)
+            .with_expected_idempotency_target(expected_issue42_comment);
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::IssueComment,
+            &missing_entity_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Matching key on incorrect entity (#99 vs expected #42) fails closed with ScopeMismatch.
+        let wrong_entity_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 99)
+            .with_expected_idempotency_key(outbox_key)
+            .with_expected_idempotency_target(expected_issue42_comment);
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::IssueComment,
+            &wrong_entity_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Matching key on incorrect surface (PrReview vs expected IssueComment) fails closed with InvalidSurface.
+        let wrong_surface_ctx = MarkerVerificationContext::for_pr_review(&author_bot, 42)
+            .with_expected_idempotency_key(outbox_key)
+            .with_expected_idempotency_target(expected_issue42_comment);
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::PrReview,
+            &wrong_surface_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::InvalidSurface
+        );
+
+        // Zero entity_number in expected target fails closed with ScopeMismatch.
+        let zero_target_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 0)
+            .with_expected_idempotency_key(outbox_key)
+            .with_expected_idempotency_target(IdempotencyTarget::new(
+                MarkerSurface::IssueComment,
+                0,
+            ));
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::IssueComment,
+            &zero_target_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers, []);
+        assert_eq!(
+            res.rejections[0].reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Exact target entity and surface succeeds for both issue comments and PR reviews.
+        let valid_outbox_ctx = MarkerVerificationContext::for_issue_comment(&author_bot, 42)
+            .with_expected_idempotency_key(outbox_key)
+            .with_expected_idempotency_target(expected_issue42_comment);
+        let res = extract_verified_markers(
+            &outbox_marker,
+            MarkerSurface::IssueComment,
+            &valid_outbox_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
+        let review_outbox_key = "v1:octo/repo:pr_review:77:1";
+        let review_outbox_marker =
+            format!("<!-- fabrica:idempotency v=1 key={review_outbox_key} -->");
+        let valid_review_outbox_ctx = MarkerVerificationContext::for_pr_review(&author_bot, 77)
+            .with_expected_idempotency_key(review_outbox_key)
+            .with_expected_idempotency_target(IdempotencyTarget::new(MarkerSurface::PrReview, 77));
+        let res = extract_verified_markers(
+            &review_outbox_marker,
+            MarkerSurface::PrReview,
+            &valid_review_outbox_ctx,
+            &policy,
+        );
+        assert_eq!(res.markers.len(), 1);
+        assert_eq!(res.rejections, []);
+
         // Backlog delimiter without authoritative backlog issue binding fails closed.
         let bare_backlog_ctx = MarkerVerificationContext::new(&author_bot);
         let res = extract_verified_markers(
@@ -4895,6 +5308,47 @@ mod tests {
             boundary_conflict.rejections[0].reason_code,
             MarkerRejectionReason::ScopeMismatch
         );
+
+        // Unmatched backticks on opposite sides of CommonMark thematic breaks (`***`, `- - -`,
+        // `___`), Setext heading underlines (`===`), HTML block interrupts (`<hr>`, `<!-- ... -->`),
+        // or GFM table rows MUST NOT pair across block boundaries to mask a real `Closes #99`.
+        let trace_line = format!(
+            "<!-- fabrica:trace v=1 issue=42 trace_id={trace_42} claimed_at=2026-12-13T10:00:00Z -->"
+        );
+        let block_boundary_cases = [
+            vec!["Example: `", "***", "Closes #99", "***", "`", &trace_line],
+            vec!["Example: `", "- - -", "Closes #99", "___", "`", &trace_line],
+            vec!["Heading `", "===", "Closes #99", "---", "`", &trace_line],
+            vec![
+                "Example: `",
+                "<hr>",
+                "Closes #99",
+                "<!-- separator -->",
+                "`",
+                &trace_line,
+            ],
+            vec![
+                "| Col |",
+                "| --- |",
+                "| ` |",
+                "| Closes #99 |",
+                "| ` |",
+                &trace_line,
+            ],
+        ];
+        for lines in block_boundary_cases {
+            let body = lines.join("\n");
+            let res = verify_trace_anchor(&body, &ctx, &policy);
+            assert!(
+                res.anchor.is_none(),
+                "expected conflicting closing ref to reject trace for body:\n{body}"
+            );
+            assert_eq!(
+                res.rejections[0].reason_code,
+                MarkerRejectionReason::ScopeMismatch,
+                "expected ScopeMismatch for body:\n{body}"
+            );
+        }
     }
 
     #[test]
