@@ -5,7 +5,7 @@ import {
   AGENT_BEATRIZ,
   AGENT_BEATRIZ_ENCODED,
   AGENT_CARLOS,
-  ALL_SEVEN_ROUTES,
+  ALL_ACTIVE_ROUTES,
   CI_CHECK_NAME,
   ISSUE_ALPHA_ACTIVE,
   ISSUE_ALPHA_MERGED,
@@ -21,12 +21,12 @@ import {
 } from "./harness.ts";
 
 test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
-  test("renders all seven routes under strict CSP with zero violations or console errors", async ({
+  test("renders all active routes under strict CSP with zero violations or console errors", async ({
     page,
   }) => {
     const guards = await attachBrowserGuards(page);
 
-    for (const route of ALL_SEVEN_ROUTES) {
+    for (const route of ALL_ACTIVE_ROUTES) {
       const response = await page.goto(route.path, {
         waitUntil: "domcontentloaded",
       });
@@ -44,6 +44,51 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     }
   });
 
+  test("displays Factory Metrics without a Backlog tab and redirects /backlog to /kpis preserving global query parameters", async ({
+    page,
+  }) => {
+    const guards = await attachBrowserGuards(page);
+
+    const legacyPath = `/backlog?repo=${encodeURIComponent(REPO_BETA)}&agent=${AGENT_BEATRIZ_ENCODED}&window=7d`;
+    const response = await page.goto(legacyPath, {
+      waitUntil: "domcontentloaded",
+    });
+    assertStrictUiCspHeader(response, legacyPath);
+
+    await expect(page).toHaveURL(
+      new RegExp(
+        `/kpis\\?repo=${encodeURIComponent(REPO_BETA)}&agent=${AGENT_BEATRIZ_ENCODED}&window=7d$`,
+      ),
+    );
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Factory Metrics" }),
+    ).toBeVisible();
+    await expect(page.getByText(/^Loading /)).toHaveCount(0);
+
+    const primaryNav = page.getByRole("navigation", { name: "Primary" });
+    await expect(
+      primaryNav.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(primaryNav.getByRole("link", { name: "Backlog" })).toHaveCount(
+      0,
+    );
+    await expect(primaryNav.getByRole("link", { name: "KPIs" })).toHaveCount(0);
+
+    await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(
+      REPO_BETA,
+    );
+    await expect(page.getByLabel("Agent", { exact: true })).toHaveValue(
+      AGENT_BEATRIZ,
+    );
+    await expect(page.getByRole("button", { name: "7d" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    await assertZeroInlineStyleAttributes(page, "/backlog redirect");
+    await guards.assertClean("/backlog redirect");
+  });
+
   test("renders and interactively inspects all three declarative SVG charts under style-src 'self'", async ({
     page,
   }) => {
@@ -57,7 +102,7 @@ test.describe("Observability Web UI CSP, routing, and SVG charts", () => {
     await expect(
       page.getByRole("heading", {
         level: 1,
-        name: "Engineering KPIs & Baselines",
+        name: "Factory Metrics",
       }),
     ).toBeVisible();
 
@@ -280,7 +325,7 @@ test.describe("RFC 3986 percent-encoded [bot] deep-link navigation", () => {
 });
 
 test.describe("All repositories vs. ?repo= scoping transitions", () => {
-  test("scopes Fleet, Issues, KPIs, Agents, and Backlog when switching repositories", async ({
+  test("scopes Fleet, Issues, Factory Metrics, and Agents when switching repositories", async ({
     page,
   }) => {
     const guards = await attachBrowserGuards(page);
@@ -357,21 +402,20 @@ test.describe("All repositories vs. ?repo= scoping transitions", () => {
       page.getByRole("link", { name: `#${ISSUE_ALPHA_MERGED}` }),
     ).toHaveCount(0);
 
-    // 5. Carry ?repo=octo/beta to /kpis and /backlog
-    await primaryNav.getByRole("link", { name: "KPIs" }).click();
+    // 5. Carry ?repo=octo/beta to /kpis (Factory Metrics) and confirm Backlog tab is retired
+    await expect(primaryNav.getByRole("link", { name: "Backlog" })).toHaveCount(
+      0,
+    );
+    await primaryNav.getByRole("link", { name: "Factory Metrics" }).click();
     await expect(page).toHaveURL(/\/kpis\?.*repo=octo(%2F|\/)beta/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Factory Metrics" }),
+    ).toBeVisible();
     await expect(page.getByTestId("kpi-merged-prs")).toContainText("1");
-
-    await primaryNav.getByRole("link", { name: "Backlog" }).click();
-    await expect(page).toHaveURL(/\/backlog\?.*repo=octo(%2F|\/)beta/);
-    await expect(page.getByTestId("backlog-active-conwip")).toContainText("1");
 
     // 6. Reset to All repositories and confirm cross-repo aggregate returns
     await repoSelect.selectOption("");
     await expect(page).not.toHaveURL(/[?&]repo=/);
-    await expect(page.getByTestId("backlog-active-conwip")).toContainText("2");
-
-    await primaryNav.getByRole("link", { name: "KPIs" }).click();
     await expect(page.getByTestId("kpi-merged-prs")).toContainText("2");
 
     await guards.assertClean("repository scoping transitions");
@@ -391,7 +435,7 @@ test.describe("Light and dark prefers-color-scheme rendering", () => {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
 
-      for (const route of ALL_SEVEN_ROUTES) {
+      for (const route of ALL_ACTIVE_ROUTES) {
         const response = await page.goto(route.path, {
           waitUntil: "domcontentloaded",
         });

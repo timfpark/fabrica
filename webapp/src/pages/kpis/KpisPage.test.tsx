@@ -574,8 +574,11 @@ describe("KpisPage (/kpis)", () => {
     );
 
     expect(
-      screen.getByRole("heading", { name: "Engineering KPIs & Baselines" }),
+      screen.getByRole("heading", { name: "Factory Metrics" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Factory Metrics" }),
+    ).toHaveAttribute("aria-current", "page");
 
     await waitFor(() => {
       expect(screen.getByTestId("kpi-merged-prs")).toHaveTextContent("12");

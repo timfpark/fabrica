@@ -385,7 +385,7 @@ export function KpisPage() {
     <div className={styles["page"]}>
       <header className={styles["header"]}>
         <div>
-          <h1 className={styles["title"]}>Engineering KPIs & Baselines</h1>
+          <h1 className={styles["title"]}>Factory Metrics</h1>
           <p className={styles["description"]}>
             {filters.repo !== null ? (
               <>
