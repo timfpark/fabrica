@@ -5,7 +5,9 @@ use fabrica_core::backlog::{
     PrerequisiteStateEvaluation, detect_prerequisite_cycles, evaluate_live_prerequisite_state,
 };
 use fabrica_core::config::LogLevel;
-use fabrica_core::telemetry::{CorrelationContext, LogRecord, TelemetrySink, events};
+use fabrica_core::telemetry::{
+    CorrelationContext, LogRecord, PrerequisiteAnomalySource, TelemetrySink, event_fields, events,
+};
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -98,7 +100,8 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
     /// Pre-populates the per-poll cache with live GitHub states for all valid backlog rows and
     /// all prerequisites of unclaimed, non-cyclic valid rows in batched GraphQL requests.
     pub async fn prefetch_for_backlog(&mut self, doc: &BacklogDocument) -> Result<(), GhError> {
-        let cycle_anomalies = detect_prerequisite_cycles(doc);
+        let cycle_anomalies =
+            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
         let mut numbers = BTreeSet::new();
         for (_, valid) in doc.valid_rows() {
             numbers.insert(valid.issue_number);
@@ -157,6 +160,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
                         &format!("#{prereq}"),
                         reason,
                         None,
+                        Some(PrerequisiteAnomalySource::Table),
                     );
                     let anomaly = LivePrerequisiteAnomaly {
                         issue_number,
@@ -205,13 +209,15 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
             ));
         }
 
-        let cycle_anomalies = detect_prerequisite_cycles(doc);
+        let cycle_anomalies =
+            detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
         for anomaly in cycle_anomalies.values() {
             self.emit_prerequisite_anomaly(
                 anomaly.issue_number,
                 &anomaly.prerequisite_ref,
                 PrerequisiteAnomalyReason::CyclicPrerequisite,
                 Some(&anomaly.cycle_path),
+                Some(PrerequisiteAnomalySource::Table),
             );
         }
 
@@ -276,6 +282,7 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         prerequisite_ref: &str,
         reason: PrerequisiteAnomalyReason,
         cycle_path: Option<&[u64]>,
+        source: Option<PrerequisiteAnomalySource>,
     ) {
         let mut corr = self.corr.clone();
         corr.issue_number = Some(issue_number);
@@ -289,6 +296,9 @@ impl<'a, E: GhExecutor> PrerequisiteResolver<'a, E> {
         fields.insert("reason_code".to_string(), json!(reason.as_str()));
         if let Some(path) = cycle_path {
             fields.insert("cycle_path".to_string(), json!(path));
+        }
+        if let Some(source) = source {
+            fields.insert(event_fields::SOURCE.to_string(), json!(source.as_str()));
         }
 
         self.telemetry.emit(LogRecord::new(

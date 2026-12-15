@@ -6,8 +6,8 @@ use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentIssueComment, AgentPortError, AgentPullRequest, BacklogMutationStatus,
-    BacklogPort, BacklogScanResult, BacklogScanSnapshot, ClosedBacklogItem, CreatedIssue,
-    CreatedPullRequest, EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent,
+    BacklogPort, BacklogScanResult, BacklogScanSnapshot, BacklogTarget, ClosedBacklogItem,
+    CreatedIssue, CreatedPullRequest, EligibleBacklogItem, GitHubAgentPort, IssueAssignmentEvent,
     MergePullRequestResult,
 };
 use fabrica_core::attempt::{NeedsHumanUnlabelEvent, PrConversationComment};
@@ -679,16 +679,26 @@ impl<E: GhExecutor, R: LockRuntime + Clone> GitHubBacklogAdapter<E, R> {
     }
 }
 
+fn require_issue_target(target: &BacklogTarget) -> Result<u64, AgentPortError> {
+    match target {
+        BacklogTarget::Issue { issue_number } => Ok(*issue_number),
+        BacklogTarget::ProjectV2 { .. } => Err(AgentPortError::Backlog(format!(
+            "GitHubBacklogAdapter only supports BacklogTarget::Issue, got {target}"
+        ))),
+    }
+}
+
 impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
     for GitHubBacklogAdapter<E, R>
 {
     fn scan_backlog<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogScanResult, AgentPortError>> {
         Box::pin(async move {
+            let backlog_issue_number = require_issue_target(target)?;
             let issue = self
                 .gh
                 .get_issue(repo, backlog_issue_number)
@@ -710,7 +720,7 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
                         Utc::now(),
                         fields,
                     ));
-                    return Ok(BacklogScanResult::SchemaError(schema_err));
+                    return Ok(BacklogScanResult::MarkdownSchemaError(schema_err));
                 }
             };
 
@@ -785,24 +795,25 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
     fn apply_mutation<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
-        self.apply_claim_mutation(repo, backlog_issue_number, config, mutation, 0, corr)
+        self.apply_claim_mutation(repo, target, config, mutation, 0, corr)
     }
 
     fn apply_claim_mutation<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         config: &'a FabricaConfig,
         mutation: &'a BacklogMutation,
         extra_pr_only_count: usize,
         corr: &'a CorrelationContext,
     ) -> BoxFuture<'a, Result<BacklogMutationStatus, AgentPortError>> {
         Box::pin(async move {
+            let backlog_issue_number = require_issue_target(target)?;
             let mut coordinator = BacklogCoordinator::with_runtime(
                 &self.gh,
                 repo,
@@ -833,10 +844,11 @@ impl<E: GhExecutor + 'static, R: LockRuntime + Clone + 'static> BacklogPort
     fn list_owned_backlog_issues<'a>(
         &'a self,
         repo: &'a str,
-        backlog_issue_number: u64,
+        target: &'a BacklogTarget,
         owner_login: &'a str,
     ) -> BoxFuture<'a, Result<Vec<EligibleBacklogItem>, AgentPortError>> {
         Box::pin(async move {
+            let backlog_issue_number = require_issue_target(target)?;
             let issue = self
                 .gh
                 .get_issue(repo, backlog_issue_number)
@@ -986,8 +998,9 @@ mod tests {
             ..Default::default()
         };
 
+        let target = BacklogTarget::Issue { issue_number: 1 };
         let result = adapter
-            .scan_backlog("example-org/example-repo", 1, &corr)
+            .scan_backlog("example-org/example-repo", &target, &corr)
             .await
             .unwrap();
 
@@ -1022,5 +1035,48 @@ mod tests {
                 "/graphql".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn github_backlog_adapter_rejects_project_v2_target() {
+        let endpoints = Arc::new(Mutex::new(Vec::new()));
+        let gh = Arc::new(
+            GhClient::with_executor(
+                ScanBacklogExecutor {
+                    backlog_body: String::new(),
+                    graphql_response: json!({}),
+                    endpoints: Arc::clone(&endpoints),
+                },
+                None,
+                SecretRedactor::new(),
+            )
+            .without_sleep(),
+        );
+        let adapter = GitHubBacklogAdapter::new(
+            gh,
+            Arc::new(NoopTelemetrySink),
+            Arc::new(NoopMetricsSinkPort),
+            "agent-alpha",
+            "run-scan-project",
+            Some("main".to_string()),
+        );
+        let corr = CorrelationContext::default();
+        let target = BacklogTarget::ProjectV2 {
+            owner: fabrica_core::agent::ProjectOwner::Organization("example-org".to_string()),
+            number: 5,
+        };
+
+        let scan_err = adapter
+            .scan_backlog("example-org/example-repo", &target, &corr)
+            .await
+            .unwrap_err();
+        assert!(scan_err.to_string().contains("BacklogTarget::Issue"));
+
+        let list_err = adapter
+            .list_owned_backlog_issues("example-org/example-repo", &target, "agent-alpha")
+            .await
+            .unwrap_err();
+        assert!(list_err.to_string().contains("BacklogTarget::Issue"));
+        assert!(endpoints.lock().unwrap().is_empty());
     }
 }

@@ -2,11 +2,153 @@ use crate::backlog_lock::LockPurpose;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 use url::Url;
 
 pub const BACKLOG_START_MARKER: &str = "<!-- fabrica:backlog:start -->";
 pub const BACKLOG_END_MARKER: &str = "<!-- fabrica:backlog:end -->";
 pub const MAX_AGENT_OUTCOME_CHARS: usize = 200;
+
+/// GitHub owner namespace for a Projects v2 backlog target (ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "login", rename_all = "snake_case")]
+pub enum ProjectOwner {
+    Organization(String),
+    User(String),
+}
+
+impl ProjectOwner {
+    pub fn login(&self) -> &str {
+        match self {
+            Self::Organization(login) | Self::User(login) => login,
+        }
+    }
+
+    pub const fn owner_type_str(&self) -> &'static str {
+        match self {
+            Self::Organization(_) => "Organization",
+            Self::User(_) => "User",
+        }
+    }
+}
+
+impl fmt::Display for ProjectOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Organization(login) => write!(f, "org/{login}"),
+            Self::User(login) => write!(f, "user/{login}"),
+        }
+    }
+}
+
+/// Backend-agnostic backlog target passed to [`crate::agent::BacklogPort`] (ADR 0019 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BacklogTarget {
+    Issue { issue_number: u64 },
+    ProjectV2 { owner: ProjectOwner, number: u64 },
+}
+
+impl BacklogTarget {
+    /// Returns the central Backlog Issue number when targeting the Markdown issue backend.
+    pub const fn issue_number(&self) -> Option<u64> {
+        match self {
+            Self::Issue { issue_number } => Some(*issue_number),
+            Self::ProjectV2 { .. } => None,
+        }
+    }
+
+    /// Returns the canonical NDJSON telemetry key/value pair identifying this backlog target so
+    /// backend-agnostic callers do not match on target variants.
+    pub const fn telemetry_field(&self) -> (&'static str, u64) {
+        match self {
+            Self::Issue { issue_number } => ("backlog_issue", *issue_number),
+            Self::ProjectV2 { number, .. } => ("project_number", *number),
+        }
+    }
+
+    /// Inserts the canonical NDJSON telemetry field identifying this backlog target into `fields`.
+    pub fn insert_telemetry_fields(&self, fields: &mut serde_json::Map<String, serde_json::Value>) {
+        let (key, value) = self.telemetry_field();
+        fields.insert(key.to_string(), serde_json::Value::from(value));
+    }
+}
+
+impl fmt::Display for BacklogTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Issue { issue_number } => write!(f, "issue #{issue_number}"),
+            Self::ProjectV2 { owner, number } => write!(f, "project_v2 {owner}#{number}"),
+        }
+    }
+}
+
+/// Configured prerequisite dependency source for Stage 1 Tier 3 evaluation (ADR 0019 Section 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencySource {
+    #[default]
+    Merged,
+    Table,
+    Native,
+}
+
+impl DependencySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Table => "table",
+            Self::Native => "native",
+        }
+    }
+}
+
+impl fmt::Display for DependencySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an invalid [`DependencySource`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported dependency_source '{0}' (expected one of: merged, table, native)")]
+pub struct InvalidDependencySourceError(pub String);
+
+impl FromStr for DependencySource {
+    type Err = InvalidDependencySourceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "merged" => Ok(Self::Merged),
+            "table" => Ok(Self::Table),
+            "native" => Ok(Self::Native),
+            other => Err(InvalidDependencySourceError(other.to_string())),
+        }
+    }
+}
+
+/// Normalized reference to a prerequisite from either Markdown table cells or native GitHub
+/// `blockedBy` relationships (ADR 0019 Section 3 & Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrerequisiteRef {
+    LocalIssue(u64),
+    CrossRepoIssue { repo: String, number: u64 },
+    InaccessibleCrossRepo { count: usize },
+}
+
+impl fmt::Display for PrerequisiteRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalIssue(number) => write!(f, "#{number}"),
+            Self::CrossRepoIssue { repo, number } => write!(f, "{repo}#{number}"),
+            Self::InaccessibleCrossRepo { count } => {
+                write!(f, "inaccessible_cross_repo({count})")
+            }
+        }
+    }
+}
 
 pub const OUTCOME_IN_PROGRESS: &str = "In progress";
 pub const OUTCOME_NEEDS_CLARIFICATION: &str = "Needs clarification";
@@ -246,6 +388,14 @@ impl BacklogDocument {
         self.rows
             .iter()
             .filter_map(|row| row.as_valid().map(|v| (row, v)))
+    }
+
+    /// Extracts same-repo table prerequisite edges (`issue_number -> prerequisites`) from all
+    /// parsed valid rows for [`detect_prerequisite_cycles`].
+    pub fn prerequisite_edges(&self) -> BTreeMap<u64, Vec<u64>> {
+        self.valid_rows()
+            .map(|(_, row)| (row.issue_number, row.prerequisites.clone()))
+            .collect()
     }
 
     /// Iterates over malformed rows in table order.
@@ -1294,7 +1444,7 @@ fn parse_same_repo_issue_url(raw_url: &str, expected_repo: Option<&str>) -> Opti
     parse_positive_issue_number(rest)
 }
 
-/// Prerequisite anomaly reason codes matching ADR 0004 Section 3 & Section 6.
+/// Prerequisite anomaly reason codes matching ADR 0004 Section 3 & Section 6 and ADR 0019 Section 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrerequisiteAnomalyReason {
@@ -1303,6 +1453,7 @@ pub enum PrerequisiteAnomalyReason {
     ClosedDuplicate,
     MissingIssue,
     NotAnIssue,
+    InaccessibleCrossRepoBlocker,
 }
 
 impl PrerequisiteAnomalyReason {
@@ -1313,6 +1464,7 @@ impl PrerequisiteAnomalyReason {
             Self::ClosedDuplicate => "closed_duplicate",
             Self::MissingIssue => "missing_issue",
             Self::NotAnIssue => "not_an_issue",
+            Self::InaccessibleCrossRepoBlocker => "inaccessible_cross_repo_blocker",
         }
     }
 }
@@ -1336,16 +1488,34 @@ enum DfsColor {
     },
 }
 
-/// Runs three-color DFS cycle detection across all parsed valid backlog rows (ADR 0004 Section 3).
-/// Returns an anomaly entry for every row participating in a cycle OR transitively depending on one.
-pub fn detect_prerequisite_cycles(doc: &BacklogDocument) -> BTreeMap<u64, CycleAnomaly> {
-    let mut adj: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut order: Vec<u64> = Vec::new();
-    for (_, row) in doc.valid_rows() {
-        order.push(row.issue_number);
-        adj.insert(row.issue_number, row.prerequisites.clone());
+/// Runs three-color DFS cycle detection over merged same-repo `(table_edges, native_edges)`
+/// (ADR 0004 Section 3, ADR 0019 Section 3 & Section 6).
+///
+/// Returns an anomaly entry for every issue participating in a pure table, pure native, or
+/// hybrid table+native cycle OR transitively depending on one.
+pub fn detect_prerequisite_cycles(
+    table_edges: &BTreeMap<u64, Vec<u64>>,
+    native_edges: &BTreeMap<u64, Vec<u64>>,
+) -> BTreeMap<u64, CycleAnomaly> {
+    let mut adj: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (&node, edges) in table_edges {
+        let entry = adj.entry(node).or_default();
+        for &target in edges {
+            if !entry.contains(&target) {
+                entry.push(target);
+            }
+        }
+    }
+    for (&node, edges) in native_edges {
+        let entry = adj.entry(node).or_default();
+        for &target in edges {
+            if !entry.contains(&target) {
+                entry.push(target);
+            }
+        }
     }
 
+    let order: Vec<u64> = adj.keys().copied().collect();
     let mut state: HashMap<u64, DfsColor> = order.iter().map(|&n| (n, DfsColor::White)).collect();
     let mut stack: Vec<u64> = Vec::new();
 
@@ -1378,7 +1548,7 @@ pub fn detect_prerequisite_cycles(doc: &BacklogDocument) -> BTreeMap<u64, CycleA
 
 fn dfs_visit(
     u: u64,
-    adj: &HashMap<u64, Vec<u64>>,
+    adj: &BTreeMap<u64, Vec<u64>>,
     state: &mut HashMap<u64, DfsColor>,
     stack: &mut Vec<u64>,
 ) -> Option<(u64, Vec<u64>)> {
@@ -2449,7 +2619,8 @@ pub fn check_conflict_retry_precondition_with_conwip(
                         details: format!("row #{issue_number} was deleted"),
                     };
                 };
-                let cycles = detect_prerequisite_cycles(&doc);
+                let cycles =
+                    detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
                 if cycles.contains_key(issue_number) {
                     ConflictPrecondition::HumanSuperseded {
                         details: format!("row #{issue_number} gained cyclic prerequisites"),
@@ -3041,7 +3212,7 @@ Footer line.
 | 30 | #30 Clean | `a` | | | #99 |
 ";
         let doc = parse_backlog_document(body, None).unwrap();
-        let cycles = detect_prerequisite_cycles(&doc);
+        let cycles = detect_prerequisite_cycles(&doc.prerequisite_edges(), &BTreeMap::new());
 
         assert_eq!(cycles[&1].cycle_path, vec![1, 1]);
         assert_eq!(cycles[&10].cycle_path, vec![10, 11, 10]);
@@ -3049,6 +3220,123 @@ Footer line.
         assert_eq!(cycles[&20].cycle_path, vec![10, 11, 10]);
         assert_eq!(cycles[&20].prerequisite_ref, "#10");
         assert!(!cycles.contains_key(&30));
+    }
+
+    #[test]
+    fn detects_pure_native_and_hybrid_table_native_prerequisite_cycles() {
+        // Pure native cycle: #5 self-loop, #10 <-> #11, #20 -> #10 (transitive), #30 -> #99 (clean)
+        let pure_native = BTreeMap::from([
+            (5, vec![5]),
+            (10, vec![11]),
+            (11, vec![10]),
+            (20, vec![10]),
+            (30, vec![99]),
+        ]);
+        let native_cycles = detect_prerequisite_cycles(&BTreeMap::new(), &pure_native);
+        assert_eq!(native_cycles[&5].cycle_path, vec![5, 5]);
+        assert_eq!(native_cycles[&10].cycle_path, vec![10, 11, 10]);
+        assert_eq!(native_cycles[&11].cycle_path, vec![10, 11, 10]);
+        assert_eq!(native_cycles[&20].cycle_path, vec![10, 11, 10]);
+        assert_eq!(native_cycles[&20].prerequisite_ref, "#10");
+        assert!(!native_cycles.contains_key(&30));
+
+        // Hybrid cycle: #10 -> #11 (table), #11 -> #12 (native), #12 -> #10 (native),
+        // #25 -> #10 (table transitive), #26 -> #12 (native transitive),
+        // #40 -> #41 (duplicated across table+native) -> #42 (native) (acyclic)
+        let table_edges = BTreeMap::from([(10, vec![11]), (25, vec![10]), (40, vec![41])]);
+        let native_edges = BTreeMap::from([
+            (11, vec![12]),
+            (12, vec![10]),
+            (26, vec![12]),
+            (40, vec![41]), // duplicate acyclic edge across table+native should deduplicate cleanly
+            (41, vec![42]),
+        ]);
+        assert!(
+            detect_prerequisite_cycles(&table_edges, &BTreeMap::new()).is_empty(),
+            "table_edges alone must be acyclic"
+        );
+        assert!(
+            detect_prerequisite_cycles(&BTreeMap::new(), &native_edges).is_empty(),
+            "native_edges alone must be acyclic"
+        );
+        let hybrid_cycles = detect_prerequisite_cycles(&table_edges, &native_edges);
+        assert_eq!(hybrid_cycles[&10].cycle_path, vec![10, 11, 12, 10]);
+        assert_eq!(hybrid_cycles[&11].cycle_path, vec![10, 11, 12, 10]);
+        assert_eq!(hybrid_cycles[&12].cycle_path, vec![10, 11, 12, 10]);
+        assert_eq!(hybrid_cycles[&25].cycle_path, vec![10, 11, 12, 10]);
+        assert_eq!(hybrid_cycles[&25].prerequisite_ref, "#10");
+        assert_eq!(hybrid_cycles[&26].cycle_path, vec![10, 11, 12, 10]);
+        assert_eq!(hybrid_cycles[&26].prerequisite_ref, "#12");
+        assert!(!hybrid_cycles.contains_key(&40));
+        assert!(!hybrid_cycles.contains_key(&41));
+        assert!(!hybrid_cycles.contains_key(&42));
+    }
+
+    #[test]
+    fn backlog_target_dependency_source_and_prerequisite_ref_round_trip() {
+        let issue_target = BacklogTarget::Issue { issue_number: 42 };
+        assert_eq!(issue_target.issue_number(), Some(42));
+        assert_eq!(issue_target.telemetry_field(), ("backlog_issue", 42));
+        let mut issue_fields = serde_json::Map::new();
+        issue_target.insert_telemetry_fields(&mut issue_fields);
+        assert_eq!(issue_fields["backlog_issue"], serde_json::json!(42));
+        assert_eq!(issue_target.to_string(), "issue #42");
+        let issue_json = serde_json::to_string(&issue_target).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BacklogTarget>(&issue_json).unwrap(),
+            issue_target
+        );
+
+        let project_target = BacklogTarget::ProjectV2 {
+            owner: ProjectOwner::Organization("example-org".to_string()),
+            number: 7,
+        };
+        assert_eq!(project_target.issue_number(), None);
+        assert_eq!(project_target.telemetry_field(), ("project_number", 7));
+        let mut project_fields = serde_json::Map::new();
+        project_target.insert_telemetry_fields(&mut project_fields);
+        assert_eq!(project_fields["project_number"], serde_json::json!(7));
+        assert_eq!(project_target.to_string(), "project_v2 org/example-org#7");
+        assert_eq!(
+            ProjectOwner::User("example-user".to_string()).owner_type_str(),
+            "User"
+        );
+        let project_json = serde_json::to_string(&project_target).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BacklogTarget>(&project_json).unwrap(),
+            project_target
+        );
+
+        assert_eq!(
+            "merged".parse::<DependencySource>().unwrap(),
+            DependencySource::Merged
+        );
+        assert_eq!(
+            "table".parse::<DependencySource>().unwrap(),
+            DependencySource::Table
+        );
+        assert_eq!(
+            "native".parse::<DependencySource>().unwrap(),
+            DependencySource::Native
+        );
+        assert!("invalid".parse::<DependencySource>().is_err());
+
+        let refs = vec![
+            PrerequisiteRef::LocalIssue(12),
+            PrerequisiteRef::CrossRepoIssue {
+                repo: "example-org/other-repo".to_string(),
+                number: 99,
+            },
+            PrerequisiteRef::InaccessibleCrossRepo { count: 2 },
+        ];
+        assert_eq!(refs[0].to_string(), "#12");
+        assert_eq!(refs[1].to_string(), "example-org/other-repo#99");
+        assert_eq!(refs[2].to_string(), "inaccessible_cross_repo(2)");
+        let refs_json = serde_json::to_string(&refs).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<PrerequisiteRef>>(&refs_json).unwrap(),
+            refs
+        );
     }
 
     #[test]
