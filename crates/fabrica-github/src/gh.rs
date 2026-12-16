@@ -925,6 +925,27 @@ enum RequestPolicy<'a> {
     CheckRunWrite,
 }
 
+fn api_error_message(body: &str) -> Option<String> {
+    let error = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    Some(error.get("message")?.as_str()?.trim().to_ascii_lowercase())
+}
+
+fn is_secondary_rate_limit(body: &str) -> bool {
+    api_error_message(body).is_some_and(|message| {
+        message.contains("secondary rate limit") || message.contains("abuse detection")
+    })
+}
+
+fn is_missing_statuses_access(body: &str) -> bool {
+    matches!(
+        api_error_message(body).as_deref(),
+        Some(
+            "resource not accessible by integration"
+                | "resource not accessible by personal access token"
+        )
+    )
+}
+
 fn transient_backoff(attempt: u32) -> Duration {
     let cap_ms = 500u64.saturating_mul(1u64 << attempt.min(6)).min(8_000);
     Duration::from_millis(rand::random_range(cap_ms / 2..cap_ms))
@@ -1181,15 +1202,17 @@ impl<E: GhExecutor> GhClient<E> {
             let is_rate_limited = parsed.status_code == 429
                 || (parsed.status_code == 403
                     && (parsed.rate_limit.remaining == Some(0)
-                        || parsed.rate_limit.retry_after_seconds.is_some()));
+                        || parsed.rate_limit.retry_after_seconds.is_some()
+                        || is_secondary_rate_limit(&parsed.body)));
             // Append-only writes must reconcile even when a 5xx looks transient.
             let is_transient_5xx = (500..600).contains(&parsed.status_code)
                 && matches!(policy, RequestPolicy::Standard { .. });
 
             if (is_rate_limited || is_transient_5xx) && attempt < MAX_RATE_LIMIT_RETRIES {
                 let delay = if is_rate_limited {
+                    // Message-only 403s need the same backoff as a headerless 429.
                     compute_rate_limit_backoff(
-                        parsed.status_code,
+                        429,
                         &parsed.rate_limit,
                         now,
                         attempt,
@@ -3254,8 +3277,11 @@ mutation($threadId: ID!) {
                     .map(GhCommitStatus::into_check_run_info),
             ),
             Err(GhError::ApiStatus {
-                status_code: 403, ..
-            }) => self.warn_statuses_permission_missing(repo),
+                status_code: 403,
+                message,
+            }) if is_missing_statuses_access(&message) => {
+                self.warn_statuses_permission_missing(repo);
+            }
             Err(err) => return Err(err),
         }
         Ok(checks)
@@ -3843,17 +3869,17 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(client.executor.calls.lock().unwrap().len(), 2);
     }
 
-    fn forbidden_response(headers: &str) -> GhCommandOutput {
+    fn forbidden_response(headers: &str, body: &str) -> GhCommandOutput {
         GhCommandOutput {
             status_code: 1,
-            stdout: format!("HTTP/2.0 403 Forbidden\r\n{headers}\r\n{{}}"),
+            stdout: format!("HTTP/2.0 403 Forbidden\r\n{headers}\r\n{body}"),
             stderr: String::new(),
         }
     }
 
     #[tokio::test]
     async fn review_request_distinguishes_rejection_from_exhausted_rate_limit() {
-        let client = check_client(vec![forbidden_response("")]);
+        let client = check_client(vec![forbidden_response("", "{}")]);
         assert!(matches!(
             client
                 .request_pr_reviewers("example/demo", 42, "owner")
@@ -3861,23 +3887,30 @@ X-RateLimit-Remaining: 4990\r\n\
             Ok(ReviewRequestOutcome::Rejected { status_code: 403 })
         ));
 
-        let limited = forbidden_response("X-RateLimit-Remaining: 0\r\n");
-        let client = check_client(vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1]);
-        assert!(matches!(
-            client
-                .request_pr_reviewers("example/demo", 42, "owner")
-                .await,
-            Err(GhError::ApiStatus {
-                status_code: 429,
-                ..
-            })
-        ));
-        assert!(client.executor.responses.lock().unwrap().is_empty());
+        for limited in [
+            forbidden_response("X-RateLimit-Remaining: 0\r\n", "{}"),
+            forbidden_response(
+                "",
+                r#"{"message":"You have triggered an ABUSE Detection mechanism."}"#,
+            ),
+        ] {
+            let client = check_client(vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1]);
+            assert!(matches!(
+                client
+                    .request_pr_reviewers("example/demo", 42, "owner")
+                    .await,
+                Err(GhError::ApiStatus {
+                    status_code: 429,
+                    ..
+                })
+            ));
+            assert!(client.executor.responses.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
     async fn write_permission_distinguishes_denial_from_exhausted_rate_limit() {
-        let client = check_client(vec![forbidden_response("")]);
+        let client = check_client(vec![forbidden_response("", "{}")]);
         assert!(matches!(
             client
                 .user_has_write_permission("example/demo", "owner")
@@ -3885,7 +3918,7 @@ X-RateLimit-Remaining: 4990\r\n\
             Ok(false)
         ));
 
-        let limited = forbidden_response("Retry-After: 1\r\n");
+        let limited = forbidden_response("Retry-After: 1\r\n", "{}");
         let client = check_client(vec![limited; MAX_RATE_LIMIT_RETRIES as usize + 1]);
         assert!(matches!(
             client
@@ -5626,6 +5659,28 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn commit_status_retries_secondary_limit_without_hiding_failure() {
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"check_runs":[]}"#),
+            forbidden_response(
+                "",
+                r#"{"message":"You have exceeded a Secondary Rate LIMIT. Please wait."}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
+            ),
+        ]);
+        let checks = client
+            .get_check_runs_info("octo/demo", "main", true)
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].kind, CiCheckKind::CommitStatus);
+        assert_eq!(checks[0].conclusion.as_deref(), Some("failure"));
+    }
+
+    #[tokio::test]
     async fn commit_status_forbidden_warns_once_across_clients_and_only_for_statuses() {
         #[derive(Default)]
         struct Recorder(Mutex<Vec<LogRecord>>);
@@ -5640,29 +5695,56 @@ X-RateLimit-Remaining: 4990\r\n\
             agent: "example[bot]".into(),
             ..Default::default()
         };
-        let forbidden = GhCommandOutput {
-            status_code: 1,
-            stdout: "HTTP/2.0 403 Forbidden\r\n\r\n{}".into(),
-            stderr: String::new(),
-        };
         let runs = http_200_with_headers(
             "",
-            r#"{"check_runs":[{"id":1,"name":"ci","status":"queued"}]}"#,
+            r#"{"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"success"}]}"#,
         );
-        for _ in 0..2 {
-            let mock = MockGhExecutor::new(vec![
+        for body in [
+            r#"{"message":"Resource protected by organization SAML enforcement."}"#,
+            r#"{"message":"This installation has been suspended."}"#,
+            r#"{"message":"Forbidden","detail":"Resource not accessible by integration"}"#,
+            r#"{"message":false}"#,
+            "{}",
+            "Resource not accessible by integration",
+        ] {
+            let client = check_client(vec![runs.clone(), forbidden_response("", body)])
+                .with_telemetry(telemetry.clone(), corr.clone());
+            assert!(matches!(
+                client.get_check_runs_info(&corr.repo, "main", true).await,
+                Err(GhError::ApiStatus { status_code: 403, message }) if message == body
+            ));
+        }
+        let mut responses = vec![runs.clone()];
+        let limited = forbidden_response("", r#"{"message":"Secondary rate limit exceeded"}"#);
+        responses.extend((0..=MAX_RATE_LIMIT_RETRIES).map(|_| limited.clone()));
+        let client = check_client(responses).with_telemetry(telemetry.clone(), corr.clone());
+        assert!(matches!(
+            client.get_check_runs_info(&corr.repo, "main", true).await,
+            Err(GhError::ApiStatus {
+                status_code: 429,
+                ..
+            })
+        ));
+        assert!(client.executor.responses.lock().unwrap().is_empty());
+        assert!(telemetry.0.lock().unwrap().is_empty());
+
+        for body in [
+            r#"{"message":"Resource not accessible by integration"}"#,
+            r#"{"message":"Resource not accessible by personal access token"}"#,
+        ] {
+            let forbidden = forbidden_response("", body);
+            let client = check_client(vec![
                 forbidden.clone(),
                 runs.clone(),
-                forbidden.clone(),
+                forbidden,
                 runs.clone(),
                 http_200_with_headers(
                     "",
                     r#"{"statuses":[{"id":2,"context":"lint","state":"failure"}]}"#,
                 ),
-            ]);
-            let client = GhClient::with_executor(mock, None, SecretRedactor::new())
-                .with_telemetry(telemetry.clone(), corr.clone())
-                .without_sleep();
+            ])
+            .with_telemetry(telemetry.clone(), corr.clone());
+            let warnings = telemetry.0.lock().unwrap().len();
             assert!(matches!(
                 client.get_check_runs_info(&corr.repo, "main", true).await,
                 Err(GhError::ApiStatus {
@@ -5670,12 +5752,14 @@ X-RateLimit-Remaining: 4990\r\n\
                     ..
                 })
             ));
+            assert_eq!(telemetry.0.lock().unwrap().len(), warnings);
             let checks = client
                 .get_check_runs_info(&corr.repo, "main", true)
                 .await
                 .unwrap();
             assert_eq!(checks.len(), 1);
             assert_eq!(checks[0].name, "ci");
+            assert_eq!(telemetry.0.lock().unwrap().len(), 1);
             assert_eq!(
                 client
                     .get_check_runs_info(&corr.repo, "main", true)
@@ -5697,11 +5781,7 @@ X-RateLimit-Remaining: 4990\r\n\
     #[tokio::test]
     async fn commit_status_errors_other_than_permission_denial_fail_closed() {
         let runs = http_200_with_headers("", r#"{"check_runs":[]}"#);
-        let rate_limited = GhCommandOutput {
-            status_code: 1,
-            stdout: "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n{}".into(),
-            stderr: String::new(),
-        };
+        let rate_limited = forbidden_response("X-RateLimit-Remaining: 0\r\n", "{}");
         let mut responses = vec![
             runs.clone(),
             GhCommandOutput {
