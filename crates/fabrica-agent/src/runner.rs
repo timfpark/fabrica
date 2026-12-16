@@ -127,7 +127,7 @@ pub struct RunnerPorts {
 /// Close the active phase even on early returns (including readiness bounces and errors).
 pub(crate) struct StagePhase<'a> {
     ports: &'a RunnerPorts,
-    corr: CorrelationContext,
+    pub(crate) corr: CorrelationContext,
     phase: &'static str,
     started_at: DateTime<Utc>,
     emitted: bool,
@@ -136,6 +136,17 @@ pub(crate) struct StagePhase<'a> {
 impl StagePhase<'_> {
     pub(crate) fn finish(mut self) -> DateTime<Utc> {
         self.emit_now()
+    }
+
+    /// Close the current segment before polling sleeps, even if the wait is cancelled.
+    pub(crate) async fn sleep_or_shutdown(&mut self, duration: Duration) -> bool {
+        self.emit_now();
+        if self.ports.runtime.sleep_or_shutdown(duration).await {
+            return true;
+        }
+        self.started_at = self.ports.runtime.now_utc();
+        self.emitted = false;
+        false
     }
 
     fn emit_now(&mut self) -> DateTime<Utc> {
@@ -2966,8 +2977,7 @@ impl IssueAgentRunner {
             local_fix_attempts = local_fix_attempts.saturating_add(1);
             let mut fix_corr = self.issue_corr(issue.number, Some(Stage::CiFix));
             fix_corr.pr_number = pr_number;
-            let stage3_gate = initial_stage == Stage::Implementation;
-            let setup = stage3_gate.then(|| self.stage_phase(&fix_corr, "setup"));
+            let setup = self.stage_phase(&fix_corr, "setup");
             self.emit_stage_transition(&fix_corr, Some(prev_stage), Stage::CiFix);
             prev_stage = Stage::CiFix;
 
@@ -3016,8 +3026,7 @@ impl IssueAgentRunner {
 
             drop(setup);
             let attempt = self.run_stage_with_retries(&ci_fix_req, issue_budget).await;
-            let _post_run =
-                stage3_gate.then(|| self.stage_phase(&ci_fix_req.correlation, "post_run"));
+            let _post_run = self.stage_phase(&ci_fix_req.correlation, "post_run");
             match attempt {
                 StageAttemptOutcome::Cancelled => return Ok(LocalGateOutcome::Cancelled),
                 StageAttemptOutcome::BudgetExceeded { spent, limit } => {
@@ -10976,8 +10985,12 @@ mod tests {
             sha_after.clone(),
         ]);
         let telemetry = RecordingTelemetry::new();
-        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+        let runtime = FakeRuntime::ticking();
+        let clock = runtime.clone();
+        let sink = telemetry.clone();
+        let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
             assert_eq!(req.stage, Stage::Feedback);
+            record_copilot(&clock, &sink, req);
             assert_eq!(
                 req.validation_ctx.expected_unresolved_thread_ids,
                 vec![
@@ -11038,7 +11051,7 @@ mod tests {
             git.clone(),
             stages,
             local_checks,
-            FakeRuntime::new(),
+            runtime,
             telemetry.clone(),
         );
 
@@ -11048,7 +11061,7 @@ mod tests {
             CycleOutcome::PrAwaitingReview {
                 issue_number: 12,
                 pr_number: 70,
-                head_sha: sha_after,
+                head_sha: sha_after.clone(),
             }
         );
         assert_eq!(git.live_worktree_count(), 0);
@@ -11087,6 +11100,19 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::FEEDBACK_COMPLETED)
         );
+        let events = telemetry.events();
+        let phases = assert_pr_phases(
+            &events,
+            12,
+            70,
+            &[
+                ("feedback", "setup"),
+                ("feedback", "post_run"),
+                ("feedback", "push"),
+                ("feedback", "convergence"),
+            ],
+        );
+        assert_eq!(phases[2].head_sha.as_ref(), Some(&sha_after));
     }
 
     #[tokio::test]
@@ -13131,8 +13157,12 @@ mod tests {
                 sha_fixed.clone(),
             ]);
             let telemetry = RecordingTelemetry::new();
-            let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            let runtime = FakeRuntime::ticking();
+            let clock = runtime.clone();
+            let sink = telemetry.clone();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
                 assert_eq!(req.stage, Stage::CiFix);
+                record_copilot(&clock, &sink, req);
                 assert!(
                     req.rendered_prompt
                         .contains("assertion left == right failed")
@@ -13168,7 +13198,7 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
-                FakeRuntime::new(),
+                runtime,
                 telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
@@ -13188,6 +13218,21 @@ mod tests {
             assert!(evs.iter().any(|e| e.event == events::CI_CHECK_COMPLETED));
             assert!(evs.iter().any(|e| e.event == events::CI_RUN_COMPLETED));
             assert!(evs.iter().any(|e| e.event == events::CI_FAILURE_CLASSIFIED));
+            let phases = assert_pr_phases(
+                &evs,
+                12,
+                80,
+                &[
+                    ("feedback", "setup"),
+                    ("ci_fix", "pre_watch"),
+                    ("ci_fix", "logs"),
+                    ("ci_fix", "setup"),
+                    ("ci_fix", "post_run"),
+                    ("ci_fix", "push"),
+                    ("ci_fix", "convergence"),
+                ],
+            );
+            assert_eq!(phases[5].head_sha.as_ref(), Some(&sha_fixed));
         }
 
         // 2. inherited_from_main -> does NOT invoke ci_fix, escalates cleanly without ci_fix marker
@@ -13469,6 +13514,20 @@ mod tests {
         assert_eq!(fields["timed_out"], timed_out);
         assert_eq!(fields["check_count"], checks);
         assert_eq!(fields["failed_count"], failures);
+        let wait_start: DateTime<Utc> =
+            serde_json::from_value(fields[event_fields::CI_STARTED_AT].clone()).unwrap();
+        let phases: Vec<_> = telemetry
+            .events()
+            .into_iter()
+            .filter(|e| e.event == events::STAGE_COMPLETED)
+            .collect();
+        assert!(phases.iter().any(|e| e.ts <= wait_start));
+        assert!(phases.iter().any(|e| e.ts >= runs[0].ts));
+        for phase in phases {
+            let start: DateTime<Utc> =
+                serde_json::from_value(phase.fields[event_fields::STARTED_AT].clone()).unwrap();
+            assert!(phase.ts <= wait_start || start >= runs[0].ts, "{phase:?}");
+        }
 
         let metrics = telemetry.metrics.lock().unwrap();
         let waits: Vec<_> = metrics
@@ -13554,6 +13613,12 @@ mod tests {
                 1,
                 usize::from(timed_out),
             );
+            let phase = if timed_out { "escalation" } else { "rerun" };
+            assert!(telemetry.events().iter().any(|e| {
+                e.event == events::STAGE_COMPLETED
+                    && e.stage == Some(Stage::CiFix.into())
+                    && e.fields["phase"] == phase
+            }));
         }
     }
 
@@ -16216,6 +16281,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5_preserves_setup_and_excludes_ci_mergeability_and_approval_waits() {
+        let old = "e".repeat(40);
+        let synced = "f".repeat(40);
+        let pr = make_pr(90, 12, "agent-alpha", &old, &[], &[]);
+        let mut gh = FakeGitHubState::default();
+        gh.open_prs.push(pr.clone());
+        gh.pr_reviews.insert(
+            90,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(old.clone()),
+                body: String::new(),
+                submitted_at: None,
+            }],
+        );
+        let pending = make_check(1, "CI", "in_progress", None, Some(1));
+        let mut passed = make_check(1, "CI", "completed", Some("success"), Some(1));
+        // With no provider timestamps the CI event spans the actual watch.
+        passed.started_at = None;
+        passed.completed_at = None;
+        gh.check_runs_sequence.insert(
+            old.clone(),
+            VecDeque::from([vec![pending.clone()], vec![pending], vec![passed]]),
+        );
+        gh.pr_mergeable_on_get.insert(
+            90,
+            VecDeque::from([
+                (None, Some("unknown".into()), None),
+                (None, Some("unknown".into()), None),
+                (Some(true), Some("behind".into()), None),
+                (Some(true), Some("clean".into()), Some("APPROVED".into())),
+                (Some(true), Some("clean".into()), None),
+            ]),
+        );
+        let git = FakeGitWorkspace::new();
+        *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([false, true]);
+        *git.merge_results.lock().unwrap() =
+            VecDeque::from([MergeOriginMainResult::MergedCleanly {
+                new_head_sha: synced.clone(),
+            }]);
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([old, synced.clone(), synced.clone(), synced.clone()]);
+        let runtime = FakeRuntime::with_tick(chrono::Duration::milliseconds(500));
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.ci_poll_interval_seconds = 30;
+        let runner = make_runner(
+            cfg,
+            FakeGitHub::new(gh),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git,
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+            runtime.clone(),
+            telemetry.clone(),
+        );
+        let started = *runtime.now.lock().unwrap();
+        let outcome = Box::pin(runner.execute_stage5_convergence(
+            base_issue(12, &["agent-alpha"], &[]),
+            AgentPullRequestDetail {
+                pr,
+                mergeable: None,
+                mergeable_state: None,
+                review_decision: None,
+                created_at: None,
+            },
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::PrAwaitingReview { .. }));
+        assert_eq!(
+            *runtime.sleeps.lock().unwrap(),
+            [30, 30, 2, 2, 1].map(Duration::from_secs)
+        );
+        let events = telemetry.events();
+        let phases = assert_pr_phases(
+            &events,
+            12,
+            90,
+            &[
+                ("feedback", "setup"),
+                ("ci_fix", "pre_watch"),
+                ("conflict_resolution", "convergence"),
+                ("conflict_resolution", "convergence"),
+                ("conflict_resolution", "convergence"),
+                ("conflict_resolution", "setup"),
+                ("conflict_resolution", "push"),
+                ("conflict_resolution", "convergence"),
+                ("conflict_resolution", "convergence"),
+            ],
+        );
+        let start = |i: usize| -> DateTime<Utc> {
+            serde_json::from_value(phases[i].fields["started_at"].clone()).unwrap()
+        };
+        assert_eq!(start(0), started);
+        let ci = events
+            .iter()
+            .find(|e| e.event == events::CI_RUN_COMPLETED)
+            .unwrap();
+        let watch_start: DateTime<Utc> =
+            serde_json::from_value(ci.fields[event_fields::CI_STARTED_AT].clone()).unwrap();
+        assert!(phases[1].ts <= watch_start);
+        assert!(ci.ts - watch_start >= chrono::Duration::seconds(60));
+        assert!(start(2) >= ci.ts);
+        assert!(start(3) - phases[2].ts >= chrono::Duration::seconds(2));
+        assert!(start(4) - phases[3].ts >= chrono::Duration::seconds(2));
+        assert_eq!(phases[6].head_sha.as_ref(), Some(&synced));
+        assert!(start(8) - phases[7].ts >= chrono::Duration::seconds(1));
+    }
+
+    #[tokio::test]
     async fn stage5c_rechecks_only_preserved_off_head_approvals_before_resuming_ci() {
         let old = "e".repeat(40);
         let synced = "f".repeat(40);
@@ -16528,7 +16707,7 @@ mod tests {
                 vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
             );
             let github = FakeGitHub::new(gh_state);
-            let backlog = FakeBacklog::new(
+            let mut backlog = FakeBacklog::new(
                 BacklogScanSnapshot {
                     active_owner_count: 1,
                     active_owner_issues: BTreeSet::from([12]),
@@ -16544,7 +16723,13 @@ mod tests {
                 VecDeque::from([MergeOriginMainResult::Conflicts {
                     conflict_files: vec!["src/core.rs".to_string()],
                 }]);
-            let stages = FakeStageRunner::new(vec![Box::new(|_, _, _| {
+            let runtime = FakeRuntime::ticking();
+            Arc::get_mut(&mut backlog).unwrap().mutation_wait = Some(runtime.clone());
+            let telemetry = RecordingTelemetry::new();
+            let clock = runtime.clone();
+            let sink = telemetry.clone();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+                record_copilot(&clock, &sink, req);
                 Ok(ok_stage_result(
                     StageOutput::ConflictResolution(ConflictResolutionOutput {
                         schema_version: 1,
@@ -16567,8 +16752,8 @@ mod tests {
                 git.clone(),
                 stages,
                 FakeLocalChecks::new(vec![]),
-                FakeRuntime::new(),
-                RecordingTelemetry::new(),
+                runtime,
+                telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -16579,6 +16764,25 @@ mod tests {
                 }
             );
             assert_eq!(git.merge_aborted_count.load(Ordering::SeqCst), 1);
+            let events = telemetry.events();
+            let phases = assert_pr_phases(
+                &events,
+                12,
+                91,
+                &[
+                    ("feedback", "setup"),
+                    ("ci_fix", "pre_watch"),
+                    ("conflict_resolution", "convergence"),
+                    ("conflict_resolution", "setup"),
+                    ("conflict_resolution", "post_run"),
+                    ("conflict_resolution", "escalation"),
+                ],
+            );
+            let escalation = events
+                .iter()
+                .find(|e| e.event == events::ESCALATION_TRIGGERED)
+                .unwrap();
+            assert!(escalation.ts - phases.last().unwrap().ts >= chrono::Duration::seconds(10));
             assert_eq!(git.live_worktree_count(), 0);
             let g = github.0.lock().unwrap();
             assert!(g.issues[&12].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
@@ -16853,6 +17057,9 @@ mod tests {
             13,
             101,
             &[
+                ("feedback", "setup"),
+                ("ci_fix", "pre_watch"),
+                ("conflict_resolution", "convergence"),
                 ("merge", "eligibility"),
                 ("merge", "merge"),
                 ("followup", "backlog_update"),
@@ -16873,9 +17080,10 @@ mod tests {
             .unwrap()
             .ts;
         assert_eq!(phases.last().unwrap().ts, completed);
+        let (pre_merge, followup) = phases.split_at(5);
         let cleanup_start: DateTime<Utc> =
-            serde_json::from_value(phases[3].fields["started_at"].clone()).unwrap();
-        assert!(cleanup_start - phases[2].ts >= chrono::Duration::seconds(10));
+            serde_json::from_value(followup[1].fields["started_at"].clone()).unwrap();
+        assert!(cleanup_start - followup[0].ts >= chrono::Duration::seconds(10));
 
         // Prepend a feedback round so Option A has non-zero rework to subtract.
         let claimed = evs[0].ts - chrono::Duration::seconds(30);
@@ -16930,11 +17138,11 @@ mod tests {
         let duration = |e: &&LogRecord| e.fields["duration_ms"].as_u64().unwrap();
         assert_eq!(
             t.active_agent_execution_ms,
-            duration(&phases[0]) + 2_000 + 2_000
+            pre_merge[..4].iter().map(duration).sum::<u64>() + 2_000 + 2_000
         );
         assert_eq!(
             t.post_merge_agent_execution_ms,
-            2_000 + phases[2..].iter().map(duration).sum::<u64>() + 1_000
+            2_000 + followup.iter().map(duration).sum::<u64>() + 1_000
         );
         assert_eq!(t.copilot_llm_ms, 1_000);
         assert_eq!(t.local_checks_ms, 2_000);
@@ -17751,13 +17959,19 @@ mod tests {
                 &evs,
                 13,
                 102,
-                &[("merge", "eligibility"), ("merge", "human_handoff")],
+                &[
+                    ("feedback", "setup"),
+                    ("ci_fix", "pre_watch"),
+                    ("conflict_resolution", "convergence"),
+                    ("merge", "eligibility"),
+                    ("merge", "human_handoff"),
+                ],
             );
             let handoff = evs
                 .iter()
                 .find(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE)
                 .unwrap();
-            assert!(handoff.ts - phases[1].ts >= chrono::Duration::seconds(10));
+            assert!(handoff.ts - phases.last().unwrap().ts >= chrono::Duration::seconds(10));
         }
 
         // Case B: Non-reserved files, but linked issue carries `require-human-merge` label
