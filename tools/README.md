@@ -2,7 +2,7 @@
 title: Fabrica Tools
 description: Command-line scripts for provisioning, validating, and operating Fabrica repositories
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-16
 ms.topic: reference
 keywords:
   - tools
@@ -21,10 +21,14 @@ The `tools/` directory contains standalone shell scripts for local development, 
 
 ## Available tools
 
+Maintain the script inventory and usage examples here, not in `AGENTS.md`.
+Follow the [tools guide](./AGENTS.md) for operating rules. In particular,
+publishing with `tools/pr` is for interactive contributors, not managed stages.
+
 | Role             | Tool                           | Purpose                                                                            |
 |------------------|--------------------------------|------------------------------------------------------------------------------------|
 | Development      | [cli](./cli)                   | Builds `fabrica` in Cargo release mode and runs it with forwarded CLI arguments    |
-| Development      | [run-agent](./run-agent)       | Runs a local agent and pulls/rebuilds `main` between phases when `main` advances   |
+| Development      | [run-agent](./run-agent)       | Runs a local agent and rebuilds between phases when the default branch advances    |
 | Development      | [start-api](./start-api)       | Builds the webapp and starts `fabrica-telemetry-api` using `pool.json` credentials |
 | Development      | [start-webapp](./start-webapp) | Starts the Vite dev server for `webapp/` proxying `/v1` to `fabrica-telemetry-api` |
 | Development      | [check](./check)               | Runs deterministic validation checks across the repository                         |

@@ -2,7 +2,7 @@
 title: Fabrica Observability Webapp
 description: Setup, local development proxy, scripts, and architecture guide for the Fabrica Observability Web UI
 author: Tim Park
-ms.date: 2026-12-12
+ms.date: 2026-12-16
 ms.topic: reference
 keywords:
   - webapp
@@ -70,16 +70,21 @@ npm ci
 npm run test:e2e:install
 ```
 
+On Linux hosts missing Chromium system libraries, use `npx playwright install --with-deps chromium` from `webapp/` instead of `npm run test:e2e:install`.
+
 Before running the Playwright suite, build the production SPA bundle and compile `fabrica-telemetry-api` with the default `embed-ui` Cargo feature so the binary embeds the latest `webapp/dist/` assets:
 
 ```bash
 # From the repository root
 (cd webapp && npm run build)
-cargo build -p fabrica-telemetry-api
+cargo build -p fabrica-telemetry-api --features embed-ui --locked
 
 # Run the full browser E2E suite (includes WCAG 2.1 AA accessibility specs)
 cd webapp
 npm run test:e2e
+
+# Or run one spec
+npm run test:e2e -- e2e/csp-navigation-scoping.spec.ts
 
 # Or run only the @axe-core/playwright WCAG 2.1 AA light/dark accessibility suite
 npm run test:e2e:a11y
@@ -87,11 +92,12 @@ npm run test:e2e:a11y
 
 * Set `FABRICA_TELEMETRY_API_BIN=/path/to/fabrica-telemetry-api` to test a specific prebuilt binary instead of auto-discovering `target/debug/` or `target/release/`.
 * Set `PLAYWRIGHT_BROWSERS_PATH` if you need to cache Chromium in a custom directory.
-* On failure, Playwright retains traces and screenshots under `webapp/test-results/` (inspect with `npx playwright show-trace <trace.zip>`).
-* `./tools/check` intentionally runs only fast Vitest unit/component tests (`npm run test`) and does not invoke browser E2E tests.
+* `./tools/check` runs Vitest, not Playwright. The separate [CI](../.github/workflows/ci.yml) `webapp-e2e` job runs the full Chromium suite on PRs targeting `main` and pushes to `main`.
+* On failure, inspect traces and screenshots in `webapp/test-results/` (`npx playwright show-trace <trace.zip>`) and the HTML report in `webapp/playwright-report/`. CI uploads both directories as `playwright-e2e-artifacts`.
+* If macOS Seatbelt prevents Chromium launching under `copilot --sandbox` (`MachPortRendezvousServer` permission denied), follow the [managed-stage browser guidance](./AGENTS.md#browser-e2e-tests-playwright). Report the local limitation separately from test failures; CI runs the browser checks.
 
 ## Architecture and conventions
 
 * See [webapp/AGENTS.md](./AGENTS.md) for CSP/XSS invariants, CSS Modules theming (`src/styles/tokens.css`), and SVG visualization rules.
-* See [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) for the five dashboard views, SSE/polling contract, and security headers.
+* See [ADR 0008](../docs/adrs/0008-observability-web-ui-and-dashboard.md) for SSE/polling and security headers. [ADR 0018](../docs/adrs/0018-factory-metrics-view-and-backlog-retirement.md) retired the Backlog view: [the router](./src/App.tsx) redirects `/backlog` to Factory Metrics (`/kpis`) with valid global filters.
 * See [ADR 0009](../docs/adrs/0009-webapp-implementation-architecture.md) for the frontend stack, OpenAPI client generation roadmap, and `rust-embed` hosting architecture.

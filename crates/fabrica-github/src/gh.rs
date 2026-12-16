@@ -251,16 +251,8 @@ impl GhError {
         else {
             return None;
         };
-        let body = serde_json::from_str::<serde_json::Value>(message).ok();
-        let message = body
-            .as_ref()
-            .and_then(|v| v["message"].as_str())
-            .unwrap_or(message)
-            .to_ascii_lowercase();
-        if message.contains("upgrade to github pro")
-            || message.contains("upgrade to github team")
-            || (message.contains("upgrade") && message.contains("make this repository public"))
-        {
+        let message = api_error_message(message).unwrap_or_else(|| message.to_ascii_lowercase());
+        if is_github_plan_upgrade_message(&message) {
             Some(RulesetForbidden::PlanRestriction)
         } else {
             Some(RulesetForbidden::Permission)
@@ -928,6 +920,12 @@ enum RequestPolicy<'a> {
 fn api_error_message(body: &str) -> Option<String> {
     let error = serde_json::from_str::<serde_json::Value>(body).ok()?;
     Some(error.get("message")?.as_str()?.trim().to_ascii_lowercase())
+}
+
+fn is_github_plan_upgrade_message(lowercase: &str) -> bool {
+    lowercase.contains("upgrade to github pro")
+        || lowercase.contains("upgrade to github team")
+        || (lowercase.contains("upgrade") && lowercase.contains("make this repository public"))
 }
 
 fn is_secondary_rate_limit(body: &str) -> bool {
@@ -2526,9 +2524,9 @@ impl<E: GhExecutor> GhClient<E> {
             .await
         {
             Err(GhError::ApiStatus {
-                status_code: 422,
+                status_code,
                 message,
-            }) if draft && is_draft_creation_unsupported(&message) => {
+            }) if draft && is_draft_creation_unsupported(status_code, &message) => {
                 body["draft"] = false.into();
                 self.api_request("POST", &endpoint, Some(&body), false)
                     .await?
@@ -2602,8 +2600,10 @@ impl<E: GhExecutor> GhClient<E> {
                 return Ok(DraftTransitionOutcome::NoOp);
             }
             if parsed.errors.iter().all(|e| {
-                matches!(e.error_type.as_deref(), Some("FORBIDDEN" | "UNPROCESSABLE"))
-                    && is_draft_plan_error(&e.message)
+                matches!(
+                    e.error_type.as_deref(),
+                    None | Some("FORBIDDEN" | "UNPROCESSABLE")
+                ) && is_draft_plan_error(&e.message)
             }) {
                 return Ok(DraftTransitionOutcome::UnsupportedPlan {
                     details: self.redact(&parsed.errors[0].message),
@@ -3597,22 +3597,30 @@ fn parse_repo_owner_type(raw: &str) -> Option<RepoOwnerType> {
     }
 }
 
-fn is_draft_creation_unsupported(body: &str) -> bool {
-    let Ok(error) = serde_json::from_str::<serde_json::Value>(body) else {
-        return is_draft_plan_error(body);
+fn is_draft_creation_unsupported(status: u16, body: &str) -> bool {
+    let matches_plan = match status {
+        403 => |message: &str| is_github_plan_upgrade_message(&message.to_ascii_lowercase()),
+        422 => is_draft_plan_error,
+        _ => return false,
     };
-    error["message"].as_str().is_some_and(is_draft_plan_error)
+    let Ok(error) = serde_json::from_str::<serde_json::Value>(body) else {
+        return matches_plan(body);
+    };
+    error["message"].as_str().is_some_and(matches_plan)
         || error["errors"].as_array().is_some_and(|errors| {
             errors.iter().any(|e| {
                 e.as_str()
                     .or_else(|| e["message"].as_str())
-                    .is_some_and(is_draft_plan_error)
+                    .is_some_and(matches_plan)
             })
         })
 }
 
 fn is_draft_plan_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
+    if is_github_plan_upgrade_message(&message) {
+        return true;
+    }
     (message.contains("draft pull request")
         || message.contains("draft pr")
         || message.contains("drafts")
@@ -3626,6 +3634,10 @@ fn is_draft_plan_error(message: &str) -> bool {
             "unavailable",
             "not enabled",
             "upgrade your plan",
+            "require github pro",
+            "requires github pro",
+            "require github team",
+            "requires github team",
         ]
         .iter()
         .any(|s| message.contains(s))
@@ -4261,12 +4273,10 @@ X-RateLimit-Remaining: 4990\r\n\
         );
     }
 
-    fn pr_rejected(message: &str) -> GhCommandOutput {
+    fn pr_rejected(status: u16, message: &str) -> GhCommandOutput {
         GhCommandOutput {
             status_code: 1,
-            stdout: format!(
-                "HTTP/2.0 422 Unprocessable Entity\r\n\r\n{{\"message\":\"{message}\"}}"
-            ),
+            stdout: format!("HTTP/2.0 {status} Error\r\n\r\n{{\"message\":\"{message}\"}}"),
             stderr: String::new(),
         }
     }
@@ -4334,7 +4344,10 @@ X-RateLimit-Remaining: 4990\r\n\
                 "",
                 r#"{"number":1,"node_id":"PR_1","draft":true,"head":{"ref":"topic","sha":"abc"}}"#,
             ),
-            pr_rejected("Draft pull requests are not supported in this repository"),
+            pr_rejected(
+                422,
+                "Draft pull requests are not supported in this repository",
+            ),
             http_200_with_headers("", r#"{"number":2,"head":{"ref":"topic","sha":"abc"}}"#),
         ]));
         let adapter = GitHubAgentAdapter::new(client.clone());
@@ -4360,24 +4373,54 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn draft_creation_retries_explicit_plan_upgrades_as_ready() {
+        let upgrade =
+            "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+        for (status, message) in [
+            (422, upgrade),
+            (403, upgrade),
+            (422, "Draft pull requests require GitHub Pro"),
+        ] {
+            let client = check_client(vec![
+                pr_rejected(status, message),
+                http_200_with_headers("", r#"{"number":1,"head":{"ref":"topic","sha":"abc"}}"#),
+            ]);
+            let ready = client
+                .create_pull_request("example/demo", "title", "body", "topic", "main", true)
+                .await
+                .unwrap();
+            assert!(!ready.draft);
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(check_body(&calls[0])["draft"], true);
+            assert_eq!(check_body(&calls[1])["draft"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn draft_creation_does_not_retry_other_validation_errors_or_retry_twice() {
         let unsupported = "Draft pull requests are not supported";
-        for (draft, message, attempts) in [
-            (true, "A pull request already exists", 1),
-            (true, "Unsupported base branch: draft", 1),
-            (false, unsupported, 1),
-            (true, unsupported, 2),
+        for (draft, status, message, attempts) in [
+            (true, 422, "A pull request already exists", 1),
+            (true, 422, "Unsupported base branch: draft", 1),
+            (false, 422, unsupported, 1),
+            (true, 422, unsupported, 2),
+            (true, 403, "Resource not accessible by integration", 1),
+            (true, 403, unsupported, 1),
+            (false, 403, "Upgrade to GitHub Team", 1),
+            (true, 403, "Upgrade to GitHub Team", 2),
         ] {
-            let client = check_client((0..attempts).map(|_| pr_rejected(message)).collect());
+            let client = check_client(
+                (0..attempts)
+                    .map(|_| pr_rejected(status, message))
+                    .collect(),
+            );
             let result = client
                 .create_pull_request("example/demo", "title", "body", "topic", "main", draft)
                 .await;
             assert!(matches!(
                 result,
-                Err(GhError::ApiStatus {
-                    status_code: 422,
-                    ..
-                })
+                Err(GhError::ApiStatus { status_code, .. }) if status_code == status
             ));
             assert_eq!(client.executor.calls.lock().unwrap().len(), attempts);
         }
@@ -4451,6 +4494,29 @@ X-RateLimit-Remaining: 4990\r\n\
     }
 
     #[tokio::test]
+    async fn draft_transitions_recognize_upgrades_and_untyped_plan_errors() {
+        for error in [
+            r#"{"type":"FORBIDDEN","message":"Upgrade to GitHub Pro"}"#,
+            r#"{"type":"UNPROCESSABLE","message":"Upgrade to GitHub Team"}"#,
+            r#"{"message":"Upgrade your account or make this repository public"}"#,
+            r#"{"message":"Draft pull requests are unavailable on this plan"}"#,
+            r#"{"message":"Draft pull requests require GitHub Pro"}"#,
+        ] {
+            let response = || http_200_with_headers("", &format!(r#"{{"errors":[{error}]}}"#));
+            let client = check_client(vec![response(), response()]);
+            for result in [
+                client.convert_pr_to_draft(Some("PR_1")).await,
+                client.mark_pr_ready_for_review(Some("PR_1")).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Ok(DraftTransitionOutcome::UnsupportedPlan { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn draft_transitions_distinguish_plan_limits_from_permission_and_mixed_errors() {
         let client = check_client(vec![
             http_200_with_headers(
@@ -4468,6 +4534,14 @@ X-RateLimit-Remaining: 4990\r\n\
             http_200_with_headers(
                 "",
                 r#"{"errors":[{"message":"Already draft"},{"type":"INTERNAL","message":"Unexpected failure"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"message":"Upgrade to GitHub Team"},{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}"#,
+            ),
+            http_200_with_headers(
+                "",
+                r#"{"errors":[{"type":"INTERNAL","message":"Upgrade to GitHub Pro"}]}"#,
             ),
         ]);
         for result in [
@@ -4487,6 +4561,12 @@ X-RateLimit-Remaining: 4990\r\n\
             })
         ));
         assert!(client.convert_pr_to_draft(Some("PR_1")).await.is_err());
+        for result in [
+            client.mark_pr_ready_for_review(Some("PR_1")).await,
+            client.convert_pr_to_draft(Some("PR_1")).await,
+        ] {
+            assert!(matches!(result, Err(GhError::ApiStatus { .. })));
+        }
     }
 
     #[tokio::test]
@@ -5256,6 +5336,16 @@ X-RateLimit-Remaining: 4990\r\n\
             (
                 403,
                 "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                Some(RulesetForbidden::PlanRestriction),
+            ),
+            (
+                403,
+                "Upgrade to GitHub Team",
+                Some(RulesetForbidden::PlanRestriction),
+            ),
+            (
+                403,
+                "Upgrade your account or make this repository public",
                 Some(RulesetForbidden::PlanRestriction),
             ),
             (
