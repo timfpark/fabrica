@@ -37,8 +37,8 @@ use fabrica_core::output::{
 use fabrica_core::prompt::{CommentEntry, FailedJobLog, PromptContext};
 use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
-    CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS, METRIC_CI_WAIT_MS,
-    METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
+    CiBranchContext, CiRunOutcome, CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS,
+    METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -2347,7 +2347,7 @@ impl IssueAgentRunner {
                         }
                         let key = (head_sha.to_string(), check.id, check.run_attempt);
                         if seen_completed.insert(key) {
-                            self.emit_ci_check_completed(corr, check, "pr");
+                            self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
                         }
                     }
 
@@ -2365,21 +2365,9 @@ impl IssueAgentRunner {
                             now,
                         );
 
-                        let outcome_str = match summary.status {
-                            CiCheckStatus::Passed => "passed",
-                            CiCheckStatus::Failed => {
-                                let all_cancelled = !summary.failed_checks.is_empty()
-                                    && summary.failed_checks.iter().all(|c| {
-                                        c.conclusion.as_deref().is_some_and(|con| {
-                                            con.eq_ignore_ascii_case("cancelled")
-                                        })
-                                    });
-                                if all_cancelled { "cancelled" } else { "failed" }
-                            }
-                            CiCheckStatus::Pending => "failed",
-                        };
-
-                        let level = if summary.status == CiCheckStatus::Passed {
+                        let branch_context = CiBranchContext::Pr;
+                        let outcome = CiRunOutcome::from(&summary);
+                        let level = if outcome == CiRunOutcome::Passed {
                             LogLevel::Info
                         } else {
                             LogLevel::Warn
@@ -2388,7 +2376,7 @@ impl IssueAgentRunner {
                         record_corr.head_sha = Some(head_sha.to_string());
 
                         let mut fields = Map::new();
-                        fields.insert("branch_context".to_string(), json!("pr"));
+                        fields.insert("branch_context".to_string(), json!(branch_context));
                         fields.insert(
                             event_fields::CI_STARTED_AT.to_string(),
                             json!(ci_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -2397,7 +2385,7 @@ impl IssueAgentRunner {
                             event_fields::CI_COMPLETED_AT.to_string(),
                             json!(ci_end.to_rfc3339_opts(SecondsFormat::Millis, true)),
                         );
-                        fields.insert("outcome".to_string(), json!(outcome_str));
+                        fields.insert("outcome".to_string(), json!(outcome));
                         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
                         fields.insert("check_count".to_string(), json!(summary.total_checks));
                         fields.insert(
@@ -2415,8 +2403,11 @@ impl IssueAgentRunner {
                         let mut labels = BTreeMap::new();
                         labels.insert("repo".to_string(), corr.repo.clone());
                         labels.insert("agent".to_string(), corr.agent.clone());
-                        labels.insert("branch_context".to_string(), "pr".to_string());
-                        labels.insert("outcome".to_string(), outcome_str.to_string());
+                        labels.insert(
+                            "branch_context".to_string(),
+                            branch_context.as_str().to_string(),
+                        );
+                        labels.insert("outcome".to_string(), outcome.as_str().to_string());
                         #[allow(clippy::cast_precision_loss)]
                         self.ports.metrics.record(MetricRecord::histogram(
                             METRIC_CI_WAIT_MS,
@@ -2577,34 +2568,21 @@ impl IssueAgentRunner {
             return;
         }
         let wait_ms = u64::try_from(elapsed_ms).unwrap_or(0);
-        // Keep `outcome` within ADR 0003's terminal vocabulary (`passed`, `failed`, `cancelled`);
-        // timeout status is emitted separately via `timed_out`.
-        let outcome_str = if timed_out {
-            "failed"
+        let branch_context = CiBranchContext::MainBaseline;
+        let outcome = if timed_out {
+            CiRunOutcome::Failed
         } else {
-            match summary.status {
-                CiCheckStatus::Passed => "passed",
-                CiCheckStatus::Failed => {
-                    let all_cancelled = !summary.failed_checks.is_empty()
-                        && summary.failed_checks.iter().all(|c| {
-                            c.conclusion
-                                .as_deref()
-                                .is_some_and(|con| con.eq_ignore_ascii_case("cancelled"))
-                        });
-                    if all_cancelled { "cancelled" } else { "failed" }
-                }
-                CiCheckStatus::Pending => "failed",
-            }
+            CiRunOutcome::from(summary)
         };
 
-        let level = if outcome_str == "passed" {
+        let level = if outcome == CiRunOutcome::Passed {
             LogLevel::Info
         } else {
             LogLevel::Warn
         };
 
         let mut fields = Map::new();
-        fields.insert("branch_context".to_string(), json!("main_baseline"));
+        fields.insert("branch_context".to_string(), json!(branch_context));
         fields.insert(
             event_fields::CI_STARTED_AT.to_string(),
             json!(wait_start.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -2613,7 +2591,7 @@ impl IssueAgentRunner {
             event_fields::CI_COMPLETED_AT.to_string(),
             json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
-        fields.insert("outcome".to_string(), json!(outcome_str));
+        fields.insert("outcome".to_string(), json!(outcome));
         fields.insert("timed_out".to_string(), json!(timed_out));
         fields.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
         fields.insert("check_count".to_string(), json!(summary.total_checks));
@@ -2632,8 +2610,11 @@ impl IssueAgentRunner {
         let mut labels = BTreeMap::new();
         labels.insert("repo".to_string(), corr.repo.clone());
         labels.insert("agent".to_string(), corr.agent.clone());
-        labels.insert("branch_context".to_string(), "main_baseline".to_string());
-        labels.insert("outcome".to_string(), outcome_str.to_string());
+        labels.insert(
+            "branch_context".to_string(),
+            branch_context.as_str().to_string(),
+        );
+        labels.insert("outcome".to_string(), outcome.as_str().to_string());
         #[allow(clippy::cast_precision_loss)]
         self.ports.metrics.record(MetricRecord::histogram(
             METRIC_CI_WAIT_MS,
@@ -2647,7 +2628,7 @@ impl IssueAgentRunner {
         &self,
         corr: &CorrelationContext,
         check: &CheckRunInfo,
-        branch_context: &str,
+        branch_context: CiBranchContext,
     ) {
         let now = self.ports.runtime.now_utc();
         let duration_ms = check_run_duration_ms(check);
@@ -2683,7 +2664,10 @@ impl IssueAgentRunner {
             labels.insert("repo".to_string(), corr.repo.clone());
             labels.insert("agent".to_string(), corr.agent.clone());
             labels.insert("check_name".to_string(), check.name.clone());
-            labels.insert("branch_context".to_string(), branch_context.to_string());
+            labels.insert(
+                "branch_context".to_string(),
+                branch_context.as_str().to_string(),
+            );
             labels.insert("conclusion".to_string(), conclusion.to_string());
             #[allow(clippy::cast_precision_loss)]
             self.ports.metrics.record(MetricRecord::histogram(

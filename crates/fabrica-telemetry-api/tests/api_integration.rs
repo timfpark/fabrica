@@ -3776,10 +3776,13 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
         f
     };
 
-    let mut ci_run_fields = Map::new();
-    ci_run_fields.insert("branch_context".to_string(), json!("pr"));
-    ci_run_fields.insert("outcome".to_string(), json!("success"));
-    ci_run_fields.insert(event_fields::WAIT_MS.to_string(), json!(42_000));
+    let ci_run_fields = |branch: &str, wait_ms: u64| {
+        let mut f = Map::new();
+        f.insert("branch_context".to_string(), json!(branch));
+        f.insert("outcome".to_string(), json!("passed"));
+        f.insert(event_fields::WAIT_MS.to_string(), json!(wait_ms));
+        f
+    };
 
     let batch = IngestEventsRequest {
         events: vec![
@@ -3972,7 +3975,18 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
                 Some(100),
                 events::CI_RUN_COMPLETED,
                 ts(9, 7),
-                ci_run_fields,
+                ci_run_fields("pr", 42_000),
+            ),
+            make_ev(
+                "e2e-cirun-main-wait",
+                "octo/alpha",
+                "agent-a[bot]",
+                Some(Stage::CiFix),
+                Some(10),
+                Some(100),
+                events::CI_RUN_COMPLETED,
+                ts(9, 8),
+                ci_run_fields("main_baseline", 30_000),
             ),
         ],
     };
@@ -3989,7 +4003,7 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
         .json()
         .await
         .unwrap();
-    assert_eq!(ingest_resp.accepted, 17);
+    assert_eq!(ingest_resp.accepted, 18);
 
     // 1. Auth enforced on all three endpoints
     for path in [
@@ -4195,6 +4209,8 @@ async fn reviews_effectiveness_and_baselines_endpoints_end_to_end_over_sqlite() 
         .unwrap();
     assert_eq!(ci_run.groups.len(), 1);
     assert_eq!(ci_run.groups[0].repo, "octo/alpha");
+    assert_eq!(ci_run.groups[0].branch_context, "pr");
+    assert_eq!(ci_run.groups[0].distribution.count, 1);
     assert_eq!(ci_run.groups[0].distribution.p50_ms, Some(42_000.0));
 
     // 5. Empty time window returns 200 with empty groups across all three endpoints
