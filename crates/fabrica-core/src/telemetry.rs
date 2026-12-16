@@ -1891,6 +1891,12 @@ mod tests {
         assert!(CopilotUsage::parse_json_str("not-json").is_err());
     }
 
+    fn log_record_timestamp() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     #[test]
     fn log_record_new_strips_colliding_reserved_keys_and_round_trips() {
         use crate::telemetry_api::IngestEventsRequest;
@@ -1938,7 +1944,7 @@ mod tests {
             LogLevel::Info,
             events::REVIEW_SUBMITTED,
             &ctx,
-            Utc::now(),
+            log_record_timestamp(),
             fields,
         );
         assert_eq!(record.fields.len(), 1);
@@ -1947,6 +1953,7 @@ mod tests {
         let raw = serde_json::to_string(&record).expect("serialize LogRecord");
         let parsed: LogRecord =
             serde_json::from_str(&raw).expect("LogRecord must round-trip without duplicate keys");
+        assert_eq!(parsed.ts, log_record_timestamp());
         assert_eq!(parsed, record);
 
         let batch = IngestEventsRequest {
@@ -1976,7 +1983,7 @@ mod tests {
             LogLevel::Info,
             events::BACKLOG_UPDATED,
             &ctx,
-            Utc::now(),
+            log_record_timestamp(),
             fields,
         );
         assert!(!record.fields.contains_key("agent"));
@@ -2002,7 +2009,7 @@ mod tests {
         let dirty = LogRecord {
             telemetry_schema_version: TELEMETRY_SCHEMA_VERSION,
             event_id: Uuid::new_v4().to_string(),
-            ts: Utc::now(),
+            ts: log_record_timestamp(),
             level: LogLevel::Info,
             event: events::REVIEW_SUBMITTED.to_string(),
             agent: "octo-agent-beatriz[bot]".to_string(),
@@ -2033,7 +2040,8 @@ mod tests {
         let _: IngestEventsRequest = serde_json::from_str(&batch_json).unwrap();
 
         let ndjson = dirty.to_redacted_ndjson(&redactor);
-        let _: LogRecord = serde_json::from_str(&ndjson).unwrap();
+        let parsed: LogRecord = serde_json::from_str(&ndjson).unwrap();
+        assert_eq!(parsed.ts, dirty.ts);
     }
 
     #[test]
