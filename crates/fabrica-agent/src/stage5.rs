@@ -5,9 +5,9 @@ use crate::runner::{
 use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
-    AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest, clean_pr_title,
-    extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
-    refresh_pr_body_summary,
+    AgentIssue, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
+    clean_pr_title, extract_subsystems_from_issue_body, format_escalation_comment,
+    has_any_label_ci, refresh_pr_body_summary,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
@@ -594,43 +594,13 @@ impl IssueAgentRunner {
                     }
                 }
 
-                // Apply optional PR metadata updates (`pr_title` and/or `pr_summary_bullets`)
-                // via the outer runner with credential redaction, even when no new commits
-                // were created.
-                let updated_pr_title = fb_output
-                    .pr_title
-                    .as_deref()
-                    .and_then(|s| clean_pr_title(&self.redact(s)))
-                    .map(|s| self.redact(&s));
-                let updated_pr_body = fb_output
-                    .pr_summary_bullets
-                    .as_deref()
-                    .and_then(|bullets| {
-                        let redacted_bullets: Vec<String> =
-                            bullets.iter().map(|b| self.redact(b)).collect();
-                        refresh_pr_body_summary(&live_detail.pr.body, &redacted_bullets)
-                    })
-                    .map(|b| self.redact(&b));
-
-                let pr_title_updated = updated_pr_title.is_some();
-                let pr_body_updated = updated_pr_body.is_some();
-                if pr_title_updated || pr_body_updated {
-                    self.ports
-                        .github
-                        .update_pull_request(
-                            &self.ctx.repo,
-                            pr_number,
-                            updated_pr_title.as_deref(),
-                            updated_pr_body.as_deref(),
-                        )
-                        .await?;
-                    if let Some(title) = updated_pr_title {
-                        live_detail.pr.title = title;
-                    }
-                    if let Some(body) = updated_pr_body {
-                        live_detail.pr.body = body;
-                    }
-                }
+                let (pr_title_updated, pr_body_updated) = self
+                    .apply_pr_metadata(
+                        &mut live_detail.pr,
+                        fb_output.pr_title.as_deref(),
+                        fb_output.pr_summary_bullets.as_deref(),
+                    )
+                    .await?;
 
                 // Post itemized replies on inline review threads, resolve them on GitHub, and post a
                 // summary comment for non-thread items.
@@ -1874,6 +1844,8 @@ impl IssueAgentRunner {
                         relevant_adrs: relevant_adrs.clone(),
                         agents_guide: agents_guide.clone(),
                         pr_number: Some(pr_number),
+                        pr_title: Some(merge_detail.pr.title.clone()),
+                        pr_body: Some(merge_detail.pr.body.clone()),
                         base_branch: Some(self.ctx.default_branch.clone()),
                         head_branch: Some(pr_branch.clone()),
                         head_sha: Some(from_sha.clone()),
@@ -2097,6 +2069,15 @@ impl IssueAgentRunner {
                     .await;
             }
 
+            if let Some(output) = &conflict_output {
+                self.apply_pr_metadata(
+                    &mut merge_detail.pr,
+                    output.pr_title.as_deref(),
+                    output.pr_summary_bullets.as_deref(),
+                )
+                .await?;
+            }
+
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
                 &self.ctx.default_branch,
@@ -2132,6 +2113,44 @@ impl IssueAgentRunner {
             &issue_budget,
         )
         .await
+    }
+
+    async fn apply_pr_metadata(
+        &self,
+        pr: &mut AgentPullRequest,
+        title: Option<&str>,
+        summary_bullets: Option<&[String]>,
+    ) -> Result<(bool, bool), AgentError> {
+        let updated_title = title
+            .and_then(|s| clean_pr_title(&self.redact(s)))
+            .map(|s| self.redact(&s));
+        let updated_body = summary_bullets
+            .and_then(|bullets| {
+                let redacted: Vec<String> = bullets.iter().map(|b| self.redact(b)).collect();
+                refresh_pr_body_summary(&pr.body, &redacted)
+            })
+            .map(|body| self.redact(&body));
+
+        let updates = (updated_title.is_some(), updated_body.is_some());
+        if updates == (false, false) {
+            return Ok(updates);
+        }
+        self.ports
+            .github
+            .update_pull_request(
+                &self.ctx.repo,
+                pr.number,
+                updated_title.as_deref(),
+                updated_body.as_deref(),
+            )
+            .await?;
+        if let Some(title) = updated_title {
+            pr.title = title;
+        }
+        if let Some(body) = updated_body {
+            pr.body = body;
+        }
+        Ok(updates)
     }
 
     #[allow(clippy::too_many_arguments)]

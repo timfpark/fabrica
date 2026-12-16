@@ -331,6 +331,10 @@ pub struct ConflictResolutionOutput {
     #[serde(default)]
     pub tests_run: Vec<TestRunRecord>,
     #[serde(default)]
+    pub pr_title: Option<String>,
+    #[serde(default)]
+    pub pr_summary_bullets: Option<Vec<String>>,
+    #[serde(default)]
     pub blocking_reason: Option<String>,
 }
 
@@ -993,6 +997,36 @@ mod tests {
             ),
             Err(StageOutputError::ValidationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn conflict_resolution_parses_legacy_and_updated_pr_metadata() {
+        let parse = |json| {
+            let parsed = parse_and_validate_stage_output(
+                Stage::ConflictResolution,
+                &wrap_sentinels(json),
+                &OutputValidationContext::default(),
+            )
+            .unwrap();
+            let StageOutput::ConflictResolution(output) = parsed.output else {
+                panic!("expected conflict resolution output");
+            };
+            output
+        };
+        let legacy = parse(
+            r#"{"schema_version":1,"stage":"conflict_resolution","summary":"Merged","status":"resolved"}"#,
+        );
+        assert_eq!(legacy.pr_title, None);
+        assert_eq!(legacy.pr_summary_bullets, None);
+
+        let updated = parse(
+            r#"{"schema_version":1,"stage":"conflict_resolution","summary":"Renumbered ADR","status":"resolved","pr_title":"feat(adr): add ADR 0013","pr_summary_bullets":["Document ADR 0013"]}"#,
+        );
+        assert_eq!(updated.pr_title.as_deref(), Some("feat(adr): add ADR 0013"));
+        assert_eq!(
+            updated.pr_summary_bullets,
+            Some(vec!["Document ADR 0013".to_string()])
+        );
     }
 
     #[test]

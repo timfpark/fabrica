@@ -16,7 +16,8 @@ Resolve all merge conflicts with `origin/{{base_branch}}` while preserving both 
 * Resolve every conflicted file listed below and verify zero unmerged paths remain (`git diff --name-only --diff-filter=U` empty).
 * Complete the merge commit cleanly so `.git/MERGE_HEAD` does not remain, `git status --porcelain` is empty, and `origin/{{base_branch}}` is an ancestor of `HEAD`.
 * Re-run local build, lint, and test checks after resolving conflicts.
-* Do **not** run `git push`, force-push, or rebase onto `{{base_branch}}`; the outer runner pushes the merge commit and posts the `sync` attempt marker.
+* If resolving conflicts changes an identifier in the PR title or summary (for example, an ADR number), return the corrected `pr_title` and/or the full replacement `pr_summary_bullets`. Leave unchanged fields `null`.
+* Do **not** run `git push`, force-push, rebase onto `{{base_branch}}`, or run mutating `gh` commands; the outer runner pushes the merge commit, updates PR metadata, and posts the `sync` attempt marker.
 * If resolving the conflict requires a product or architectural decision, abort the merge and set `status: "unresolvable"` with a concrete `blocking_reason`.
 
 ## Repository context
@@ -48,6 +49,14 @@ Resolve all merge conflicts with `origin/{{base_branch}}` while preserving both 
 {{issue_comments}}
 
 ## Conflict context
+
+### Pull request title
+
+{{pr_title}}
+
+### Pull request description
+
+{{pr_body}}
 
 ### Conflicted files
 

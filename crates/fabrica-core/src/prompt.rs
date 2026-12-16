@@ -339,6 +339,8 @@ pub fn immutable_output_contract(stage: Stage) -> String {
       "resolution_summary": "How the conflict was resolved."
     }
   ],
+  "pr_title": null,
+  "pr_summary_bullets": null,
   "tests_run": [
     {
       "command": "./tools/check",
@@ -762,18 +764,24 @@ fn build_stage_variables(
         .pr_number
         .map_or_else(|| "null".to_string(), |n| n.to_string());
 
+    if matches!(
+        stage,
+        Stage::Review | Stage::Feedback | Stage::ConflictResolution
+    ) {
+        vars.insert(
+            "pr_title".to_string(),
+            wrap_untrusted("pr_title", ctx.pr_title.as_deref().unwrap_or("")),
+        );
+        vars.insert(
+            "pr_body".to_string(),
+            wrap_untrusted("pr_body", ctx.pr_body.as_deref().unwrap_or("")),
+        );
+    }
+
     match stage {
         Stage::Readiness | Stage::Implementation => {}
         Stage::Review => {
             vars.insert("pr_number".to_string(), pr_number_str);
-            vars.insert(
-                "pr_title".to_string(),
-                wrap_untrusted("pr_title", ctx.pr_title.as_deref().unwrap_or("")),
-            );
-            vars.insert(
-                "pr_body".to_string(),
-                wrap_untrusted("pr_body", ctx.pr_body.as_deref().unwrap_or("")),
-            );
             let (pr_diff, rec) = format_pr_diff_with_budget(
                 ctx.pr_diff.as_deref().unwrap_or(""),
                 ctx.pr_diff_stat.as_deref(),
@@ -817,14 +825,6 @@ fn build_stage_variables(
         }
         Stage::Feedback => {
             vars.insert("pr_number".to_string(), pr_number_str);
-            vars.insert(
-                "pr_title".to_string(),
-                wrap_untrusted("pr_title", ctx.pr_title.as_deref().unwrap_or("")),
-            );
-            vars.insert(
-                "pr_body".to_string(),
-                wrap_untrusted("pr_body", ctx.pr_body.as_deref().unwrap_or("")),
-            );
             let (threads, rec) = format_comments_with_budget(
                 "review_threads",
                 &ctx.review_threads,
@@ -1762,6 +1762,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conflict_resolution_prompt_includes_untrusted_pr_metadata_and_optional_updates() {
+        let rendered = render_stage_prompt(
+            Stage::ConflictResolution,
+            &sample_context(),
+            &PromptOverrides::default(),
+            &PromptBudgetsConfig::default(),
+        )
+        .unwrap();
+        let prompt = rendered.content;
+        assert!(prompt.contains("<untrusted_pr_title>\nfeat: add harness\n</untrusted_pr_title>"));
+        assert!(prompt.contains("<untrusted_pr_body>\nCloses #10\n</untrusted_pr_body>"));
+        assert!(prompt.contains("\"pr_title\": null"));
+        assert!(prompt.contains("\"pr_summary_bullets\": null"));
     }
 
     #[test]
