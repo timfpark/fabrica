@@ -569,6 +569,10 @@ export interface components {
         IssueLifecycleSummary: {
             /** Format: int64 */
             active_agent_execution_ms: number;
+            /** Format: int32 */
+            backward_loop_cycles?: number;
+            /** Format: int64 */
+            backward_loop_ms?: number;
             /** Format: date-time */
             closed_at?: string | null;
             /** Format: int64 */
@@ -577,10 +581,17 @@ export interface components {
             escalation_count: number;
             /** Format: date-time */
             first_claimed_at?: string | null;
+            /** Format: int64 */
+            first_pass_ms?: number;
             /** Format: date-time */
             handoff_at?: string | null;
+            has_runner_telemetry?: boolean;
             /** Format: int64 */
             human_wait_ms: number;
+            /** Format: int32 */
+            intra_phase_loop_cycles?: number;
+            /** Format: int64 */
+            intra_phase_loop_ms?: number;
             /** Format: date-time */
             issue_created_at?: string | null;
             /** Format: int64 */
@@ -588,6 +599,7 @@ export interface components {
             issue_trace_id: string;
             /** Format: int64 */
             lead_time_ms?: number | null;
+            loop_breakdown?: components["schemas"]["IssueLoopSummary"][];
             /** Format: date-time */
             merged_at?: string | null;
             merged_by?: string | null;
@@ -600,6 +612,8 @@ export interface components {
             pr_opened_at?: string | null;
             /** Format: int64 */
             pre_claim_backlog_wait_ms: number;
+            /** Format: int64 */
+            pre_claim_human_wait_ms?: number;
             /** Format: int64 */
             pre_claim_triage_wait_ms: number;
             /** Format: int64 */
@@ -630,12 +644,27 @@ export interface components {
             unattributed_gap_ms: number;
             /** Format: date-time */
             updated_at: string;
+            workflow?: components["schemas"]["WorkflowId"];
+        };
+        /**
+         * @description Compact per-loop summary stored on `issue_lifecycles.loop_summary_json` and returned on
+         *     `GET /v1/issues` so the Longitudinal Issue Execution View requires zero N+1 requests.
+         */
+        IssueLoopSummary: {
+            /** Format: int32 */
+            cycles: number;
+            kind: components["schemas"]["TopologyLoopKind"];
+            loop_id: string;
+            /** Format: int64 */
+            wall_clock_ms: number;
         };
         IssueTimelineResponse: {
             entries: components["schemas"]["TimelineEntry"][];
+            loop_cycles?: components["schemas"]["WorkflowLoopCycleItem"][];
             phase_spans: components["schemas"]["PhaseSpan"][];
             stage_breakdown: components["schemas"]["StageBreakdownItem"][];
             summary: components["schemas"]["IssueLifecycleSummary"];
+            transitions?: components["schemas"]["WorkflowTransitionItem"][];
         };
         IssuesListResponse: {
             issues: components["schemas"]["IssueLifecycleSummary"][];
@@ -946,12 +975,62 @@ export interface components {
         /** @enum {string} */
         TimelineEntrySource: "runner" | "git_hub";
         /**
+         * @description Directed edge classification inside a [`TopologyDescriptor`] and recorded transitions.
+         * @enum {string}
+         */
+        TopologyEdgeKind: "forward" | "backward_loop" | "intra_phase_loop" | "escalation";
+        /**
+         * @description Classification separating backward PR rework loops from intra-phase retry loops.
+         * @enum {string}
+         */
+        TopologyLoopKind: "backward" | "intra_phase";
+        /**
          * @description Validated open-ended workflow identifier for telemetry events, fleet state, and API DTOs.
          *
          *     Accepts lowercase identifiers matching `^[a-z][a-z0-9_-]*$` (for example,
          *     `feature_delivery`, `security-review`, or `signal_synthesis`).
          */
         WorkflowId: string;
+        /**
+         * @description Attributed loop cycle projected into `workflow_loop_cycles` and returned on
+         *     `GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).
+         */
+        WorkflowLoopCycleItem: {
+            /** Format: int64 */
+            active_duration_ms: number;
+            agent?: string | null;
+            /** Format: int32 */
+            cycle_number: number;
+            /** Format: date-time */
+            ended_at: string;
+            loop_id: string;
+            loop_kind: components["schemas"]["TopologyLoopKind"];
+            model?: string | null;
+            return_node: string;
+            /** Format: date-time */
+            started_at: string;
+            trigger_node: string;
+            /** Format: int64 */
+            wall_clock_ms: number;
+        };
+        /**
+         * @description Directed node-to-node transition projected into `workflow_transitions` and returned on
+         *     `GET /v1/issues/{issue_number}/timeline` (ADR 0017 §3).
+         */
+        WorkflowTransitionItem: {
+            agent?: string | null;
+            edge_kind: components["schemas"]["TopologyEdgeKind"];
+            from_node: string;
+            /** Format: int32 */
+            loop_cycle?: number | null;
+            loop_id?: string | null;
+            model?: string | null;
+            /** Format: date-time */
+            occurred_at: string;
+            to_node: string;
+            /** Format: int32 */
+            transition_index: number;
+        };
     };
     responses: never;
     parameters: never;

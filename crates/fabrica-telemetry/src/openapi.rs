@@ -21,11 +21,12 @@ use fabrica_core::telemetry_api::{
     CommandBaselineGroup, CommandBaselineSample, CommandBaselinesResponse, ConwipCapacitySummary,
     DurationDistribution, FleetAgentStatus, FleetAgentView, FleetAgentsResponse, HealthResponse,
     IngestEventsRequest, IngestMetricsRequest, IngestResponse, IssueLifecycleStatus,
-    IssueLifecycleSummary, IssueTimelineResponse, IssuesListResponse, KpisSummaryResponse,
-    LocksHealthResponse, PhaseBreakdownSummary, PhaseBucket, PhaseSpan, RepoConwipCapacity,
-    RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse, SpanPassKind,
-    StageBreakdownItem, StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit,
-    ThroughputSeriesResponse, TimelineEntry, TimelineEntrySource,
+    IssueLifecycleSummary, IssueLoopSummary, IssueTimelineResponse, IssuesListResponse,
+    KpisSummaryResponse, LocksHealthResponse, PhaseBreakdownSummary, PhaseBucket, PhaseSpan,
+    RepoConwipCapacity, RepoSyncStatus, ReviewEffectivenessGroup, ReviewsEffectivenessResponse,
+    SpanPassKind, StageBreakdownItem, StoredTelemetryEvent, ThroughputBucket, ThroughputBucketUnit,
+    ThroughputSeriesResponse, TimelineEntry, TimelineEntrySource, TopologyEdgeKind,
+    TopologyLoopKind, WorkflowLoopCycleItem, WorkflowTransitionItem,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -107,6 +108,7 @@ impl Modify for SecurityAddon {
             IngestResponse,
             IssueLifecycleStatus,
             IssueLifecycleSummary,
+            IssueLoopSummary,
             IssueTimelineResponse,
             IssuesListResponse,
             KpisSummaryResponse,
@@ -135,7 +137,11 @@ impl Modify for SecurityAddon {
             ThroughputSeriesResponse,
             TimelineEntry,
             TimelineEntrySource,
+            TopologyEdgeKind,
+            TopologyLoopKind,
             WorkflowId,
+            WorkflowLoopCycleItem,
+            WorkflowTransitionItem,
         )
     ),
     modifiers(&SecurityAddon),
