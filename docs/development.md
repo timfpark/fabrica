@@ -2,7 +2,7 @@
 title: Fabrica Development Guide
 description: Contributor setup, Dev Container environment, Cargo workspace crate architecture, and validation workflow for developing Fabrica
 author: Tim Park
-ms.date: 2026-12-14
+ms.date: 2026-12-16
 ms.topic: how-to
 keywords:
   - development
@@ -10,7 +10,7 @@ keywords:
   - cargo workspace
   - contributing
   - validation
-estimated_reading_time: 3
+estimated_reading_time: 6
 ---
 
 ## Repository and crate layout
@@ -57,6 +57,83 @@ npm config get registry
 ```
 
 `./tools/cli` builds the workspace `fabrica` binary in Cargo release mode (`cargo build --release --package fabrica-runner --bin fabrica`) and `exec`s it directly with forwarded arguments without installing it globally.
+
+## Common change recipes
+
+Run these focused checks from the **repository root**. Parenthesized commands switch to `webapp/` for that step only. Before the first npm step, use the Node version in [package.json](../webapp/package.json) and run `(cd webapp && npm ci)`. Finish with `./tools/check`.
+
+### Change a telemetry API contract
+
+1. Update the [Rust request and response types](../crates/fabrica-core/src/telemetry_api.rs), [HTTP routes and handlers](../crates/fabrica-telemetry/src/http.rs) and [OpenAPI definitions](../crates/fabrica-telemetry/src/openapi.rs) together. Cover the wire behavior in [API integration tests](../crates/fabrica-telemetry-api/tests/api_integration.rs).
+2. Regenerate [openapi.json](../crates/fabrica-telemetry-api/openapi.json) **before** [schema.d.ts](../webapp/src/api/generated/schema.d.ts). Commit both generated files, not hand edits. These headless commands need no `webapp/dist/`:
+
+   ```bash
+   cargo run --locked -p fabrica-telemetry-api --no-default-features -- openapi --output crates/fabrica-telemetry-api/openapi.json
+   cargo test --locked -p fabrica-telemetry-api --no-default-features --test api_integration
+   (cd webapp && npm run api:generate && npm run api:check)
+   ```
+
+3. Update [typed client](../webapp/src/api/client.ts) consumers, [stream handling](../webapp/src/api/stream.ts) if applicable, and affected page fixtures. Run `(cd webapp && npm run typecheck && npm run test -- src/api)` plus the affected page tests. See the [webapp scripts](../webapp/README.md#scripts). `api:check` compares TypeScript to JSON; the Rust test `openapi_json_is_fresh_byte_for_byte` compares JSON to Rust.
+
+### Change telemetry storage
+
+Start with the [`TelemetryStore` contract](../crates/fabrica-core/src/telemetry_api.rs). Implement the same behavior in [SQLite](../crates/fabrica-telemetry-sqlite/src/store.rs) and [PostgreSQL](../crates/fabrica-telemetry-postgres/src/store.rs). For schema changes, append forward-only SQL in each crate's `migrations/` and register it in each `src/migrations.rs`. Test upgrades as well as fresh databases. Put shared expectations in [store_conformance.rs](../crates/fabrica-telemetry-api/tests/store_conformance.rs), not in a dependency between adapters ([ADR 0012](./adrs/0012-rust-workspace-crate-architecture-and-testing.md)).
+
+```bash
+cargo test --locked -p fabrica-telemetry-sqlite -p fabrica-telemetry-postgres
+cargo test --locked -p fabrica-telemetry-api --no-default-features --test store_conformance
+```
+
+SQLite runs locally. **Live PostgreSQL is opt-in** for both commands: export `FABRICA_TEST_POSTGRES_URL` pointing to a disposable PostgreSQL 16+ database with permission to create schemas. Without it, PostgreSQL cases can report success without exercising a database. [CI](../.github/workflows/ci.yml) supplies the service and URL.
+
+### Add or change a UI route
+
+1. Register the page in [App.tsx](../webapp/src/App.tsx), then update navigation and internal link builders in [routes.ts](../webapp/src/lib/routes.ts). Preserve URL scope via [filters.ts](../webapp/src/lib/filters.ts) and [the shell](../webapp/src/shell/ShellContext.tsx). Use [validated GitHub links](../webapp/src/lib/githubLinks.ts) for external destinations.
+2. Test deep links, encoded `[bot]` names and [scope changes that must clear stale data](../webapp/src/pages/issues/IssueDetailPage.test.tsx). Run `(cd webapp && npm run test -- src/App.test.tsx src/lib src/pages/issues)` (replace `issues` with the affected page). Extend the [navigation spec](../webapp/e2e/csp-navigation-scoping.spec.ts) for browser behavior.
+3. `./tools/check` runs Vitest, **not Playwright**. CI's `webapp-e2e` job runs the browser suite. To run one [browser spec locally](../webapp/AGENTS.md#browser-e2e-tests-playwright), install Chromium once, then rebuild the bundle and the default `embed-ui` binary in that order after UI edits:
+
+   ```bash
+   (cd webapp && npm run test:e2e:install) # Once per machine
+   (cd webapp && npm run build)
+   cargo build --locked -p fabrica-telemetry-api --features embed-ui
+   (cd webapp && npm run test:e2e -- e2e/csp-navigation-scoping.spec.ts)
+   ```
+
+### Change a stage prompt or output
+
+Edit the [built-in template](../crates/fabrica-core/prompts/) and [renderer](../crates/fabrica-core/src/prompt.rs). If the response changes, align `immutable_output_contract` with [typed parsing and validation](../crates/fabrica-core/src/output.rs), then check [harness repair](../crates/fabrica-copilot/src/harness.rs) and [agent verdict handling](../crates/fabrica-agent/src/runner.rs). Keep the safety and output envelope intact ([ADR 0003](./adrs/0003-stage-prompts-contracts-observability.md)). Test valid and malformed responses, the resulting stage action and [end-to-end stage wiring](../crates/fabrica-runner/tests/stage_harness.rs).
+
+```bash
+cargo test --locked -p fabrica-core --lib -- prompt::tests output::tests
+cargo test --locked -p fabrica-copilot -p fabrica-agent --lib
+cargo test --locked -p fabrica-runner --test stage_harness
+```
+
+### Change configuration
+
+Define the field, default, override handling and validation in [config.rs](../crates/fabrica-core/src/config.rs). Wire applicable flags through [CLI arguments](../crates/fabrica-runner/src/cli.rs) and the [loader](../crates/fabrica-runner/src/config_loader.rs) to the consumer. Keep the [init template](../crates/fabrica-core/templates/config.yml), [repository settings](../.fabrica/config.yml) where needed, and [CLI reference](./cli.md#configuration-precedence) in sync.
+
+Test omitted and invalid values and precedence (CLI over environment over YAML over defaults) with `cargo test --locked -p fabrica-core --lib -- config::tests init::tests` and the [CLI tests](../crates/fabrica-runner/tests/cli.rs) (`cargo test --locked -p fabrica-runner --test cli`). Use `--config .fabrica/config.yml` with the preview below to exercise local YAML.
+
+### Change a GitHub marker
+
+Check grammar, version, allowed surface, trust tier and scope against [ADR 0016](./adrs/0016-github-marker-protocol-and-trust-boundary-security-model.md) before changing the [shared formatter and parser](../crates/fabrica-core/src/marker.rs) and [runner consumers](../crates/fabrica-agent/src/runner.rs). Keep Markdown stripping before extraction and verify actor permissions and entity/SHA scope before acting. Local stage output delimiters are not GitHub markers.
+
+Test round trips, fenced or quoted examples, malformed fields, wrong actors and stale scope. Verify rejection fails closed and emits redacted `marker.rejected` diagnostics with `cargo test --locked -p fabrica-core -p fabrica-agent marker`.
+
+### Change agent guides or scoped instructions
+
+Keep [root guidance](../AGENTS.md) short. Put path-specific rules in the nearest subsystem `AGENTS.md` or an [instruction file](../.github/instructions/) with `applyTo`; keep module details in crate READMEs. Check local sizes against [prompt budgets](./adrs/0003-stage-prompts-contracts-observability.md#context-injection-budgets-and-deterministic-truncation) and preview a representative review:
+
+```bash
+wc -c AGENTS.md crates/AGENTS.md .github/instructions/rust.instructions.md
+cargo run --locked -p fabrica-runner -- render-prompt --stage review --issue 42 --pr 55 --changed-file crates/fabrica-core/src/config.rs
+cargo test --locked -p fabrica-core -p fabrica-git scoped_guides
+```
+
+The [preview](./cli.md#fabrica-render-prompt) uses synthetic issue/PR data and locally compiled templates. The [guide loader](../crates/fabrica-git/src/origin_main.rs) reads guides and prompt overrides from `origin/<default>`, **not local edits**, even with `--config`. Repeat `--changed-file` to check combined scope. Inspect truncation warnings: `prompts.budgets.scoped_guides_bytes` covers matched guides together; root guidance and the rest of the prompt count toward `total_prompt_bytes`. The ADR index and summaries share `adrs_bytes`.
+
+Changes to `**/AGENTS.md`, `.github/instructions/**`, `.fabrica/**` or built-in prompt templates require human sign-off at Stage 6 (`needs-human`); see [merge.require_human_paths](../.fabrica/config.yml).
 
 ## Validating and submitting changes
 

@@ -16,7 +16,7 @@ The **strictly read-only** Observability Web UI is a React 19, TypeScript 6 and 
 
 ## Validation commands
 
-Before committing, run the full `./tools/check` at the repository root. It includes these gates, which you can also run from `webapp/`:
+Follow the root [execution mode](../AGENTS.md#execution-mode). The validation and browser commands below are for interactive development and managed implementation or repair, not read-only stages. Before committing, run the full `./tools/check` at the repository root. It includes these gates, which you can also run from `webapp/`:
 
 ```bash
 npm ci
@@ -37,7 +37,7 @@ npm run build
 
 `./tools/check` runs Vitest, **not** Playwright. Follow the [browser setup and troubleshooting instructions](./README.md#browser-e2e-tests-playwright) to run `e2e/*.spec.ts` against the rebuilt embedded UI and seeded SQLite fixture. Include WCAG 2.1 AA checks in both light and dark modes (`npm run test:e2e:a11y`).
 
-If macOS Seatbelt blocks Chromium under `copilot --sandbox` (`MachPortRendezvousServer` permission denied), do **not** report `implementation_blocked` for that alone. Keep the Playwright or `@axe-core/playwright` specs, run `./tools/check`, and report the browser limitation. Leave publishing to the outer runner in managed stages. Use the [CI](../.github/workflows/ci.yml) `webapp-e2e` job for browser verification and its `playwright-e2e-artifacts` on failure for Stage 5b `ci_fix`.
+If macOS Seatbelt blocks Chromium under `copilot --sandbox` (`MachPortRendezvousServer` permission denied), do **not** report `implementation_blocked` for that alone. Keep the Playwright or `@axe-core/playwright` specs, run `./tools/check`, and report the browser limitation. Interactive contributors publish normally; managed implementation or repair stages commit locally and leave publishing to the outer runner. Use the [CI](../.github/workflows/ci.yml) `webapp-e2e` job for browser verification and its `playwright-e2e-artifacts` on failure for Stage 5b `ci_fix`.
 
 ## Security and CSP invariants
 
