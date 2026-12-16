@@ -361,6 +361,14 @@ describe("PhaseWaitStackedBar component", () => {
     expect(sub).toHaveTextContent("CI 50.0s");
     expect(sub).toHaveTextContent("Review queue 50.0s");
 
+    // Interactive legend must precede the expandable inspector so hovering Rework
+    // does not shift legend buttons downward out from under the pointer.
+    const legend = screen.getByRole("list", { name: "Phase-wait legend" });
+    expect(
+      legend.compareDocumentPosition(inspector) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
     // Switching to a non-rework bucket hides rework sub-attribution.
     const ciButton = screen.getByRole("button", {
       name: /First-pass CI Wait/,

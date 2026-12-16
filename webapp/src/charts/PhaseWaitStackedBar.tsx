@@ -193,6 +193,42 @@ export function PhaseWaitStackedBar({
                 ))}
               </svg>
 
+              <ul className={styles["legend"]} aria-label="Phase-wait legend">
+                {layout.buckets.map((entry) => {
+                  const isSelected = activeBucket === entry.bucket;
+                  return (
+                    <li key={entry.bucket}>
+                      <button
+                        type="button"
+                        className={cx(
+                          styles["legendButton"],
+                          isSelected && styles["legendButtonActive"],
+                        )}
+                        aria-pressed={pinnedBucket === entry.bucket}
+                        onMouseEnter={() => setHoveredBucket(entry.bucket)}
+                        onMouseLeave={() => setHoveredBucket(null)}
+                        onFocus={() => setHoveredBucket(entry.bucket)}
+                        onBlur={() => setHoveredBucket(null)}
+                        onClick={() => handleTogglePin(entry.bucket)}
+                      >
+                        <span
+                          className={cx(
+                            styles["swatch"],
+                            BUCKET_CLASS_MAP[entry.bucket],
+                          )}
+                          aria-hidden="true"
+                        />
+                        <span>{entry.shortLabel}</span>
+                        <span className={styles["legendValue"]}>
+                          {formatPercent(entry.share)}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {/* Keep the expandable inspector below the interactive legend so hovering Rework never shifts buttons under the pointer. */}
               <div
                 className={styles["inspector"]}
                 aria-live="polite"
@@ -249,41 +285,6 @@ export function PhaseWaitStackedBar({
                   </div>
                 )}
               </div>
-
-              <ul className={styles["legend"]} aria-label="Phase-wait legend">
-                {layout.buckets.map((entry) => {
-                  const isSelected = activeBucket === entry.bucket;
-                  return (
-                    <li key={entry.bucket}>
-                      <button
-                        type="button"
-                        className={cx(
-                          styles["legendButton"],
-                          isSelected && styles["legendButtonActive"],
-                        )}
-                        aria-pressed={pinnedBucket === entry.bucket}
-                        onMouseEnter={() => setHoveredBucket(entry.bucket)}
-                        onMouseLeave={() => setHoveredBucket(null)}
-                        onFocus={() => setHoveredBucket(entry.bucket)}
-                        onBlur={() => setHoveredBucket(null)}
-                        onClick={() => handleTogglePin(entry.bucket)}
-                      >
-                        <span
-                          className={cx(
-                            styles["swatch"],
-                            BUCKET_CLASS_MAP[entry.bucket],
-                          )}
-                          aria-hidden="true"
-                        />
-                        <span>{entry.shortLabel}</span>
-                        <span className={styles["legendValue"]}>
-                          {formatPercent(entry.share)}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
             </div>
           )}
 
