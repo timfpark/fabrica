@@ -15,8 +15,8 @@ use fabrica_git::worktree::{
     DEFAULT_BRANCH_NAME, GitTokenProvider, resolve_local_default_branch, resolve_repo_root,
 };
 use fabrica_github::app::{
-    AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL, InstallationResponse, build_app_jwt,
-    fetch_authenticated_app_info, inspect_agent_app_installation,
+    AgentAppCapabilities, AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL, InstallationResponse,
+    build_app_jwt, fetch_authenticated_app_info, inspect_agent_app_installation,
     verify_read_only_app_installation,
 };
 use fabrica_github::gh::{GhClient, GhError, GhExecutor, RulesetForbidden, SystemGhExecutor};
@@ -377,7 +377,7 @@ where
                             });
                         }
                         match installation.and_then(InstallationResponse::verify_agent) {
-                            Ok((install_id, _)) => {
+                            Ok((install_id, permissions)) => {
                                 actor_login = Some(bot_login.clone());
                                 let provider = match bootstrap_app_provider.as_ref() {
                                     Some((boot_repo, prov))
@@ -406,6 +406,10 @@ where
                                         "GitHub App authenticated as @{bot_login} (installation {install_id}, write permissions verified)"
                                     ),
                                 });
+                                checks.push(evaluate_statuses_read_check(
+                                    &app_info.slug,
+                                    AgentAppCapabilities::from_permissions(&permissions),
+                                ));
                             }
                             Err(e) => {
                                 checks.push(CheckResult {
@@ -922,6 +926,18 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
     }
 
     out
+}
+
+fn evaluate_statuses_read_check(app_slug: &str, capabilities: AgentAppCapabilities) -> CheckResult {
+    CheckResult {
+        name: "statuses_read".to_string(),
+        status: if capabilities.statuses_read {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        },
+        detail: capabilities.statuses_read_detail(app_slug),
+    }
 }
 
 fn evaluate_trusted_agent_logins_check(actor_login: &str, config: &FabricaConfig) -> CheckResult {
@@ -1932,6 +1948,31 @@ mod tests {
                 .all(|c| c.name != "backlog_dependency_source"),
             "project_v2 should fail only with the backend diagnostic, not probe issue dependency_source"
         );
+    }
+
+    #[test]
+    fn statuses_read_is_optional_and_points_to_the_verified_app() {
+        let missing =
+            evaluate_statuses_read_check("example-agent", AgentAppCapabilities::default());
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(missing.detail.contains("statuses: read"));
+        assert!(
+            missing
+                .detail
+                .contains("https://github.com/settings/apps/example-agent/permissions")
+        );
+        assert!(missing.detail.contains("accept"));
+
+        let granted = evaluate_statuses_read_check(
+            "example-agent",
+            AgentAppCapabilities {
+                statuses_read: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(granted.status, CheckStatus::Pass);
+        assert!(granted.detail.contains("statuses: read"));
+        assert!(!granted.detail.contains("https://"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::app::{
-    DEFAULT_GITHUB_API_BASE_URL, GitHubAppError, InstallationResponse,
+    AgentAppCapabilities, DEFAULT_GITHUB_API_BASE_URL, GitHubAppError, InstallationResponse,
     fetch_authenticated_app_info_with_base_url, inspect_agent_app_installation,
     mint_agent_installation_token_with_base_url, mint_read_only_installation_token_with_base_url,
     verify_agent_app_installation_with_base_url, verify_read_only_app_installation_with_base_url,
@@ -100,6 +100,7 @@ async fn check_app_status(
             app_id: record.app_id.clone(),
             bot_login: record.bot_login.clone(),
             installation_id: None,
+            statuses_read: None,
             ok: false,
             detail: format!("private key missing at {}", record.key_file),
         };
@@ -121,6 +122,7 @@ async fn check_app_status(
                 app_id: record.app_id.clone(),
                 bot_login: record.bot_login.clone(),
                 installation_id: None,
+                statuses_read: None,
                 ok: false,
                 detail: format!("GET /app failed: {err}"),
             };
@@ -130,94 +132,70 @@ async fn check_app_status(
     let bot_login = app_info.bot_login();
     let app_slug = app_info.slug;
 
-    if is_read_only {
-        match verify_read_only_app_installation_with_base_url(
-            api_base_url,
-            &record.app_id,
-            key_path,
-            repo,
-            redactor,
+    let (installation, admin_warning) = if is_read_only {
+        (
+            verify_read_only_app_installation_with_base_url(
+                api_base_url,
+                &record.app_id,
+                key_path,
+                repo,
+                redactor,
+            )
+            .await,
+            None,
         )
-        .await
-        {
-            Ok((installation_id, _)) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: Some(installation_id),
-                ok: true,
-                detail: format!(
-                    "installed on {repo} (installation {installation_id}, strictly read-only permissions verified)"
-                ),
-            },
-            Err(GitHubAppError::InvalidPermissions(err)) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: None,
-                ok: false,
-                detail: format!("invalid non-read-only permissions: {err}"),
-            },
-            Err(err) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: None,
-                ok: false,
-                detail: format!(
-                    "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
-                ),
-            },
-        }
     } else {
-        let installation =
+        let inspected =
             inspect_agent_app_installation(api_base_url, &record.app_id, key_path, repo, redactor)
                 .await;
-        let warning = installation
+        let warning = inspected
             .as_ref()
             .ok()
             .and_then(InstallationResponse::administration_warning);
-        let mut status = match installation.and_then(InstallationResponse::verify_agent) {
-            Ok((installation_id, _)) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: Some(installation_id),
-                ok: true,
-                detail: format!(
-                    "installed on {repo} (installation {installation_id}, write permissions verified)"
-                ),
-            },
-            Err(GitHubAppError::MissingAgentPermissions(err)) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: None,
-                ok: false,
-                detail: format!("missing write permissions: {err}"),
-            },
-            Err(err) => PoolAppStatus {
-                name: record.display_name.clone(),
-                slug: record.slug_key.clone(),
-                app_id: record.app_id.clone(),
-                bot_login,
-                installation_id: None,
-                ok: false,
-                detail: format!(
-                    "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
-                ),
-            },
-        };
-        if let Some(warning) = warning {
-            let _ = write!(status.detail, " [WARN] {warning}");
+        (
+            inspected.and_then(InstallationResponse::verify_agent),
+            warning,
+        )
+    };
+    let mut status = PoolAppStatus {
+        name: record.display_name.clone(),
+        slug: record.slug_key.clone(),
+        app_id: record.app_id.clone(),
+        bot_login,
+        installation_id: None,
+        statuses_read: None,
+        ok: installation.is_ok(),
+        detail: String::new(),
+    };
+    status.detail = match installation {
+        Ok((installation_id, permissions)) => {
+            let capabilities = AgentAppCapabilities::from_permissions(&permissions);
+            status.installation_id = Some(installation_id);
+            status.statuses_read = Some(capabilities.statuses_read);
+            let access = if is_read_only {
+                "strictly read-only"
+            } else {
+                "write"
+            };
+            format!(
+                "installed on {repo} (installation {installation_id}, {access} permissions verified); {}",
+                capabilities.statuses_read_detail(&app_slug)
+            )
         }
-        status
+        Err(GitHubAppError::InvalidPermissions(err)) => {
+            format!("invalid non-read-only permissions: {err}")
+        }
+        Err(GitHubAppError::MissingAgentPermissions(err)) => {
+            format!("missing write permissions: {err}")
+        }
+        Err(err) => format!(
+            "not installed on {repo} or verification failed ({err}); open https://github.com/apps/{app_slug}/installations/new"
+        ),
+    };
+    if let Some(warning) = admin_warning {
+        let _ = write!(status.detail, " [WARN] {warning}");
     }
+    status
 }
 
 /// Verifies all configured write agent Apps and the optional shared read-only App against `repo`.
@@ -1532,7 +1510,7 @@ mod tests {
                 (
                     "GET /repos/octo/demo/installation ",
                     200,
-                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","administration":"write"}}"#,
+                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","statuses":"read","administration":"write"}}"#,
                 ),
                 (
                     "GET /app ",
@@ -1561,6 +1539,8 @@ mod tests {
         assert_eq!(report.agents.len(), 1);
         assert!(report.agents[0].ok);
         assert_eq!(report.agents[0].installation_id, Some(501));
+        assert_eq!(report.agents[0].statuses_read, Some(true));
+        assert!(report.agents[0].detail.contains("statuses: read"));
         assert!(report.agents[0].detail.contains("[WARN]"));
         assert!(report.agents[0].detail.contains("administration: write"));
         let ro = report.read_only_app.expect("read_only_app status");

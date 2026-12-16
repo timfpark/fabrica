@@ -7,6 +7,7 @@ use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
 };
 use fabrica_core::backlog::{IssueStateReason, LiveIssueState, WorkGraphCapabilities};
+use fabrica_core::check_run::{CheckAnnotation, CheckRunRequest, CheckRunResult, PreparedCheckRun};
 use fabrica_core::config::{LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     CheckRunInfo, CiCheckKind, PrReview, PrReviewThread, PrReviewThreadComment,
@@ -223,6 +224,9 @@ pub enum GhError {
     #[error("GitHub API pagination error: {0}")]
     Pagination(String),
 
+    #[error("cannot publish Check Run: {0}")]
+    CheckRun(String),
+
     #[error("cannot provision Repository Ruleset: {0}")]
     RulesetProvisioning(&'static str),
 
@@ -426,8 +430,21 @@ impl GhCheckRun {
 }
 
 #[derive(Debug, Deserialize)]
-struct CheckRunsEnvelope {
-    check_runs: Vec<GhCheckRun>,
+struct CheckRunsEnvelope<T = GhCheckRun> {
+    check_runs: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct GitHubId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct CheckRunIdentity {
+    id: u64,
+    name: String,
+    head_sha: String,
+    app: Option<GitHubId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -882,6 +899,16 @@ enum GhAuth {
     AgentApp(Arc<AgentAppTokenProvider>),
 }
 
+enum RequestPolicy<'a> {
+    Standard { allowed_statuses: &'a [u16] },
+    CheckRunWrite,
+}
+
+fn transient_backoff(attempt: u32) -> Duration {
+    let cap_ms = 500u64.saturating_mul(1u64 << attempt.min(6)).min(8_000);
+    Duration::from_millis(rand::random_range(cap_ms / 2..cap_ms))
+}
+
 /// Deterministic `gh` CLI client enforcing per-agent `GH_TOKEN` or auto-refreshing GitHub App
 /// identity, conditional `ETag`/`If-None-Match` requests, adaptive jittered rate-limit backoff,
 /// and exposure of HTTP `Date` headers for ADR 0004 server-clock lock expiry.
@@ -1046,6 +1073,28 @@ impl<E: GhExecutor> GhClient<E> {
         use_etag_cache: bool,
         allowed_statuses: &[u16],
     ) -> Result<GhApiResponse, GhError> {
+        self.request(
+            method,
+            endpoint,
+            body_json,
+            use_etag_cache,
+            RequestPolicy::Standard { allowed_statuses },
+        )
+        .await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body_json: Option<&serde_json::Value>,
+        use_etag_cache: bool,
+        policy: RequestPolicy<'_>,
+    ) -> Result<GhApiResponse, GhError> {
+        let allowed_statuses = match policy {
+            RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
+            RequestPolicy::CheckRunWrite => &[],
+        };
         let is_get = method.eq_ignore_ascii_case("GET");
         let cache_key = Self::etag_cache_key(method, endpoint);
 
@@ -1081,7 +1130,12 @@ impl<E: GhExecutor> GhClient<E> {
                     .map_err(|e| GhError::SpawnFailed(e.to_string()))?;
                 let serialized = serde_json::to_string(payload)
                     .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
-                let redacted_payload = self.redact(&serialized);
+                // Check Runs redact fields before budgeting and deduplication. Rewriting
+                // serialized JSON could alter the tuple persisted by GitHub or break escaping.
+                let redacted_payload = match policy {
+                    RequestPolicy::Standard { .. } => self.redact(&serialized),
+                    RequestPolicy::CheckRunWrite => serialized,
+                };
                 std::io::Write::write_all(&mut tmp, redacted_payload.as_bytes())
                     .map_err(|e| GhError::SpawnFailed(e.to_string()))?;
                 args.push("--input".to_string());
@@ -1107,28 +1161,21 @@ impl<E: GhExecutor> GhClient<E> {
                 || (parsed.status_code == 403
                     && (parsed.rate_limit.remaining == Some(0)
                         || parsed.rate_limit.retry_after_seconds.is_some()));
-            let is_transient_5xx = (500..600).contains(&parsed.status_code);
+            // Append-only writes must reconcile even when a 5xx looks transient.
+            let is_transient_5xx = (500..600).contains(&parsed.status_code)
+                && matches!(policy, RequestPolicy::Standard { .. });
 
             if (is_rate_limited || is_transient_5xx) && attempt < MAX_RATE_LIMIT_RETRIES {
-                let jitter = rand::random::<f64>();
                 let delay = if is_rate_limited {
                     compute_rate_limit_backoff(
                         parsed.status_code,
                         &parsed.rate_limit,
                         now,
                         attempt,
-                        jitter,
+                        rand::random(),
                     )
                 } else {
-                    let cap_ms = 500u64.saturating_mul(1u64 << attempt.min(6)).min(8_000);
-                    let half = cap_ms / 2;
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        clippy::cast_precision_loss
-                    )]
-                    let extra = ((jitter.clamp(0.0, 0.999_999)) * (half as f64)).floor() as u64;
-                    Some(Duration::from_millis(half + extra))
+                    Some(transient_backoff(attempt))
                 };
                 if let Some(d) = delay {
                     self.sleep(d).await;
@@ -2937,6 +2984,135 @@ mutation($threadId: ID!) {
         ))
     }
 
+    /// Derive ownership from the authenticated App, never from a caller-supplied ID.
+    pub async fn upsert_check_run(
+        &self,
+        repo: &str,
+        request: &CheckRunRequest<'_>,
+    ) -> Result<CheckRunResult, GhError> {
+        let GhAuth::AgentApp(provider) = &self.auth else {
+            return Err(GhError::CheckRun("a GitHub App is required".into()));
+        };
+        let run = request
+            .prepare(repo, &provider.redactor_snapshot())
+            .map_err(GhError::CheckRun)?;
+        let app = provider
+            .resolve_app_info()
+            .await
+            .map_err(|e| GhError::CheckRun(self.redact(&e.to_string())))?;
+        self.upsert_check_run_for_app(repo, app.id, &run).await
+    }
+
+    async fn find_check_run(
+        &self,
+        repo: &str,
+        app_id: u64,
+        run: &PreparedCheckRun,
+    ) -> Result<Option<u64>, GhError> {
+        let endpoint = format!(
+            "/repos/{repo}/commits/{}/check-runs?per_page=100&filter=all&app_id={app_id}&check_name={}",
+            run.head_sha,
+            url_encode_query_component(&run.name)
+        );
+        let (runs, _) = self
+            .get_paginated::<CheckRunsEnvelope<CheckRunIdentity>, _>(&endpoint, false, |page| {
+                page.check_runs
+            })
+            .await?;
+        Ok(runs
+            .into_iter()
+            .filter(|r| {
+                r.name == run.name
+                    && r.head_sha == run.head_sha
+                    && r.app.as_ref().is_some_and(|a| a.id == app_id)
+            })
+            .map(|r| r.id)
+            .max())
+    }
+
+    async fn write_check_run(
+        &self,
+        repo: &str,
+        id: Option<u64>,
+        payload: &serde_json::Value,
+    ) -> Result<u64, GhError> {
+        let (method, endpoint) = match id {
+            Some(id) => ("PATCH", format!("/repos/{repo}/check-runs/{id}")),
+            None => ("POST", format!("/repos/{repo}/check-runs")),
+        };
+        let response = self
+            .request(
+                method,
+                &endpoint,
+                Some(payload),
+                false,
+                RequestPolicy::CheckRunWrite,
+            )
+            .await?;
+        if let Some(id) = id {
+            return Ok(id);
+        }
+        serde_json::from_str::<GitHubId>(&response.body)
+            .map(|created| created.id)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))
+    }
+
+    async fn upsert_check_run_for_app(
+        &self,
+        repo: &str,
+        app_id: u64,
+        run: &PreparedCheckRun,
+    ) -> Result<CheckRunResult, GhError> {
+        let mut id = self.find_check_run(repo, app_id, run).await?;
+        let updated = id.is_some();
+        let mut retries = 0;
+        'reconcile: loop {
+            let persisted = if let Some(id) = id
+                && run.has_annotations()
+            {
+                let endpoint = format!("/repos/{repo}/check-runs/{id}/annotations?per_page=100");
+                self.get_paginated_list::<CheckAnnotation>(&endpoint, false)
+                    .await?
+                    .0
+            } else {
+                Vec::new()
+            };
+            let plan = run.plan(id.map(|_| persisted.as_slice()));
+            for payload in &plan.payloads {
+                match self.write_check_run(repo, id, payload).await {
+                    Ok(confirmed) => id = Some(confirmed),
+                    Err(err) => {
+                        let ambiguous = matches!(
+                            err,
+                            GhError::CommandFailed { .. }
+                                | GhError::SpawnFailed(_)
+                                | GhError::HttpParse(_)
+                                | GhError::Json(_)
+                                | GhError::ApiStatus {
+                                    status_code: 408 | 500 | 502..=599,
+                                    ..
+                                }
+                        );
+                        if !ambiguous || retries >= MAX_RATE_LIMIT_RETRIES {
+                            return Err(err);
+                        }
+                        self.sleep(transient_backoff(retries)).await;
+                        retries += 1;
+                        if id.is_none() {
+                            id = self.find_check_run(repo, app_id, run).await?;
+                        }
+                        continue 'reconcile;
+                    }
+                }
+            }
+            return Ok(CheckRunResult {
+                check_run_id: id.expect("plan always writes at least one payload"),
+                updated,
+                annotations_count: plan.annotations_count,
+            });
+        }
+    }
+
     /// Fetches Check Runs and optionally legacy Commit Statuses for a SHA or branch ref.
     pub async fn get_check_runs_info(
         &self,
@@ -4205,6 +4381,224 @@ X-RateLimit-Remaining: 4990\r\n\
             ),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn check_run_create_batches_and_never_updates_another_app_or_head() {
+        let other = serde_json::json!({"check_runs":[
+            {"id":1,"name":"fabrica/local-check","head_sha":CHECK_SHA,"app":{"id":18}},
+            {"id":2,"name":"fabrica/local-check","head_sha":"other","app":{"id":17}},
+            {"id":3,"name":"fabrica/test-validity","head_sha":CHECK_SHA,"app":{"id":17}}
+        ]});
+        let client = check_client(vec![
+            http_200_with_headers("", &other.to_string()),
+            http_200_with_headers("", r#"{"id":42}"#),
+            http_200_with_headers("", r#"{"id":42}"#),
+        ]);
+        let run = check_run(101, 100);
+        let result = client
+            .upsert_check_run_for_app("example/demo", 17, &run)
+            .await
+            .unwrap();
+        assert!(!result.updated);
+        assert_eq!(result.check_run_id, 42);
+        assert_eq!(result.annotations_count, 100);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].args[3], "POST");
+        assert_eq!(calls[1].args[4], "/repos/example/demo/check-runs");
+        assert_eq!(calls[2].args[3], "PATCH");
+        assert_eq!(calls[2].args[4], "/repos/example/demo/check-runs/42");
+        for (index, call) in calls[1..].iter().enumerate() {
+            let body = check_body(call);
+            assert_eq!(body.get("head_sha").is_some(), index == 0);
+            assert!(body.get("actions").is_none());
+            let batch = body["output"]["annotations"].as_array().unwrap();
+            assert_eq!(batch.len(), 50);
+            assert_eq!(batch[0]["start_line"], index * 50 + 1);
+            assert!(
+                body["output"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("+1 additional")
+            );
+        }
+    }
+
+    const CHECK_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn check_run(count: usize, max_annotations: usize) -> PreparedCheckRun {
+        use fabrica_core::check_run::{
+            CheckConclusion, CheckGate, CheckRunRequest, parse_check_annotations,
+        };
+        use fabrica_core::config::GitHubCheckRunsConfig;
+        let log = (1..=count).fold(String::new(), |mut log, i| {
+            writeln!(log, "::error file=src/a.rs,line={i}::failed").unwrap();
+            log
+        });
+        CheckRunRequest {
+            gate: CheckGate::LocalCheck,
+            issue_number: 5,
+            pr_number: 8,
+            head_sha: CHECK_SHA,
+            conclusion: Some(CheckConclusion::Failure),
+            title: "Checks",
+            summary: "Results",
+            text: None,
+            annotations: parse_check_annotations(&log, &[]),
+            config: GitHubCheckRunsConfig {
+                max_annotations,
+                ..Default::default()
+            },
+        }
+        .prepare("example/demo", &SecretRedactor::new())
+        .unwrap()
+    }
+
+    fn check_client(responses: Vec<GhCommandOutput>) -> GhClient<MockGhExecutor> {
+        GhClient::with_executor(MockGhExecutor::new(responses), None, SecretRedactor::new())
+            .without_sleep()
+    }
+
+    fn existing_run() -> GhCommandOutput {
+        http_200_with_headers(
+            "",
+            &serde_json::json!({"check_runs":[
+                {"id":42,"name":"fabrica/local-check","head_sha":CHECK_SHA,"app":{"id":17}}
+            ]})
+            .to_string(),
+        )
+    }
+
+    fn check_body(call: &MockCall) -> serde_json::Value {
+        serde_json::from_str(call.input_body.as_deref().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_run_existing_counts_duplicate_rows_across_pages_and_omits_empty_batches() {
+        let row = r#"[{"path":"./src/a.rs","start_line":1,"end_line":1,"title":"old","annotation_level":"failure","message":"failed"}]"#;
+        for (count, cap) in [(4, 3), (4, 1), (1, 5), (0, 5)] {
+            let mut responses = vec![existing_run()];
+            if count > 0 {
+                responses.push(http_200_with_headers(
+                    "Link: <https://api.github.com/repos/example/demo/check-runs/42/annotations?per_page=100&page=2>; rel=\"next\"\r\n",row));
+                responses.push(http_200_with_headers("", row));
+            }
+            responses.push(http_200_with_headers("", r#"{"id":42}"#));
+            let client = check_client(responses);
+            let result = client
+                .upsert_check_run_for_app("example/demo", 17, &check_run(count, cap))
+                .await
+                .unwrap();
+            assert!(result.updated);
+            let calls = client.executor.calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(last.args[3], "PATCH");
+            let output = &check_body(last)["output"];
+            if cap == 3 {
+                assert_eq!(output["annotations"].as_array().unwrap().len(), 1);
+                assert_eq!(output["annotations"][0]["start_line"], 2);
+                assert!(
+                    output["summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains("+2 additional")
+                );
+            } else {
+                assert!(output.get("annotations").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn check_run_ambiguous_post_and_patch_reconcile_before_each_retry() {
+        let first = r#"{"path":"src/a.rs","start_line":1,"end_line":1,"annotation_level":"failure","message":"failed"}"#;
+        let second = first.replace(":1", ":2");
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"check_runs":[]}"#),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "connection reset".into(),
+            },
+            existing_run(),
+            http_200_with_headers("", &format!("[{first}]")),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 502 Bad Gateway\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+            http_200_with_headers("", &format!("[{first},{second}]")),
+            http_200_with_headers("", r#"{"id":42}"#),
+        ]);
+        client
+            .upsert_check_run_for_app("example/demo", 17, &check_run(2, 2))
+            .await
+            .unwrap();
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls[0].args[4], calls[2].args[4]);
+        for index in [3, 5] {
+            assert_eq!(calls[index].args[3], "GET");
+            assert_eq!(
+                calls[index].args[4],
+                "/repos/example/demo/check-runs/42/annotations?per_page=100"
+            );
+        }
+        let patch = check_body(&calls[4]);
+        assert_eq!(patch["output"]["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(patch["output"]["annotations"][0]["start_line"], 2);
+        assert!(check_body(&calls[6])["output"].get("annotations").is_none());
+    }
+
+    #[tokio::test]
+    async fn check_run_lost_second_batch_response_does_not_replay_confirmed_rows() {
+        let run = check_run(52, 52);
+        let first = run.plan(None).payloads[0]["output"]["annotations"].clone();
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"check_runs":[]}"#),
+            http_200_with_headers("", r#"{"id":42}"#),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "connection reset".into(),
+            },
+            http_200_with_headers("", &first.to_string()),
+            http_200_with_headers("", r#"{"id":42}"#),
+        ]);
+        let result = client
+            .upsert_check_run_for_app("example/demo", 17, &run)
+            .await
+            .unwrap();
+        assert_eq!(result.annotations_count, 52);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(
+            calls[3].args[4],
+            "/repos/example/demo/check-runs/42/annotations?per_page=100"
+        );
+        let retried = &check_body(&calls[4])["output"]["annotations"];
+        assert_eq!(retried.as_array().unwrap().len(), 2);
+        assert_eq!(retried[0]["start_line"], 51);
+    }
+
+    #[tokio::test]
+    async fn check_run_permission_denial_is_not_an_ambiguous_write() {
+        let client = check_client(vec![
+            http_200_with_headers("", r#"{"check_runs":[]}"#),
+            GhCommandOutput {
+                status_code: 1,
+                stdout: "HTTP/2.0 403 Forbidden\r\n\r\n{}".into(),
+                stderr: String::new(),
+            },
+        ]);
+        assert!(matches!(
+            client
+                .upsert_check_run_for_app("example/demo", 17, &check_run(1, 1))
+                .await,
+            Err(GhError::ApiStatus {
+                status_code: 403,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

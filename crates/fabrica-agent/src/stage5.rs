@@ -14,18 +14,18 @@ use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::PrMergeFailureKind;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
-    AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiFailureClass,
-    MergeOriginMainResult, RerunCheckBaseline, actionable_unresolved_review_threads,
-    active_bot_changes_requested_reviews, active_changes_requested_reviews,
-    are_changes_requested_already_addressed, are_required_approvals_met,
-    build_stage5a_feedback_entries, check_run_duration_ms, classify_ci_failure,
-    count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
-    format_ci_inherited_from_main_comment, format_feedback_summary_comment,
-    format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
-    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
-    is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown,
-    latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
-    summarize_check_runs,
+    AgentPullRequestDetail, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
+    CiFailureClass, MergeOriginMainResult, RerunCheckBaseline,
+    actionable_unresolved_review_threads, active_bot_changes_requested_reviews,
+    active_changes_requested_reviews, are_changes_requested_already_addressed,
+    are_required_approvals_met, build_stage5a_feedback_entries, check_run_duration_ms,
+    classify_ci_failure, count_distinct_peer_approvals, effective_feedback_review_round,
+    filter_external_ci_checks, format_ci_fix_comment, format_ci_inherited_from_main_comment,
+    format_feedback_summary_comment, format_feedback_thread_reply, format_sync_comment,
+    has_main_baseline_recovered_for_checks, has_non_infra_ci_failures,
+    has_pending_main_baseline_for_failures, is_check_completed, is_post_rerun_snapshot_stale,
+    is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown, latest_check_runs_by_name,
+    needs_stage5c_sync, select_aggregate_ci_failure_class, summarize_check_runs,
 };
 use fabrica_core::copilot::IssueCreditBudget;
 use fabrica_core::output::{
@@ -178,7 +178,7 @@ impl IssueAgentRunner {
             .collect();
         let (agents_guide, adr_index, relevant_adrs) = self.load_origin_main_guides(&subsystems);
 
-        let mut seen_completed_checks: HashSet<(String, u64, u32)> = HashSet::new();
+        let mut seen_completed_checks = HashSet::new();
         let mut infra_reruns_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut merge_race_retries_by_head: BTreeMap<String, u32> = BTreeMap::new();
         let mut base_sync_required_heads: HashSet<String> = HashSet::new();
@@ -923,7 +923,10 @@ impl IssueAgentRunner {
                         inherited_checks.push(check);
                     }
                     let mut cls_fields = Map::new();
-                    cls_fields.insert("check_name".to_string(), json!(cls.check_name));
+                    cls_fields.insert(
+                        "check_name".to_string(),
+                        json!(self.redact(&cls.check_name)),
+                    );
                     cls_fields.insert(
                         "classification".to_string(),
                         json!(cls.classification.as_str()),
@@ -1028,26 +1031,10 @@ impl IssueAgentRunner {
                         prev_stage = Some(Stage::CiFix);
 
                         let next_attempt = counts.ci_fix_attempts.saturating_add(1);
-                        let failed_names: Vec<String> = ci_summary
-                            .failed_checks
-                            .iter()
-                            .map(|c| c.name.clone())
-                            .collect();
                         let failed_logs: Vec<FailedJobLog> = ci_summary
                             .failed_checks
                             .iter()
-                            .map(|c| FailedJobLog {
-                                job_name: c.name.clone(),
-                                log: c
-                                    .run_id
-                                    .and_then(|id| logs_by_run_id.get(&id).cloned())
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "Check '{}' failed with conclusion {:?}.",
-                                            c.name, c.conclusion
-                                        )
-                                    }),
-                            })
+                            .map(|check| self.failed_job_log(check, &logs_by_run_id))
                             .collect();
 
                         let credits_before = issue_budget.spent();
@@ -1065,7 +1052,10 @@ impl IssueAgentRunner {
                             base_branch: Some(self.ctx.default_branch.clone()),
                             head_branch: Some(pr_branch.clone()),
                             head_sha: Some(from_sha.clone()),
-                            failed_checks: failed_names,
+                            failed_checks: failed_logs
+                                .iter()
+                                .map(|job| job.job_name.clone())
+                                .collect(),
                             failed_ci_logs: failed_logs,
                             attempt_number: Some(next_attempt),
                             max_attempts: Some(max_ci_fixes),
@@ -1449,12 +1439,8 @@ impl IssueAgentRunner {
                                 .iter()
                                 .filter_map(|c| c.run_id)
                                 .collect();
-                            let missing_run_id_checks: Vec<&str> = ci_summary
-                                .failed_checks
-                                .iter()
-                                .filter(|c| c.run_id.is_none())
-                                .map(|c| c.name.as_str())
-                                .collect();
+                            let missing_run_id_checks =
+                                missing_run_id_checks(&ci_summary.failed_checks);
                             if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
                                 let detail = format!(
                                     "`{}` recovered for check(s) {}, but no workflow run ID was available for `gh run rerun --failed` on: {}; escalated without consuming ci_fix_attempts.",
@@ -2253,11 +2239,7 @@ impl IssueAgentRunner {
             .map_or_default(|s| format!(" Root cause: {s}"));
 
         let unique_runs: BTreeSet<u64> = failed_checks.iter().filter_map(|c| c.run_id).collect();
-        let missing_run_id_checks: Vec<&str> = failed_checks
-            .iter()
-            .filter(|c| c.run_id.is_none())
-            .map(|c| c.name.as_str())
-            .collect();
+        let missing_run_id_checks = missing_run_id_checks(failed_checks);
 
         let mut observed_reruns = failed_checks
             .iter()
@@ -2303,20 +2285,21 @@ impl IssueAgentRunner {
         let exceeded = current_reruns >= limit;
         self.emit_retry_checked(ci_corr, "ci_infra_reruns", current_reruns, limit, exceeded);
 
+        if !missing_run_id_checks.is_empty() || unique_runs.is_empty() {
+            return Ok(CiFlakeRerunOutcome::Escalate {
+                reason_code: "ci_infra_rerun_unavailable",
+                detail: format!(
+                    "PR #{pr_number} {flake_label} detected, but no workflow run ID was available for `gh run rerun --failed` on: {}. Retrigger the external checks manually.{root_cause_suffix}",
+                    missing_run_id_checks.join(", ")
+                ),
+            });
+        }
+
         if exceeded {
             return Ok(CiFlakeRerunOutcome::Escalate {
                 reason_code: "max_ci_infra_reruns_exceeded",
                 detail: format!(
                     "PR #{pr_number} {flake_label} persisted after {current_reruns}/{limit} rerun(s).{root_cause_suffix}"
-                ),
-            });
-        }
-
-        if unique_runs.is_empty() || !missing_run_id_checks.is_empty() {
-            return Ok(CiFlakeRerunOutcome::Escalate {
-                reason_code: "ci_infra_rerun_unavailable",
-                detail: format!(
-                    "PR #{pr_number} {flake_label} detected, but no workflow run ID was available for `gh run rerun --failed`.{root_cause_suffix}"
                 ),
             });
         }
@@ -2400,11 +2383,38 @@ impl IssueAgentRunner {
         }
     }
 
+    fn failed_job_log(
+        &self,
+        check: &CheckRunInfo,
+        logs_by_run_id: &BTreeMap<u64, String>,
+    ) -> FailedJobLog {
+        let log = if check.kind == CiCheckKind::CommitStatus && check.run_id.is_none() {
+            self.redact(&format!(
+                "context: {}\nstate: {}\ndescription: {}\ntarget_url: {}",
+                check.name,
+                check.conclusion.as_deref().unwrap_or("unknown"),
+                check.description.as_deref().unwrap_or("(none)"),
+                check.details_url.as_deref().unwrap_or("(none)"),
+            ))
+        } else if let Some(log) = check.run_id.and_then(|id| logs_by_run_id.get(&id)) {
+            log.clone()
+        } else {
+            self.redact(&format!(
+                "Check '{}' failed with conclusion {:?}.",
+                check.name, check.conclusion
+            ))
+        };
+        FailedJobLog {
+            job_name: self.redact(&check.name),
+            log,
+        }
+    }
+
     async fn watch_pr_ci_until_terminal(
         &self,
         head_sha: &str,
         corr: &CorrelationContext,
-        seen_completed: &mut HashSet<(String, u64, u32)>,
+        seen_completed: &mut HashSet<(CiCheckKind, String, u64, u32)>,
         post_rerun_baselines: &[RerunCheckBaseline],
     ) -> CiWatchOutcome {
         let watch_start = self.ports.runtime.now_utc();
@@ -2425,17 +2435,22 @@ impl IssueAgentRunner {
                     let latest_checks = latest_check_runs_by_name(&checks);
 
                     for check in &latest_checks {
-                        if !is_check_completed(check) {
+                        if check.kind == CiCheckKind::CheckRun && !is_check_completed(check) {
                             observed_non_terminal.insert(check.name.trim().to_ascii_lowercase());
                         }
                     }
 
-                    // Emit deduplicated `ci.check.completed` events per `(head_sha, check_run_id, run_attempt)`.
-                    for check in &checks {
+                    // Keep every attempt, not just the latest one used for gating.
+                    for check in filter_external_ci_checks(&checks) {
                         if !is_check_completed(check) {
                             continue;
                         }
-                        let key = (head_sha.to_string(), check.id, check.run_attempt);
+                        let key = (
+                            check.kind,
+                            head_sha.to_string(),
+                            check.id,
+                            check.run_attempt,
+                        );
                         if seen_completed.insert(key) {
                             self.emit_ci_check_completed(corr, check, CiBranchContext::Pr);
                         }
@@ -2524,7 +2539,7 @@ impl IssueAgentRunner {
                     let now = self.ports.runtime.now_utc();
                     let elapsed_ms = now.signed_duration_since(wait_start).num_milliseconds();
 
-                    if main_checks.is_empty() {
+                    if filter_external_ci_checks(&main_checks).is_empty() {
                         if !has_non_infra {
                             return MainBaselineWatchOutcome::Ready {
                                 checks: main_checks,
@@ -2714,7 +2729,9 @@ impl IssueAgentRunner {
 
         let mut fields = Map::new();
         fields.insert("workflow_name".to_string(), json!(check.workflow_name));
-        fields.insert("check_name".to_string(), json!(check.name));
+        let check_name = self.redact(&check.name);
+        fields.insert("check_name".to_string(), json!(check_name));
+        fields.insert("check_kind".to_string(), json!(check.kind));
         fields.insert("check_run_id".to_string(), json!(check.id));
         fields.insert("branch_context".to_string(), json!(branch_context));
         fields.insert("run_attempt".to_string(), json!(check.run_attempt));
@@ -2733,7 +2750,7 @@ impl IssueAgentRunner {
             let mut labels = BTreeMap::new();
             labels.insert("repo".to_string(), corr.repo.clone());
             labels.insert("agent".to_string(), corr.agent.clone());
-            labels.insert("check_name".to_string(), check.name.clone());
+            labels.insert("check_name".to_string(), check_name);
             labels.insert(
                 "branch_context".to_string(),
                 branch_context.as_str().to_string(),
@@ -2891,6 +2908,17 @@ enum MainBaselineWatchOutcome {
     Cancelled,
 }
 
+fn missing_run_id_checks(checks: &[CheckRunInfo]) -> Vec<String> {
+    checks
+        .iter()
+        .filter(|check| check.run_id.is_none())
+        .map(|check| match (check.kind, &check.details_url) {
+            (CiCheckKind::CommitStatus, Some(url)) => format!("{} ({url})", check.name),
+            _ => check.name.clone(),
+        })
+        .collect()
+}
+
 /// Summarizes the default-branch baseline checks relevant to non-infra failing PR checks,
 /// falling back to all `main_checks` when none of the failing PR check names exist on the
 /// default branch.
@@ -2940,7 +2968,10 @@ fn compute_pr_ci_run_interval(
         latest_checks
             .iter()
             .copied()
-            .filter(|c| rerun_names.contains(&c.name.trim().to_ascii_lowercase()))
+            .filter(|c| {
+                c.kind == CiCheckKind::CheckRun
+                    && rerun_names.contains(&c.name.trim().to_ascii_lowercase())
+            })
             .collect()
     };
 

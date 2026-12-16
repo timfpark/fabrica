@@ -27,6 +27,8 @@ estimated_reading_time: 1
 * `local_check`: Deterministic pre-push `checks.local_command` runner using POSIX process-group (`setsid`) timeouts and graceful shutdown teardown with credential-scrubbed child environments.
 * `runtime`: Production `AgentRuntimePort` implementation providing UTC clock, randomized claim verification jitter, and shutdown-interruptible sleeps.
 
+Stages 1, 4, 5b, and 6 gate on external Check Runs and Commit Statuses, excluding `fabrica/` Check Runs per ADR 0020. Stage 5b supplies redacted status context to `ci_fix` and escalates external infrastructure flakes with a retrigger URL when available, without spending a fix attempt. `ci.check.completed` distinguishes both kinds and records durations only for Check Runs.
+
 For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and post-run work (including local `ci_fix`), push, PR creation, backlog update, and cleanup. These intervals exclude Copilot execution, retry backoff, and local check commands.
 
 Stage 5 reports feedback, CI attribution and reruns, and default-branch sync (`conflict_resolution`) using the same intervals, leaving `stage` unset on shared convergence setup and pre-sync polling phases until a rework stage is entered. Setup is recorded before CI watches begin. Timers stop for remote CI and baseline waits, mergeability polls' idle time, merge retries, and approval-settling sleeps, then resume for active convergence work.

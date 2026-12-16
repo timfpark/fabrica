@@ -145,6 +145,16 @@ impl AgentAppCapabilities {
         }
         capabilities
     }
+
+    pub fn statuses_read_detail(self, app_slug: &str) -> String {
+        if self.statuses_read {
+            "statuses: read granted".to_string()
+        } else {
+            format!(
+                "statuses: read missing; enable Commit statuses (Read-only) at https://github.com/settings/apps/{app_slug}/permissions and accept the updated permissions on the repository installation"
+            )
+        }
+    }
 }
 
 /// A short-lived repository-scoped GitHub App installation token minted for an agent actor.
@@ -594,7 +604,7 @@ pub struct AgentAppTokenProvider {
     api_base_url: String,
     redactor: Arc<RwLock<SecretRedactor>>,
     cached_token: AsyncMutex<Option<CachedAgentToken>>,
-    cached_actor: AsyncMutex<Option<Actor>>,
+    cached_app: AsyncMutex<Option<AgentAppInfo>>,
 }
 
 impl AgentAppTokenProvider {
@@ -611,7 +621,7 @@ impl AgentAppTokenProvider {
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
             redactor,
             cached_token: AsyncMutex::new(None),
-            cached_actor: AsyncMutex::new(None),
+            cached_app: AsyncMutex::new(None),
         }
     }
 
@@ -621,7 +631,7 @@ impl AgentAppTokenProvider {
         self
     }
 
-    fn redactor_snapshot(&self) -> SecretRedactor {
+    pub(crate) fn redactor_snapshot(&self) -> SecretRedactor {
         self.redactor
             .read()
             .map_or_else(|e| e.into_inner().clone(), |r| r.clone())
@@ -629,9 +639,13 @@ impl AgentAppTokenProvider {
 
     /// Resolves and caches the `<slug>[bot]` actor identity via `GET /app`.
     pub async fn resolve_actor(&self) -> Result<Actor, GitHubAppError> {
-        let mut guard = self.cached_actor.lock().await;
-        if let Some(actor) = guard.as_ref() {
-            return Ok(actor.clone());
+        Ok(self.resolve_app_info().await?.to_actor())
+    }
+
+    pub(crate) async fn resolve_app_info(&self) -> Result<AgentAppInfo, GitHubAppError> {
+        let mut guard = self.cached_app.lock().await;
+        if let Some(info) = guard.as_ref() {
+            return Ok(info.clone());
         }
         let redactor = self.redactor_snapshot();
         let info = fetch_authenticated_app_info_with_base_url(
@@ -641,9 +655,8 @@ impl AgentAppTokenProvider {
             &redactor,
         )
         .await?;
-        let actor = info.to_actor();
-        *guard = Some(actor.clone());
-        Ok(actor)
+        *guard = Some(info.clone());
+        Ok(info)
     }
 
     /// Returns the last verified installation capabilities without minting or refreshing a token.
@@ -958,6 +971,7 @@ mod tests {
         let actor = provider.resolve_actor().await.unwrap();
         assert_eq!(actor.login, "fabrica-alejandro[bot]");
         assert!(actor.is_bot);
+        assert_eq!(provider.resolve_app_info().await.unwrap().id, 12345);
 
         assert_eq!(provider.capabilities().await, None);
         let tok1 = provider.current_token().await.unwrap();

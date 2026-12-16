@@ -2,6 +2,7 @@ pub mod agent;
 pub mod attempt;
 pub mod backlog;
 pub mod backlog_lock;
+pub mod check_run;
 pub mod completion;
 pub mod config;
 pub mod convergence;

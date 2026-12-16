@@ -1,6 +1,6 @@
 use crate::backlog::{BacklogCoordinator, BacklogMutationOutcome};
 use crate::backlog_lock::{LockRuntime, SystemLockRuntime};
-use crate::gh::{GhClient, GhExecutor, GhIssue, GhPullRequest};
+use crate::gh::{GhClient, GhError, GhExecutor, GhIssue, GhPullRequest};
 use crate::prerequisites::PrerequisiteResolver;
 use crate::routing::resolve_issue_human_owner;
 use chrono::{DateTime, Utc};
@@ -15,6 +15,7 @@ use fabrica_core::backlog::{
     BacklogMutation, ClaimConwipLimit, DependencySource, PrerequisiteStateEvaluation,
     WorkGraphCapabilities, evaluate_live_prerequisite_state, parse_backlog_document,
 };
+use fabrica_core::check_run::{CheckRunError, CheckRunRequest, CheckRunResult};
 use fabrica_core::config::{FabricaConfig, LogLevel, MergeStrategy};
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, PrReview, PrReviewThread, ReviewSubmissionOutcome,
@@ -535,6 +536,25 @@ impl<E: GhExecutor + 'static> GitHubAgentPort for GitHubAgentAdapter<E> {
                 .user_has_write_permission(repo, username)
                 .await
                 .map_err(|e| AgentPortError::GitHub(e.to_string()))
+        })
+    }
+
+    fn upsert_check_run<'a>(
+        &'a self,
+        repo: &'a str,
+        request: &'a CheckRunRequest<'a>,
+    ) -> BoxFuture<'a, Result<CheckRunResult, CheckRunError>> {
+        Box::pin(async move {
+            self.gh
+                .upsert_check_run(repo, request)
+                .await
+                .map_err(|err| CheckRunError {
+                    http_status: match err {
+                        GhError::ApiStatus { status_code, .. } => Some(status_code),
+                        _ => None,
+                    },
+                    details: err.to_string(),
+                })
         })
     }
 
