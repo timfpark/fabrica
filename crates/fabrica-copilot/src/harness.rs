@@ -1268,30 +1268,29 @@ fn merge_usage(first: Option<CopilotUsage>, second: Option<CopilotUsage>) -> Opt
 
 const fn output_commit_expectation(output: &StageOutput) -> GitCommitExpectation {
     match output {
-        StageOutput::Implementation(o) if matches!(o.status, ImplementationStatus::Completed) => {
-            GitCommitExpectation::RequireNewCommits
-        }
-        StageOutput::Feedback(o)
-            if matches!(o.status, FeedbackStatus::Addressed) && o.commits_created =>
-        {
-            GitCommitExpectation::RequireNewCommits
-        }
+        StageOutput::Implementation(o) => match o.status {
+            ImplementationStatus::Completed => GitCommitExpectation::RequireNewCommits,
+            ImplementationStatus::Blocked => GitCommitExpectation::DiscardWorktree,
+        },
+        StageOutput::Feedback(o) => match o.status {
+            FeedbackStatus::Addressed if o.commits_created => {
+                GitCommitExpectation::RequireNewCommits
+            }
+            FeedbackStatus::Addressed => GitCommitExpectation::AllowAny,
+            FeedbackStatus::Blocked => GitCommitExpectation::DiscardWorktree,
+        },
         StageOutput::CiFix(o) => match o.status {
             CiFixStatus::Fixed => GitCommitExpectation::RequireNewCommits,
             CiFixStatus::TransientFlake => GitCommitExpectation::ForbidNewCommits,
-            CiFixStatus::Unfixable => GitCommitExpectation::AllowAny,
+            CiFixStatus::Unfixable => GitCommitExpectation::DiscardWorktree,
         },
-        StageOutput::ConflictResolution(o)
-            if matches!(o.status, ConflictResolutionStatus::Resolved) =>
-        {
-            GitCommitExpectation::RequireNewCommits
+        StageOutput::ConflictResolution(o) => match o.status {
+            ConflictResolutionStatus::Resolved => GitCommitExpectation::RequireNewCommits,
+            ConflictResolutionStatus::Unresolvable => GitCommitExpectation::DiscardWorktree,
+        },
+        StageOutput::Readiness(_) | StageOutput::Review(_) | StageOutput::Followup(_) => {
+            GitCommitExpectation::AllowAny
         }
-        StageOutput::Implementation(_)
-        | StageOutput::Feedback(_)
-        | StageOutput::ConflictResolution(_)
-        | StageOutput::Readiness(_)
-        | StageOutput::Review(_)
-        | StageOutput::Followup(_) => GitCommitExpectation::AllowAny,
     }
 }
 
@@ -2270,6 +2269,98 @@ exit 0
             warnings[0].fields.get("used_stdout_fallback"),
             Some(&json!(true))
         );
+    }
+
+    #[cfg(unix)]
+    async fn run_with_dirty_worktree(stage: Stage, mut output: Value) -> StageExecutionResult {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = base_request(tmp.path().to_path_buf(), tmp.path().join("copilot-home"));
+        req.stage = stage;
+        output["schema_version"] = json!(1);
+        output["stage"] = json!(stage);
+        output["summary"] = json!("Stage result");
+        let message = json!({
+            "type": "assistant.message",
+            "data": {"content": format!("<!-- fabrica:output:start -->\n{output}\n<!-- fabrica:output:end -->")}
+        });
+        let fake_copilot = write_exec_script(
+            tmp.path(),
+            "fake-copilot",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{message}'\n"),
+        );
+        let harness = CopilotStageHarness::new(
+            Arc::new(RwLock::new(SecretRedactor::new())),
+            Arc::new(CapturingTelemetry::default()),
+            Arc::new(CapturingMetrics::default()),
+            Arc::new(fabrica_core::copilot::NoReadOnlyCredentialProvider),
+            Arc::new(StaticGitVerifier(GitWorktreeState {
+                clean: false,
+                head_sha: req.base_sha.clone(),
+                commits_ahead_of_base: 0,
+                has_unmerged_paths: stage == Stage::ConflictResolution,
+                has_merge_head: stage == Stage::ConflictResolution,
+                origin_main_is_ancestor: true,
+            })),
+        )
+        .with_binaries(fake_copilot.display().to_string(), "gh");
+        harness
+            .execute_stage(
+                &FabricaConfig::default(),
+                &req,
+                &mut IssueCreditBudget::new(None, 0.0),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dirty_worktree_preserves_terminal_escalation_reasons() {
+        for (stage, status) in [
+            (Stage::Implementation, "blocked"),
+            (Stage::Feedback, "blocked"),
+            (Stage::CiFix, "unfixable"),
+            (Stage::ConflictResolution, "unresolvable"),
+        ] {
+            let result = run_with_dirty_worktree(
+                stage,
+                json!({"status": status, "blocking_reason": "Dependency unavailable"}),
+            )
+            .await;
+            assert_eq!(
+                result.outcome,
+                StageOutcome::Success,
+                "{stage:?}: {:?}",
+                result.detail
+            );
+            let output = serde_json::to_value(result.parsed_output.unwrap().output).unwrap();
+            assert_eq!(output["status"], status);
+            assert_eq!(output["blocking_reason"], "Dependency unavailable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dirty_worktree_rejects_read_only_and_continuing_stages() {
+        for (stage, output) in [
+            (Stage::Readiness, json!({"verdict": "ready"})),
+            (Stage::Implementation, json!({"status": "completed"})),
+            (
+                Stage::Feedback,
+                json!({"status": "addressed", "commits_created": false}),
+            ),
+            (
+                Stage::Feedback,
+                json!({"status": "addressed", "commits_created": true}),
+            ),
+            (Stage::CiFix, json!({"status": "fixed"})),
+            (Stage::ConflictResolution, json!({"status": "resolved"})),
+        ] {
+            let result = run_with_dirty_worktree(stage, output).await;
+            assert_eq!(result.outcome, StageOutcome::ContractViolation, "{stage:?}");
+            assert!(result.detail.unwrap().contains("uncommitted or untracked"));
+            assert!(result.parsed_output.is_none());
+        }
     }
 
     #[tokio::test]

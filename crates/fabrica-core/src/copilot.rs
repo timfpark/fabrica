@@ -877,8 +877,10 @@ pub enum GitCommitExpectation {
     /// No new commits may be created and HEAD must remain at `expected_base_sha`
     /// (for example, `ci_fix` reporting `status: "transient_flake"`).
     ForbidNewCommits,
-    /// Either zero or more commits are acceptable.
+    /// Any number of commits is acceptable, but the worktree must be clean.
     AllowAny,
+    /// A terminal escalation discards the writable worktree without pushing.
+    DiscardWorktree,
 }
 
 /// Verifies ADR 0003 post-exit Git invariants against an inspected [`GitWorktreeState`].
@@ -888,7 +890,9 @@ pub fn check_git_post_conditions(
     worktree: &GitWorktreeState,
     commit_expectation: GitCommitExpectation,
 ) -> Result<(), String> {
-    if !worktree.clean {
+    let discard = stage.workspace_mode() == WorkspaceMode::ReadWrite
+        && commit_expectation == GitCommitExpectation::DiscardWorktree;
+    if !worktree.clean && !discard {
         return Err(format!(
             "stage '{}' left uncommitted or untracked changes in worktree",
             stage.as_str()
@@ -935,7 +939,7 @@ pub fn check_git_post_conditions(
                         ));
                     }
                 }
-                GitCommitExpectation::AllowAny => {}
+                GitCommitExpectation::AllowAny | GitCommitExpectation::DiscardWorktree => {}
             }
             if stage == Stage::ConflictResolution
                 && commit_expectation == GitCommitExpectation::RequireNewCommits
@@ -1288,6 +1292,29 @@ mod tests {
             tracker.stdout_usage().and_then(|u| u.premium_requests),
             Some(0.33)
         );
+    }
+
+    #[test]
+    fn dirty_worktree_is_allowed_only_for_discarded_writable_stages() {
+        let dirty = GitWorktreeState {
+            clean: false,
+            head_sha: "a".repeat(40),
+            commits_ahead_of_base: 0,
+            has_unmerged_paths: false,
+            has_merge_head: false,
+            origin_main_is_ancestor: true,
+        };
+        for stage in Stage::ALL {
+            let check = |expectation| {
+                check_git_post_conditions(stage, &dirty.head_sha, &dirty, expectation)
+            };
+            assert!(check(GitCommitExpectation::AllowAny).is_err(), "{stage:?}");
+            assert_eq!(
+                check(GitCommitExpectation::DiscardWorktree).is_ok(),
+                stage.workspace_mode() == WorkspaceMode::ReadWrite,
+                "{stage:?}",
+            );
+        }
     }
 
     #[test]
