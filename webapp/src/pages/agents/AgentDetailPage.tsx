@@ -57,6 +57,7 @@ import { AgentLiveStatusStrip } from "./AgentLiveStatusStrip";
 
 interface AgentActivityFetchResult {
   readonly data: AgentActivityResponse | null;
+  readonly notFound: boolean;
   readonly errorMessage: string | null;
 }
 
@@ -80,6 +81,27 @@ const EMPTY_FLEET_STATES: ReadonlyArray<FleetAgentView> = [];
 const EMPTY_REPOS: ReadonlyArray<AgentRepoActivitySummary> = [];
 const EMPTY_RECENT_ISSUES: ReadonlyArray<AgentIssueWorkItem> = [];
 const EMPTY_EVENTS: ReadonlyArray<StoredTelemetryEvent> = [];
+
+function activityErrorState(
+  key: string,
+  errorMessage: string | null,
+): AgentDetailState {
+  return {
+    key,
+    snapshotSeq: 0,
+    snapshotOverallStatus: "offline",
+    fleetStates: EMPTY_FLEET_STATES,
+    totals: null,
+    repos: EMPTY_REPOS,
+    recentIssues: EMPTY_RECENT_ISSUES,
+    events: EMPTY_EVENTS,
+    nextCursor: null,
+    snapshotBounds: null,
+    isLoadingMore: false,
+    errorMessage,
+    loadMoreError: null,
+  };
+}
 
 const LEVEL_CLASS_NAMES: Readonly<Record<LogLevel, string | undefined>> = {
   debug: styles["levelDebug"],
@@ -129,15 +151,17 @@ async function fetchAgentActivity(
       },
     });
     if (result.data !== undefined) {
-      return { data: result.data, errorMessage: null };
+      return { data: result.data, notFound: false, errorMessage: null };
     }
     return {
       data: null,
+      notFound: result.response.status === 404,
       errorMessage: `Unable to load activity for ${agent} (HTTP ${result.response.status})`,
     };
   } catch {
     return {
       data: null,
+      notFound: false,
       errorMessage: `Unable to reach /v1/agents/${encodeURIComponent(agent)}/activity endpoint`,
     };
   }
@@ -246,24 +270,10 @@ export function AgentDetailPage() {
             loadMoreError: null,
           };
         }
-        const isSameKey = prev !== null && prev.key === targetKey;
-        return {
-          key: targetKey,
-          snapshotSeq: isSameKey ? prev.snapshotSeq : 0,
-          snapshotOverallStatus: isSameKey
-            ? prev.snapshotOverallStatus
-            : "offline",
-          fleetStates: isSameKey ? prev.fleetStates : EMPTY_FLEET_STATES,
-          totals: isSameKey ? prev.totals : null,
-          repos: isSameKey ? prev.repos : EMPTY_REPOS,
-          recentIssues: isSameKey ? prev.recentIssues : EMPTY_RECENT_ISSUES,
-          events: isSameKey ? prev.events : EMPTY_EVENTS,
-          nextCursor: isSameKey ? prev.nextCursor : null,
-          snapshotBounds: isSameKey ? prev.snapshotBounds : null,
-          isLoadingMore: isSameKey ? prev.isLoadingMore : false,
-          errorMessage,
-          loadMoreError: isSameKey ? prev.loadMoreError : null,
-        };
+        if (!result.notFound && prev?.key === targetKey) {
+          return { ...prev, errorMessage };
+        }
+        return activityErrorState(targetKey, errorMessage);
       });
     },
     [],
@@ -411,6 +421,9 @@ export function AgentDetailPage() {
             loadMoreError: null,
             isLoadingMore: isLatestLoadMore ? false : prev.isLoadingMore,
           };
+        }
+        if (result.notFound) {
+          return activityErrorState(targetKey, errorMessage);
         }
         return {
           ...prev,
