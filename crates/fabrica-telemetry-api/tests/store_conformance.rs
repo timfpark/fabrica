@@ -4393,6 +4393,30 @@ async fn run_throughput_conformance_suite<S: TelemetryStore + 'static>(store: Ar
         series.total_autonomous_merged_prs,
         summary.merged_prs - summary.human_merged_prs
     );
+    // Owner-only lifecycles (without issue_participants rows) match Author/Any, not Reviewer.
+    for (role, expected) in [
+        (Some(AgentRoleFilter::Any), 3usize),
+        (Some(AgentRoleFilter::Author), 3usize),
+        (Some(AgentRoleFilter::Reviewer), 0usize),
+    ] {
+        let listed = store
+            .list_issue_lifecycles(
+                &IssuesQuery {
+                    range: TimeRangeQuery {
+                        repo: Some("octo/tp-b".to_string()),
+                        agent: Some("fabrica-agent-1".to_string()),
+                        from: Some(from),
+                        to: Some(to),
+                    },
+                    statuses: Vec::new(),
+                    role,
+                },
+                &PaginationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.issues.len(), expected);
+    }
 
     // 7. Overflow (> 366 buckets) and inverted range fail with Validation error
     assert!(matches!(
