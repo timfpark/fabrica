@@ -2,7 +2,8 @@ use crate::config_loader::{LoadedConfig, load_config_with_env};
 use crate::git_auth::{build_app_git_token_provider, build_static_git_token_provider};
 use fabrica_core::backlog::WorkGraphCapabilities;
 use fabrica_core::config::{
-    BacklogBackend, CliOverrides, DependencySource, FabricaConfig, LogFormat, ModelDiversityWarning,
+    BacklogBackend, CliOverrides, DependencySource, FabricaConfig, GitHubCheckRunsMode, LogFormat,
+    ModelDiversityWarning,
 };
 use fabrica_core::diagnostics::{
     CopilotProbeOptions, MIN_COPILOT_VERSION, MIN_GH_VERSION, MIN_GIT_VERSION, is_bot_login,
@@ -152,6 +153,7 @@ pub struct DoctorOptions {
 
 pub struct DoctorOutcome {
     pub report: DoctorReport,
+    pub checks_write: bool,
     pub config: Option<FabricaConfig>,
     pub work_graph_capabilities: Option<WorkGraphCapabilities>,
     pub redactor: SecretRedactor,
@@ -307,6 +309,7 @@ where
                 work_graph_capabilities: None,
                 checks,
             },
+            checks_write: false,
             config: loaded_config,
             work_graph_capabilities: None,
             redactor,
@@ -343,6 +346,7 @@ where
     // 5. Agent GitHub identity (FABRICA_AGENT_APP_* per ADR 0006 or GH_TOKEN) and Copilot decoupling
     let mut actor_login: Option<String> = None;
     let mut agent_app_id = None;
+    let mut verified_app = None;
     let mut gh_client = bootstrap_gh;
 
     match &agent_app_env {
@@ -406,10 +410,13 @@ where
                                         "GitHub App authenticated as @{bot_login} (installation {install_id}, write permissions verified)"
                                     ),
                                 });
+                                let capabilities =
+                                    AgentAppCapabilities::from_permissions(&permissions);
                                 checks.push(evaluate_statuses_read_check(
                                     &app_info.slug,
-                                    AgentAppCapabilities::from_permissions(&permissions),
+                                    capabilities,
                                 ));
+                                verified_app = Some((app_info.slug, capabilities));
                             }
                             Err(e) => {
                                 checks.push(CheckResult {
@@ -593,6 +600,14 @@ where
     let resolved_default_branch = online_branch.ok();
 
     if let (Some(actor), Some(cfg)) = (actor_login.as_deref(), loaded_config.as_ref()) {
+        if let Some(check) = evaluate_checks_write_check(
+            cfg.checks.github_check_runs.mode,
+            verified_app
+                .as_ref()
+                .map(|(slug, caps)| (slug.as_str(), *caps)),
+        ) {
+            checks.push(check);
+        }
         checks.push(evaluate_trusted_agent_logins_check(actor, cfg));
     }
 
@@ -600,6 +615,10 @@ where
     let mut backlog_issue: Option<u64> = None;
     let mut work_graph_capabilities: Option<WorkGraphCapabilities> = None;
     if let Some(cfg) = loaded_config.as_ref() {
+        checks.extend(draft_workflow_advisory(
+            repo_root.as_deref().unwrap_or(&opts.repo_dir),
+            cfg,
+        ));
         if cfg.backlog.backend == BacklogBackend::ProjectV2 {
             checks.push(CheckResult {
                 name: "backlog_issue".to_string(),
@@ -751,6 +770,7 @@ where
 
     DoctorOutcome {
         report,
+        checks_write: verified_app.is_some_and(|(_, caps)| caps.checks_write),
         config: loaded_config,
         work_graph_capabilities,
         redactor: final_redactor,
@@ -872,6 +892,49 @@ fn note_unavailable(audit: &mut RulesetAudit, target: &str, err: &GhError) {
     }
 }
 
+fn draft_workflow_advisory(root: &Path, config: &FabricaConfig) -> Option<CheckResult> {
+    if !config.review.draft_pr_lifecycle {
+        return None;
+    }
+    let detail = match draft_sensitive_workflow(root) {
+        Ok(Some(file)) => format!(
+            "{file} references ready_for_review or pull_request.draft. Promoting Draft PRs after CI can duplicate runs or skip required jobs. Use standard on: pull_request triggers or set review.draft_pr_lifecycle: false."
+        ),
+        Ok(None) => return None,
+        Err(err) => {
+            format!("Could not inspect .github/workflows for Draft PR compatibility: {err}")
+        }
+    };
+    Some(CheckResult {
+        name: "draft_pr_workflows".into(),
+        status: CheckStatus::Warn,
+        detail,
+    })
+}
+
+fn draft_sensitive_workflow(root: &Path) -> std::io::Result<Option<String>> {
+    let workflows = match std::fs::read_dir(root.join(".github/workflows")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    for entry in workflows {
+        let entry = entry?;
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("yml" | "yaml")
+        ) || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let contents = std::fs::read_to_string(path)?;
+        if contents.contains("ready_for_review") || contents.contains("pull_request.draft") {
+            return Ok(Some(entry.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<CheckResult> {
     let mut out = Vec::with_capacity(3);
     out.push(CheckResult {
@@ -926,6 +989,30 @@ fn build_config_checks(loaded: &LoadedConfig, runner_semver: &Version) -> Vec<Ch
     }
 
     out
+}
+
+fn evaluate_checks_write_check(
+    mode: GitHubCheckRunsMode,
+    app: Option<(&str, AgentAppCapabilities)>,
+) -> Option<CheckResult> {
+    if mode == GitHubCheckRunsMode::Off {
+        return None;
+    }
+    let status = if app.is_some_and(|(_, caps)| caps.checks_write) {
+        CheckStatus::Pass
+    } else if mode == GitHubCheckRunsMode::Enforce {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Warn
+    };
+    Some(CheckResult {
+        name: "checks_write".into(),
+        status,
+        detail: app.map_or_else(
+            || "checks: write unavailable with GH_TOKEN; configure a GitHub App with Checks (Read & write) using 'fabrica pool provision'".into(),
+            |(slug, caps)| caps.checks_write_detail(slug),
+        ),
+    })
 }
 
 fn evaluate_statuses_read_check(app_slug: &str, capabilities: AgentAppCapabilities) -> CheckResult {
@@ -1402,6 +1489,36 @@ pub fn effective_log_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_warns_only_for_draft_sensitive_workflows_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let mut config = FabricaConfig::default();
+        std::fs::write(workflows.join("notes.txt"), "ready_for_review").unwrap();
+        for (enabled, file, contents, expected) in [
+            (true, "ci.yml", "on: pull_request", false),
+            (true, "ci.yml", "types: [ready_for_review]", true),
+            (
+                true,
+                "ci.yaml",
+                "if: !github.event.pull_request.draft",
+                true,
+            ),
+            (false, "ci.yml", "types: [ready_for_review]", false),
+        ] {
+            config.review.draft_pr_lifecycle = enabled;
+            std::fs::write(workflows.join(file), contents).unwrap();
+            let warning = draft_workflow_advisory(tmp.path(), &config);
+            assert_eq!(warning.is_some(), expected, "{file}: {contents}");
+            if let Some(check) = warning {
+                assert_eq!(check.status, CheckStatus::Warn);
+                assert!(check.detail.contains("review.draft_pr_lifecycle: false"));
+            }
+            std::fs::remove_file(workflows.join(file)).unwrap();
+        }
+    }
 
     #[test]
     fn fails_when_neither_copilot_home_nor_token_is_set_even_if_personal_dir_exists() {
@@ -1947,6 +2064,38 @@ mod tests {
                 .iter()
                 .all(|c| c.name != "backlog_dependency_source"),
             "project_v2 should fail only with the backend diagnostic, not probe issue dependency_source"
+        );
+    }
+
+    #[test]
+    fn checks_write_requires_an_upgraded_app_only_in_enforce_mode() {
+        use GitHubCheckRunsMode::{Auto, Enforce, Off};
+        for app in [
+            None,
+            Some(("example-agent", AgentAppCapabilities::default())),
+        ] {
+            assert!(evaluate_checks_write_check(Off, app).is_none());
+            let warning = evaluate_checks_write_check(Auto, app).unwrap();
+            assert_eq!(warning.status, CheckStatus::Warn);
+            assert!(warning.detail.contains(if app.is_some() {
+                "/example-agent/permissions"
+            } else {
+                "GH_TOKEN"
+            }));
+            assert_eq!(
+                evaluate_checks_write_check(Enforce, app).unwrap().status,
+                CheckStatus::Fail
+            );
+        }
+        let granted = AgentAppCapabilities {
+            checks_write: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_write_check(Enforce, Some(("example-agent", granted)))
+                .unwrap()
+                .status,
+            CheckStatus::Pass
         );
     }
 

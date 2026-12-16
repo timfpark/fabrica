@@ -116,6 +116,8 @@ impl<S: TelemetryStore + ?Sized> IssuesQueryService<S> {
             entries,
             phase_spans: breakdown.spans,
             stage_breakdown,
+            transitions: breakdown.transitions,
+            loop_cycles: breakdown.loop_cycles,
         }))
     }
 }
@@ -312,6 +314,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 1,
             escalation_count: 0,
@@ -740,6 +751,13 @@ mod tests {
 
         assert_eq!(timeline.summary.issue_number, 42);
         assert_eq!(timeline.entries.len(), 7);
+        assert!(
+            timeline
+                .transitions
+                .iter()
+                .any(|edge| edge.to_node == "review")
+        );
+        assert_eq!(timeline.loop_cycles, Vec::new());
 
         // Strictly non-decreasing timestamps across merged runner + GitHub sources.
         for pair in timeline.entries.windows(2) {

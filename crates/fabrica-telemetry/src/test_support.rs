@@ -12,18 +12,83 @@ use fabrica_core::telemetry_api::{
     EventWorkItemFilter, EventsPageResponse, ExecutionBaselineRecord, IngestEventsOutcome,
     IngestResponse, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleStatus,
     IssueLifecycleSummary, IssueParticipantRecord, IssuesListResponse, IssuesQuery,
-    MergedIssueThroughputRecord, PaginationQuery, StoredGitHubTimelineEvent, StoredTelemetryEvent,
-    TelemetryStore, TelemetryStoreError, TimeRangeQuery, normalize_issue_lifecycle_statuses,
+    MAX_TOPOLOGY_UNITS, MergedIssueThroughputRecord, ObservedWorkflow, PaginationQuery,
+    SECURITY_REVIEW_WORKFLOW, StoredGitHubTimelineEvent, StoredTelemetryEvent, TelemetryStore,
+    TelemetryStoreError, TimeRangeQuery, TopologyBackfillUnit, TopologyProjectionPage,
+    TopologyQuery, TopologyStatus, UnitTopologyProjection, normalize_issue_lifecycle_statuses,
 };
 use serde_json::{Map, json};
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
+
+type UnitKey = (WorkflowId, String, String);
+
+#[derive(Default)]
+struct IndexedUnit {
+    issue_number: Option<u64>,
+    run_event_indices: Vec<usize>,
+    latest_activity: Option<DateTime<Utc>>,
+    completed: bool,
+    projection: Option<UnitTopologyProjection>,
+}
+
+fn matches_range(range: &TimeRangeQuery, at: DateTime<Utc>, agent: Option<&str>) -> bool {
+    range.from.is_none_or(|from| at >= from)
+        && range.to.is_none_or(|to| at <= to)
+        && range.agent.as_deref().is_none_or(|a| Some(a) == agent)
+}
+
+impl IndexedUnit {
+    fn matching_activity(
+        &self,
+        range: &TimeRangeQuery,
+        model: Option<&str>,
+        mut observe_model: impl FnMut(&str),
+    ) -> Option<DateTime<Utc>> {
+        if let Some(p) = &self.projection
+            && !(p.stage_executions.is_empty()
+                && p.transitions.is_empty()
+                && p.loop_cycles.is_empty())
+        {
+            let visits = p
+                .stage_executions
+                .iter()
+                .map(|v| (v.started_at, v.ended_at, &v.agent, &v.model));
+            let transitions = p
+                .transitions
+                .iter()
+                .map(|t| (t.occurred_at, t.occurred_at, &t.agent, &t.model));
+            let cycles = p
+                .loop_cycles
+                .iter()
+                .map(|c| (c.started_at, c.ended_at, &c.agent, &c.model));
+            return visits
+                .chain(transitions)
+                .chain(cycles)
+                .filter(|(start, _, agent, _)| matches_range(range, *start, agent.as_deref()))
+                .filter_map(|(_, end, _, row_model)| {
+                    if let Some(name) = row_model {
+                        observe_model(name);
+                    }
+                    model
+                        .is_none_or(|m| Some(m) == row_model.as_deref())
+                        .then_some(end)
+                })
+                .max();
+        }
+        // Empty projections (including GitHub-only lifecycles) still have a unit timestamp.
+        self.latest_activity
+            .filter(|at| model.is_none() && matches_range(range, *at, None))
+    }
+}
 
 #[derive(Default)]
 struct StoreState {
     next_seq: i64,
     event_ids: HashSet<String>,
     events: Vec<StoredTelemetryEvent>,
+    topology: BTreeMap<UnitKey, IndexedUnit>,
     metric_ids: HashSet<String>,
     metrics: Vec<MetricRecord>,
     fleet_state: BTreeMap<(String, String), AgentFleetStateRecord>,
@@ -36,6 +101,63 @@ struct StoreState {
     fail_next_lifecycle_upsert: Option<String>,
     fail_next_lifecycle_delete: Option<String>,
     fail_next_latest_event_seq: Option<String>,
+}
+
+impl StoreState {
+    fn index_event(&mut self, record: &LogRecord) {
+        let run_id = record
+            .fields
+            .get("workflow_run_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        let Some(id) = run_id.or_else(|| record.issue_number.and(record.issue_trace_id.as_deref()))
+        else {
+            return;
+        };
+        let unit = self
+            .topology
+            .entry((record.workflow.clone(), record.repo.clone(), id.to_string()))
+            .or_default();
+        unit.latest_activity = unit.latest_activity.max(Some(record.ts));
+        if run_id.is_some() {
+            unit.run_event_indices.push(self.events.len());
+            unit.completed |= record.workflow.as_str() == SECURITY_REVIEW_WORKFLOW
+                && matches!(
+                    record.event.as_str(),
+                    "security_review.completed" | "security_review.failed"
+                );
+        } else {
+            unit.issue_number = record.issue_number;
+        }
+    }
+
+    fn upsert_lifecycle(
+        &mut self,
+        summary: &IssueLifecycleSummary,
+    ) -> Result<(), TelemetryStoreError> {
+        if let Some(msg) = self.fail_next_lifecycle_upsert.take() {
+            return Err(TelemetryStoreError::Connection(msg));
+        }
+        let unit = self
+            .topology
+            .entry((
+                summary.workflow.clone(),
+                summary.repo.clone(),
+                summary.issue_trace_id.clone(),
+            ))
+            .or_default();
+        unit.issue_number = Some(summary.issue_number);
+        unit.completed = matches!(
+            summary.status,
+            IssueLifecycleStatus::Merged | IssueLifecycleStatus::Closed
+        );
+        unit.latest_activity = Some(summary.effective_recency_at());
+        self.lifecycles.insert(
+            (summary.repo.clone(), summary.issue_number),
+            summary.clone(),
+        );
+        Ok(())
+    }
 }
 
 /// In-memory [`TelemetryStore`] contract double for unit testing `fabrica-telemetry`
@@ -110,6 +232,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 }
                 state.next_seq += 1;
                 let seq = state.next_seq;
+                state.index_event(record);
                 state.events.push(StoredTelemetryEvent {
                     seq,
                     record: record.clone(),
@@ -319,6 +442,178 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .cloned()
                 .collect();
             Ok(list)
+        })
+    }
+
+    fn get_workflow_run_events<'a>(
+        &'a self,
+        repo: &'a str,
+        workflow: &'a WorkflowId,
+        workflow_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let key = (
+                workflow.clone(),
+                repo.to_string(),
+                workflow_run_id.to_string(),
+            );
+            let Some(unit) = state.topology.get(&key) else {
+                return Ok(Vec::new());
+            };
+            let mut events: Vec<_> = unit
+                .run_event_indices
+                .iter()
+                .map(|&i| state.events[i].clone())
+                .collect();
+            events.sort_by_key(|e| (e.record.ts, e.seq));
+            Ok(events)
+        })
+    }
+
+    fn replace_unit_topology_projection<'a>(
+        &'a self,
+        projection: &'a UnitTopologyProjection,
+        lifecycle: Option<&'a IssueLifecycleSummary>,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        Box::pin(async move {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(summary) = lifecycle {
+                if projection.repo != summary.repo
+                    || projection.workflow != summary.workflow
+                    || projection.unit_key != summary.issue_trace_id
+                    || projection.issue_number != Some(summary.issue_number)
+                {
+                    return Err(TelemetryStoreError::Validation(
+                        "projection and lifecycle unit keys differ".into(),
+                    ));
+                }
+                state.upsert_lifecycle(summary)?;
+            }
+            let key = (
+                projection.workflow.clone(),
+                projection.repo.clone(),
+                projection.unit_key.clone(),
+            );
+            let unit = state.topology.entry(key).or_default();
+            unit.issue_number = projection.issue_number;
+            unit.projection = Some(projection.clone());
+            Ok(())
+        })
+    }
+
+    fn list_observed_workflows<'a>(
+        &'a self,
+        range: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let mut observed = BTreeMap::new();
+            for ((workflow, repo, _), unit) in &state.topology {
+                if range.repo.as_ref().is_some_and(|r| r != repo) {
+                    continue;
+                }
+                let Some(at) = unit.matching_activity(range, None, |_| {}) else {
+                    continue;
+                };
+                let entry = observed
+                    .entry(workflow)
+                    .or_insert_with(|| ObservedWorkflow {
+                        workflow: workflow.clone(),
+                        observed_unit_count: 0,
+                        last_activity_at: at,
+                    });
+                entry.observed_unit_count += 1;
+                entry.last_activity_at = entry.last_activity_at.max(at);
+            }
+            Ok(observed.into_values().collect())
+        })
+    }
+
+    fn query_topology_projections<'a>(
+        &'a self,
+        query: &'a TopologyQuery,
+        unit_limit: usize,
+    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            let limit = unit_limit.min(MAX_TOPOLOGY_UNITS);
+            let mut recent = BTreeMap::new();
+            let mut models = BTreeSet::new();
+            let mut page = TopologyProjectionPage::default();
+            let start = (query.workflow.clone(), String::new(), String::new());
+            for ((workflow, repo, key), unit) in state.topology.range(start..) {
+                if *workflow != query.workflow {
+                    break;
+                }
+                let Some(projection) = &unit.projection else {
+                    continue;
+                };
+                if query.range.repo.as_ref().is_some_and(|r| r != repo)
+                    || (query.status == TopologyStatus::Completed && !unit.completed)
+                    || (query.status == TopologyStatus::Active && unit.completed)
+                {
+                    continue;
+                }
+                let activity =
+                    unit.matching_activity(&query.range, query.model.as_deref(), |name| {
+                        if projection.has_runner_telemetry {
+                            models.insert(name.to_string());
+                        }
+                    });
+                let Some(at) = activity else { continue };
+                if !projection.has_runner_telemetry {
+                    page.untracked_units_excluded += 1;
+                    continue;
+                }
+                recent.insert((Reverse(at), repo, key), projection);
+                if recent.len() > limit {
+                    recent.pop_last();
+                    page.truncated = true;
+                }
+            }
+            let matches = |at, agent: &Option<String>, model: &Option<String>| {
+                matches_range(&query.range, at, agent.as_deref())
+                    && query
+                        .model
+                        .as_ref()
+                        .is_none_or(|m| Some(m) == model.as_ref())
+            };
+            for mut unit in recent.into_values().cloned() {
+                unit.stage_executions
+                    .retain(|v| matches(v.started_at, &v.agent, &v.model));
+                unit.transitions
+                    .retain(|t| matches(t.occurred_at, &t.agent, &t.model));
+                unit.loop_cycles
+                    .retain(|c| matches(c.started_at, &c.agent, &c.model));
+                page.units.push(unit);
+            }
+            page.available_models = models.into_iter().collect();
+            Ok(page)
+        })
+    }
+
+    fn list_topology_backfill_units<'a>(
+        &'a self,
+        repo: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        Box::pin(async move {
+            let state = self.inner.lock().unwrap();
+            Ok(state
+                .topology
+                .iter()
+                .filter(|((_, r, _), unit)| {
+                    unit.projection.is_none() && repo.is_none_or(|name| name == r)
+                })
+                .take(limit)
+                .map(|((workflow, repo, key), unit)| TopologyBackfillUnit {
+                    repo: repo.clone(),
+                    workflow: workflow.clone(),
+                    unit_key: key.clone(),
+                    issue_number: unit.issue_number,
+                })
+                .collect())
         })
     }
 
@@ -546,17 +841,7 @@ impl TelemetryStore for InMemoryTelemetryStore {
         &'a self,
         summary: &'a IssueLifecycleSummary,
     ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
-        Box::pin(async move {
-            let mut state = self.inner.lock().unwrap();
-            if let Some(msg) = state.fail_next_lifecycle_upsert.take() {
-                return Err(TelemetryStoreError::Connection(msg));
-            }
-            state.lifecycles.insert(
-                (summary.repo.clone(), summary.issue_number),
-                summary.clone(),
-            );
-            Ok(())
-        })
+        Box::pin(async move { self.inner.lock().unwrap().upsert_lifecycle(summary) })
     }
 
     fn delete_issue_lifecycle<'a>(
@@ -573,6 +858,9 @@ impl TelemetryStore for InMemoryTelemetryStore {
                 .lifecycles
                 .remove(&(repo.to_string(), issue_number))
                 .is_some();
+            state
+                .topology
+                .retain(|(_, r, _), unit| !(r == repo && unit.issue_number == Some(issue_number)));
             let before_participants = state.participants.len();
             state
                 .participants
@@ -1019,8 +1307,323 @@ pub(crate) fn sample_ci_run_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconciler::materialize_issue_lifecycle;
     use fabrica_core::telemetry::WorkflowId;
-    use fabrica_core::telemetry_api::IssueLifecycleStatus;
+    use fabrica_core::telemetry_api::{
+        IssueLifecycleStatus, SpanPassKind, TopologyEdgeKind, TopologyLoopKind,
+        WorkflowLoopCycleItem, WorkflowStageExecutionRecord, WorkflowTransitionItem,
+    };
+
+    fn projection(num: u64, time: DateTime<Utc>) -> UnitTopologyProjection {
+        let agent = Some("author".to_string());
+        let model = Some(format!("model-{num}"));
+        UnitTopologyProjection {
+            repo: "octo/demo".into(),
+            workflow: WorkflowId::default(),
+            unit_key: format!("trace-{num}"),
+            issue_number: Some(num),
+            has_runner_telemetry: true,
+            stage_executions: vec![WorkflowStageExecutionRecord {
+                visit_index: 1,
+                node_id: "feedback".into(),
+                stage: Some(Stage::Feedback.into()),
+                agent: agent.clone(),
+                model: model.clone(),
+                pass_kind: SpanPassKind::BackwardLoop,
+                loop_id: Some("review_feedback".into()),
+                loop_cycle: Some(1),
+                started_at: time,
+                ended_at: time + chrono::Duration::seconds(1),
+                wall_clock_ms: 1000,
+                active_duration_ms: 500,
+                ai_credits: 0.25,
+            }],
+            transitions: vec![WorkflowTransitionItem {
+                transition_index: 1,
+                from_node: "review".into(),
+                to_node: "feedback".into(),
+                edge_kind: TopologyEdgeKind::BackwardLoop,
+                loop_id: Some("review_feedback".into()),
+                loop_cycle: Some(1),
+                agent: agent.clone(),
+                model: model.clone(),
+                occurred_at: time,
+            }],
+            loop_cycles: vec![WorkflowLoopCycleItem {
+                loop_id: "review_feedback".into(),
+                loop_kind: TopologyLoopKind::Backward,
+                cycle_number: 1,
+                trigger_node: "review".into(),
+                return_node: "feedback".into(),
+                agent,
+                model,
+                started_at: time,
+                ended_at: time + chrono::Duration::seconds(1),
+                wall_clock_ms: 1000,
+                active_duration_ms: 500,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn topology_replacement_is_atomic_idempotent_and_completes_backfill() {
+        struct Wrapper(InMemoryTelemetryStore);
+        impl TelemetryStore for Wrapper {
+            fabrica_core::delegate_telemetry_store!(self => self.0);
+        }
+        let store = Wrapper(InMemoryTelemetryStore::new());
+        let now = dt("2026-12-10T09:00:00Z");
+        let original = projection(1, now);
+        let mut summary = materialize_issue_lifecycle(
+            &original.repo,
+            1,
+            &original.unit_key,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            now,
+        );
+        store.upsert_issue_lifecycle(&summary).await.unwrap();
+        let pending = store.list_topology_backfill_units(None, 1).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].issue_number, Some(1));
+        summary.has_runner_telemetry = true;
+        for _ in 0..2 {
+            store
+                .replace_unit_topology_projection(&original, Some(&summary))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.list_topology_backfill_units(None, 1).await.unwrap(),
+            Vec::new()
+        );
+        let query = TopologyQuery::default();
+        let mut revised = original.clone();
+        revised.transitions.clear();
+        revised.loop_cycles.clear();
+        revised.stage_executions[0].model = Some("replacement".into());
+        let mut merged = summary.clone();
+        merged.status = IssueLifecycleStatus::Merged;
+        store.0.fail_next_lifecycle_upsert("injected failure");
+        assert!(
+            store
+                .replace_unit_topology_projection(&revised, Some(&merged))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.get_issue_lifecycle(&original.repo, 1).await.unwrap(),
+            Some(summary)
+        );
+        assert_eq!(
+            store
+                .query_topology_projections(&query, 10)
+                .await
+                .unwrap()
+                .units,
+            [original]
+        );
+        store
+            .replace_unit_topology_projection(&revised, Some(&merged))
+            .await
+            .unwrap();
+        let completed = TopologyQuery {
+            status: TopologyStatus::Completed,
+            ..query
+        };
+        let page = store
+            .query_topology_projections(&completed, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.units, [revised]);
+        assert_eq!(page.available_models, ["replacement"]);
+        let active = TopologyQuery {
+            status: TopologyStatus::Active,
+            ..completed
+        };
+        assert_eq!(
+            store
+                .query_topology_projections(&active, 10)
+                .await
+                .unwrap()
+                .units,
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_run_events_are_indexed_across_batches_and_scoped_to_repo_and_workflow() {
+        let store = InMemoryTelemetryStore::new();
+        let now = dt("2026-12-10T09:00:00Z");
+        let workflow = WorkflowId::new("security_review").unwrap();
+        let mut end = sample_log_record("end", "security_review.completed", now);
+        end.issue_number = None;
+        end.issue_trace_id = None;
+        end.workflow = workflow.clone();
+        end.fields.insert("workflow_run_id".into(), json!("run-a"));
+        store
+            .ingest_events(std::slice::from_ref(&end))
+            .await
+            .unwrap();
+        let mut start = end.clone();
+        start.event_id = "start".into();
+        start.event = "security_review.started".into();
+        start.ts -= chrono::Duration::minutes(1);
+        let mut other_repo = end.clone();
+        other_repo.event_id = "other-repo".into();
+        other_repo.repo = "octo/other".into();
+        let mut other_workflow = end.clone();
+        other_workflow.event_id = "other-workflow".into();
+        other_workflow.workflow = WorkflowId::new("custom").unwrap();
+        let mut other_run = end.clone();
+        other_run.event_id = "other-run".into();
+        other_run
+            .fields
+            .insert("workflow_run_id".into(), json!("run-b"));
+        store
+            .ingest_events(&[start, other_repo, other_workflow, other_run, end])
+            .await
+            .unwrap();
+        let events = store
+            .get_workflow_run_events("octo/demo", &workflow, "run-a")
+            .await
+            .unwrap();
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 1]);
+        let pending = store
+            .list_topology_backfill_units(Some("octo/demo"), 2)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|u| u.issue_number.is_none() && u.repo == "octo/demo")
+        );
+        let mut unit = projection(1, now);
+        unit.workflow = workflow.clone();
+        unit.issue_number = None;
+        unit.unit_key = "run-a".into();
+        store
+            .replace_unit_topology_projection(&unit, None)
+            .await
+            .unwrap();
+        let query = TopologyQuery {
+            workflow,
+            status: TopologyStatus::Completed,
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .query_topology_projections(&query, 1)
+                .await
+                .unwrap()
+                .units,
+            [unit]
+        );
+    }
+
+    #[tokio::test]
+    async fn topology_queries_filter_rows_before_capping_distinct_recent_units() {
+        let store = InMemoryTelemetryStore::new();
+        let now = dt("2026-12-10T09:00:00Z");
+        let earlier = now - chrono::Duration::minutes(1);
+        let mut first = projection(1, earlier);
+        first.transitions[0].agent = Some("peer".into());
+        let second = projection(2, now);
+        let mut other = second.clone();
+        other.repo = "octo/other".into();
+        let mut custom = second.clone();
+        custom.workflow = WorkflowId::new("custom").unwrap();
+        for unit in [&first, &second, &other, &custom] {
+            store
+                .replace_unit_topology_projection(unit, None)
+                .await
+                .unwrap();
+        }
+        let range = TimeRangeQuery {
+            repo: Some(first.repo.clone()),
+            ..Default::default()
+        };
+        let observed = store.list_observed_workflows(&range).await.unwrap();
+        assert_eq!(observed.len(), 2);
+        let feature = observed
+            .iter()
+            .find(|o| o.workflow == first.workflow)
+            .unwrap();
+        assert_eq!(feature.observed_unit_count, 2);
+        assert_eq!(
+            feature.last_activity_at,
+            second.stage_executions[0].ended_at
+        );
+        let mut query = TopologyQuery {
+            range,
+            status: TopologyStatus::Active,
+            ..Default::default()
+        };
+        let page = store.query_topology_projections(&query, 1).await.unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.units, [second]);
+        query.model = Some("model-1".into());
+        query.range.agent = Some("author".into());
+        let page = store.query_topology_projections(&query, 1).await.unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.available_models, ["model-1", "model-2"]);
+        first.transitions.clear();
+        assert_eq!(page.units, [first]);
+        query.range.from = Some(now);
+        assert_eq!(
+            store
+                .query_topology_projections(&query, 1)
+                .await
+                .unwrap()
+                .units,
+            Vec::new()
+        );
+        query.range.from = None;
+        query.range.to = Some(earlier);
+        query.model = None;
+        assert_eq!(
+            store
+                .query_topology_projections(&query, 10)
+                .await
+                .unwrap()
+                .units
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn untracked_lifecycle_is_excluded_without_consuming_the_unit_cap() {
+        let store = InMemoryTelemetryStore::new();
+        let now = dt("2026-12-10T09:00:00Z");
+        let summary =
+            materialize_issue_lifecycle("octo/demo", 1, "trace-1", &[], &[], None, None, None, now);
+        let mut untracked = projection(1, now);
+        untracked.has_runner_telemetry = false;
+        untracked.stage_executions.clear();
+        untracked.transitions.clear();
+        untracked.loop_cycles.clear();
+        store
+            .replace_unit_topology_projection(&untracked, Some(&summary))
+            .await
+            .unwrap();
+        let tracked = projection(2, now - chrono::Duration::minutes(1));
+        store
+            .replace_unit_topology_projection(&tracked, None)
+            .await
+            .unwrap();
+        let page = store
+            .query_topology_projections(&TopologyQuery::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.untracked_units_excluded, 1);
+        assert!(!page.truncated);
+        assert_eq!(page.units, [tracked]);
+    }
 
     #[tokio::test]
     async fn in_memory_store_supports_filtered_events_lifecycle_lookup_and_known_repos() {
@@ -1081,6 +1684,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -1193,6 +1805,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,

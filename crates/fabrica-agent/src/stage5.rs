@@ -1,13 +1,17 @@
+mod suggestions;
+
+use crate::draft::DraftChange;
+use crate::review_requests::HumanReviewRequest;
 use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
-    LocalGateOutcome, StageAttemptOutcome, StagePhase,
+    LocalCheckError, LocalGateOutcome, StageAttemptOutcome, StagePhase,
 };
 use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPullRequest, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest,
     clean_pr_title, extract_subsystems_from_issue_body, format_escalation_comment,
-    has_any_label_ci, refresh_pr_body_summary,
+    has_any_label_ci, refresh_pr_body_summary, refresh_pr_validation,
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
@@ -37,6 +41,7 @@ use fabrica_core::stage::Stage;
 use fabrica_core::telemetry::{
     CiBranchContext, CiRunOutcome, CorrelationContext, LogRecord, METRIC_CI_CHECK_DURATION_MS,
     METRIC_CI_WAIT_MS, METRIC_FEEDBACK_DISPOSITIONS_COUNT, MetricRecord, event_fields, events,
+    fields_from_serialize,
 };
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -106,7 +111,7 @@ impl IssueAgentRunner {
             return self
                 .escalate_pr_to_human(
                     issue.number,
-                    pr_number,
+                    &initial_pr_detail.pr,
                     Stage::Feedback,
                     "missing_pr_author",
                     &format!(
@@ -125,7 +130,7 @@ impl IssueAgentRunner {
             return self
                 .escalate_pr_to_human(
                     issue.number,
-                    pr_number,
+                    &initial_pr_detail.pr,
                     Stage::Feedback,
                     "budget_exceeded",
                     &format!(
@@ -153,7 +158,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &initial_pr_detail.pr,
                         Stage::Feedback,
                         "worktree_reconstruct_failed",
                         &err.to_string(),
@@ -245,7 +250,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &live_detail.pr,
                         Stage::Feedback,
                         "missing_pr_author",
                         &format!(
@@ -305,7 +310,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -339,7 +344,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -369,7 +374,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "max_review_rounds_exceeded",
                             &format!(
@@ -383,186 +388,283 @@ impl IssueAgentRunner {
                 let credits_before = issue_budget.spent();
                 self.emit_stage_transition(&fb_corr, prev_stage, Stage::Feedback);
                 prev_stage = Some(Stage::Feedback);
-
-                let thread_entries = feedback_entries.thread_entries;
-                let expected_ids = feedback_entries.expected_ids;
                 let real_thread_ids = feedback_entries.real_thread_ids;
-
-                let prior_head_sha = self
-                    .ports
-                    .git
-                    .current_head_sha(worktree.path())
-                    .unwrap_or_else(|_| current_head_sha.clone());
-
-                let fb_prompt_ctx = PromptContext {
-                    repo: self.ctx.repo.clone(),
-                    issue_number: issue.number,
-                    issue_title: issue.title.clone(),
-                    issue_body: issue.body.clone(),
-                    issue_comments: issue_comment_entries.clone(),
-                    adr_index: adr_index.clone(),
-                    relevant_adrs: relevant_adrs.clone(),
-                    agents_guide: agents_guide.clone(),
-                    pr_number: Some(pr_number),
-                    pr_title: Some(live_detail.pr.title.clone()),
-                    pr_body: Some(live_detail.pr.body.clone()),
-                    review_threads: thread_entries,
-                    base_branch: Some(self.ctx.default_branch.clone()),
-                    head_branch: Some(pr_branch.clone()),
-                    head_sha: Some(prior_head_sha.clone()),
-                    review_round: Some(review_rounds),
-                    max_review_rounds: Some(self.config.limits.max_review_rounds),
-                    ..Default::default()
-                };
-
-                let fb_rendered =
-                    self.render_prompt_with_telemetry(Stage::Feedback, &fb_prompt_ctx, &fb_corr)?;
-
-                let fb_req = StageRunRequest {
-                    stage: Stage::Feedback,
-                    workdir: worktree.path().to_path_buf(),
-                    base_sha: prior_head_sha.clone(),
-                    rendered_prompt: fb_rendered,
-                    correlation: fb_corr.clone(),
-                    validation_ctx: OutputValidationContext {
-                        expected_unresolved_thread_ids: expected_ids,
-                    },
-                    host_profile: self.ctx.host_profile.clone(),
-                    copilot_home: self.ctx.copilot_home.clone(),
-                    timeout_override: None,
-                };
-
-                drop(setup);
-                let attempt = self
-                    .run_stage_with_retries(&fb_req, &mut issue_budget)
-                    .await;
-                let post_run = self.stage_phase(&fb_corr, "post_run");
-                let fb_output = match attempt {
-                    StageAttemptOutcome::Cancelled => {
-                        let _ = worktree.cleanup();
-                        return Ok(CycleOutcome::Shutdown);
+                let mut setup = Some(setup);
+                let applied = match self.plan_peer_suggestions(
+                    worktree.path(),
+                    &live_detail.pr,
+                    &unresolved_threads,
+                    &active_changes_requested,
+                    &fb_corr,
+                ) {
+                    Err(reason) => {
+                        self.emit_suggestion_fallback(
+                            &fb_corr,
+                            reason,
+                            "Using feedback hints on the original worktree.",
+                        );
+                        None
                     }
-                    StageAttemptOutcome::BudgetExceeded { spent, limit } => {
-                        self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
-                        let _ = worktree.cleanup();
-                        drop(post_run);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                pr_number,
-                                Stage::Feedback,
-                                "budget_exceeded",
-                                &format!(
-                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
-                                ),
-                                &issue_budget,
+                    Ok(plan) => {
+                        drop(setup.take());
+                        match self
+                            .apply_peer_suggestions(
+                                plan,
+                                worktree.as_ref(),
+                                &live_detail.pr,
+                                &fb_corr,
                             )
-                            .await;
-                    }
-                    StageAttemptOutcome::Failed {
-                        reason_code,
-                        detail,
-                    } => {
-                        let _ = worktree.cleanup();
-                        drop(post_run);
-                        return self
-                            .escalate_pr_to_human(
-                                issue.number,
-                                pr_number,
-                                Stage::Feedback,
-                                &reason_code,
-                                &detail,
-                                &issue_budget,
-                            )
-                            .await;
-                    }
-                    StageAttemptOutcome::Completed(res) => {
-                        if let Some(StageOutput::Feedback(out)) =
-                            res.parsed_output.map(|p| p.output)
+                            .await
                         {
-                            out
-                        } else {
+                            Ok(applied) => Some(applied),
+                            Err(LocalCheckError::Cancelled) => {
+                                let _ = worktree.cleanup();
+                                return Ok(CycleOutcome::Shutdown);
+                            }
+                            Err(LocalCheckError::Failed(reason, detail)) => {
+                                self.emit_suggestion_fallback(&fb_corr, reason, &detail);
+                                setup = Some(self.stage_phase(&fb_corr, "setup"));
+                                worktree = match self.restore_feedback_worktree(
+                                    worktree,
+                                    &pr_branch,
+                                    &current_head_sha,
+                                    &fb_corr,
+                                ) {
+                                    Ok(fresh) => fresh,
+                                    Err((code, detail)) => {
+                                        drop(setup);
+                                        return self
+                                            .escalate_pr_to_human(
+                                                issue.number,
+                                                &live_detail.pr,
+                                                Stage::Feedback,
+                                                code,
+                                                &detail,
+                                                &issue_budget,
+                                            )
+                                            .await;
+                                    }
+                                };
+                                None
+                            }
+                        }
+                    }
+                };
+                let auto_applied = applied.is_some();
+                let (prior_head_sha, fb_output, actual_commits_created, local, new_head_sha) =
+                    if let Some(applied) = applied {
+                        (
+                            current_head_sha.clone(),
+                            applied.feedback(&unresolved_threads),
+                            true,
+                            Some(applied.local),
+                            applied.head,
+                        )
+                    } else {
+                        if changes_requested {
+                            self.change_draft_state(
+                                &mut live_detail.pr,
+                                DraftChange::Stage5Rework,
+                                &fb_corr,
+                            )
+                            .await?;
+                        }
+                        let thread_entries = feedback_entries.thread_entries;
+                        let expected_ids = feedback_entries.expected_ids;
+
+                        let prior_head_sha = self
+                            .ports
+                            .git
+                            .current_head_sha(worktree.path())
+                            .unwrap_or_else(|_| current_head_sha.clone());
+
+                        let fb_prompt_ctx = PromptContext {
+                            repo: self.ctx.repo.clone(),
+                            issue_number: issue.number,
+                            issue_title: issue.title.clone(),
+                            issue_body: issue.body.clone(),
+                            issue_comments: issue_comment_entries.clone(),
+                            adr_index: adr_index.clone(),
+                            relevant_adrs: relevant_adrs.clone(),
+                            agents_guide: agents_guide.clone(),
+                            pr_number: Some(pr_number),
+                            pr_title: Some(live_detail.pr.title.clone()),
+                            pr_body: Some(live_detail.pr.body.clone()),
+                            review_threads: thread_entries,
+                            base_branch: Some(self.ctx.default_branch.clone()),
+                            head_branch: Some(pr_branch.clone()),
+                            head_sha: Some(prior_head_sha.clone()),
+                            review_round: Some(review_rounds),
+                            max_review_rounds: Some(self.config.limits.max_review_rounds),
+                            ..Default::default()
+                        };
+
+                        let fb_rendered = self.render_prompt_with_telemetry(
+                            Stage::Feedback,
+                            &fb_prompt_ctx,
+                            &fb_corr,
+                        )?;
+
+                        let fb_req = StageRunRequest {
+                            stage: Stage::Feedback,
+                            workdir: worktree.path().to_path_buf(),
+                            base_sha: prior_head_sha.clone(),
+                            rendered_prompt: fb_rendered,
+                            correlation: fb_corr.clone(),
+                            validation_ctx: OutputValidationContext {
+                                expected_unresolved_thread_ids: expected_ids,
+                            },
+                            host_profile: self.ctx.host_profile.clone(),
+                            copilot_home: self.ctx.copilot_home.clone(),
+                            timeout_override: None,
+                        };
+
+                        drop(setup);
+                        let attempt = self
+                            .run_stage_with_retries(&fb_req, &mut issue_budget)
+                            .await;
+                        let post_run = self.stage_phase(&fb_corr, "post_run");
+                        let fb_output = match attempt {
+                            StageAttemptOutcome::Cancelled => {
+                                let _ = worktree.cleanup();
+                                return Ok(CycleOutcome::Shutdown);
+                            }
+                            StageAttemptOutcome::BudgetExceeded { spent, limit } => {
+                                self.emit_budget_exceeded(&fb_corr, "issue", spent, limit);
+                                let _ = worktree.cleanup();
+                                drop(post_run);
+                                let detail = format!(
+                                    "Cumulative issue AI credit budget exceeded ({spent:.2} > {limit:.2})."
+                                );
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        &live_detail.pr,
+                                        Stage::Feedback,
+                                        "budget_exceeded",
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                            StageAttemptOutcome::Failed {
+                                reason_code,
+                                detail,
+                            } => {
+                                let _ = worktree.cleanup();
+                                drop(post_run);
+                                return self
+                                    .escalate_pr_to_human(
+                                        issue.number,
+                                        &live_detail.pr,
+                                        Stage::Feedback,
+                                        &reason_code,
+                                        &detail,
+                                        &issue_budget,
+                                    )
+                                    .await;
+                            }
+                            StageAttemptOutcome::Completed(res) => {
+                                if let Some(StageOutput::Feedback(out)) =
+                                    res.parsed_output.map(|p| p.output)
+                                {
+                                    out
+                                } else {
+                                    let _ = worktree.cleanup();
+                                    drop(post_run);
+                                    let detail = "Feedback stage did not return a valid FeedbackOutput payload.";
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            Stage::Feedback,
+                                            "schema_error",
+                                            detail,
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                            }
+                        };
+
+                        if fb_output.status == FeedbackStatus::Blocked {
+                            let detail = fb_output
+                                .blocking_reason
+                                .as_deref()
+                                .unwrap_or("Feedback stage reported status=blocked.");
                             let _ = worktree.cleanup();
                             drop(post_run);
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::Feedback,
-                                    "schema_error",
-                                    "Feedback stage did not return a valid FeedbackOutput payload.",
+                                    "feedback_blocked",
+                                    detail,
                                     &issue_budget,
                                 )
                                 .await;
                         }
-                    }
-                };
 
-                if fb_output.status == FeedbackStatus::Blocked {
-                    let detail = fb_output
-                        .blocking_reason
-                        .as_deref()
-                        .unwrap_or("Feedback stage reported status=blocked.");
-                    let _ = worktree.cleanup();
-                    drop(post_run);
-                    return self
-                        .escalate_pr_to_human(
-                            issue.number,
-                            pr_number,
-                            Stage::Feedback,
-                            "feedback_blocked",
-                            detail,
-                            &issue_budget,
-                        )
-                        .await;
-                }
-
-                // Independently verify Git commit state (do not trust advisory `commits_created`).
-                let post_fb_sha = self.ports.git.current_head_sha(worktree.path())?;
-                let actual_commits_created = post_fb_sha != prior_head_sha;
-
-                drop(post_run);
-                if actual_commits_created {
-                    match self
-                        .run_local_check_gate(
-                            &issue,
-                            Some(pr_number),
-                            worktree.path(),
-                            &pr_branch,
-                            worktree.base_sha(),
-                            Stage::Feedback,
-                            &issue_comment_entries,
-                            &agents_guide,
-                            &adr_index,
-                            &relevant_adrs,
-                            &mut issue_budget,
-                        )
-                        .await?
-                    {
-                        LocalGateOutcome::Passed { .. } => {}
-                        LocalGateOutcome::Cancelled => {
-                            let _ = worktree.cleanup();
-                            return Ok(CycleOutcome::Shutdown);
-                        }
-                        LocalGateOutcome::Escalated {
-                            stage,
-                            reason_code,
-                            detail,
-                        } => {
-                            let _ = worktree.cleanup();
-                            return self
-                                .escalate_pr_to_human(
-                                    issue.number,
-                                    pr_number,
+                        // Independently verify Git commit state (do not trust advisory `commits_created`).
+                        let post_fb_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        let actual_commits_created = post_fb_sha != prior_head_sha;
+                        drop(post_run);
+                        let local = if actual_commits_created {
+                            match self
+                                .run_local_check_gate(
+                                    &issue,
+                                    Some(pr_number),
+                                    worktree.path(),
+                                    &pr_branch,
+                                    worktree.base_sha(),
+                                    Stage::Feedback,
+                                    &issue_comment_entries,
+                                    &agents_guide,
+                                    &adr_index,
+                                    &relevant_adrs,
+                                    &mut issue_budget,
+                                )
+                                .await?
+                            {
+                                LocalGateOutcome::Passed {
+                                    last_gate_result, ..
+                                } => last_gate_result,
+                                LocalGateOutcome::Cancelled => {
+                                    let _ = worktree.cleanup();
+                                    return Ok(CycleOutcome::Shutdown);
+                                }
+                                LocalGateOutcome::Escalated {
                                     stage,
-                                    &reason_code,
-                                    &detail,
-                                    &issue_budget,
-                                )
-                                .await;
-                        }
-                    }
-                }
+                                    reason_code,
+                                    detail,
+                                } => {
+                                    let _ = worktree.cleanup();
+                                    return self
+                                        .escalate_pr_to_human(
+                                            issue.number,
+                                            &live_detail.pr,
+                                            stage,
+                                            &reason_code,
+                                            &detail,
+                                            &issue_budget,
+                                        )
+                                        .await;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        (
+                            prior_head_sha,
+                            fb_output,
+                            actual_commits_created,
+                            local,
+                            new_head_sha,
+                        )
+                    };
 
                 let mut publication = self.stage_phase(
                     &fb_corr,
@@ -575,7 +677,6 @@ impl IssueAgentRunner {
                 // Validate and format the canonical `type=feedback` attempt marker before
                 // pushing or mutating PR metadata/review threads so a formatting failure
                 // escalates cleanly without partial remote side effects.
-                let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
                 fb_corr.head_sha = Some(new_head_sha.clone());
                 publication.corr.head_sha.clone_from(&fb_corr.head_sha);
                 let now = self.ports.runtime.now_utc();
@@ -598,7 +699,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                 &detail,
@@ -609,8 +710,14 @@ impl IssueAgentRunner {
                 };
 
                 // ADR 0003 crash-safety ordering: push BEFORE posting the attempt marker.
-                if actual_commits_created {
+                let validation = if actual_commits_created {
                     let push_token = self.resolve_git_push_token().await?;
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5Rework,
+                        &fb_corr,
+                    )
+                    .await?;
                     if let Err(err) =
                         self.ports
                             .git
@@ -621,7 +728,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::Feedback,
                                 "git_push_failed",
                                 &err.to_string(),
@@ -629,15 +736,28 @@ impl IssueAgentRunner {
                             )
                             .await;
                     }
+                    let validation = self
+                        .publish_push_checks(
+                            &fb_corr,
+                            worktree.path(),
+                            &issue,
+                            Some(&live_detail.pr),
+                            local.as_ref(),
+                        )
+                        .await?;
                     drop(publication);
                     publication = self.stage_phase(&fb_corr, "convergence");
-                }
+                    validation
+                } else {
+                    None
+                };
 
                 let (pr_title_updated, pr_body_updated) = self
                     .apply_pr_metadata(
                         &mut live_detail.pr,
                         fb_output.pr_title.as_deref(),
                         fb_output.pr_summary_bullets.as_deref(),
+                        validation.as_deref(),
                     )
                     .await?;
 
@@ -709,7 +829,22 @@ impl IssueAgentRunner {
                     .filter(|d| d.action == DispositionAction::Deferred)
                     .count();
 
+                if auto_applied {
+                    self.ports.telemetry.emit(LogRecord::new(
+                        LogLevel::Info,
+                        events::FEEDBACK_SUGGESTIONS_AUTO_APPLIED,
+                        &fb_corr,
+                        now,
+                        fields_from_serialize(&json!({
+                            "applied_count": implemented_count,
+                            "thread_ids": real_thread_ids,
+                            "commit_sha": new_head_sha,
+                            "local_check_duration_ms": local.as_ref().map(|gate| gate.duration_ms),
+                        })),
+                    ));
+                }
                 let mut fb_fields = Map::new();
+                fb_fields.insert("auto_applied".into(), json!(auto_applied));
                 fb_fields.insert("status".to_string(), json!("addressed"));
                 fb_fields.insert("implemented_count".to_string(), json!(implemented_count));
                 fb_fields.insert("declined_count".to_string(), json!(declined_count));
@@ -776,7 +911,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::Feedback,
                             "changes_requested_awaiting_reviewer",
                             &format!(
@@ -807,6 +942,12 @@ impl IssueAgentRunner {
                             &[LABEL_NEEDS_REVIEW.to_string()],
                         )
                         .await?;
+                    self.change_draft_state(
+                        &mut live_detail.pr,
+                        DraftChange::Stage5PushNoCiWait,
+                        &fb_corr,
+                    )
+                    .await?;
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::PrAwaitingReview {
                         issue_number: issue.number,
@@ -863,7 +1004,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &live_detail.pr,
                             Stage::CiFix,
                             "ci_timeout",
                             &detail,
@@ -961,7 +1102,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::CiFix,
                                     "max_ci_fix_attempts_exceeded",
                                     &format!(
@@ -999,7 +1140,7 @@ impl IssueAgentRunner {
                                         return self
                                             .escalate_pr_to_human(
                                                 issue.number,
-                                                pr_number,
+                                                &live_detail.pr,
                                                 Stage::CiFix,
                                                 "worktree_reconstruct_failed",
                                                 &err.to_string(),
@@ -1015,7 +1156,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "worktree_head_mismatch",
                                         &format!(
@@ -1096,7 +1237,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "budget_exceeded",
                                         &format!(
@@ -1115,7 +1256,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         &reason_code,
                                         &detail,
@@ -1134,7 +1275,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "schema_error",
                                             "ci_fix stage did not return a valid CiFixOutput payload.",
@@ -1156,7 +1297,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "ci_fix_unfixable",
                                         detail,
@@ -1177,7 +1318,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "worktree_head_mismatch",
                                             &format!(
@@ -1215,7 +1356,7 @@ impl IssueAgentRunner {
                                         return self
                                             .escalate_pr_to_human(
                                                 issue.number,
-                                                pr_number,
+                                                &live_detail.pr,
                                                 Stage::CiFix,
                                                 reason_code,
                                                 &detail,
@@ -1230,7 +1371,7 @@ impl IssueAgentRunner {
 
                         // Run pre-push `checks.local_command` gate before pushing.
                         drop(post_run);
-                        match self
+                        let local = match self
                             .run_local_check_gate(
                                 &issue,
                                 Some(pr_number),
@@ -1246,7 +1387,9 @@ impl IssueAgentRunner {
                             )
                             .await?
                         {
-                            LocalGateOutcome::Passed { .. } => {}
+                            LocalGateOutcome::Passed {
+                                last_gate_result, ..
+                            } => last_gate_result,
                             LocalGateOutcome::Cancelled => {
                                 let _ = worktree.cleanup();
                                 return Ok(CycleOutcome::Shutdown);
@@ -1260,7 +1403,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         stage,
                                         &reason_code,
                                         &detail,
@@ -1268,10 +1411,22 @@ impl IssueAgentRunner {
                                     )
                                     .await;
                             }
-                        }
+                        };
 
                         let mut push = self.stage_phase(&ci_corr, "push");
                         let new_head_sha = self.ports.git.current_head_sha(worktree.path())?;
+                        if new_head_sha.eq_ignore_ascii_case(&from_sha) {
+                            let _ = worktree.cleanup();
+                            drop(push);
+                            return self.escalate_pr_to_human(
+                                issue.number,
+                                &live_detail.pr,
+                                Stage::CiFix,
+                                "ci_fix_no_commit",
+                                "ci_fix reported fixed but HEAD did not advance after local checks.",
+                                &issue_budget,
+                            ).await;
+                        }
                         // Validate and format the attempt marker before pushing so a marker
                         // formatting failure escalates cleanly without pushing unrecorded commits.
                         let delta_credits = (issue_budget.spent() - credits_before).max(0.0);
@@ -1296,7 +1451,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                                         &detail,
@@ -1308,6 +1463,12 @@ impl IssueAgentRunner {
 
                         // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
                         let push_token = self.resolve_git_push_token().await?;
+                        self.change_draft_state(
+                            &mut live_detail.pr,
+                            DraftChange::Stage5Rework,
+                            &ci_corr,
+                        )
+                        .await?;
                         if let Err(err) = self.ports.git.push_branch(
                             worktree.path(),
                             &pr_branch,
@@ -1318,7 +1479,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &live_detail.pr,
                                     Stage::CiFix,
                                     "git_push_failed",
                                     &err.to_string(),
@@ -1327,12 +1488,35 @@ impl IssueAgentRunner {
                                 .await;
                         }
 
+                        let validation = self
+                            .publish_push_checks(
+                                &ci_corr,
+                                worktree.path(),
+                                &issue,
+                                Some(&live_detail.pr),
+                                local.as_ref(),
+                            )
+                            .await?;
+                        self.apply_pr_metadata(
+                            &mut live_detail.pr,
+                            None,
+                            None,
+                            validation.as_deref(),
+                        )
+                        .await?;
+
                         let fix_comment =
                             self.redact(&format_ci_fix_comment(&ci_fix_out, &marker_line));
                         self.ports
                             .github
                             .comment_issue(&self.ctx.repo, pr_number, &fix_comment)
                             .await?;
+                        self.change_draft_state(
+                            &mut live_detail.pr,
+                            DraftChange::Stage5PushNoCiWait,
+                            &ci_corr,
+                        )
+                        .await?;
 
                         drop(push);
                         let mut convergence = self.stage_phase(&ci_corr, "convergence");
@@ -1453,7 +1637,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         "ci_inherited_rerun_unavailable",
                                         &detail,
@@ -1479,7 +1663,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &live_detail.pr,
                                             Stage::CiFix,
                                             "ci_inherited_rerun_failed",
                                             &detail,
@@ -1514,7 +1698,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_inherited_from_main",
                                 &detail,
@@ -1550,7 +1734,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &live_detail.pr,
                                         Stage::CiFix,
                                         reason_code,
                                         &detail,
@@ -1583,7 +1767,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &live_detail.pr,
                                 Stage::CiFix,
                                 "ci_failure_unknown",
                                 &detail,
@@ -1677,7 +1861,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &merge_detail.pr,
                                 Stage::ConflictResolution,
                                 "worktree_reconstruct_failed",
                                 &err.to_string(),
@@ -1701,7 +1885,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::Feedback,
                         "missing_pr_author",
                         &format!(
@@ -1731,7 +1915,6 @@ impl IssueAgentRunner {
                         issue,
                         merge_detail,
                         feature_worktree: worktree,
-                        reviews,
                         threads,
                         pr_comments,
                         issue_comment_entries,
@@ -1789,7 +1972,7 @@ impl IssueAgentRunner {
                                     return self
                                         .escalate_pr_to_human(
                                             issue.number,
-                                            pr_number,
+                                            &initial_pr_detail.pr,
                                             Stage::ConflictResolution,
                                             "worktree_reconstruct_failed",
                                             &err.to_string(),
@@ -1828,7 +2011,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "max_sync_attempts_exceeded",
                         &format!(
@@ -1860,7 +2043,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             Stage::ConflictResolution,
                             "merge_state_inconsistent",
                             &format!(
@@ -1934,7 +2117,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &merge_detail.pr,
                                     Stage::ConflictResolution,
                                     "budget_exceeded",
                                     &format!(
@@ -1954,7 +2137,7 @@ impl IssueAgentRunner {
                             return self
                                 .escalate_pr_to_human(
                                     issue.number,
-                                    pr_number,
+                                    &merge_detail.pr,
                                     Stage::ConflictResolution,
                                     &reason_code,
                                     &detail,
@@ -1974,7 +2157,7 @@ impl IssueAgentRunner {
                                 return self
                                     .escalate_pr_to_human(
                                         issue.number,
-                                        pr_number,
+                                        &merge_detail.pr,
                                         Stage::ConflictResolution,
                                         "schema_error",
                                         "conflict_resolution did not return a valid ConflictResolutionOutput payload.",
@@ -1996,7 +2179,7 @@ impl IssueAgentRunner {
                         return self
                             .escalate_pr_to_human(
                                 issue.number,
-                                pr_number,
+                                &merge_detail.pr,
                                 Stage::ConflictResolution,
                                 "conflict_unresolvable",
                                 detail,
@@ -2015,7 +2198,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "contract_violation",
                         &format!(
@@ -2029,7 +2212,7 @@ impl IssueAgentRunner {
 
             // Run pre-push `checks.local_command` gate before pushing merged commit.
             drop(sync);
-            let clean_sync = match self
+            let (clean_sync, local) = match self
                 .run_local_check_gate(
                     &issue,
                     Some(pr_number),
@@ -2046,8 +2229,13 @@ impl IssueAgentRunner {
                 .await?
             {
                 LocalGateOutcome::Passed {
-                    local_fix_attempts, ..
-                } => conflict_output.is_none() && local_fix_attempts == 0,
+                    local_fix_attempts,
+                    last_gate_result,
+                    ..
+                } => (
+                    conflict_output.is_none() && local_fix_attempts == 0,
+                    last_gate_result,
+                ),
                 LocalGateOutcome::Cancelled => {
                     let _ = worktree.cleanup();
                     return Ok(CycleOutcome::Shutdown);
@@ -2061,7 +2249,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             stage,
                             &reason_code,
                             &detail,
@@ -2096,7 +2284,7 @@ impl IssueAgentRunner {
                     return self
                         .escalate_pr_to_human(
                             issue.number,
-                            pr_number,
+                            &merge_detail.pr,
                             Stage::ConflictResolution,
                             ATTEMPT_MARKER_FORMAT_FAILED_REASON,
                             &detail,
@@ -2108,6 +2296,8 @@ impl IssueAgentRunner {
 
             // ADR 0003 crash-safety ordering: push BEFORE posting attempt marker.
             let push_token = self.resolve_git_push_token().await?;
+            self.change_draft_state(&mut merge_detail.pr, DraftChange::Stage5Rework, &sync_corr)
+                .await?;
             if let Err(err) =
                 self.ports
                     .git
@@ -2118,7 +2308,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         issue.number,
-                        pr_number,
+                        &merge_detail.pr,
                         Stage::ConflictResolution,
                         "git_push_failed",
                         &err.to_string(),
@@ -2127,14 +2317,24 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            if let Some(output) = &conflict_output {
-                self.apply_pr_metadata(
-                    &mut merge_detail.pr,
-                    output.pr_title.as_deref(),
-                    output.pr_summary_bullets.as_deref(),
+            let validation = self
+                .publish_push_checks(
+                    &sync_corr,
+                    worktree.path(),
+                    &issue,
+                    Some(&merge_detail.pr),
+                    local.as_ref(),
                 )
                 .await?;
-            }
+            self.apply_pr_metadata(
+                &mut merge_detail.pr,
+                conflict_output.as_ref().and_then(|o| o.pr_title.as_deref()),
+                conflict_output
+                    .as_ref()
+                    .and_then(|o| o.pr_summary_bullets.as_deref()),
+                validation.as_deref(),
+            )
+            .await?;
 
             let sync_comment = self.redact(&format_sync_comment(
                 conflict_output.as_ref(),
@@ -2145,6 +2345,12 @@ impl IssueAgentRunner {
                 .github
                 .comment_issue(&self.ctx.repo, pr_number, &sync_comment)
                 .await?;
+            self.change_draft_state(
+                &mut merge_detail.pr,
+                DraftChange::Stage5PushNoCiWait,
+                &sync_corr,
+            )
+            .await?;
 
             drop(push);
             let mut convergence = self.stage_phase(&sync_corr, "convergence");
@@ -2175,7 +2381,7 @@ impl IssueAgentRunner {
         drop(cleanup);
         self.escalate_pr_to_human(
             issue.number,
-            pr_number,
+            &initial_pr_detail.pr,
             Stage::ConflictResolution,
             "convergence_loop_limit",
             "Stage 5 convergence loop exceeded maximum bounded iterations without converging.",
@@ -2189,16 +2395,23 @@ impl IssueAgentRunner {
         pr: &mut AgentPullRequest,
         title: Option<&str>,
         summary_bullets: Option<&[String]>,
+        validation: Option<&str>,
     ) -> Result<(bool, bool), AgentError> {
         let updated_title = title
             .and_then(|s| clean_pr_title(&self.redact(s)))
             .map(|s| self.redact(&s));
-        let updated_body = summary_bullets
+        let mut updated_body = summary_bullets
             .and_then(|bullets| {
                 let redacted: Vec<String> = bullets.iter().map(|b| self.redact(b)).collect();
                 refresh_pr_body_summary(&pr.body, &redacted)
             })
             .map(|body| self.redact(&body));
+        if let Some(line) = validation {
+            updated_body = Some(refresh_pr_validation(
+                updated_body.as_deref().unwrap_or(&pr.body),
+                line,
+            ));
+        }
 
         let updates = (updated_title.is_some(), updated_body.is_some());
         if updates == (false, false) {
@@ -2773,12 +2986,13 @@ impl IssueAgentRunner {
     pub(crate) async fn escalate_pr_to_human(
         &self,
         issue_number: u64,
-        pr_number: u64,
+        pr: &AgentPullRequest,
         stage: Stage,
         reason_code: &str,
         detail: &str,
         issue_budget: &IssueCreditBudget,
     ) -> Result<CycleOutcome, AgentError> {
+        let pr_number = pr.number;
         let corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
         let escalation = self.stage_phase(&corr, "escalation");
         let comment = self.redact(&format_escalation_comment(
@@ -2819,16 +3033,7 @@ impl IssueAgentRunner {
             )
             .await?;
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         if !self.is_bot_actor() {
             self.ports
@@ -2855,6 +3060,15 @@ impl IssueAgentRunner {
                 .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
                 .await?;
         }
+
+        self.request_human_review(
+            &corr,
+            pr,
+            HumanReviewRequest::Escalation {
+                reviewer: human.assignee.as_deref(),
+            },
+        )
+        .await;
 
         let backlog_mutation =
             BacklogMutation::escalate_needs_human(issue_number, &self.ctx.agent_login);

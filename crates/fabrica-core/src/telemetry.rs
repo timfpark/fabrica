@@ -954,9 +954,18 @@ pub mod events {
     pub const PR_OPENED: &str = "pr.opened";
     pub const PR_DRAFT_STATE_CHANGED: &str = "pr.draft_state_changed";
     pub const PR_DRAFT_UNSUPPORTED: &str = "pr.draft_unsupported";
+    pub const PR_REVIEW_REQUESTED: &str = "pr.review_requested";
+    pub const PR_REVIEW_REQUEST_SKIPPED: &str = "pr.review_request_skipped";
+    pub const PR_REVIEW_REQUEST_FAILED: &str = "pr.review_request_failed";
     pub const REVIEW_SUBMITTED: &str = "review.submitted";
+    pub const REVIEW_SUGGESTION_REJECTED: &str = "review.suggestion_rejected";
     pub const FEEDBACK_COMPLETED: &str = "feedback.completed";
+    pub const FEEDBACK_SUGGESTIONS_AUTO_APPLIED: &str = "feedback.suggestions_auto_applied";
+    pub const FEEDBACK_SUGGESTIONS_FAST_PATH_FALLBACK: &str =
+        "feedback.suggestions_fast_path_fallback";
     pub const CI_CHECK_COMPLETED: &str = "ci.check.completed";
+    pub const CHECK_RUN_PUBLISHED: &str = "check_run.published";
+    pub const CHECK_RUN_PUBLISH_FAILED: &str = "check_run.publish_failed";
     pub const CI_FAILURE_CLASSIFIED: &str = "ci.failure.classified";
     pub const CI_RUN_COMPLETED: &str = "ci.run.completed";
     pub const CI_STATUSES_PERMISSION_MISSING: &str = "ci.statuses_permission_missing";

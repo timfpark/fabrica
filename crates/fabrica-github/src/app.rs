@@ -146,6 +146,16 @@ impl AgentAppCapabilities {
         capabilities
     }
 
+    pub fn checks_write_detail(self, app_slug: &str) -> String {
+        if self.checks_write {
+            "checks: write granted".to_string()
+        } else {
+            format!(
+                "checks: write missing; enable Checks (Read & write) at https://github.com/settings/apps/{app_slug}/permissions and accept the updated permissions on the repository installation"
+            )
+        }
+    }
+
     pub fn statuses_read_detail(self, app_slug: &str) -> String {
         if self.statuses_read {
             "statuses: read granted".to_string()

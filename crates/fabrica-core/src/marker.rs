@@ -13,10 +13,12 @@
 //!    `verify_backlog_delimiters`).
 
 use crate::attempt::AuthorAssociation;
+use crate::convergence::{PrReviewThread, extract_github_suggestion_blocks};
 use crate::diagnostics::is_bot_login;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::output::DiffSide;
 use crate::secret::SecretRedactor;
-use crate::telemetry::compute_issue_trace_id;
+use crate::telemetry::{compute_issue_trace_id, sha256_hex};
 use chrono::{DateTime, Utc};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use regex::Regex;
@@ -84,6 +86,7 @@ pub enum MarkerSurface {
     PrBody,
     PrComment,
     PrReview,
+    PrReviewComment,
     BacklogBody,
     SecurityAdvisory,
 }
@@ -96,13 +99,17 @@ impl MarkerSurface {
             Self::PrBody => "pr_body",
             Self::PrComment => "pr_comment",
             Self::PrReview => "pr_review",
+            Self::PrReviewComment => "pr_review_comment",
             Self::BacklogBody => "backlog_body",
             Self::SecurityAdvisory => "security_advisory",
         }
     }
 
     pub const fn is_comment(self) -> bool {
-        matches!(self, Self::IssueComment | Self::PrComment | Self::PrReview)
+        matches!(
+            self,
+            Self::IssueComment | Self::PrComment | Self::PrReview | Self::PrReviewComment
+        )
     }
 }
 
@@ -214,6 +221,7 @@ pub enum KnownMarkerKind {
     Attempt,
     Trace,
     ReviewClaim,
+    Suggestion,
     Idempotency,
     TestValidity,
     Decomposition,
@@ -225,6 +233,8 @@ pub enum KnownMarkerKind {
     Backlog,
 }
 
+pub use KnownMarkerKind as MarkerKind;
+
 impl KnownMarkerKind {
     /// Resolves a parsed `<kind>` or `<scope>` string into a catalog entry.
     pub fn from_kind(kind: &str) -> Option<Self> {
@@ -232,6 +242,7 @@ impl KnownMarkerKind {
             "attempt" => Some(Self::Attempt),
             "trace" => Some(Self::Trace),
             "review-claim" => Some(Self::ReviewClaim),
+            "suggestion" => Some(Self::Suggestion),
             "idempotency" => Some(Self::Idempotency),
             "test-validity" => Some(Self::TestValidity),
             "decomposition" => Some(Self::Decomposition),
@@ -252,6 +263,7 @@ impl KnownMarkerKind {
             Self::Attempt
             | Self::Trace
             | Self::ReviewClaim
+            | Self::Suggestion
             | Self::Idempotency
             | Self::TestValidity
             | Self::Decomposition
@@ -267,6 +279,7 @@ impl KnownMarkerKind {
             Self::Attempt
             | Self::Trace
             | Self::ReviewClaim
+            | Self::Suggestion
             | Self::Idempotency
             | Self::TestValidity
             | Self::Decomposition
@@ -288,6 +301,7 @@ impl KnownMarkerKind {
     pub const fn allowed_surfaces(self) -> &'static [MarkerSurface] {
         match self {
             Self::Attempt | Self::ReviewClaim => &[MarkerSurface::PrComment],
+            Self::Suggestion => &[MarkerSurface::PrReviewComment],
             Self::Trace | Self::TestValidity => &[MarkerSurface::PrBody],
             Self::Idempotency => &[
                 MarkerSurface::IssueBody,
@@ -797,6 +811,22 @@ pub fn is_trusted_runner(actor: &MarkerActor, policy: &TrustedActorPolicy) -> bo
     policy.is_trusted_runner(actor)
 }
 
+/// Unlike general Tier 1 trust, repository permissions alone never authorize a peer edit.
+pub fn is_trusted_peer_agent(
+    actor: &MarkerActor,
+    pr_author: &str,
+    self_login: &str,
+    trusted_logins: impl IntoIterator<Item = impl AsRef<str>>,
+) -> bool {
+    let login = actor.login.trim();
+    !login.is_empty()
+        && !login.eq_ignore_ascii_case(pr_author.trim())
+        && !login.eq_ignore_ascii_case(self_login.trim())
+        && trusted_logins
+            .into_iter()
+            .any(|peer| login.eq_ignore_ascii_case(peer.as_ref().trim()))
+}
+
 /// Top-level convenience wrapper for [`TrustedActorPolicy::is_authorized_human`].
 pub fn is_authorized_human(actor: &MarkerActor, policy: &TrustedActorPolicy) -> bool {
     policy.is_authorized_human(actor)
@@ -884,6 +914,39 @@ pub fn format_kv_marker(
         });
     }
     Ok(formatted)
+}
+
+/// Bind a runner-validated, LF-normalized replacement to the reviewed head and RIGHT range.
+pub fn format_suggestion_marker(
+    head: &str,
+    start: u32,
+    end: u32,
+    normalized: &str,
+) -> Result<String, MarkerFormatError> {
+    let head = head.to_ascii_lowercase();
+    if !is_valid_sha40(&head) {
+        return Err(MarkerFormatError::InvalidValue {
+            key: "head".into(),
+            value: head,
+        });
+    }
+    if start == 0 || end < start {
+        return Err(MarkerFormatError::InvalidValue {
+            key: "start/end".into(),
+            value: format!("{start}/{end}"),
+        });
+    }
+    format_kv_marker(
+        "suggestion",
+        CANONICAL_MARKER_VERSION,
+        &[
+            ("head", &head),
+            ("start", &start.to_string()),
+            ("end", &end.to_string()),
+            ("side", "RIGHT"),
+            ("sha256", &sha256_hex(normalized.as_bytes())[..16]),
+        ],
+    )
 }
 
 /// Formats a canonical Form B structural delimiter marker line
@@ -994,6 +1057,24 @@ pub fn extract_markers(body: &str, surface: MarkerSurface) -> MarkerExtractionRe
         }
     }
 
+    // A malformed second candidate must not leave an otherwise valid peer edit actionable.
+    if surface == MarkerSurface::PrReviewComment
+        && result.markers.len()
+            + result
+                .rejections
+                .iter()
+                .filter(|r| r.marker_kind == "suggestion")
+                .count()
+            > 1
+    {
+        for marker in result.markers.drain(..) {
+            result.rejections.push(rejection_for(
+                &marker,
+                MarkerRejectionReason::DuplicateMarker,
+                "multiple fabrica:suggestion markers on one review comment",
+            ));
+        }
+    }
     result
 }
 
@@ -1040,6 +1121,9 @@ pub struct MarkerVerificationContext<'a> {
     /// Pull request head 40-hex commit SHA (required for `fabrica:review-claim`,
     /// `fabrica:attempt` `type=review_failure`, and `fabrica:test-validity`).
     pub pr_head_sha: Option<&'a str>,
+    /// Live inline range and optional comment commit for `fabrica:suggestion`.
+    pub review_thread: Option<&'a PrReviewThread>,
+    pub comment_commit_id: Option<&'a str>,
     /// Effective base 40-hex commit SHA (required for `fabrica:test-validity`).
     pub effective_base_sha: Option<&'a str>,
     /// Whether the pull request originates from a fork (`head_repo != target_repo`),
@@ -1088,6 +1172,8 @@ impl<'a> MarkerVerificationContext<'a> {
             closing_issues: None,
             pr_author: None,
             pr_head_sha: None,
+            review_thread: None,
+            comment_commit_id: None,
             effective_base_sha: None,
             is_fork: None,
             comment_created_at: None,
@@ -1120,6 +1206,22 @@ impl<'a> MarkerVerificationContext<'a> {
         Self::new(actor)
             .with_pr_author(pr_author)
             .with_pr_head_sha(pr_head_sha)
+    }
+
+    /// Bind a suggestion to live GitHub thread metadata, not values from the marker.
+    #[must_use]
+    pub const fn for_pr_review_comment(
+        actor: &'a MarkerActor,
+        pr_author: &'a str,
+        pr_head_sha: &'a str,
+        thread: &'a PrReviewThread,
+        comment_commit_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            review_thread: Some(thread),
+            comment_commit_id,
+            ..Self::for_pr_comment(actor, pr_author, pr_head_sha)
+        }
     }
 
     /// Context constructor for pull request review bodies (`MarkerSurface::PrReview`).
@@ -1312,6 +1414,12 @@ pub fn extract_verified_markers(
             },
             KnownMarkerKind::ReviewClaim => {
                 match verify_review_claim_marker(&marker, ctx, policy) {
+                    Ok(()) => verified.push(marker),
+                    Err(rejection) => rejections.push(rejection),
+                }
+            }
+            KnownMarkerKind::Suggestion => {
+                match verify_suggestion_marker(body, &marker, ctx, policy) {
                     Ok(()) => verified.push(marker),
                     Err(rejection) => rejections.push(rejection),
                 }
@@ -1559,6 +1667,89 @@ fn rejection_for(
         details: details.into(),
         span: marker.span,
     }
+}
+
+fn verify_suggestion_marker(
+    body: &str,
+    marker: &ParsedMarker,
+    ctx: &MarkerVerificationContext<'_>,
+    policy: &TrustedActorPolicy,
+) -> Result<(), MarkerRejection> {
+    let mismatch = |details| rejection_for(marker, MarkerRejectionReason::ScopeMismatch, details);
+    let (Some(author), Some(head), Some(thread)) =
+        (ctx.pr_author, ctx.pr_head_sha, ctx.review_thread)
+    else {
+        return Err(mismatch("missing live PR or thread scope"));
+    };
+    if author.trim().is_empty()
+        || policy.self_login().is_empty()
+        || !is_trusted_peer_agent(
+            ctx.actor,
+            author,
+            policy.self_login(),
+            policy.trusted_logins(),
+        )
+    {
+        return Err(rejection_for(
+            marker,
+            MarkerRejectionReason::UntrustedAuthor,
+            "suggestion requires an explicitly allowlisted peer",
+        ));
+    }
+    let field = |key| {
+        marker.field(key).ok_or_else(|| {
+            rejection_for(
+                marker,
+                MarkerRejectionReason::MissingRequiredField,
+                format!("fabrica:suggestion missing '{key}'"),
+            )
+        })
+    };
+    let marked_head = field("head")?;
+    if !is_valid_sha40(marked_head)
+        || !marked_head.eq_ignore_ascii_case(head)
+        || ctx
+            .comment_commit_id
+            .is_some_and(|commit| !commit.eq_ignore_ascii_case(head))
+    {
+        return Err(mismatch(
+            "suggestion or comment commit does not match PR head",
+        ));
+    }
+    let start = parse_positive_u32(field("start")?);
+    let end = parse_positive_u32(field("end")?);
+    if !matches!((start, end), (Some(a), Some(b)) if a <= b && b - a < 25)
+        || start != thread.start_line.or(thread.line)
+        || end != thread.line
+        || field("side")? != "RIGHT"
+        || thread.diff_side != Some(DiffSide::Right)
+        || thread.start_diff_side == Some(DiffSide::Left)
+        || thread.is_outdated
+    {
+        return Err(mismatch(
+            "suggestion does not match the current RIGHT range",
+        ));
+    }
+    let hash = field("sha256")?;
+    let blocks = extract_github_suggestion_blocks(body);
+    let [block] = blocks.as_slice() else {
+        return Err(mismatch("expected exactly one suggestion block"));
+    };
+    let next_line = body[marker.span.end..]
+        .lines()
+        .take_while(|line| line.trim().is_empty())
+        .count()
+        + marker.span.line_number
+        + 1;
+    if block.start_line != next_line
+        || !block.is_bounded_replacement()
+        || hash != &sha256_hex(block.code.as_bytes())[..16]
+    {
+        return Err(mismatch(
+            "suggestion payload is misplaced, invalid or has a different hash",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_tier1_actor(
@@ -3033,7 +3224,7 @@ fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
     Some(&line[i..])
 }
 
-fn has_unclosed_html_comment(text: &str) -> bool {
+pub(crate) fn has_unclosed_html_comment(text: &str) -> bool {
     let mut rest = text;
     while let Some(open) = rest.find("<!--") {
         let after_open = &rest[open + 4..];
@@ -3048,7 +3239,7 @@ fn has_unclosed_html_comment(text: &str) -> bool {
 
 /// Returns `true` when `after_indent` begins with `<!--` followed by optional spaces/tabs and
 /// `fabrica:`.
-fn is_candidate_fabrica_comment(after_indent: &str) -> bool {
+pub(crate) fn is_candidate_fabrica_comment(after_indent: &str) -> bool {
     let Some(after_open) = after_indent.strip_prefix("<!--") else {
         return false;
     };
@@ -3477,6 +3668,118 @@ mod tests {
         format!(
             "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={head} agent=octo-agent-alejandro[bot] -->"
         )
+    }
+
+    #[test]
+    fn suggestion_trust_excludes_author_self_empty_and_collaborator_only() {
+        let policy = TrustedActorPolicy::new("Self", ["self", "author", "Peer[bot]", "machine"]);
+        for (login, allowed) in [
+            ("SELF", false),
+            ("Author", false),
+            (" ", false),
+            ("admin", false),
+            ("peer[BOT]", true),
+            ("Machine", true),
+        ] {
+            let actor =
+                MarkerActor::new(login).with_collaborator_permission(CollaboratorPermission::Admin);
+            assert_eq!(
+                is_trusted_peer_agent(
+                    &actor,
+                    "author",
+                    policy.self_login(),
+                    policy.trusted_logins()
+                ),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn suggestion_requires_one_inline_marker_bound_to_peer_head_range_and_payload() {
+        let marker = format_suggestion_marker(SHA_A, 2, 3, "abc").unwrap();
+        assert_eq!(
+            marker,
+            format!(
+                "<!-- fabrica:suggestion v=1 head={SHA_A} start=2 end=3 side=RIGHT sha256=ba7816bf8f01cfea -->"
+            )
+        );
+        let body = format!("{marker}\r\n\r\n```suggestion\r\nabc\r\n```");
+        let actor = MarkerActor::new("peer");
+        let policy = TrustedActorPolicy::new("self", ["peer"]);
+        let thread: PrReviewThread = serde_json::from_value(serde_json::json!({
+            "id":"t","is_resolved":false,"is_outdated":false,"path":"lib","line":3,
+            "start_line":2,"diff_side":"RIGHT","start_diff_side":"RIGHT","comments":[]
+        }))
+        .unwrap();
+        let ctx = MarkerVerificationContext::for_pr_review_comment(
+            &actor,
+            "author",
+            SHA_A,
+            &thread,
+            Some(SHA_A),
+        );
+        let surface = MarkerSurface::PrReviewComment;
+        let verify = |s: &str, ctx: &MarkerVerificationContext<'_>| {
+            extract_verified_markers(s, surface, ctx, &policy)
+        };
+        let result = verify(&body, &ctx);
+        assert_eq!(result.rejections, []);
+        assert_eq!(result.markers[0].known_kind, MarkerKind::Suggestion);
+        for code in [
+            "x".repeat(4097),
+            "x\n".repeat(40),
+            "a\x7fb".into(),
+            "a\0b".into(),
+            "@@ -1 +1 @@".into(),
+            "~~~\ntext\n~~~".into(),
+        ] {
+            let marker = format_suggestion_marker(SHA_A, 2, 3, &code).unwrap();
+            let body = format!("{marker}\n```suggestion\n{code}\n```");
+            assert_eq!(verify(&body, &ctx).markers, []);
+        }
+        assert_eq!(
+            extract_markers(&body, MarkerSurface::PrReview).rejections[0].reason_code,
+            MarkerRejectionReason::InvalidSurface
+        );
+        let duplicate = verify(&format!("{body}\n{marker}"), &ctx);
+        assert_eq!(duplicate.markers, []);
+        assert_eq!(
+            duplicate.rejections[0].reason_code,
+            MarkerRejectionReason::DuplicateMarker
+        );
+        for tampered in [
+            body.replace("abc", "xyz"),
+            body.replace("start=2", "start=1"),
+            body.replace("RIGHT", "LEFT"),
+            body.replace(SHA_A, SHA_B),
+            body.replace("```suggestion", "gap\n```suggestion"),
+            format!("{body}\n```suggestion\nother\n```"),
+        ] {
+            let result = verify(&tampered, &ctx);
+            assert_eq!(result.markers, []);
+            assert_eq!(
+                result.rejections[0].reason_code,
+                MarkerRejectionReason::ScopeMismatch
+            );
+        }
+        let stale = MarkerVerificationContext::for_pr_review_comment(
+            &actor,
+            "author",
+            SHA_A,
+            &thread,
+            Some(SHA_B),
+        );
+        assert_eq!(verify(&body, &stale).markers, []);
+        let admin =
+            MarkerActor::new("human").with_collaborator_permission(CollaboratorPermission::Admin);
+        let untrusted = MarkerVerificationContext::for_pr_review_comment(
+            &admin, "author", SHA_A, &thread, None,
+        );
+        assert_eq!(
+            verify(&body, &untrusted).rejections[0].reason_code,
+            MarkerRejectionReason::UntrustedAuthor
+        );
     }
 
     #[test]

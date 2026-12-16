@@ -1408,6 +1408,10 @@ pub struct IssueLifecycleSummary {
     pub repo: String,
     pub issue_number: u64,
     pub issue_trace_id: String,
+    #[serde(default, deserialize_with = "deserialize_workflow_or_default")]
+    pub workflow: WorkflowId,
+    #[serde(default)]
+    pub has_runner_telemetry: bool,
     pub status: IssueLifecycleStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_agent: Option<String>,
@@ -1448,6 +1452,20 @@ pub struct IssueLifecycleSummary {
     #[serde(default)]
     pub rework_peer_review_queue_wait_ms: u64,
     pub rework_rounds: u32,
+    #[serde(default)]
+    pub pre_claim_human_wait_ms: u64,
+    #[serde(default)]
+    pub first_pass_ms: u64,
+    #[serde(default)]
+    pub backward_loop_ms: u64,
+    #[serde(default)]
+    pub intra_phase_loop_ms: u64,
+    #[serde(default)]
+    pub backward_loop_cycles: u32,
+    #[serde(default)]
+    pub intra_phase_loop_cycles: u32,
+    #[serde(default)]
+    pub loop_breakdown: Vec<IssueLoopSummary>,
     pub review_rounds: u32,
     pub escalation_count: u32,
     pub total_ai_credits: f64,
@@ -1548,6 +1566,10 @@ pub struct IssueTimelineResponse {
     pub entries: Vec<TimelineEntry>,
     pub phase_spans: Vec<PhaseSpan>,
     pub stage_breakdown: Vec<StageBreakdownItem>,
+    #[serde(default)]
+    pub transitions: Vec<WorkflowTransitionItem>,
+    #[serde(default)]
+    pub loop_cycles: Vec<WorkflowLoopCycleItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3001,6 +3023,62 @@ pub type IssueLifecycleKey = (String, u64);
 /// Batch lookup result mapping `(repo, issue_number)` keys to [`IssueLifecycleSummary`].
 pub type IssueLifecycleMap = BTreeMap<IssueLifecycleKey, IssueLifecycleSummary>;
 
+/// ADR 0017 ceiling on distinct units, not individual visits or cycles.
+pub const MAX_TOPOLOGY_UNITS: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyStatus {
+    #[default]
+    All,
+    Completed,
+    Active,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopologyQuery {
+    pub workflow: WorkflowId,
+    pub range: TimeRangeQuery,
+    pub model: Option<String>,
+    pub status: TopologyStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedWorkflow {
+    pub workflow: WorkflowId,
+    pub observed_unit_count: usize,
+    pub last_activity_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TopologyProjectionPage {
+    pub units: Vec<UnitTopologyProjection>,
+    /// Distinct sorted models in scope before applying the model selector and unit cap.
+    pub available_models: Vec<String>,
+    pub untracked_units_excluded: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyBackfillUnit {
+    pub repo: String,
+    pub workflow: WorkflowId,
+    /// Issue trace ID for issue units, workflow run ID otherwise.
+    pub unit_key: String,
+    pub issue_number: Option<u64>,
+}
+
+// Temporary until both SQL stores implement the projection migration (#573).
+fn unsupported_topology<T>(
+    operation: &'static str,
+) -> BoxFuture<'static, Result<T, TelemetryStoreError>> {
+    Box::pin(async move {
+        Err(TelemetryStoreError::Query(format!(
+            "{operation} requires topology projection support"
+        )))
+    })
+}
+
 /// Storage port trait implemented by SQLite (WAL) and PostgreSQL adapters in
 /// `fabrica-telemetry-sqlite` and `fabrica-telemetry-postgres`.
 ///
@@ -3108,6 +3186,54 @@ pub trait TelemetryStore: Send + Sync {
         repo: &'a str,
         issue_trace_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>>;
+
+    /// Read all batches via the indexed run ID captured at ingest, ordered by `(ts, seq)`.
+    fn get_workflow_run_events<'a>(
+        &'a self,
+        _repo: &'a str,
+        _workflow: &'a WorkflowId,
+        _workflow_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<StoredTelemetryEvent>, TelemetryStoreError>> {
+        unsupported_topology("get_workflow_run_events")
+    }
+
+    /// Replace all three row sets for `(repo, workflow, unit_key)` and optionally
+    /// upsert the corresponding lifecycle in the same transaction.
+    fn replace_unit_topology_projection<'a>(
+        &'a self,
+        _projection: &'a UnitTopologyProjection,
+        _lifecycle: Option<&'a IssueLifecycleSummary>,
+    ) -> BoxFuture<'a, Result<(), TelemetryStoreError>> {
+        unsupported_topology("replace_unit_topology_projection")
+    }
+
+    /// Count distinct observed units per workflow in the requested scope.
+    fn list_observed_workflows<'a>(
+        &'a self,
+        _range: &'a TimeRangeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ObservedWorkflow>, TelemetryStoreError>> {
+        unsupported_topology("list_observed_workflows")
+    }
+
+    /// Filter visits/cycles by start and transitions by occurrence (inclusive bounds),
+    /// agent and model. Return matching rows grouped by tracked unit, most recent
+    /// activity first, limited to `min(unit_limit, MAX_TOPOLOGY_UNITS)`.
+    fn query_topology_projections<'a>(
+        &'a self,
+        _query: &'a TopologyQuery,
+        _unit_limit: usize,
+    ) -> BoxFuture<'a, Result<TopologyProjectionPage, TelemetryStoreError>> {
+        unsupported_topology("query_topology_projections")
+    }
+
+    /// Return a deterministic batch of issue traces and workflow runs not yet projected.
+    fn list_topology_backfill_units<'a>(
+        &'a self,
+        _repo: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TopologyBackfillUnit>, TelemetryStoreError>> {
+        unsupported_topology("list_topology_backfill_units")
+    }
 
     fn get_issue_github_timeline<'a>(
         &'a self,
@@ -3501,6 +3627,93 @@ macro_rules! delegate_telemetry_store {
             }
         });
 
+        $crate::delegate_telemetry_store!(@if_not_excluded get_workflow_run_events [$($except)*] {
+            fn get_workflow_run_events<'a>(
+                &'a $self,
+                repo: &'a str,
+                workflow: &'a $crate::telemetry::WorkflowId,
+                workflow_run_id: &'a str,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::StoredTelemetryEvent>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.get_workflow_run_events(repo, workflow, workflow_run_id)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded replace_unit_topology_projection [$($except)*] {
+            fn replace_unit_topology_projection<'a>(
+                &'a $self,
+                projection: &'a $crate::telemetry_api::UnitTopologyProjection,
+                lifecycle: ::core::option::Option<&'a $crate::telemetry_api::IssueLifecycleSummary>,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<(), $crate::telemetry_api::TelemetryStoreError>,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.replace_unit_topology_projection(projection, lifecycle)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_observed_workflows [$($except)*] {
+            fn list_observed_workflows<'a>(
+                &'a $self,
+                range: &'a $crate::telemetry_api::TimeRangeQuery,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::ObservedWorkflow>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_observed_workflows(range)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded query_topology_projections [$($except)*] {
+            fn query_topology_projections<'a>(
+                &'a $self,
+                query: &'a $crate::telemetry_api::TopologyQuery,
+                unit_limit: usize,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    $crate::telemetry_api::TopologyProjectionPage,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.query_topology_projections(query, unit_limit)
+            }
+        });
+
+        $crate::delegate_telemetry_store!(@if_not_excluded list_topology_backfill_units [$($except)*] {
+            fn list_topology_backfill_units<'a>(
+                &'a $self,
+                repo: ::core::option::Option<&'a str>,
+                limit: usize,
+            ) -> $crate::telemetry_api::BoxFuture<
+                'a,
+                ::core::result::Result<
+                    ::std::vec::Vec<$crate::telemetry_api::TopologyBackfillUnit>,
+                    $crate::telemetry_api::TelemetryStoreError,
+                >,
+            > {
+                #[allow(unused_imports)]
+                use $crate::telemetry_api::TelemetryStore as _;
+                $inner.list_topology_backfill_units(repo, limit)
+            }
+        });
+
         $crate::delegate_telemetry_store!(@if_not_excluded get_issue_github_timeline [$($except)*] {
             fn get_issue_github_timeline<'a>(
                 &'a $self,
@@ -3746,6 +3959,21 @@ macro_rules! delegate_telemetry_store {
     (@validate_except get_issue_events $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
+    (@validate_except get_workflow_run_events $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except replace_unit_topology_projection $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_observed_workflows $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except query_topology_projections $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
+    (@validate_except list_topology_backfill_units $($rest:ident)*) => {
+        $crate::delegate_telemetry_store!(@validate_except $($rest)*);
+    };
     (@validate_except get_issue_github_timeline $($rest:ident)*) => {
         $crate::delegate_telemetry_store!(@validate_except $($rest)*);
     };
@@ -3797,6 +4025,11 @@ macro_rules! delegate_telemetry_store {
     (@if_not_excluded list_events_by_names [list_events_by_names $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded list_events_for_work_items [list_events_for_work_items $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_events [get_issue_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded get_workflow_run_events [get_workflow_run_events $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded replace_unit_topology_projection [replace_unit_topology_projection $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_observed_workflows [list_observed_workflows $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded query_topology_projections [query_topology_projections $($rest:ident)*] { $($item:tt)* }) => {};
+    (@if_not_excluded list_topology_backfill_units [list_topology_backfill_units $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_github_timeline [get_issue_github_timeline $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycle [get_issue_lifecycle $($rest:ident)*] { $($item:tt)* }) => {};
     (@if_not_excluded get_issue_lifecycles_batch [get_issue_lifecycles_batch $($rest:ident)*] { $($item:tt)* }) => {};
@@ -6523,8 +6756,31 @@ mod tests {
             "total_output_tokens": 50,
             "updated_at": "2026-12-14T10:00:00Z"
         });
-        let lc: IssueLifecycleSummary =
-            serde_json::from_value(legacy_lifecycle).expect("legacy IssueLifecycleSummary parses");
+        let timeline: IssueTimelineResponse = serde_json::from_value(json!({
+            "summary": legacy_lifecycle,
+            "entries": [],
+            "phase_spans": [],
+            "stage_breakdown": []
+        }))
+        .expect("legacy timeline and lifecycle parse");
+        let serialized = serde_json::to_value(&timeline).unwrap();
+        assert_eq!(serialized["transitions"], json!([]));
+        assert_eq!(serialized["loop_cycles"], json!([]));
+        let summary = &serialized["summary"];
+        assert_eq!(summary["workflow"], "feature_delivery");
+        assert_eq!(summary["has_runner_telemetry"], false);
+        assert_eq!(summary["loop_breakdown"], json!([]));
+        for key in [
+            "pre_claim_human_wait_ms",
+            "first_pass_ms",
+            "backward_loop_ms",
+            "intra_phase_loop_ms",
+            "backward_loop_cycles",
+            "intra_phase_loop_cycles",
+        ] {
+            assert_eq!(summary[key], 0, "{key}");
+        }
+        let lc = timeline.summary;
         assert_eq!(lc.rework_ms, 250);
         assert_eq!(lc.rework_active_agent_execution_ms, 0);
         assert_eq!(lc.rework_remote_ci_wait_ms, 0);

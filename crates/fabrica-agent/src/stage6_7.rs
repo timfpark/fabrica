@@ -1,8 +1,10 @@
+use crate::draft::DraftChange;
+use crate::review_requests::HumanReviewRequest;
 use crate::runner::{AgentError, CycleOutcome, IssueAgentRunner, StageAttemptOutcome};
 use chrono::SecondsFormat;
 use fabrica_core::agent::{
-    AgentIssue, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NEEDS_TRIAGE,
-    StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
+    AgentIssue, AgentPullRequest, BacklogMutationStatus, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW,
+    LABEL_NEEDS_TRIAGE, StageRunRequest, WorktreeLease, extract_subsystems_from_issue_body,
 };
 use fabrica_core::attempt::PrConversationComment;
 use fabrica_core::backlog::BacklogMutation;
@@ -34,7 +36,6 @@ pub(crate) struct Stage6Context {
     pub issue: AgentIssue,
     pub merge_detail: AgentPullRequestDetail,
     pub feature_worktree: Box<dyn WorktreeLease>,
-    pub reviews: Vec<PrReview>,
     pub threads: Vec<PrReviewThread>,
     pub pr_comments: Vec<PrConversationComment>,
     pub issue_comment_entries: Vec<CommentEntry>,
@@ -108,10 +109,8 @@ impl IssueAgentRunner {
     async fn handoff_for_human_merge(
         &self,
         issue_number: u64,
-        pr_number: u64,
+        pr: &AgentPullRequest,
         base_sha: &str,
-        head_sha: &str,
-        pr_author: &str,
         reviews: &[PrReview],
         total_checks: usize,
         first_claimed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -119,22 +118,16 @@ impl IssueAgentRunner {
         feature_worktree: Box<dyn WorktreeLease>,
         manual_merge_only_reason: Option<&str>,
     ) -> Result<Stage6Outcome, AgentError> {
+        let pr_number = pr.number;
+        let head_sha = pr.head_sha.as_str();
+        let pr_author = pr.author.as_deref().unwrap_or("").trim();
         let mut handoff_corr = self.pr_corr(Some(issue_number), pr_number, None);
         handoff_corr.base_sha = Some(base_sha.to_string());
         handoff_corr.head_sha = Some(head_sha.to_string());
         handoff_corr.stage = Some(StageId::merge());
         let handoff = self.stage_phase(&handoff_corr, "human_handoff");
 
-        let human = self
-            .ports
-            .github
-            .resolve_human_owner(
-                &self.ctx.repo,
-                issue_number,
-                self.ctx.backlog_target.issue_number().unwrap_or(0),
-                std::slice::from_ref(&self.ctx.agent_login),
-            )
-            .await?;
+        let human = self.resolve_human_owner(issue_number).await?;
 
         let approvals_count = count_distinct_peer_approvals(pr_author, head_sha, reviews).len();
         let handoff_comment = self.redact(&format_human_merge_handoff_comment(
@@ -186,6 +179,16 @@ impl IssueAgentRunner {
                 .add_issue_assignees(&self.ctx.repo, issue_number, std::slice::from_ref(assignee))
                 .await?;
         }
+
+        self.request_human_review(
+            &handoff_corr,
+            pr,
+            HumanReviewRequest::Handoff {
+                reviewer: human.assignee.as_deref(),
+                manual_merge_reviews: manual_merge_only_reason.map(|_| reviews),
+            },
+        )
+        .await;
 
         // Update Backlog under lock: clear Owner, set Outcome to `Ready for human merge: PR #<pr>`.
         let release_mutation =
@@ -265,29 +268,38 @@ impl IssueAgentRunner {
         let eligibility = self.stage_phase(&merge_corr, "eligibility");
         let head_branch = s6.merge_detail.pr.head_ref.clone();
         let base_branch = s6.merge_detail.pr.base_ref.clone();
-        let pr_author = s6
-            .merge_detail
-            .pr
-            .author
-            .as_deref()
-            .map_or("", str::trim)
-            .to_string();
-
-        // Re-fetch live issue so any human-added `require-human-merge` label is honored.
+        // Stage 5 can spend a full CI watch on the previous label snapshot.
+        s6.merge_detail = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, pr_number)
+            .await?;
+        let live_pr = &s6.merge_detail.pr;
+        if !live_pr.state.eq_ignore_ascii_case("open")
+            || !live_pr.head_sha.eq_ignore_ascii_case(&head_sha)
+            || live_pr.base_ref != base_branch
+        {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
+                issue_number: s6.issue.number,
+                pr_number,
+                head_sha: live_pr.head_sha.clone(),
+            }));
+        }
         let live_issue = self
             .ports
             .github
             .get_issue_uncached(&self.ctx.repo, s6.issue.number)
-            .await
-            .unwrap_or(s6.issue);
+            .await?;
 
+        let pr_author = live_pr.author.as_deref().map_or("", str::trim).to_string();
         if pr_author.is_empty() {
             let _ = s6.feature_worktree.cleanup();
             drop(eligibility);
             return Ok(Stage6Outcome::Completed(
                 self.escalate_pr_to_human(
                     live_issue.number,
-                    pr_number,
+                    live_pr,
                     Stage::Feedback,
                     "missing_pr_author",
                     &format!(
@@ -300,6 +312,11 @@ impl IssueAgentRunner {
         }
 
         // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
+        let reviews = self
+            .ports
+            .github
+            .get_pr_reviews(&self.ctx.repo, pr_number)
+            .await?;
         let live_checks = self.get_ci_checks(&head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         let approvals_met = are_required_approvals_met(
@@ -307,7 +324,7 @@ impl IssueAgentRunner {
             &head_sha,
             self.config.review.required_approvals,
             s6.merge_detail.review_decision.as_deref(),
-            &s6.reviews,
+            &reviews,
         );
         if live_ci_summary.status != CiCheckStatus::Passed || !approvals_met {
             let _ = s6.feature_worktree.cleanup();
@@ -328,7 +345,7 @@ impl IssueAgentRunner {
         let gate_decision = evaluate_human_merge_gate(
             &diff_snapshot.changed_files,
             &self.config.merge.require_human_paths,
-            &s6.merge_detail.pr.labels,
+            &live_pr.labels,
             &live_issue.labels,
         );
 
@@ -346,11 +363,46 @@ impl IssueAgentRunner {
         );
 
         let human_merge_approver = if gate_decision.requires_human_merge {
-            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
+            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &reviews)
                 .await?
         } else {
             None
         };
+        self.change_draft_state(
+            &mut s6.merge_detail.pr,
+            DraftChange::Stage6Entry,
+            &merge_corr,
+        )
+        .await?;
+        let live_pr = &s6.merge_detail.pr;
+        if live_pr.is_draft {
+            let _ = s6.feature_worktree.cleanup();
+            drop(eligibility);
+            return self
+                .escalate_pr_to_human(
+                    live_issue.number,
+                    live_pr,
+                    Stage::ConflictResolution,
+                    "pr_still_draft",
+                    &format!(
+                        "PR #{pr_number} is still a Draft PR and could not be marked Ready for review before Stage 6 handoff or merge."
+                    ),
+                    &s6.issue_budget,
+                )
+                .await
+                .map(Stage6Outcome::Completed);
+        }
+        let author_owned = pr_author.eq_ignore_ascii_case(&self.ctx.agent_login);
+        let workflows = touches_github_workflows(&diff_snapshot.changed_files);
+        if author_owned {
+            self.publish_human_gate(
+                &merge_corr,
+                &gate_decision,
+                human_merge_approver.as_deref(),
+                workflows && human_merge_approver.is_some(),
+            )
+            .await?;
+        }
         drop(eligibility);
 
         if gate_decision.requires_human_merge {
@@ -358,11 +410,9 @@ impl IssueAgentRunner {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -372,15 +422,13 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            if touches_github_workflows(&diff_snapshot.changed_files) {
+            if workflows {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -413,14 +461,21 @@ impl IssueAgentRunner {
         let merge_result = match merge_result {
             Ok(res) => res,
             Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
+                if author_owned && human_merge_approver.is_some() {
+                    self.publish_human_gate(
+                        &merge_corr,
+                        &gate_decision,
+                        human_merge_approver.as_deref(),
+                        true,
+                    )
+                    .await?;
+                }
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         &base_sha,
-                        &head_sha,
-                        &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -476,7 +531,7 @@ impl IssueAgentRunner {
                 return self
                     .escalate_pr_to_human(
                         live_issue.number,
-                        pr_number,
+                        live_pr,
                         Stage::ConflictResolution,
                         "pr_merge_failed",
                         &format!("Failed to merge PR #{pr_number}: {err}"),
@@ -641,7 +696,7 @@ impl IssueAgentRunner {
                 &diff_snapshot.diff_stat,
                 &diff_snapshot.changed_files,
                 &s6.issue_comment_entries,
-                &s6.reviews,
+                &reviews,
                 &s6.threads,
                 &s6.pr_comments,
                 &mut s6.issue_budget,

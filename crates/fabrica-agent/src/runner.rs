@@ -1,3 +1,4 @@
+use crate::draft::DraftChange;
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, AgentPortError, AgentPullRequest, AgentRuntimePort, BacklogMutationStatus,
@@ -10,8 +11,8 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
     format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, resolve_pr_title,
-    select_relevant_adr_paths, verify_sole_ownership,
+    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
+    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -25,7 +26,8 @@ use fabrica_core::convergence::{
     evaluate_active_review_claims, evaluate_peer_review_routing, filter_external_ci_checks,
     find_timed_out_pr_assignees, is_authored_pr_actionable, is_check_completed,
     is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    offline_blocking_bot_review_wait_since, summarize_check_runs,
+    offline_blocking_bot_review_wait_since, should_promote_draft_pr_in_tier1c,
+    summarize_check_runs,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -54,6 +56,7 @@ use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -259,12 +262,18 @@ pub(crate) enum LocalGateOutcome {
     },
 }
 
+pub(crate) enum LocalCheckError {
+    Cancelled,
+    Failed(&'static str, String),
+}
+
 /// Deterministic outer Issue Agent runner implementing Stages 1–7
 /// per ADRs 0002, 0003, 0004, and 0005.
 pub struct IssueAgentRunner {
     pub(crate) config: FabricaConfig,
     pub(crate) ctx: RunnerContext,
     pub(crate) ports: RunnerPorts,
+    pub(crate) checks_write: AtomicBool,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
@@ -280,6 +289,7 @@ impl IssueAgentRunner {
             config,
             ctx,
             ports,
+            checks_write: AtomicBool::new(false),
             heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
             startup_reap_done: false,
@@ -288,6 +298,12 @@ impl IssueAgentRunner {
             work_graph_capabilities: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_checks_write(mut self, granted: bool) -> Self {
+        self.checks_write = AtomicBool::new(granted);
+        self
     }
 
     #[must_use]
@@ -837,6 +853,14 @@ impl IssueAgentRunner {
         // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
         // observe a consistent snapshot without redundant fetches.
         self.refresh_config_from_origin_main().await?;
+        if self.config.checks.github_check_runs.mode
+            == fabrica_core::config::GitHubCheckRunsMode::Enforce
+            && !self.check_runs_enabled()
+        {
+            return Err(AgentError::UnsupportedCapability(
+                "Check Run enforcement requires a GitHub App with checks: write".into(),
+            ));
+        }
 
         let is_bot = self.is_bot_actor();
 
@@ -879,11 +903,21 @@ impl IssueAgentRunner {
         let mut tier1a_skipped_prs = BTreeSet::new();
 
         // ---------- Stage 1 Tier 1a: Resume interrupted peer review ----------
+        // Drafts are no longer review candidates, but can still have a claim to release.
+        let draft_peer = |pr: &AgentPullRequest| {
+            pr.is_draft
+                && pr
+                    .author
+                    .as_deref()
+                    .is_some_and(|a| !a.eq_ignore_ascii_case(&self.ctx.agent_login))
+        };
         if is_bot {
             let now = self.ports.runtime.now_utc();
             let bot_candidates: Vec<AgentPullRequest> = open_prs
                 .iter()
-                .filter(|pr| is_peer_pr_candidate_for_tier2(pr, &self.ctx.agent_login))
+                .filter(|pr| {
+                    draft_peer(pr) || is_peer_pr_candidate_for_tier2(pr, &self.ctx.agent_login)
+                })
                 .cloned()
                 .collect();
             for candidate in bot_candidates {
@@ -910,6 +944,10 @@ impl IssueAgentRunner {
                         .get_pr_uncached(&self.ctx.repo, pr_number)
                         .await?;
                     if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
+                        if draft_peer(&live_detail.pr) {
+                            self.release_peer_review_claim(pr_number, &pr_head_sha)
+                                .await;
+                        }
                         tier1a_skipped_prs.insert(pr_number);
                         continue;
                     }
@@ -938,9 +976,18 @@ impl IssueAgentRunner {
                 }
             }
         } else {
+            let assigned_draft = |pr: &AgentPullRequest| {
+                draft_peer(pr)
+                    && pr
+                        .assignees
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
+            };
             let interrupted_prs: Vec<AgentPullRequest> = open_prs
                 .iter()
-                .filter(|pr| is_interrupted_peer_review(pr, &self.ctx.agent_login))
+                .filter(|pr| {
+                    is_interrupted_peer_review(pr, &self.ctx.agent_login) || assigned_draft(pr)
+                })
                 .cloned()
                 .collect();
             for interrupted_pr in interrupted_prs {
@@ -967,6 +1014,13 @@ impl IssueAgentRunner {
                     self.emit_work_claimed_pr(&corr, 1, live_detail.pr.number, None);
                     return Box::pin(self.execute_stage4_peer_review(live_detail.pr)).await;
                 } else if !is_peer_pr_candidate_for_tier2(&live_detail.pr, &self.ctx.agent_login) {
+                    if assigned_draft(&live_detail.pr) {
+                        self.release_peer_review_claim(
+                            interrupted_pr.number,
+                            &interrupted_pr.head_sha,
+                        )
+                        .await;
+                    }
                     tier1a_skipped_prs.insert(live_detail.pr.number);
                 }
             }
@@ -1025,15 +1079,49 @@ impl IssueAgentRunner {
         // Also discover authored open PRs directly by `pr.author` in case the PR was opened
         // before a Backlog row update, resumed after restart, or unassigned during a Stage 6a
         // human-merge handoff.
-        for pr in &open_prs {
-            if pr
-                .author
+        let mut draft_checks = BTreeMap::new();
+        for pr in open_prs.iter().filter(|pr| {
+            pr.author
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&self.ctx.agent_login))
-                && let Some(issue_num) = self.resolve_pr_issue_number(pr, None).await
+        }) {
+            let issue = self.resolve_pr_issue_number(pr, None).await;
+            if let Some(issue_num) = issue
                 && !authored_candidates.contains(&issue_num)
             {
                 authored_candidates.push(issue_num);
+            }
+            // Promotion needs no issue or worktree. Recheck the live head and pause label
+            // after reading CI; GitHub's Ready mutation only accepts a node ID.
+            if pr.is_draft
+                && self.draft_lifecycle_enabled()
+                && has_any_label_ci(&pr.labels, &[LABEL_NEEDS_REVIEW])
+                && !has_any_label_ci(&pr.labels, &[LABEL_NEEDS_HUMAN])
+            {
+                let checks = self.get_ci_checks(&pr.head_sha).await?;
+                let summary = summarize_check_runs(&checks);
+                if summary.status == CiCheckStatus::Passed {
+                    let mut live = self
+                        .ports
+                        .github
+                        .get_pr_uncached(&self.ctx.repo, pr.number)
+                        .await?
+                        .pr;
+                    if live.head_sha.eq_ignore_ascii_case(&pr.head_sha)
+                        && should_promote_draft_pr_in_tier1c(
+                            &live,
+                            &self.ctx.agent_login,
+                            &summary,
+                            self.config.review.draft_pr_lifecycle,
+                        )
+                    {
+                        let mut corr = self.pr_corr(issue, pr.number, None);
+                        corr.head_sha = Some(live.head_sha.clone());
+                        self.change_draft_state(&mut live, DraftChange::CiPassed, &corr)
+                            .await?;
+                    }
+                }
+                draft_checks.insert(pr.number, checks);
             }
         }
         // Keep owned_issues immutable below for active issue count.
@@ -1053,12 +1141,19 @@ impl IssueAgentRunner {
                 continue;
             };
 
-            let checks = self.get_ci_checks(&linked_pr.head_sha).await?;
+            let checks = if let Some(checks) = draft_checks.remove(&linked_pr.number) {
+                checks
+            } else {
+                self.get_ci_checks(&linked_pr.head_sha).await?
+            };
             let ci_summary = summarize_check_runs(&checks);
 
             // Skip authored PRs still awaiting CI completion or peer review so author can service Tier 2,
             // unless an active blocking `[bot]` reviewer has exceeded the bounded claim timeout.
             if !is_authored_pr_actionable(linked_pr, &ci_summary) {
+                if linked_pr.is_draft {
+                    continue;
+                }
                 if let Some(outcome) = self
                     .try_escalate_offline_blocking_bot_reviewer(
                         issue_number,
@@ -2129,7 +2224,7 @@ impl IssueAgentRunner {
         let outcome = self
             .escalate_pr_to_human(
                 live_issue.number,
-                live_detail.pr.number,
+                &live_detail.pr,
                 Stage::Feedback,
                 "changes_requested_awaiting_reviewer",
                 &detail,
@@ -2672,7 +2767,7 @@ impl IssueAgentRunner {
         push.corr.head_sha = Some(head_sha.clone());
         let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
         let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
-        let pr_body = match format_pr_body(
+        let mut pr_body = match format_pr_body(
             issue.number,
             &trace_id,
             claimed_at,
@@ -2737,9 +2832,22 @@ impl IssueAgentRunner {
                 .await;
         }
 
+        let validation = self
+            .publish_push_checks(
+                &push.corr,
+                feature_wt.path(),
+                &issue,
+                None,
+                last_gate_result.as_ref(),
+            )
+            .await?;
+        if let Some(line) = validation {
+            pr_body = refresh_pr_validation(&pr_body, &line);
+        }
         drop(push);
         let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
         pr_open.corr.head_sha = Some(head_sha);
+        let draft = self.config.review.wait_for_ci && self.draft_lifecycle_enabled();
         let pr = match self
             .ports
             .github
@@ -2749,7 +2857,7 @@ impl IssueAgentRunner {
                 &pr_body,
                 &branch,
                 &self.ctx.default_branch,
-                false,
+                draft,
             )
             .await
         {
@@ -2772,6 +2880,14 @@ impl IssueAgentRunner {
 
         pr_open.corr.pr_number = Some(pr.number);
         let pr_corr = pr_open.corr.clone();
+        if draft && !pr.is_draft {
+            self.record_draft_unsupported(
+                &pr_corr,
+                "create_draft",
+                Some(422),
+                "GitHub rejected Draft creation; opened a Ready pull request instead.",
+            );
+        }
         self.ports
             .github
             .add_issue_labels(&self.ctx.repo, pr.number, &[LABEL_NEEDS_REVIEW.to_string()])
@@ -2858,7 +2974,6 @@ impl IssueAgentRunner {
             });
         };
 
-        let local_timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
         let mut prev_stage = initial_stage;
         let mut expected_head = match self.ports.git.current_head_sha(workdir) {
             Ok(sha) => sha,
@@ -2874,73 +2989,35 @@ impl IssueAgentRunner {
         };
 
         loop {
-            if self.ports.runtime.is_shutdown() {
-                return Ok(LocalGateOutcome::Cancelled);
-            }
-
             let cache_state = if last_gate_result.is_none() {
                 CacheState::Cold
             } else {
                 CacheState::Warm
             };
-
+            let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
+            gate_corr.pr_number = pr_number;
+            gate_corr.base_sha = Some(base_sha.to_string());
             let gate_res = match self
-                .ports
-                .local_checks
-                .run_local_check(
+                .check_local_head(
                     workdir,
                     &local_cmd,
-                    local_timeout,
+                    &expected_head,
+                    &mut gate_corr,
                     cache_state,
-                    &self.config,
+                    &mut local_flake_retries,
                 )
                 .await
             {
                 Ok(res) => res,
-                Err(err) => {
+                Err(LocalCheckError::Cancelled) => return Ok(LocalGateOutcome::Cancelled),
+                Err(LocalCheckError::Failed(code, detail)) => {
                     return Ok(LocalGateOutcome::Escalated {
                         stage: prev_stage,
-                        reason_code: "local_check_error".to_string(),
-                        detail: err.to_string(),
+                        reason_code: code.into(),
+                        detail,
                     });
                 }
             };
-
-            if gate_res.cancelled {
-                return Ok(LocalGateOutcome::Cancelled);
-            }
-
-            let observed_head = match self.ports.git.current_head_sha(workdir) {
-                Ok(sha) => sha,
-                Err(err) => {
-                    return Ok(LocalGateOutcome::Escalated {
-                        stage: prev_stage,
-                        reason_code: "local_check_error".to_string(),
-                        detail: format!(
-                            "Failed to read HEAD after local verification gate `{local_cmd}`: {err}"
-                        ),
-                    });
-                }
-            };
-            let mut gate_corr = self.issue_corr(issue.number, Some(prev_stage));
-            gate_corr.pr_number = pr_number;
-            gate_corr.base_sha = Some(base_sha.to_string());
-            gate_corr.head_sha = Some(observed_head.clone());
-            self.emit_runner_gate_completed(&gate_corr, &gate_res);
-
-            // Reject unexpected HEAD drift caused during the local check so a check command
-            // cannot mutate HEAD (e.g., to obtain unbounded flake retries or pass on a different
-            // commit than was pinned before the check ran).
-            if !observed_head.eq_ignore_ascii_case(&expected_head) {
-                return Ok(LocalGateOutcome::Escalated {
-                    stage: prev_stage,
-                    reason_code: "local_check_head_drift".to_string(),
-                    detail: format!(
-                        "Pre-push local verification gate `{local_cmd}` unexpectedly moved HEAD from `{expected_head}` to `{observed_head}`."
-                    ),
-                });
-            }
-
             last_gate_result = Some(gate_res.clone());
             if gate_res.passed {
                 return Ok(LocalGateOutcome::Passed {
@@ -2948,22 +3025,6 @@ impl IssueAgentRunner {
                     last_gate_result,
                     observed_commands,
                 });
-            }
-
-            if is_transient_local_gate_crash(&gate_res) {
-                let flake_limit = self.config.limits.max_local_flake_retries;
-                let flake_exceeded = local_flake_retries >= flake_limit;
-                self.emit_retry_checked(
-                    &gate_corr,
-                    "local_flake_retries",
-                    local_flake_retries,
-                    flake_limit,
-                    flake_exceeded,
-                );
-                if !flake_exceeded {
-                    local_flake_retries = local_flake_retries.saturating_add(1);
-                    continue;
-                }
             }
 
             let limit = self.config.limits.max_local_fix_attempts;
@@ -3134,6 +3195,65 @@ impl IssueAgentRunner {
                     }
                 }
             }
+        }
+    }
+
+    /// Run only the deterministic portion of the gate. Callers decide whether to invoke `ci_fix`.
+    pub(crate) async fn check_local_head(
+        &self,
+        workdir: &Path,
+        command: &str,
+        expected_head: &str,
+        corr: &mut CorrelationContext,
+        mut cache: CacheState,
+        retries: &mut u32,
+    ) -> Result<LocalGateCommandResult, LocalCheckError> {
+        let timeout = Duration::from_secs(self.config.checks.local_timeout_seconds);
+        let limit = self.config.limits.max_local_flake_retries;
+        loop {
+            if self.ports.runtime.is_shutdown() {
+                return Err(LocalCheckError::Cancelled);
+            }
+            let result = self
+                .ports
+                .local_checks
+                .run_local_check(workdir, command, timeout, cache, &self.config)
+                .await
+                .map_err(|err| LocalCheckError::Failed("local_check_error", err.to_string()))?;
+            if result.cancelled {
+                return Err(LocalCheckError::Cancelled);
+            }
+            let observed_head = self.ports.git.current_head_sha(workdir).map_err(|err| {
+                LocalCheckError::Failed(
+                    "local_check_error",
+                    format!("Failed to read HEAD after local verification gate `{command}`: {err}"),
+                )
+            })?;
+            corr.head_sha = Some(observed_head.clone());
+            self.emit_runner_gate_completed(corr, &result);
+            if !observed_head.eq_ignore_ascii_case(expected_head) {
+                return Err(LocalCheckError::Failed(
+                    "local_check_head_drift",
+                    format!(
+                        "Pre-push local verification gate `{command}` unexpectedly moved HEAD from `{expected_head}` to `{observed_head}`."
+                    ),
+                ));
+            }
+            if !is_transient_local_gate_crash(&result) {
+                return Ok(result);
+            }
+            self.emit_retry_checked(
+                corr,
+                "local_flake_retries",
+                *retries,
+                limit,
+                *retries >= limit,
+            );
+            if *retries >= limit {
+                return Ok(result);
+            }
+            *retries += 1;
+            cache = CacheState::Warm;
         }
     }
 
@@ -3887,6 +4007,21 @@ impl IssueAgentRunner {
         }
     }
 
+    pub(crate) async fn resolve_human_owner(
+        &self,
+        issue_number: u64,
+    ) -> Result<fabrica_core::routing::HumanOwnerResolution, AgentPortError> {
+        self.ports
+            .github
+            .resolve_human_owner(
+                &self.ctx.repo,
+                issue_number,
+                self.ctx.backlog_target.issue_number().unwrap_or(0),
+                std::slice::from_ref(&self.ctx.agent_login),
+            )
+            .await
+    }
+
     pub(crate) fn emit_escalation_triggered(
         &self,
         corr: &CorrelationContext,
@@ -3944,10 +4079,10 @@ mod tests {
         AgentIssueComment, AgentPullRequest, AssignmentEventType, BacklogScanSnapshot,
         CreatedIssue, CreatedPullRequest, DraftTransitionOutcome, EligibleBacklogItem,
         IssueAssignmentEvent, LABEL_NEEDS_TRIAGE, LABEL_REQUIRE_HUMAN_MERGE,
-        MergePullRequestResult, WorktreeLease,
+        MergePullRequestResult, ReviewRequestOutcome, WorktreeLease,
     };
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
-    use fabrica_core::config::MergeStrategy;
+    use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
     use fabrica_core::convergence::{
         AgentPullRequestDetail, CheckRunInfo, CiCheckKind, MergeOriginMainResult, PrDiffSnapshot,
         PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
@@ -4117,6 +4252,10 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        published: Vec<serde_json::Value>,
+        publish_error: Option<u16>,
+        labels_during_ci: Option<(u64, Vec<String>)>,
+        gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
@@ -4137,6 +4276,8 @@ mod tests {
         rerun_workflows: Vec<u64>,
         rerun_workflow_error: HashMap<u64, String>,
         submitted_reviews: Vec<(u64, ReviewSubmissionRequest)>,
+        review_requests: Vec<(u64, String)>,
+        review_request_result: Option<Result<ReviewRequestOutcome, AgentPortError>>,
         review_submit_outcomes: VecDeque<ReviewSubmissionOutcome>,
         thread_replies: Vec<(u64, String, String)>,
         resolved_threads: Vec<(u64, String)>,
@@ -4144,6 +4285,9 @@ mod tests {
         removed_labels: Vec<(u64, String)>,
         remove_label_error: HashMap<u64, String>,
         created_prs: Vec<(String, String, String, String, u64)>,
+        create_draft_requests: Vec<bool>,
+        draft_unsupported: bool,
+        draft_transitions: Vec<(u64, bool)>,
         updated_prs: Vec<(u64, Option<String>, Option<String>)>,
         posted_comments: Vec<(u64, String)>,
         comment_author: Option<String>,
@@ -4173,6 +4317,26 @@ mod tests {
     impl FakeGitHub {
         fn new(state: FakeGitHubState) -> Arc<Self> {
             Arc::new(Self(Mutex::new(state)))
+        }
+
+        fn set_draft(&self, node_id: Option<&str>, draft: bool) -> DraftTransitionOutcome {
+            let state = &mut *self.0.lock().unwrap();
+            let pr = state
+                .open_prs
+                .iter_mut()
+                .find(|pr| pr.node_id.as_deref() == node_id)
+                .unwrap();
+            state.draft_transitions.push((pr.number, draft));
+            if state.draft_unsupported {
+                return DraftTransitionOutcome::UnsupportedPlan {
+                    details: "Unsupported plan".into(),
+                };
+            }
+            if pr.is_draft == draft {
+                return DraftTransitionOutcome::NoOp;
+            }
+            pr.is_draft = draft;
+            DraftTransitionOutcome::Changed
         }
     }
 
@@ -4426,6 +4590,7 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 let pr_number = 100 + u64::try_from(guard.created_prs.len()).unwrap_or(0);
+                guard.create_draft_requests.push(draft);
                 guard.created_prs.push((
                     title.to_string(),
                     body.to_string(),
@@ -4436,7 +4601,7 @@ mod tests {
                 Ok(CreatedPullRequest {
                     number: pr_number,
                     node_id: None,
-                    is_draft: draft,
+                    is_draft: draft && !guard.draft_unsupported,
                     url: format!("https://github.com/example-org/example-repo/pull/{pr_number}"),
                     head_sha: "b".repeat(40),
                 })
@@ -4445,16 +4610,34 @@ mod tests {
 
         fn mark_pr_ready_for_review<'a>(
             &'a self,
-            _node_id: Option<&'a str>,
+            node_id: Option<&'a str>,
         ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
-            Box::pin(async { Ok(DraftTransitionOutcome::NoOp) })
+            Box::pin(async move { Ok(self.set_draft(node_id, false)) })
         }
 
         fn convert_pr_to_draft<'a>(
             &'a self,
-            _node_id: Option<&'a str>,
+            node_id: Option<&'a str>,
         ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
-            Box::pin(async { Ok(DraftTransitionOutcome::NoOp) })
+            Box::pin(async move { Ok(self.set_draft(node_id, true)) })
+        }
+
+        fn request_pr_reviewers<'a>(
+            &'a self,
+            _repo: &'a str,
+            pr_number: u64,
+            reviewer: &'a str,
+        ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                state
+                    .review_requests
+                    .push((pr_number, reviewer.to_string()));
+                state
+                    .review_request_result
+                    .take()
+                    .unwrap_or(Ok(ReviewRequestOutcome::Requested))
+            })
         }
 
         fn update_pull_request<'a>(
@@ -4598,7 +4781,7 @@ mod tests {
                 let outcome = guard
                     .review_submit_outcomes
                     .pop_front()
-                    .unwrap_or(ReviewSubmissionOutcome::Submitted);
+                    .unwrap_or(ReviewSubmissionOutcome::Submitted { review_id: 1 });
                 Ok(outcome)
             })
         }
@@ -4626,6 +4809,7 @@ mod tests {
                         .push(fabrica_core::convergence::PrReviewThreadComment {
                             id: format!("PRRC_reply_{}", t.comments.len() + 1),
                             database_id: None,
+                            commit_id: None,
                             author,
                             author_association: AuthorAssociation::Member,
                             body: body.to_string(),
@@ -4708,6 +4892,36 @@ mod tests {
             })
         }
 
+        fn upsert_check_run<'a>(
+            &'a self,
+            repo: &'a str,
+            request: &'a fabrica_core::check_run::CheckRunRequest<'a>,
+        ) -> BoxFuture<
+            'a,
+            Result<fabrica_core::check_run::CheckRunResult, fabrica_core::check_run::CheckRunError>,
+        > {
+            Box::pin(async move {
+                use fabrica_core::check_run::{CheckRunError, CheckRunResult};
+                let plan = request
+                    .prepare(repo, &SecretRedactor::new())
+                    .unwrap()
+                    .plan(None);
+                let mut state = self.0.lock().unwrap();
+                state.published.extend(plan.payloads);
+                if let Some(status) = state.publish_error {
+                    return Err(CheckRunError {
+                        http_status: Some(status),
+                        details: "publication denied".into(),
+                    });
+                }
+                Ok(CheckRunResult {
+                    check_run_id: 123,
+                    updated: state.published.len() > 1,
+                    annotations_count: plan.annotations_count,
+                })
+            })
+        }
+
         fn get_check_runs<'a>(
             &'a self,
             _repo: &'a str,
@@ -4717,6 +4931,20 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.check_runs_calls.push(git_ref.to_string());
+                if guard.check_runs_calls.len() == 2
+                    && let Some((number, labels)) = guard.labels_during_ci.take()
+                {
+                    if let Some(issue) = guard.issues.get_mut(&number) {
+                        issue.labels = labels;
+                    } else {
+                        guard
+                            .open_prs
+                            .iter_mut()
+                            .find(|p| p.number == number)
+                            .unwrap()
+                            .labels = labels;
+                    }
+                }
                 if let Some(seq) = guard.check_runs_results.get_mut(git_ref)
                     && let Some(next) = seq.pop_front()
                 {
@@ -4801,6 +5029,13 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.merge_pr_attempts = guard.merge_pr_attempts.saturating_add(1);
+                assert!(
+                    !guard
+                        .open_prs
+                        .iter()
+                        .any(|pr| pr.number == pr_number && pr.is_draft)
+                );
+                guard.gate_at_merge = guard.published.last().cloned();
                 if let Some(Some(err_msg)) = guard.merge_pr_errors.pop_front() {
                     return Err(AgentPortError::GitHub(err_msg));
                 }
@@ -5081,6 +5316,9 @@ mod tests {
         merge_origin_main_calls: AtomicUsize,
         merge_aborted_count: AtomicUsize,
         reconstructed_worktree_count: AtomicUsize,
+        reconstruction_paths: Mutex<VecDeque<PathBuf>>,
+        committed_messages: Mutex<Vec<String>>,
+        commit_error: Mutex<Option<String>>,
         startup_reap_calls: AtomicUsize,
         startup_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
         feature_reaped: Mutex<Vec<fabrica_core::worktree::ReapedWorktree>>,
@@ -5106,6 +5344,9 @@ mod tests {
                 merge_origin_main_calls: AtomicUsize::new(0),
                 merge_aborted_count: AtomicUsize::new(0),
                 reconstructed_worktree_count: AtomicUsize::new(0),
+                reconstruction_paths: Mutex::new(VecDeque::new()),
+                committed_messages: Mutex::new(Vec::new()),
+                commit_error: Mutex::new(None),
                 startup_reap_calls: AtomicUsize::new(0),
                 startup_reaped: Mutex::new(Vec::new()),
                 feature_reaped: Mutex::new(Vec::new()),
@@ -5215,7 +5456,13 @@ mod tests {
             self.reconstructed_worktree_count
                 .fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeWorktreeLease::new(
-                PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}")),
+                self.reconstruction_paths
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        PathBuf::from(format!("/tmp/fake-wt/reconstruct-{remote_branch}"))
+                    }),
                 "a".repeat(40),
                 Some(remote_branch.to_string()),
                 self.live_worktrees.clone(),
@@ -5238,6 +5485,29 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| "b".repeat(40)))
+        }
+
+        fn is_working_tree_clean(&self, workdir: &Path) -> Result<bool, AgentPortError> {
+            Ok(!workdir.join("untracked").exists())
+        }
+
+        fn commit_tracked_paths(
+            &self,
+            workdir: &Path,
+            paths: &[&str],
+            message: &str,
+        ) -> Result<(), AgentPortError> {
+            assert_eq!(paths, ["lib.rs"]);
+            assert_eq!(
+                std::fs::read_to_string(workdir.join(paths[0])).unwrap(),
+                "  fixed\nend\n"
+            );
+            self.committed_messages.lock().unwrap().push(message.into());
+            if let Some(error) = self.commit_error.lock().unwrap().take() {
+                return Err(AgentPortError::Git(error));
+            }
+            self.head_shas.lock().unwrap().push_back("c".repeat(40));
+            Ok(())
         }
 
         fn is_origin_main_ancestor(&self, _workdir: &Path) -> Result<bool, AgentPortError> {
@@ -5490,6 +5760,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_run_enforcement_rejects_failed_writes_and_never_publishes_self_reviews() {
+        use fabrica_core::check_run::CheckConclusion;
+        use fabrica_core::config::GitHubCheckRunsMode;
+        let github = FakeGitHub::new(FakeGitHubState {
+            publish_error: Some(403),
+            ..Default::default()
+        });
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        )
+        .with_checks_write(true);
+        let mut corr = runner.pr_corr(Some(11), 12, Some(Stage::Review));
+        corr.head_sha = Some("b".repeat(40));
+        let own = make_pr(12, 11, "AGENT-ALPHA", &"b".repeat(40), &[], &[]);
+        let peer = make_pr(12, 11, "agent-beta", &"b".repeat(40), &[], &[]);
+        runner.config.checks.github_check_runs.mode = GitHubCheckRunsMode::Off;
+        runner
+            .publish_peer_review(&corr, &peer, None, "Starting")
+            .await
+            .unwrap();
+        runner.config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        runner
+            .publish_peer_review(&corr, &own, Some(CheckConclusion::Success), "Approved")
+            .await
+            .unwrap();
+        assert_eq!(github.0.lock().unwrap().published.len(), 0);
+        assert!(
+            runner
+                .publish_peer_review(&corr, &peer, None, "Starting")
+                .await
+                .is_err()
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "check_run.publish_failed"
+                    && e.fields["mode"] == "enforce"
+                    && e.fields["degraded_to_fallback"] == false)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_check_runs_link_validation_and_latch_permission_failures() {
+        for error in [None, Some(403), Some(404), Some(501), Some(503)] {
+            let github = FakeGitHub::new(FakeGitHubState {
+                issues: HashMap::from([(
+                    11,
+                    base_issue(11, &["agent-alpha"], &["require-human-merge"]),
+                )]),
+                publish_error: error,
+                ..Default::default()
+            });
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                ready_and_impl_stage_runner(),
+                FakeLocalChecks::new(vec![gate_result(
+                    true,
+                    0,
+                    "::warning file=src/lib.rs,line=3::check this",
+                )]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            )
+            .with_checks_write(true);
+            assert!(matches!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PrOpened { .. }
+            ));
+            let state = github.0.lock().unwrap();
+            let body = &state.created_prs[0].1;
+            assert!(body.contains("<!-- fabrica:trace"));
+            assert!(body.contains("Closes #11"));
+            assert_eq!(body.contains("/runs/123"), error.is_none());
+            assert_eq!(
+                state.published.len(),
+                if matches!(error, Some(403 | 404 | 501)) {
+                    1
+                } else {
+                    2
+                }
+            );
+            let local = &state.published[0];
+            assert_eq!(local["name"], "fabrica/local-check");
+            assert_eq!(local["conclusion"], "success");
+            assert_eq!(local["head_sha"], "b".repeat(40));
+            assert_eq!(local["output"]["annotations"][0]["message"], "check this");
+            assert!(
+                local["external_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("fabrica:v1:local-check:11:")
+            );
+            assert!(state.published.iter().all(|p| p.get("actions").is_none()));
+            if let Some(status) = error {
+                assert!(
+                    telemetry
+                        .events()
+                        .iter()
+                        .any(|e| e.event == "check_run.publish_failed"
+                            && e.fields["http_status"] == status
+                            && e.fields["degraded_to_fallback"] == true)
+                );
+            } else {
+                assert_eq!(state.published[1]["name"], "fabrica/human-merge-gate");
+                assert_eq!(state.published[1]["conclusion"], "action_required");
+                assert!(telemetry.events().iter().any(
+                    |e| e.event == "check_run.published" && e.fields["annotations_count"] == 1
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn happy_path_claims_assesses_implements_verifies_pushes_opens_pr_and_updates_backlog() {
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
@@ -5603,6 +5999,7 @@ mod tests {
 
         let gh_guard = github.0.lock().unwrap();
         assert_eq!(gh_guard.created_prs.len(), 1);
+        assert_eq!(gh_guard.create_draft_requests, [true]);
         let (pr_title, pr_body, head, base, pr_num) = &gh_guard.created_prs[0];
         assert_eq!(pr_title, "feat(agent): implement runner");
         assert_eq!(head, "issue/11-implement-feature-11");
@@ -6580,6 +6977,14 @@ mod tests {
             node_id: Option<&'a str>,
         ) -> BoxFuture<'a, Result<DraftTransitionOutcome, AgentPortError>> {
             self.inner.convert_pr_to_draft(node_id)
+        }
+        fn request_pr_reviewers<'a>(
+            &'a self,
+            repo: &'a str,
+            pr_number: u64,
+            reviewer: &'a str,
+        ) -> BoxFuture<'a, Result<ReviewRequestOutcome, AgentPortError>> {
+            self.inner.request_pr_reviewers(repo, pr_number, reviewer)
         }
         fn update_pull_request<'a>(
             &'a self,
@@ -7782,7 +8187,7 @@ mod tests {
     ) -> AgentPullRequest {
         AgentPullRequest {
             number,
-            node_id: None,
+            node_id: Some(format!("PR_{number}")),
             is_draft: false,
             title: format!("feat: resolve #{issue_number}"),
             body: format!("Summary\n\nCloses #{issue_number}"),
@@ -7796,6 +8201,214 @@ mod tests {
             labels: labels.iter().map(|s| (*s).to_string()).collect(),
             assignees: assignees.iter().map(|s| (*s).to_string()).collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn tier1a_releases_draft_peer_claims_for_users_and_bots() {
+        let sha = "a".repeat(40);
+        for login in ["agent-alpha", "agent-alpha[bot]"] {
+            let mut peer = make_pr(50, 10, "agent-beta", &sha, &[LABEL_NEEDS_REVIEW], &[]);
+            peer.is_draft = true;
+            let mut state = FakeGitHubState::default();
+            if is_bot_login(login) {
+                let claim = ReviewClaimMarker {
+                    agent: login.into(),
+                    sha: sha.clone(),
+                    state: ReviewClaimState::Claimed,
+                };
+                state.pr_conversation_comments.insert(
+                    50,
+                    vec![PrConversationComment {
+                        id: "claim".into(),
+                        author_login: login.into(),
+                        author_user_type: None,
+                        author_association: AuthorAssociation::Member,
+                        created_at: Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap(),
+                        body: claim.format_comment_line().unwrap(),
+                    }],
+                );
+            } else {
+                peer.assignees.push(login.into());
+            }
+            state.open_prs.push(peer);
+            let github = FakeGitHub::new(state);
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            );
+            runner.ctx.agent_login = login.into();
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.open_prs[0].assignees, Vec::<String>::new());
+            assert_eq!(
+                state
+                    .posted_comments
+                    .iter()
+                    .any(|(n, body)| *n == 50 && body.contains("state=released")),
+                is_bot_login(login)
+            );
+            assert_eq!(state.submitted_reviews.len(), 0);
+            assert_eq!(state.draft_transitions, []);
+        }
+    }
+
+    #[tokio::test]
+    async fn tier1c_promotes_only_current_green_drafts_without_a_worktree() {
+        let sha = "a".repeat(40);
+        let mut state = FakeGitHubState::default();
+        for number in 50..=53 {
+            let mut pr = make_pr(
+                number,
+                number - 40,
+                "agent-alpha",
+                &sha,
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            );
+            pr.is_draft = true;
+            if number == 51 {
+                pr.labels.push(LABEL_NEEDS_HUMAN.into());
+            } else if number == 52 {
+                pr.head_sha = "b".repeat(40);
+            }
+            state.open_prs.push(pr);
+        }
+        state.check_runs.insert(
+            sha.clone(),
+            vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+        );
+        state.check_runs.insert(
+            "b".repeat(40),
+            vec![make_check(2, "CI", "in_progress", None, Some(2))],
+        );
+        state
+            .pr_head_sha_on_get
+            .insert(53, VecDeque::from(["c".repeat(40)]));
+        let github = FakeGitHub::new(state);
+        let git = FakeGitWorkspace::new();
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+        runner.config.review.draft_pr_lifecycle = false;
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        assert_eq!(github.0.lock().unwrap().draft_transitions, []);
+        runner.config.review.draft_pr_lifecycle = true;
+        assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, [(50, false)]);
+        assert_eq!(state.open_prs[0].labels, [LABEL_NEEDS_REVIEW]);
+        assert_eq!(git.reconstructed_worktree_count.load(Ordering::SeqCst), 0);
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::PR_DRAFT_STATE_CHANGED
+                    && e.fields["reason"] == "ci_passed"
+                    && e.head_sha.as_ref() == Some(&sha))
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_unsupported_skips_later_promotions_and_warns_once() {
+        let mut pr = make_pr(
+            50,
+            10,
+            "agent-alpha",
+            &"a".repeat(40),
+            &[LABEL_NEEDS_REVIEW],
+            &[],
+        );
+        pr.is_draft = true;
+        let github = FakeGitHub::new(FakeGitHubState {
+            draft_unsupported: true,
+            open_prs: vec![pr],
+            ..Default::default()
+        });
+        let telemetry = RecordingTelemetry::new();
+        for _ in 0..2 {
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            runner.ctx.repo = "example-org/unsupported-promotions".into();
+            assert_eq!(runner.run_once().await.unwrap(), CycleOutcome::Idle);
+        }
+        assert_eq!(github.0.lock().unwrap().draft_transitions, [(50, false)]);
+        let events = telemetry.events();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == events::PR_DRAFT_UNSUPPORTED)
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level, LogLevel::Warn);
+        assert_eq!(warnings[0].fields["operation"], "mark_ready");
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.event == events::PR_DRAFT_STATE_CHANGED)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_draft_creation_obeys_review_settings_and_caches_ready_fallback() {
+        let mut state = FakeGitHubState {
+            draft_unsupported: true,
+            ..Default::default()
+        };
+        state
+            .issues
+            .insert(11, base_issue(11, &["agent-alpha"], &[]));
+        let github = FakeGitHub::new(state);
+        let telemetry = RecordingTelemetry::new();
+        for (enabled, wait) in [(false, true), (true, false), (true, true), (true, true)] {
+            let mut cfg = FabricaConfig::default();
+            cfg.review.draft_pr_lifecycle = enabled;
+            cfg.review.wait_for_ci = wait;
+            let mut runner = make_runner(
+                cfg,
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                ready_and_impl_stage_runner(),
+                FakeLocalChecks::new(vec![gate_result(true, 0, "")]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            runner.ctx.repo = "example-org/unsupported-creation".into();
+            runner.run_once().await.unwrap();
+        }
+        assert_eq!(
+            github.0.lock().unwrap().create_draft_requests,
+            [false, false, true, false]
+        );
+        let events = telemetry.events();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|e| e.event == events::PR_DRAFT_UNSUPPORTED)
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].fields["operation"], "create_draft");
+        assert_eq!(warnings[0].fields["status_code"], 422);
     }
 
     #[tokio::test]
@@ -7851,7 +8464,7 @@ mod tests {
             ReviewSubmissionOutcome::UnprocessableEntity {
                 message: "Line not in diff".to_string(),
             },
-            ReviewSubmissionOutcome::Submitted,
+            ReviewSubmissionOutcome::Submitted { review_id: 1 },
         ]);
 
         let github = FakeGitHub::new(gh_state);
@@ -7884,6 +8497,7 @@ mod tests {
                         side: DiffSide::Right,
                         comment: "Consider doc comment.".to_string(),
                         suggestion: None,
+                        suggested_code: None,
                     }],
                 }),
                 0.5,
@@ -8017,6 +8631,7 @@ mod tests {
                             side: DiffSide::Right,
                             comment: "Handle edge case.".to_string(),
                             suggestion: None,
+                            suggested_code: None,
                         }],
                     }),
                     0.3,
@@ -10792,6 +11407,7 @@ mod tests {
             RecordingTelemetry::new(),
         );
         carlos.ctx.agent_login = "agent-carlos[bot]".to_string();
+        carlos = carlos.with_checks_write(true);
 
         // Even under required_approvals == 1, Carlos approving must preserve needs-review while
         // Alejandro[bot] still holds an active CHANGES_REQUESTED review.
@@ -10805,6 +11421,7 @@ mod tests {
             }
         );
         let guard = github.0.lock().unwrap();
+        assert_eq!(guard.published[1]["conclusion"], "success");
         let pr86 = guard.open_prs.iter().find(|p| p.number == 86).unwrap();
         assert!(
             pr86.labels
@@ -10900,12 +11517,16 @@ mod tests {
                 id: "PRRT_PRIOR_1".to_string(),
                 is_resolved: true,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(2),
                 comments: vec![
                     fabrica_core::convergence::PrReviewThreadComment {
                         id: "PRRC_1".to_string(),
                         database_id: Some(1),
+                        commit_id: None,
                         author: "agent-gamma".to_string(),
                         author_association: AuthorAssociation::Member,
                         body: "Prior round: guard empty input.".to_string(),
@@ -10914,6 +11535,7 @@ mod tests {
                     fabrica_core::convergence::PrReviewThreadComment {
                         id: "PRRC_2".to_string(),
                         database_id: Some(2),
+                        commit_id: None,
                         author: "agent-beta".to_string(),
                         author_association: AuthorAssociation::Member,
                         body: "**Implemented**: added empty-input check.".to_string(),
@@ -10926,7 +11548,7 @@ mod tests {
             ReviewSubmissionOutcome::UnprocessableEntity {
                 message: "Line not in diff".to_string(),
             },
-            ReviewSubmissionOutcome::Submitted,
+            ReviewSubmissionOutcome::Submitted { review_id: 2 },
         ]);
 
         let github = FakeGitHub::new(gh_state);
@@ -10962,6 +11584,7 @@ mod tests {
                         side: DiffSide::Right,
                         comment: "Regression on nil path.".to_string(),
                         suggestion: None,
+                        suggested_code: None,
                     }],
                 }),
                 0.4,
@@ -10986,7 +11609,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -11016,6 +11640,20 @@ mod tests {
         assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
         assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
         assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
+        assert_eq!(guard.published.len(), 2);
+        assert_eq!(guard.published[0]["status"], "in_progress");
+        assert_eq!(guard.published[1]["conclusion"], "failure");
+        assert!(
+            guard.published[1]["output"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("#pullrequestreview-2")
+        );
+        for run in &guard.published {
+            assert_eq!(run["name"], "fabrica/peer-review");
+            assert_eq!(run["head_sha"], sha_green);
+            assert!(run["output"].get("annotations").is_none());
+        }
     }
 
     #[tokio::test]
@@ -11063,13 +11701,15 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
-        );
+        )
+        .with_checks_write(true);
         assert!(matches!(
             runner.run_once().await.unwrap(),
             CycleOutcome::PeerReviewDiscardedStale { .. }
         ));
         let state = github.0.lock().unwrap();
         assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.published[1]["conclusion"], "cancelled");
         assert_eq!(state.open_prs[0].assignees.len(), 0);
         assert!(
             state.open_prs[0]
@@ -11153,7 +11793,10 @@ mod tests {
         }
 
         // Case B: terminal Stage 4 failure posts review_failure marker and escalates once max_review_failures reached
-        let mut gh_b = FakeGitHubState::default();
+        let mut gh_b = FakeGitHubState {
+            human_owner: Some("owner".to_string()),
+            ..Default::default()
+        };
         gh_b.issues.insert(12, base_issue(12, &["agent-beta"], &[]));
         gh_b.open_prs = vec![make_pr(
             61,
@@ -11232,6 +11875,12 @@ mod tests {
         assert_eq!(git_b.live_worktree_count(), 0);
         let gb = github_b.0.lock().unwrap();
         assert_eq!(gb.submitted_reviews.len(), 0);
+        assert_eq!(gb.review_requests, [(61, "owner".to_string())]);
+        assert!(telemetry_b.events().iter().any(|e| {
+            e.event == events::PR_REVIEW_REQUESTED
+                && e.fields["context"] == "stage4_escalation"
+                && e.fields["reviewer"] == "owner"
+        }));
         assert!(
             gb.posted_comments
                 .iter()
@@ -11247,6 +11896,341 @@ mod tests {
                 .iter()
                 .any(|e| e.event == events::ESCALATION_TRIGGERED)
         );
+    }
+
+    fn suggestion_state() -> FakeGitHubState {
+        let sha = "b".repeat(40);
+        let marker = fabrica_core::marker::format_suggestion_marker(&sha, 1, 2, "  fixed").unwrap();
+        let mut state = FakeGitHubState::default();
+        state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        state
+            .open_prs
+            .push(make_pr(70, 12, "agent-alpha", &sha, &[], &[]));
+        state.pr_reviews.insert(
+            70,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".into(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".into(),
+                commit_id: Some(sha.clone()),
+                body: "Please fix inline.".into(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 50, 0).unwrap()),
+            }],
+        );
+        state.pr_review_threads.insert(
+            70,
+            vec![PrReviewThread {
+                id: "thread".into(),
+                is_resolved: false,
+                is_outdated: false,
+                path: Some("lib.rs".into()),
+                start_line: Some(1),
+                line: Some(2),
+                diff_side: Some(DiffSide::Right),
+                start_diff_side: Some(DiffSide::Right),
+                comments: vec![fabrica_core::convergence::PrReviewThreadComment {
+                    id: "comment".into(),
+                    database_id: Some(1),
+                    commit_id: Some(sha),
+                    author: "agent-beta".into(),
+                    author_association: AuthorAssociation::Member,
+                    body: format!("{marker}\n```suggestion\n  fixed\n```"),
+                    created_at: None,
+                }],
+            }],
+        );
+        state
+    }
+
+    fn suggestion_runner(
+        github: Arc<FakeGitHub>,
+        git: Arc<FakeGitWorkspace>,
+        stages: Arc<FakeStageRunner>,
+        checks: Arc<FakeLocalChecks>,
+        telemetry: Arc<RecordingTelemetry>,
+    ) -> IssueAgentRunner {
+        let mut config = FabricaConfig::default();
+        config.agents.trusted_logins.push("agent-beta".into());
+        config.limits.max_local_flake_retries = 1;
+        make_runner(
+            config,
+            github,
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            git,
+            stages,
+            checks,
+            FakeRuntime::new(),
+            telemetry,
+        )
+    }
+
+    #[tokio::test]
+    async fn stage5a_suggestions_commit_once_without_copilot_and_count_the_round() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "old\nlines\nend\n").unwrap();
+        let git = FakeGitWorkspace::new();
+        git.reconstruction_paths
+            .lock()
+            .unwrap()
+            .push_back(dir.path().to_owned());
+        let github = FakeGitHub::new(suggestion_state());
+        let checks =
+            FakeLocalChecks::new(vec![gate_result(false, 139, ""), gate_result(true, 0, "")]);
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = suggestion_runner(
+            github.clone(),
+            git.clone(),
+            FakeStageRunner::new(vec![]),
+            checks.clone(),
+            telemetry.clone(),
+        );
+        let new_head = "c".repeat(40);
+        assert_eq!(
+            runner.run_once().await.unwrap(),
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 70,
+                head_sha: new_head.clone()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            "  fixed\nend\n"
+        );
+        assert_eq!(checks.calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            *git.committed_messages.lock().unwrap(),
+            ["fix(review): apply peer review suggestion(s) on PR #70"]
+        );
+        assert_eq!(*git.pushed_branches.lock().unwrap(), ["issue/12-work"]);
+        let state = github.0.lock().unwrap();
+        assert_eq!(state.draft_transitions, [(70, true)]);
+        assert!(
+            state.open_prs[0]
+                .labels
+                .iter()
+                .any(|l| l == LABEL_NEEDS_REVIEW)
+        );
+        assert!(state.thread_replies[0].2.contains(&new_head));
+        assert_eq!(state.resolved_threads, [(70, "thread".into())]);
+        let attempts = evaluate_pr_attempt_counts(
+            "agent-alpha",
+            &new_head,
+            &state.pr_conversation_comments[&70],
+            &[],
+            &[],
+            &runner.config.trusted_actor_policy("agent-alpha"),
+        );
+        assert_eq!(attempts.counts.feedback_attempts, 1);
+        assert!(attempts.counts.cumulative_credits.abs() < f64::EPSILON);
+        assert!(
+            state
+                .posted_comments
+                .iter()
+                .any(|(_, body)| body.contains(&format!(
+                    "type=feedback count=1 head={new_head} from={}",
+                    "b".repeat(40)
+                )))
+        );
+        let events = telemetry.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_SUGGESTIONS_AUTO_APPLIED
+                    && e.fields["applied_count"] == 1
+                    && e.fields["commit_sha"] == new_head)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == events::FEEDBACK_COMPLETED && e.fields["auto_applied"] == true)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage5a_suggestions_fall_back_with_hints_and_only_recreate_after_mutation() {
+        for case in [
+            "disabled",
+            "unconfigured",
+            "human",
+            "human_review",
+            "reserved",
+            "stale",
+            "tampered",
+            "folded",
+            "overlap",
+            "check",
+            "commit",
+            "dirty",
+            "mismatch",
+        ] {
+            let mut state = suggestion_state();
+            let threads = state.pr_review_threads.get_mut(&70).unwrap();
+            let comment = &mut threads[0].comments[0];
+            let review = &mut state.pr_reviews.get_mut(&70).unwrap()[0];
+            match case {
+                "human" => {
+                    comment.author = "maintainer".into();
+                    state.write_permission_users.insert(comment.author.clone());
+                }
+                "human_review" => review.author = "maintainer".into(),
+                "stale" => comment.body = comment.body.replace(&"b".repeat(40), &"a".repeat(40)),
+                "tampered" => {
+                    let hash = comment.body.find("sha256=").unwrap() + "sha256=".len();
+                    comment
+                        .body
+                        .replace_range(hash..hash + 16, "0000000000000000");
+                }
+                "folded" => review.body.push_str("\n\n## Findings\n\nAnother issue."),
+                "overlap" => {
+                    let mut other = threads[0].clone();
+                    other.id = "other".into();
+                    threads.push(other);
+                }
+                _ => {}
+            }
+            let original = tempfile::tempdir().unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            for dir in [&original, &fresh] {
+                std::fs::write(dir.path().join("lib.rs"), "old\nlines\nend\n").unwrap();
+            }
+            if case == "dirty" {
+                std::fs::write(fresh.path().join("untracked"), "").unwrap();
+            }
+            let git = FakeGitWorkspace::new();
+            git.reconstruction_paths
+                .lock()
+                .unwrap()
+                .extend([original.path().to_owned(), fresh.path().to_owned()]);
+            if case == "mismatch" {
+                *git.head_shas.lock().unwrap() =
+                    VecDeque::from(["b".repeat(40), "b".repeat(40), "d".repeat(40)]);
+            }
+            if case == "commit" {
+                *git.commit_error.lock().unwrap() = Some("commit failed".into());
+            }
+            let mutated = matches!(case, "check" | "commit" | "dirty" | "mismatch");
+            let expected = if mutated {
+                fresh.path()
+            } else {
+                original.path()
+            }
+            .to_owned();
+            let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
+                assert_eq!(req.stage, Stage::Feedback);
+                assert_eq!(req.workdir, expected);
+                assert_eq!(
+                    std::fs::read_to_string(req.workdir.join("lib.rs")).unwrap(),
+                    "old\nlines\nend\n"
+                );
+                assert!(req.rendered_prompt.contains("lib.rs:1-2, side=RIGHT"));
+                assert!(req.rendered_prompt.contains("```suggestion\n  fixed\n```"));
+                Ok(ok_stage_result(
+                    StageOutput::Feedback(FeedbackOutput {
+                        schema_version: 1,
+                        stage: Stage::Feedback,
+                        summary: "Deferred".into(),
+                        status: FeedbackStatus::Addressed,
+                        dispositions: req
+                            .validation_ctx
+                            .expected_unresolved_thread_ids
+                            .iter()
+                            .map(|id| FeedbackDisposition {
+                                thread_id: id.clone(),
+                                action: DispositionAction::Deferred,
+                                rationale: "Later".into(),
+                                commit_sha: None,
+                            })
+                            .collect(),
+                        commits_created: false,
+                        pr_title: None,
+                        pr_summary_bullets: None,
+                        blocking_reason: None,
+                    }),
+                    0.5,
+                ))
+            })]);
+            let checks = FakeLocalChecks::new(vec![if case == "commit" {
+                gate_result(true, 0, "")
+            } else {
+                gate_result(false, 1, "failed")
+            }]);
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = suggestion_runner(
+                FakeGitHub::new(state),
+                git.clone(),
+                stages.clone(),
+                checks.clone(),
+                telemetry.clone(),
+            );
+            match case {
+                "reserved" => runner.config.merge.require_human_paths = vec!["*.rs".into()],
+                "disabled" => runner.config.review.auto_apply_peer_suggestions = false,
+                "unconfigured" => runner.config.checks.local_command = None,
+                _ => {}
+            }
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(git.live_worktree_count(), 0);
+            assert_eq!(
+                git.reconstructed_worktree_count.load(Ordering::SeqCst),
+                1 + usize::from(mutated),
+                "{case}"
+            );
+            assert_eq!(
+                checks.calls.lock().unwrap().len(),
+                usize::from(mutated),
+                "{case}"
+            );
+            assert!(git.pushed_branches.lock().unwrap().is_empty());
+            let events = telemetry.events();
+            if matches!(case, "dirty" | "mismatch") {
+                assert_eq!(
+                    outcome,
+                    CycleOutcome::Escalated {
+                        issue_number: 12,
+                        reason_code: if case == "dirty" {
+                            "worktree_dirty_after_reset"
+                        } else {
+                            "worktree_head_mismatch"
+                        }
+                        .into()
+                    }
+                );
+                assert!(stages.invoked_stages.lock().unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(outcome, CycleOutcome::PrAwaitingReview { .. }),
+                    "{case}: {outcome:?}"
+                );
+                assert!(
+                    events.iter().any(|e| e.event == events::FEEDBACK_COMPLETED
+                        && e.fields["auto_applied"] == false)
+                );
+                let fallback = events
+                    .iter()
+                    .find(|e| e.event == events::FEEDBACK_SUGGESTIONS_FAST_PATH_FALLBACK)
+                    .unwrap();
+                if mutated {
+                    assert_eq!(
+                        fallback.fields["reason_code"],
+                        if case == "commit" {
+                            "commit_failed"
+                        } else {
+                            "local_check_failed"
+                        }
+                    );
+                }
+            }
+            if matches!(case, "human" | "stale" | "tampered") {
+                assert!(
+                    events.iter().any(|e| e.event == events::MARKER_REJECTED),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -11280,6 +12264,9 @@ mod tests {
                     id: "PRRT_1".to_string(),
                     is_resolved: false,
                     is_outdated: false,
+                    start_line: None,
+                    diff_side: None,
+                    start_diff_side: None,
                     path: Some("src/lib.rs".to_string()),
                     line: Some(10),
                     comments: vec![],
@@ -11288,6 +12275,9 @@ mod tests {
                     id: "PRRT_2".to_string(),
                     is_resolved: false,
                     is_outdated: false,
+                    start_line: None,
+                    diff_side: None,
+                    start_diff_side: None,
                     path: Some("src/lib.rs".to_string()),
                     line: Some(20),
                     comments: vec![],
@@ -11308,8 +12298,10 @@ mod tests {
         let runtime = FakeRuntime::ticking();
         let clock = runtime.clone();
         let sink = telemetry.clone();
+        let feedback_github = github.clone();
         let stages = FakeStageRunner::new(vec![Box::new(move |_, req, _| {
             assert_eq!(req.stage, Stage::Feedback);
+            assert!(feedback_github.0.lock().unwrap().open_prs[0].is_draft);
             record_copilot(&clock, &sink, req);
             assert_eq!(
                 req.validation_ctx.expected_unresolved_thread_ids,
@@ -11373,8 +12365,10 @@ mod tests {
             local_checks,
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
+        runner.config.review.wait_for_ci = false;
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
             outcome,
@@ -11406,6 +12400,18 @@ mod tests {
                 .all(|t| t.is_resolved)
         );
         let pr70 = guard.open_prs.iter().find(|p| p.number == 70).unwrap();
+        assert_eq!(guard.draft_transitions, [(70, true), (70, false)]);
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == events::PR_DRAFT_STATE_CHANGED
+                    && e.fields["reason"] == "stage5_push_no_ci_wait"
+                    && e.head_sha.as_ref() == Some(&sha_after))
+        );
+        assert!(pr70.body.contains("/runs/123"));
+        assert_eq!(guard.published[0]["head_sha"], sha_after);
+        assert_eq!(guard.published[1]["conclusion"], "skipped");
         assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(
             guard
@@ -11493,11 +12499,15 @@ mod tests {
                 id: "PRRT_LOOP_3".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(15),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "PRRC_LOOP_3".to_string(),
                     database_id: Some(3),
+                    commit_id: None,
                     author: "human-reviewer".to_string(),
                     author_association: AuthorAssociation::Owner,
                     body: "Another optional tweak.".to_string(),
@@ -11597,11 +12607,15 @@ mod tests {
                 id: "PRRT_1".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "PRRC_1".to_string(),
                     database_id: Some(1),
+                    commit_id: None,
                     author: "fabrica-beatriz[bot]".to_string(),
                     author_association: AuthorAssociation::Member,
                     body: "Please handle empty input".to_string(),
@@ -11919,11 +12933,15 @@ mod tests {
                 id: "PRRT_INLINE_1".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "PRRC_1".to_string(),
                     database_id: Some(1),
+                    commit_id: None,
                     author: "agent-beta".to_string(),
                     author_association: AuthorAssociation::Member,
                     body: "Handle zero-length input.".to_string(),
@@ -12072,11 +13090,15 @@ mod tests {
                 id: "PRRT_A_1".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(14),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "PRRC_A_1".to_string(),
                     database_id: Some(2),
+                    commit_id: None,
                     author: "agent-beta".to_string(),
                     author_association: AuthorAssociation::Member,
                     body: "Avoid unwrap here.".to_string(),
@@ -12808,12 +13830,16 @@ mod tests {
                 id: "PRRT_REPLIED".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![
                     fabrica_core::convergence::PrReviewThreadComment {
                         id: "PRRC_1".to_string(),
                         database_id: Some(10),
+                        commit_id: None,
                         author: "human-reviewer".to_string(),
                         author_association: AuthorAssociation::Owner,
                         body: "Please clarify this check.".to_string(),
@@ -12822,6 +13848,7 @@ mod tests {
                     fabrica_core::convergence::PrReviewThreadComment {
                         id: "PRRC_2".to_string(),
                         database_id: Some(11),
+                        commit_id: None,
                         author: "agent-alpha".to_string(),
                         author_association: AuthorAssociation::Member,
                         body: "Clarified in latest commit.".to_string(),
@@ -12951,11 +13978,15 @@ mod tests {
                 id: "PRRT_RESOLVED".to_string(),
                 is_resolved: true,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(25),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "PRRC_3".to_string(),
                     database_id: Some(12),
+                    commit_id: None,
                     author: "human-reviewer".to_string(),
                     author_association: AuthorAssociation::Owner,
                     body: "Fixed inline.".to_string(),
@@ -13119,6 +14150,104 @@ mod tests {
         let pr74 = guard.open_prs.iter().find(|p| p.number == 74).unwrap();
         assert!(pr74.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(!pr74.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+    }
+
+    #[tokio::test]
+    async fn stage5a_no_commit_changes_requested_with_wait_for_ci_false_promotes_draft_back_to_ready()
+     {
+        let sha_cur = "b".repeat(40);
+
+        let mut gh_state = FakeGitHubState::default();
+        gh_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        gh_state.open_prs = vec![make_pr(75, 12, "agent-alpha", &sha_cur, &[], &[])];
+        gh_state.pr_reviews.insert(
+            75,
+            vec![PrReview {
+                id: 402,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "CHANGES_REQUESTED".to_string(),
+                commit_id: Some(sha_cur.clone()),
+                body: "Consider refactoring".to_string(),
+                submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 11, 0, 0).unwrap()),
+            }],
+        );
+
+        let github = FakeGitHub::new(gh_state);
+        let git = FakeGitWorkspace::new();
+        *git.head_shas.lock().unwrap() =
+            VecDeque::from([sha_cur.clone(), sha_cur.clone(), sha_cur.clone()]);
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Feedback);
+            Ok(ok_stage_result(
+                StageOutput::Feedback(FeedbackOutput {
+                    schema_version: 1,
+                    stage: Stage::Feedback,
+                    summary: "Declined optional refactor.".to_string(),
+                    status: FeedbackStatus::Addressed,
+                    dispositions: vec![FeedbackDisposition {
+                        thread_id: "review:402".to_string(),
+                        action: DispositionAction::Declined,
+                        rationale: "Out of scope for this bug fix.".to_string(),
+                        commit_sha: None,
+                    }],
+                    commits_created: false,
+                    pr_title: None,
+                    pr_summary_bullets: None,
+                    blocking_reason: None,
+                }),
+                0.2,
+            ))
+        })]);
+
+        let telemetry = RecordingTelemetry::new();
+        let mut cfg = FabricaConfig::default();
+        cfg.review.draft_pr_lifecycle = true;
+        cfg.review.wait_for_ci = false;
+        let mut runner = make_runner(
+            cfg,
+            github.clone(),
+            FakeBacklog::new(
+                BacklogScanSnapshot {
+                    active_owner_count: 1,
+                    active_owner_issues: BTreeSet::from([12]),
+                    eligible_items: vec![],
+                    closed_items: vec![],
+                    malformed_row_count: 0,
+                },
+                vec![],
+            ),
+            git.clone(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        );
+
+        let outcome = runner.run_once().await.unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 75,
+                head_sha: sha_cur,
+            }
+        );
+        let guard = github.0.lock().unwrap();
+        let pr75 = guard.open_prs.iter().find(|p| p.number == 75).unwrap();
+        assert!(pr75.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
+        assert!(!pr75.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+        assert!(
+            !pr75.is_draft,
+            "PR must be promoted back to Ready when wait_for_ci is false"
+        );
+        assert_eq!(guard.draft_transitions, [(75, true), (75, false)]);
+        assert!(telemetry.events().iter().any(|e| {
+            e.event == events::PR_DRAFT_STATE_CHANGED
+                && e.fields["reason"] == "stage5_push_no_ci_wait"
+        }));
     }
 
     #[tokio::test]
@@ -13286,11 +14415,15 @@ mod tests {
                 id: "PRRT_meta".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("docs/adrs/0014.md".to_string()),
                 line: Some(1),
                 comments: vec![fabrica_core::convergence::PrReviewThreadComment {
                     id: "c1".to_string(),
                     database_id: Some(1),
+                    commit_id: None,
                     author: "agent-beta".to_string(),
                     author_association: AuthorAssociation::Member,
                     body: "Please update the PR title and summary bullets after trimming scope."
@@ -13426,6 +14559,7 @@ mod tests {
         assert_eq!(guard.thread_replies.len(), 1);
         assert_eq!(guard.resolved_threads, vec![(76, "PRRT_meta".to_string())]);
         let pr76 = guard.open_prs.iter().find(|p| p.number == 76).unwrap();
+        assert_eq!(guard.draft_transitions, []);
         assert!(!pr76.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
     }
 
@@ -13663,7 +14797,7 @@ mod tests {
         let sha_fixed = "d".repeat(40);
 
         // 1. pr_regression -> fetches failed logs, runs ci_fix, local gate, pushes, posts ci_fix attempt marker
-        {
+        for advances_head in [true, false] {
             let mut gh_state = FakeGitHubState::default();
             gh_state
                 .issues
@@ -13702,11 +14836,12 @@ mod tests {
 
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
+            let post_fix = if advances_head { &sha_fixed } else { &sha_fail };
             *git.head_shas.lock().unwrap() = VecDeque::from([
                 sha_fail.clone(),
-                sha_fixed.clone(),
-                sha_fixed.clone(),
-                sha_fixed.clone(),
+                post_fix.clone(),
+                post_fix.clone(),
+                post_fix.clone(),
             ]);
             let telemetry = RecordingTelemetry::new();
             let runtime = FakeRuntime::ticking();
@@ -13754,6 +14889,18 @@ mod tests {
                 telemetry.clone(),
             );
             let outcome = runner.run_once().await.unwrap();
+            if !advances_head {
+                assert_eq!(
+                    outcome,
+                    CycleOutcome::Escalated {
+                        issue_number: 12,
+                        reason_code: "ci_fix_no_commit".into(),
+                    }
+                );
+                assert_eq!(git.pushed_branches.lock().unwrap().len(), 0);
+                assert_eq!(github.0.lock().unwrap().draft_transitions, []);
+                continue;
+            }
             assert_eq!(
                 outcome,
                 CycleOutcome::PrAwaitingReview {
@@ -13763,6 +14910,7 @@ mod tests {
                 }
             );
             let guard = github.0.lock().unwrap();
+            assert_eq!(guard.draft_transitions, [(80, true)]);
             assert!(guard.posted_comments.iter().any(|(n, c)| {
                 *n == 80 && c.contains(&format!("type=ci_fix count=1 head={sha_fixed}"))
             }));
@@ -17205,6 +18353,7 @@ mod tests {
             );
             assert_eq!(git.live_worktree_count(), 0);
             let g = github.0.lock().unwrap();
+            assert_eq!(g.draft_transitions, [(90, true), (90, false)]);
             assert_eq!(
                 g.updated_prs,
                 vec![(
@@ -17460,12 +18609,20 @@ mod tests {
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
             merge_clock: Some(runtime.clone()),
+            labels_during_ci: Some((101, vec![])),
             ..Default::default()
         };
         gh_state
             .issues
             .insert(13, base_issue(13, &["agent-alpha"], &[]));
-        gh_state.open_prs = vec![make_pr(101, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.open_prs = vec![make_pr(
+            101,
+            13,
+            "agent-alpha",
+            &sha_1,
+            &[LABEL_REQUIRE_HUMAN_MERGE],
+            &[],
+        )];
         gh_state.pr_mergeable.insert(
             101,
             (
@@ -17552,7 +18709,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -17569,6 +18727,7 @@ mod tests {
 
         let g = github.0.lock().unwrap();
         assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.gate_at_merge.as_ref().unwrap()["conclusion"], "skipped");
         assert_eq!(g.merged_prs[0].0, 101);
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
         assert!(g.merged_prs[0].4);
@@ -18409,10 +19568,11 @@ mod tests {
         );
         // 1st get_pr_uncached (Tier 1c): sha_1
         // 2nd get_pr_uncached (Stage 5 iter 0): sha_1
-        // 3rd get_pr_uncached (Stage 5 iter 1 after 409): sha_2
+        // 3rd get_pr_uncached (Stage 6 label refresh): sha_1
+        // 4th get_pr_uncached (Stage 5 iter 1 after 409): sha_2
         gh_state.pr_head_sha_on_get.insert(
             75,
-            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_2.clone()]),
+            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_1, sha_2.clone()]),
         );
         gh_state.merge_pr_errors = VecDeque::from([
             Some(
@@ -18534,6 +19694,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage5_human_review_request_skips_ineligible_targets_and_fails_open() {
+        use HumanReviewRequestMode::{All, HandoffOnly, Off};
+
+        for (mode, owner, skip, status) in [
+            (Off, Some("owner"), Some("disabled_by_config"), None),
+            (HandoffOnly, Some("owner"), Some("disabled_by_config"), None),
+            (All, None, Some("no_human_resolved"), None),
+            (All, Some("Author"), Some("pr_author"), None),
+            (All, Some("peer[BOT]"), Some("bot_actor"), None),
+            (All, Some("owner"), None, Some(403)),
+            (All, Some("owner"), None, Some(404)),
+            (All, Some("owner"), None, Some(422)),
+            (All, Some("owner"), None, None),
+        ] {
+            let pr = make_pr(
+                61,
+                12,
+                "author",
+                &"4".repeat(40),
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            );
+            let github = FakeGitHub::new(FakeGitHubState {
+                issues: HashMap::from([(12, base_issue(12, &["agent-alpha"], &[]))]),
+                open_prs: vec![pr.clone()],
+                human_owner: owner.map(str::to_string),
+                review_request_result: Some(match status {
+                    Some(status_code) => Ok(ReviewRequestOutcome::Rejected { status_code }),
+                    None => Err(AgentPortError::GitHub("connection lost".to_string())),
+                }),
+                ..Default::default()
+            });
+            let backlog = FakeBacklog::new(BacklogScanSnapshot::default(), vec![]);
+            let telemetry = RecordingTelemetry::new();
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = mode;
+            let runner = make_runner(
+                config,
+                github.clone(),
+                backlog.clone(),
+                FakeGitWorkspace::new(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            );
+            let outcome = runner
+                .escalate_pr_to_human(
+                    12,
+                    &pr,
+                    Stage::Feedback,
+                    "blocked",
+                    "needs help",
+                    &IssueCreditBudget::new(None, 0.0),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                CycleOutcome::Escalated {
+                    issue_number: 12,
+                    ..
+                }
+            ));
+            let g = github.0.lock().unwrap();
+            assert!(g.issues[&12].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(g.open_prs[0].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert!(g.posted_comments.iter().any(|(n, _)| *n == 61));
+            assert!(g.posted_comments.iter().any(|(n, _)| *n == 12));
+            if let Some(owner) = owner {
+                assert!(g.issues[&12].has_assignee(owner));
+            }
+            assert_eq!(
+                *backlog.recorded_mutations.lock().unwrap(),
+                [BacklogMutation::escalate_needs_human(12, "agent-alpha")]
+            );
+            let events = telemetry.events();
+            let event = events
+                .iter()
+                .find(|e| e.event.starts_with("pr.review_request"))
+                .unwrap();
+            assert_eq!(event.fields["context"], "stage5_escalation");
+            assert_eq!(event.fields["reviewer"], json!(owner));
+            if let Some(reason) = skip {
+                assert_eq!(g.review_requests.len(), 0);
+                assert_eq!(event.event, events::PR_REVIEW_REQUEST_SKIPPED);
+                assert_eq!(event.fields["reason"], reason);
+            } else {
+                assert_eq!(g.review_requests, [(61, "owner".to_string())]);
+                assert_eq!(event.event, events::PR_REVIEW_REQUEST_FAILED);
+                assert_eq!(event.level, LogLevel::Warn);
+                assert_eq!(event.fields["status_code"], json!(status));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stage6_human_merge_gate_stops_before_merge_for_reserved_paths_and_label() {
         let sha_1 = "2".repeat(40);
 
@@ -18547,6 +19804,7 @@ mod tests {
                 .issues
                 .insert(13, base_issue(13, &["agent-alpha"], &[]));
             gh_state.open_prs = vec![make_pr(102, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.open_prs[0].is_draft = true;
             gh_state.pr_mergeable.insert(
                 102,
                 (
@@ -18598,8 +19856,10 @@ mod tests {
             };
 
             let telemetry = RecordingTelemetry::new();
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = HumanReviewRequestMode::HandoffOnly;
             let mut runner = make_runner(
-                FabricaConfig::default(),
+                config,
                 github.clone(),
                 backlog.clone(),
                 git.clone(),
@@ -18624,6 +19884,18 @@ mod tests {
 
             let g = github.0.lock().unwrap();
             assert!(g.merged_prs.is_empty(), "must NOT merge reserved-path PR");
+            assert_eq!(g.draft_transitions, [(102, false)]);
+            assert!(
+                telemetry
+                    .events()
+                    .iter()
+                    .any(|e| e.event == events::PR_DRAFT_STATE_CHANGED
+                        && e.fields["reason"] == "stage6_entry")
+            );
+            assert_eq!(g.review_requests, [(102, "maintainer-alice".to_string())]);
+            assert!(telemetry.events().iter().any(|e| {
+                e.event == events::PR_REVIEW_REQUESTED && e.fields["context"] == "stage6_handoff"
+            }));
             assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
             assert!(
                 g.open_prs
@@ -18659,16 +19931,22 @@ mod tests {
             assert!(handoff.ts - phases.last().unwrap().ts >= chrono::Duration::seconds(10));
         }
 
-        // Case B: Non-reserved files, but linked issue carries `require-human-merge` label
-        {
+        // Case B: A human adds the label to the PR or linked issue during Stage 5 CI.
+        for (number, mode) in [
+            (13, HumanReviewRequestMode::All),
+            (103, HumanReviewRequestMode::Off),
+        ] {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
+                labels_during_ci: Some((number, vec![LABEL_REQUIRE_HUMAN_MERGE.to_string()])),
+                review_request_result: Some(Ok(ReviewRequestOutcome::Rejected {
+                    status_code: 422,
+                })),
                 ..Default::default()
             };
-            gh_state.issues.insert(
-                13,
-                base_issue(13, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]),
-            );
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
             gh_state.open_prs = vec![make_pr(103, 13, "agent-alpha", &sha_1, &[], &[])];
             gh_state.pr_mergeable.insert(
                 103,
@@ -18691,15 +19969,118 @@ mod tests {
                 }],
             );
             gh_state.check_runs.insert(
-                sha_1,
+                sha_1.clone(),
                 vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
             );
 
             let github = FakeGitHub::new(gh_state);
             let git = FakeGitWorkspace::new();
             *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            let mut config = FabricaConfig::default();
+            config.review.request_human_reviewers = mode;
             let mut runner = make_runner(
-                FabricaConfig::default(),
+                config,
+                github.clone(),
+                FakeBacklog::new(
+                    BacklogScanSnapshot {
+                        active_owner_count: 1,
+                        active_owner_issues: BTreeSet::from([13]),
+                        eligible_items: vec![],
+                        closed_items: vec![],
+                        malformed_row_count: 0,
+                    },
+                    vec![],
+                ),
+                git.clone(),
+                FakeStageRunner::new(vec![]),
+                FakeLocalChecks::new(vec![]),
+                FakeRuntime::new(),
+                RecordingTelemetry::new(),
+            )
+            .with_checks_write(true);
+
+            let outcome = runner.run_once().await.unwrap();
+            assert_eq!(
+                outcome,
+                CycleOutcome::HandedOffForHumanMerge {
+                    issue_number: 13,
+                    pr_number: 103,
+                    matched_paths: vec![],
+                    has_label: true,
+                    assigned_to: Some("maintainer-alice".to_string()),
+                }
+            );
+            assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
+            let state = github.0.lock().unwrap();
+            assert_eq!(
+                state.review_requests.len(),
+                usize::from(mode == HumanReviewRequestMode::All)
+            );
+            assert_eq!(state.published[0]["name"], "fabrica/human-merge-gate");
+            assert_eq!(state.published[0]["conclusion"], "action_required");
+            assert_eq!(git.live_worktree_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stage6_escalates_to_human_when_draft_pr_cannot_be_promoted() {
+        let sha_1 = "2".repeat(40);
+        for (label, draft_pr_lifecycle, draft_unsupported, repo) in [
+            (
+                "lifecycle_disabled",
+                false,
+                false,
+                "example-org/stage6-draft-disabled",
+            ),
+            (
+                "unsupported_plan",
+                true,
+                true,
+                "example-org/stage6-draft-unsupported",
+            ),
+        ] {
+            let mut gh_state = FakeGitHubState {
+                human_owner: Some("maintainer-alice".to_string()),
+                draft_unsupported,
+                ..Default::default()
+            };
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
+            gh_state.open_prs = vec![make_pr(104, 13, "agent-alpha", &sha_1, &[], &[])];
+            gh_state.open_prs[0].is_draft = true;
+            gh_state.pr_mergeable.insert(
+                104,
+                (
+                    Some(true),
+                    Some("clean".to_string()),
+                    Some("APPROVED".to_string()),
+                ),
+            );
+            gh_state.pr_reviews.insert(
+                104,
+                vec![PrReview {
+                    id: 1,
+                    author: "agent-beta".to_string(),
+                    author_association: AuthorAssociation::Member,
+                    state: "APPROVED".to_string(),
+                    commit_id: Some(sha_1.clone()),
+                    body: "LGTM".to_string(),
+                    submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 55, 0).unwrap()),
+                }],
+            );
+            gh_state.check_runs.insert(
+                sha_1.clone(),
+                vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
+            );
+
+            let github = FakeGitHub::new(gh_state);
+            let git = FakeGitWorkspace::new();
+            *git.origin_main_ancestors.lock().unwrap() = VecDeque::from([true]);
+            let mut cfg = FabricaConfig::default();
+            cfg.review.draft_pr_lifecycle = draft_pr_lifecycle;
+            let mut runner = make_runner(
+                cfg,
                 github.clone(),
                 FakeBacklog::new(
                     BacklogScanSnapshot {
@@ -18717,20 +20098,39 @@ mod tests {
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
             );
+            runner.ctx.repo = repo.into();
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
                 outcome,
-                CycleOutcome::HandedOffForHumanMerge {
+                CycleOutcome::Escalated {
                     issue_number: 13,
-                    pr_number: 103,
-                    matched_paths: vec![],
-                    has_label: true,
-                    assigned_to: Some("maintainer-alice".to_string()),
-                }
+                    reason_code: "pr_still_draft".to_string(),
+                },
+                "case {label} must escalate instead of looping"
             );
-            assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
             assert_eq!(git.live_worktree_count(), 0);
+            {
+                let g = github.0.lock().unwrap();
+                assert!(
+                    g.merged_prs.is_empty(),
+                    "case {label} must not merge Draft PR"
+                );
+                assert!(g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+                let pr104 = g.open_prs.iter().find(|p| p.number == 104).unwrap();
+                assert!(pr104.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+                assert!(
+                    pr104.is_draft,
+                    "case {label} must preserve Draft state on escalation"
+                );
+            }
+
+            // Confirm subsequent poll does not re-enter Stage 5/6 busy-loop.
+            assert_eq!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::Idle,
+                "case {label} must be idle on next poll after escalation"
+            );
         }
     }
 
@@ -19408,6 +20808,7 @@ mod tests {
                 submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
             },
         ];
+        gh_state.pr_reviews.insert(pr.number, reviews);
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
@@ -19427,7 +20828,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner
             .execute_stage6_and_stage7(Stage6Context {
@@ -19440,7 +20842,6 @@ mod tests {
                     created_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 8, 0, 0).unwrap()),
                 },
                 feature_worktree: worktree,
-                reviews,
                 threads: vec![],
                 pr_comments: vec![],
                 issue_comment_entries: vec![],
@@ -19468,6 +20869,7 @@ mod tests {
         );
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
+        assert_eq!(g.published[0]["conclusion"], "action_required");
         assert!(
             g.merged_prs.is_empty(),
             "unapproved head must NOT be merged"
@@ -19922,6 +21324,7 @@ mod tests {
 
         // Case A: Human-approved PR touching `.github/workflows/ci.yml` falls back cleanly
         {
+            let telemetry = RecordingTelemetry::new();
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
                 write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
@@ -19983,8 +21386,9 @@ mod tests {
                 FakeStageRunner::new(vec![]),
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
-                RecordingTelemetry::new(),
-            );
+                telemetry.clone(),
+            )
+            .with_checks_write(true);
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -19999,6 +21403,15 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.review_requests.len(), 0);
+            assert!(telemetry.events().iter().any(|event| {
+                event.event == events::PR_REVIEW_REQUEST_SKIPPED
+                    && event.fields["reason"] == "already_approved_head"
+                    && event.fields["context"] == "stage6_handoff"
+            }));
+            assert_eq!(g.published[0]["conclusion"], "success");
+            let summary = g.published[0]["output"]["summary"].as_str().unwrap();
+            assert!(summary.contains("maintainer-alice") && summary.contains("manual merge"));
             assert!(g.posted_comments.iter().any(|(n, body)| {
                 *n == 109
                     && body.contains("**manual merge is required**")
@@ -20074,7 +21487,8 @@ mod tests {
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
-            );
+            )
+            .with_checks_write(true);
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -20089,6 +21503,14 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.gate_at_merge.as_ref().unwrap()["conclusion"], "success");
+            assert_eq!(g.published[1]["conclusion"], "success");
+            assert!(
+                g.published[1]["output"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("manual merge")
+            );
             assert!(g.posted_comments.iter().any(|(n, body)| {
                 *n == 110
                     && body.contains("**manual merge is required**")
@@ -22334,6 +23756,9 @@ mod tests {
                 id: "PRRT_1".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![],
@@ -22501,6 +23926,9 @@ mod tests {
                 id: "PRRT_meta".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![],
@@ -22712,6 +24140,7 @@ mod tests {
                 && c.contains("attempt_marker_format_failed")
         }));
         let pr80 = g.open_prs.iter().find(|p| p.number == 80).unwrap();
+        assert_eq!(g.draft_transitions, []);
         assert!(!pr80.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(pr80.labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
         assert!(
@@ -24234,6 +25663,7 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.rerun_workflows, vec![981]);
+            assert_eq!(g.draft_transitions, []);
             assert!(
                 !g.posted_comments
                     .iter()
@@ -25051,6 +26481,9 @@ mod tests {
                 id: "PRRT_TRUNK_1".to_string(),
                 is_resolved: false,
                 is_outdated: false,
+                start_line: None,
+                diff_side: None,
+                start_diff_side: None,
                 path: Some("src/lib.rs".to_string()),
                 line: Some(10),
                 comments: vec![],

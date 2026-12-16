@@ -29,4 +29,6 @@ estimated_reading_time: 1
 * `fabrica backlog`: Backlog inspection and ADR 0019 work-graph migration helpers (`sync-dependencies [--apply]`).
 * `fabrica version`: Prints SemVer, commit SHA, target triple, and supported schema versions.
 
-`fabrica doctor` and `fabrica pool status` report the optional GitHub App `statuses: read` permission for Commit Status polling. A missing grant produces a non-fatal warning with the App permissions URL and installation upgrade instructions.
+`fabrica doctor` and `fabrica pool status` report `checks: write` for agent Apps and optional `statuses: read` for Commit Status polling. Missing grants include an App permissions URL and installation upgrade instructions. `checks.github_check_runs.mode` defaults to `auto` (warn); `off` skips the Checks diagnostic, and `enforce` exits `1` for missing `checks: write` or a `GH_TOKEN` runner before startup. Use `fabrica pool status --config <path>` to select a repository policy explicitly.
+
+When `review.draft_pr_lifecycle` is enabled, `fabrica doctor` also warns if local workflows reference `ready_for_review` or `pull_request.draft`, which can duplicate CI runs or skip checks on Draft PRs.

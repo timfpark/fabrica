@@ -1,9 +1,10 @@
 use crate::origin_main::OriginMainPromptLoader;
 use crate::worktree::{
     GitTokenProvider, WorktreeGuard, WorktreeManager, abort_merge, compute_pr_diff,
-    current_head_sha, is_origin_branch_ancestor_with_token, merge_origin_branch_with_token,
-    normalize_default_branch, paths_equivalent, push_branch_with_token,
-    read_file_from_origin_branch, refresh_origin_branch_with_token, resolve_local_default_branch,
+    current_head_sha, is_origin_branch_ancestor_with_token, is_working_tree_clean,
+    merge_origin_branch_with_token, normalize_default_branch, paths_equivalent,
+    push_branch_with_token, read_file_from_origin_branch, refresh_origin_branch_with_token,
+    resolve_local_default_branch,
 };
 use fabrica_core::agent::{AgentPortError, GitWorkspacePort, WorktreeLease};
 use fabrica_core::convergence::{MergeOriginMainResult, PrDiffSnapshot};
@@ -250,6 +251,33 @@ impl GitWorkspacePort for GitWorkspaceAdapter {
         current_head_sha(workdir).map_err(|e| AgentPortError::Git(e.to_string()))
     }
 
+    fn is_working_tree_clean(&self, workdir: &Path) -> Result<bool, AgentPortError> {
+        is_working_tree_clean(workdir).map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
+    fn commit_tracked_paths(
+        &self,
+        workdir: &Path,
+        paths: &[&str],
+        message: &str,
+    ) -> Result<(), AgentPortError> {
+        if paths.is_empty() {
+            return Err(AgentPortError::Git("no tracked paths to commit".into()));
+        }
+        let mut args = vec![
+            "--literal-pathspecs",
+            "commit",
+            "--only",
+            "-m",
+            message,
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        crate::worktree::run_git(workdir, &args)
+            .map(|_| ())
+            .map_err(|e| AgentPortError::Git(e.to_string()))
+    }
+
     fn is_origin_main_ancestor(&self, workdir: &Path) -> Result<bool, AgentPortError> {
         let token = self.resolve_token()?;
         is_origin_branch_ancestor_with_token(workdir, &self.default_branch, token.as_ref())
@@ -336,6 +364,43 @@ mod tests {
         git(&clone, &["config", "user.name", "Synthetic Bot"]);
         git(&clone, &["config", "user.email", "bot@example.invalid"]);
         (origin, clone)
+    }
+
+    #[test]
+    fn commit_tracked_paths_uses_literal_names_and_excludes_unrelated_staged_changes() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager);
+        std::fs::write(repo.join("*.md"), "before").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "chore: seed literal name"]);
+        std::fs::write(repo.join("README.md"), "unrelated").unwrap();
+        git(&repo, &["add", "README.md"]);
+        std::fs::write(repo.join("*.md"), "after").unwrap();
+        adapter
+            .commit_tracked_paths(&repo, &["*.md"], "fix(review): apply suggestion")
+            .unwrap();
+        assert_eq!(git(&repo, &["show", "HEAD:*.md"]), "after");
+        assert_eq!(git(&repo, &["show", "HEAD:README.md"]), "branch=main");
+        assert!(!adapter.is_working_tree_clean(&repo).unwrap());
+    }
+
+    #[test]
+    fn working_tree_clean_checks_index_worktree_and_untracked_files() {
+        let tmp = tempdir().unwrap();
+        let (_, repo) = init_repo_with_branch(tmp.path(), "target", "main");
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wts"), &[]).unwrap();
+        let adapter = GitWorkspaceAdapter::new(&repo, manager);
+        assert!(adapter.is_working_tree_clean(&repo).unwrap());
+        std::fs::write(repo.join("untracked"), "new").unwrap();
+        assert!(!adapter.is_working_tree_clean(&repo).unwrap());
+        std::fs::remove_file(repo.join("untracked")).unwrap();
+        std::fs::write(repo.join("README.md"), "changed").unwrap();
+        assert!(!adapter.is_working_tree_clean(&repo).unwrap());
+        git(&repo, &["add", "README.md"]);
+        assert!(!adapter.is_working_tree_clean(&repo).unwrap());
+        assert!(adapter.is_working_tree_clean(tmp.path()).is_err());
     }
 
     #[test]

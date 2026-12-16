@@ -578,6 +578,11 @@ fn doctor_and_run_exit_1_on_unsupported_native_and_warn_on_merged() {
         serde_json::from_slice(&doctor_merged.stdout).expect("valid merged doctor JSON");
     assert_eq!(merged_json["ok"], true);
     assert!(merged_json["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "checks_write"
+            && c["status"] == "warn"
+            && c["detail"].as_str().unwrap().contains("GH_TOKEN")
+    }));
+    assert!(merged_json["checks"].as_array().unwrap().iter().any(|c| {
         c["name"] == "backlog_dependency_source"
             && c["status"] == "warn"
             && c["detail"].as_str().is_some_and(|d| d.contains("table"))
@@ -595,6 +600,48 @@ fn doctor_and_run_exit_1_on_unsupported_native_and_warn_on_merged() {
     );
     assert_eq!(cap_lines[0]["capability"], "blocked_by");
     assert_eq!(cap_lines[0]["fallback"], "table");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_run_reject_token_check_run_enforcement_before_startup() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    install_fake_cli_tools(&bin, false, &dir.path().join("gh-calls.log"));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let config = dir.path().join("checks.yml");
+    std::fs::write(
+        &config,
+        "version: 1\nrepo: acme/demo\nchecks:\n  github_check_runs: {mode: enforce}\n",
+    )
+    .unwrap();
+    for (cmd, flag) in [("doctor", "--json"), ("run", "--once")] {
+        let output = fabrica_bin()
+            .args([cmd, flag, "--config"])
+            .arg(&config)
+            .env("PATH", &path)
+            .env("GH_TOKEN", "ghp_synthetic_agent_token_11111")
+            .env("COPILOT_GITHUB_TOKEN", "github_pat_synthetic_copilot_22222")
+            .env_remove("FABRICA_AGENT_APP_ID")
+            .env_remove("FABRICA_AGENT_APP_KEY_FILE")
+            .env_remove("FABRICA_REPO")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        if cmd == "doctor" {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| { c["name"] == "checks_write" && c["status"] == "fail" })
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("checks: write"));
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -330,6 +330,10 @@ pub struct PoolRosterArgs {
 
 #[derive(Debug, Args)]
 pub struct PoolStatusArgs {
+    /// Explicit repository configuration for the Check Run permission policy.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
     /// Target GitHub repository in `<owner>/<repo>` form (default: resolved from git `origin`).
     #[arg(long)]
     pub repo: Option<String>,

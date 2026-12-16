@@ -5,6 +5,7 @@ use crate::app::{
     verify_agent_app_installation_with_base_url, verify_read_only_app_installation_with_base_url,
 };
 use chrono::Utc;
+use fabrica_core::config::GitHubCheckRunsMode;
 use fabrica_core::pool::{
     DEFAULT_GITHUB_WEB_BASE_URL, GitHubAppManifest, PoolAppRecord, PoolAppStatus, PoolError,
     PoolFile, PoolStatusReport, PoolTelemetryConfig, ProvisionPlan, ProvisionPlanRequest,
@@ -90,6 +91,7 @@ async fn check_app_status(
     record: &PoolAppRecord,
     repo: &str,
     is_read_only: bool,
+    mode: GitHubCheckRunsMode,
     redactor: &SecretRedactor,
 ) -> PoolAppStatus {
     let key_path = Path::new(&record.key_file);
@@ -101,6 +103,7 @@ async fn check_app_status(
             bot_login: record.bot_login.clone(),
             installation_id: None,
             statuses_read: None,
+            checks_write: None,
             ok: false,
             detail: format!("private key missing at {}", record.key_file),
         };
@@ -123,6 +126,7 @@ async fn check_app_status(
                 bot_login: record.bot_login.clone(),
                 installation_id: None,
                 statuses_read: None,
+                checks_write: None,
                 ok: false,
                 detail: format!("GET /app failed: {err}"),
             };
@@ -164,6 +168,7 @@ async fn check_app_status(
         bot_login,
         installation_id: None,
         statuses_read: None,
+        checks_write: None,
         ok: installation.is_ok(),
         detail: String::new(),
     };
@@ -177,10 +182,17 @@ async fn check_app_status(
             } else {
                 "write"
             };
-            format!(
+            let mut detail = format!(
                 "installed on {repo} (installation {installation_id}, {access} permissions verified); {}",
                 capabilities.statuses_read_detail(&app_slug)
-            )
+            );
+            if !is_read_only && mode != GitHubCheckRunsMode::Off {
+                status.checks_write = Some(capabilities.checks_write);
+                status.ok = capabilities.checks_write || mode != GitHubCheckRunsMode::Enforce;
+                detail.push_str("; ");
+                detail.push_str(&capabilities.checks_write_detail(&app_slug));
+            }
+            detail
         }
         Err(GitHubAppError::InvalidPermissions(err)) => {
             format!("invalid non-read-only permissions: {err}")
@@ -214,6 +226,24 @@ pub async fn check_pool_status_with_base_url(
     repo: &str,
     redactor: &SecretRedactor,
 ) -> Result<PoolStatusReport, PoolServiceError> {
+    check_pool_status_with_mode(
+        api_base_url,
+        pool_dir,
+        repo,
+        GitHubCheckRunsMode::Auto,
+        redactor,
+    )
+    .await
+}
+
+/// Applies the repository's Check Run permission policy to each write App.
+pub async fn check_pool_status_with_mode(
+    api_base_url: &str,
+    pool_dir: &Path,
+    repo: &str,
+    mode: GitHubCheckRunsMode,
+    redactor: &SecretRedactor,
+) -> Result<PoolStatusReport, PoolServiceError> {
     validate_github_api_base_url(api_base_url)?;
     validate_repo_slug(repo)?;
     let pool = load_pool_file(pool_dir, repo)?;
@@ -238,7 +268,7 @@ pub async fn check_pool_status_with_base_url(
     let mut all_ok = true;
 
     for record in pool.agents.values() {
-        let status = check_app_status(api_base_url, record, repo, false, redactor).await;
+        let status = check_app_status(api_base_url, record, repo, false, mode, redactor).await;
         if !status.ok {
             all_ok = false;
         }
@@ -246,7 +276,7 @@ pub async fn check_pool_status_with_base_url(
     }
 
     let read_only_app = if let Some(ro_record) = &pool.read_only_app {
-        let status = check_app_status(api_base_url, ro_record, repo, true, redactor).await;
+        let status = check_app_status(api_base_url, ro_record, repo, true, mode, redactor).await;
         if !status.ok {
             all_ok = false;
         }
@@ -1510,7 +1540,7 @@ mod tests {
                 (
                     "GET /repos/octo/demo/installation ",
                     200,
-                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","statuses":"read","administration":"write"}}"#,
+                    r#"{"id":501,"permissions":{"metadata":"read","contents":"write","issues":"write","pull_requests":"write","actions":"write","statuses":"read","checks":"write","administration":"write"}}"#,
                 ),
                 (
                     "GET /app ",
@@ -1540,6 +1570,8 @@ mod tests {
         assert!(report.agents[0].ok);
         assert_eq!(report.agents[0].installation_id, Some(501));
         assert_eq!(report.agents[0].statuses_read, Some(true));
+        assert_eq!(report.agents[0].checks_write, Some(true));
+        assert!(report.agents[0].detail.contains("checks: write granted"));
         assert!(report.agents[0].detail.contains("statuses: read"));
         assert!(report.agents[0].detail.contains("[WARN]"));
         assert!(report.agents[0].detail.contains("administration: write"));

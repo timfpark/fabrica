@@ -446,6 +446,8 @@ pub struct PoolAppStatus {
     pub installation_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statuses_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_write: Option<bool>,
     pub ok: bool,
     pub detail: String,
 }
@@ -1177,7 +1179,7 @@ pub fn format_pool_status_text(report: &PoolStatusReport) -> String {
     for agent in report.agents.iter().chain(&report.read_only_app) {
         let mark = if !agent.ok {
             "FAIL"
-        } else if agent.statuses_read == Some(false) {
+        } else if agent.statuses_read == Some(false) || agent.checks_write == Some(false) {
             "WARN"
         } else {
             "PASS"

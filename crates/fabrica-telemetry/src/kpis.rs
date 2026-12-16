@@ -1086,6 +1086,15 @@ mod tests {
             rework_peer_review_queue_wait_ms: rework_ms
                 .saturating_sub(active.saturating_add(ci))
                 .min(review),
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: u32::from(rework_ms > 0),
             review_rounds: 1,
             escalation_count: 0,
@@ -1449,6 +1458,15 @@ mod tests {
                 rework_active_agent_execution_ms: 0,
                 rework_remote_ci_wait_ms: 0,
                 rework_peer_review_queue_wait_ms: 0,
+                workflow: fabrica_core::telemetry::WorkflowId::default(),
+                has_runner_telemetry: false,
+                pre_claim_human_wait_ms: 0,
+                first_pass_ms: 0,
+                backward_loop_ms: 0,
+                intra_phase_loop_ms: 0,
+                backward_loop_cycles: 0,
+                intra_phase_loop_cycles: 0,
+                loop_breakdown: Vec::new(),
                 rework_rounds: 0,
                 review_rounds: 0,
                 escalation_count: 0,
@@ -1575,6 +1593,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -1765,6 +1792,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 0,
             review_rounds: 0,
             escalation_count: 0,
@@ -2734,6 +2770,15 @@ mod tests {
             rework_active_agent_execution_ms: 200_000,
             rework_remote_ci_wait_ms: 80_000,
             rework_peer_review_queue_wait_ms: 50_000,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 1,
             review_rounds: 2,
             escalation_count: 0,
@@ -2780,6 +2825,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 1,
             review_rounds: 2,
             escalation_count: 0,
@@ -3169,6 +3223,15 @@ mod tests {
             rework_active_agent_execution_ms: 0,
             rework_remote_ci_wait_ms: 0,
             rework_peer_review_queue_wait_ms: 0,
+            workflow: fabrica_core::telemetry::WorkflowId::default(),
+            has_runner_telemetry: false,
+            pre_claim_human_wait_ms: 0,
+            first_pass_ms: 0,
+            backward_loop_ms: 0,
+            intra_phase_loop_ms: 0,
+            backward_loop_cycles: 0,
+            intra_phase_loop_cycles: 0,
+            loop_breakdown: Vec::new(),
             rework_rounds: 1,
             review_rounds: 2,
             escalation_count: 0,
@@ -3556,6 +3619,23 @@ mod tests {
         assert_eq!(all.total_merged_prs, 5);
         assert_eq!(all.total_autonomous_merged_prs, 3);
         assert_eq!(all.total_human_merged_prs, 2);
+        let summary = service
+            .get_kpis_summary(
+                &TimeRangeQuery {
+                    from: Some(from),
+                    to: Some(to),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.total_merged_prs, summary.merged_prs);
+        assert_eq!(all.total_human_merged_prs, summary.human_merged_prs);
+        assert_eq!(
+            all.total_autonomous_merged_prs,
+            summary.merged_prs - summary.human_merged_prs
+        );
         assert!((all.rate_per_bucket - (5.0 / 24.0)).abs() < 1e-9);
         assert!((all.autonomous_rate_per_bucket - (3.0 / 24.0)).abs() < 1e-9);
         assert!((all.human_rate_per_bucket - (2.0 / 24.0)).abs() < 1e-9);

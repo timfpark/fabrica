@@ -2,7 +2,7 @@ use crate::app::{AgentAppTokenProvider, DEFAULT_GITHUB_API_BASE_URL};
 use chrono::{DateTime, Utc};
 use fabrica_core::agent::{
     AssignmentEventType, CreatedIssue, DraftTransitionOutcome, IssueAssignmentEvent,
-    MergePullRequestResult,
+    MergePullRequestResult, ReviewRequestOutcome,
 };
 use fabrica_core::attempt::{
     AuthorAssociation, NEEDS_HUMAN_LABEL, NeedsHumanUnlabelEvent, PrConversationComment,
@@ -587,6 +587,12 @@ struct GraphqlReviewThread {
     path: Option<String>,
     #[serde(default)]
     line: Option<u32>,
+    #[serde(rename = "startLine")]
+    start_line: Option<u32>,
+    #[serde(rename = "diffSide")]
+    diff_side: Option<DiffSide>,
+    #[serde(rename = "startDiffSide")]
+    start_diff_side: Option<DiffSide>,
     #[serde(default)]
     comments: Option<GraphqlThreadCommentNodes>,
 }
@@ -600,6 +606,7 @@ struct GraphqlThreadCommentNodes {
 #[derive(Debug, Deserialize)]
 struct GraphqlThreadComment {
     id: String,
+    commit: Option<GraphqlCommit>,
     #[serde(rename = "databaseId", default)]
     database_id: Option<u64>,
     #[serde(default)]
@@ -610,6 +617,11 @@ struct GraphqlThreadComment {
     body: String,
     #[serde(rename = "createdAt", default)]
     created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphqlCommit {
+    oid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2502,6 +2514,23 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&resp.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    pub async fn request_pr_reviewers(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        reviewer: &str,
+    ) -> Result<ReviewRequestOutcome, GhError> {
+        let endpoint = format!("/repos/{repo}/pulls/{pr_number}/requested_reviewers");
+        let body = serde_json::json!({"reviewers": [reviewer]});
+        let response = self
+            .api_request_allowing_statuses("POST", &endpoint, Some(&body), false, &[403, 404, 422])
+            .await?;
+        match response.status_code {
+            200 | 201 => Ok(ReviewRequestOutcome::Requested),
+            status_code => Ok(ReviewRequestOutcome::Rejected { status_code }),
+        }
+    }
+
     pub async fn mark_pr_ready_for_review(
         &self,
         node_id: Option<&str>,
@@ -2758,7 +2787,11 @@ impl<E: GhExecutor> GhClient<E> {
                 message: self.redact(resp.body.trim()),
             });
         }
-        Ok(ReviewSubmissionOutcome::Submitted)
+        let review: GitHubId = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(ReviewSubmissionOutcome::Submitted {
+            review_id: review.id,
+        })
     }
 
     /// Lists all pull request review threads (with resolution state and comments) via GraphQL
@@ -2786,10 +2819,14 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           isOutdated
           path
           line
+          startLine
+          diffSide
+          startDiffSide
           comments(first: 50) {
             nodes {
               id
               databaseId
+              commit { oid }
               author { __typename login }
               authorAssociation
               body
@@ -2832,6 +2869,9 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                     is_outdated: t.is_outdated,
                     path: t.path,
                     line: t.line,
+                    start_line: t.start_line,
+                    diff_side: t.diff_side,
+                    start_diff_side: t.start_diff_side,
                     comments: t
                         .comments
                         .map_or_else(Vec::new, |c| c.nodes)
@@ -2839,6 +2879,7 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                         .map(|c| PrReviewThreadComment {
                             id: c.id,
                             database_id: c.database_id,
+                            commit_id: c.commit.map(|commit| commit.oid),
                             author: c.author.map_or_else(
                                 || "unknown".to_string(),
                                 |a| {
@@ -3878,7 +3919,7 @@ X-RateLimit-Remaining: 4990\r\n\
             .submit_pr_review("example-org/example-repo", 42, &req)
             .await
             .unwrap();
-        assert_eq!(res1, ReviewSubmissionOutcome::Submitted);
+        assert_eq!(res1, ReviewSubmissionOutcome::Submitted { review_id: 1 });
 
         let res2 = client
             .submit_pr_review("example-org/example-repo", 42, &req)
@@ -4138,6 +4179,59 @@ X-RateLimit-Remaining: 4990\r\n\
             ),
             stderr: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn human_review_request_posts_one_reviewer_and_preserves_rejection_status() {
+        use crate::agent_adapter::GitHubAgentAdapter;
+        use fabrica_core::agent::GitHubAgentPort;
+
+        for status_code in [200, 201, 403, 404, 422] {
+            let client = Arc::new(check_client(vec![GhCommandOutput {
+                status_code: i32::from(status_code >= 400),
+                stdout: format!("HTTP/2.0 {status_code} Response\r\n\r\n{{}}"),
+                stderr: String::new(),
+            }]));
+            let adapter = GitHubAgentAdapter::new(client.clone());
+            let outcome = adapter
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                if status_code < 400 {
+                    ReviewRequestOutcome::Requested
+                } else {
+                    ReviewRequestOutcome::Rejected { status_code }
+                }
+            );
+            let calls = client.executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                &calls[0].args[2..5],
+                [
+                    "--method",
+                    "POST",
+                    "/repos/example/demo/pulls/42/requested_reviewers"
+                ]
+            );
+            assert_eq!(
+                check_body(&calls[0]),
+                serde_json::json!({"reviewers":["owner"]})
+            );
+        }
+
+        let client = check_client(vec![GhCommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "connection lost".to_string(),
+        }]);
+        assert!(matches!(
+            client
+                .request_pr_reviewers("example/demo", 42, "owner")
+                .await,
+            Err(GhError::CommandFailed { .. })
+        ));
     }
 
     #[tokio::test]
@@ -4412,6 +4506,43 @@ X-RateLimit-Remaining: 4990\r\n\
         assert_eq!(calls.len(), 2);
         assert!(calls[0].args.contains(&"/graphql".to_string()));
         assert!(calls[1].args.contains(&"/graphql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn review_threads_hydrate_suggestion_scope_in_one_query() {
+        let resp = http_200_with_headers(
+            "",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+            {"id":"t","line":4,"startLine":2,"diffSide":"RIGHT","startDiffSide":"LEFT",
+             "comments":{"nodes":[{"id":"a","commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"id":"b","commit":null}]}},
+            {"id":"single","line":1,"diffSide":"RIGHT","startLine":null,"startDiffSide":null}
+        ]}}}}}"#,
+        );
+        let client =
+            GhClient::with_executor(MockGhExecutor::new(vec![resp]), None, SecretRedactor::new())
+                .without_sleep();
+        let threads = client
+            .get_pr_review_threads("example/repo", 1)
+            .await
+            .unwrap();
+        assert_eq!(threads[0].start_line, Some(2));
+        assert_eq!(threads[0].diff_side, Some(DiffSide::Right));
+        assert_eq!(threads[0].start_diff_side, Some(DiffSide::Left));
+        assert_eq!(
+            threads[0].comments[0].commit_id.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(threads[0].comments[1].commit_id, None);
+        assert_eq!(threads[1].start_line, None);
+        assert_eq!(threads[1].start_diff_side, None);
+        let calls = client.executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let request: serde_json::Value =
+            serde_json::from_str(calls[0].input_body.as_deref().unwrap()).unwrap();
+        let query = request["query"].as_str().unwrap();
+        for field in ["startLine", "diffSide", "startDiffSide", "commit { oid }"] {
+            assert!(query.contains(field));
+        }
     }
 
     #[tokio::test]
