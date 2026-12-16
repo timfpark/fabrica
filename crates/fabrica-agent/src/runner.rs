@@ -23,13 +23,13 @@ use fabrica_core::config::{
     CliOverrides, EnvOverrides, FabricaConfig, GitHubCheckRunsMode, LogLevel,
 };
 use fabrica_core::convergence::{
-    ActiveReviewClaim, CheckRunInfo, CiCheckStatus, CiChecksSummary, PeerReviewRoutingDecision,
-    ReviewClaimMarker, ReviewClaimState, active_bot_changes_requested_reviews,
-    evaluate_active_review_claims, evaluate_peer_review_routing, filter_external_ci_checks,
-    find_timed_out_pr_assignees, is_authored_pr_actionable, is_check_completed,
-    is_interrupted_peer_review, is_peer_pr_candidate_for_tier2,
-    offline_blocking_bot_review_wait_since, should_promote_draft_pr_in_tier1c,
-    summarize_check_runs,
+    ActiveReviewClaim, CheckRunInfo, CiCheckKind, CiCheckStatus, CiChecksSummary,
+    PeerReviewRoutingDecision, ReviewClaimMarker, ReviewClaimState,
+    active_bot_changes_requested_reviews, evaluate_active_review_claims,
+    evaluate_peer_review_routing, filter_external_ci_checks, find_timed_out_pr_assignees,
+    is_authored_pr_actionable, is_check_completed, is_interrupted_peer_review,
+    is_peer_pr_candidate_for_tier2, offline_blocking_bot_review_wait_since,
+    should_promote_draft_pr_in_tier1c, summarize_check_runs,
 };
 use fabrica_core::copilot::{IssueCreditBudget, ObservedCommandEvent, StageOutcome};
 use fabrica_core::diagnostics::is_bot_login;
@@ -3727,13 +3727,15 @@ impl IssueAgentRunner {
             if !is_check_completed(check) {
                 continue;
             }
-            let (Some(start), Some(end)) = (check.started_at, check.completed_at) else {
+            let Some(end) = check.completed_at else {
                 continue;
             };
-            if end < start {
-                continue;
+            if check.kind == CiCheckKind::CheckRun {
+                let Some(start) = check.started_at.filter(|&start| start <= end) else {
+                    continue;
+                };
+                ci_started_at = Some(ci_started_at.map_or(start, |cur| cur.min(start)));
             }
-            ci_started_at = Some(ci_started_at.map_or(start, |cur| cur.min(start)));
             ci_completed_at = Some(ci_completed_at.map_or(end, |cur| cur.max(end)));
         }
 
@@ -4114,8 +4116,8 @@ mod tests {
     use fabrica_core::attempt::{AuthorAssociation, NeedsHumanUnlabelEvent, PrConversationComment};
     use fabrica_core::config::{HumanReviewRequestMode, MergeStrategy};
     use fabrica_core::convergence::{
-        AgentPullRequestDetail, CheckRunInfo, CiCheckKind, MergeOriginMainResult, PrDiffSnapshot,
-        PrReview, PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
+        AgentPullRequestDetail, CheckRunInfo, MergeOriginMainResult, PrDiffSnapshot, PrReview,
+        PrReviewThread, ReviewSubmissionOutcome, ReviewSubmissionRequest,
     };
     use fabrica_core::copilot::{BoxFuture, LocalTimingTotals};
     use fabrica_core::output::{
@@ -4138,6 +4140,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     mod backlog_reconciliation;
+    mod ci_run_intervals;
     mod human_owner;
     mod stage5_check_runs;
 

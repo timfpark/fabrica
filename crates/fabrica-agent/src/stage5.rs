@@ -3273,7 +3273,12 @@ fn compute_pr_ci_run_interval(
             .collect()
     };
 
-    let earliest_start = scoped_checks.iter().filter_map(|c| c.started_at).min();
+    // A terminal Commit Status is a new object, not the start of its execution.
+    let earliest_start = scoped_checks
+        .iter()
+        .filter(|c| c.kind == CiCheckKind::CheckRun)
+        .filter_map(|c| c.started_at)
+        .min();
     let latest_completed = scoped_checks.iter().filter_map(|c| c.completed_at).max();
 
     if post_rerun_baselines.is_empty() {
