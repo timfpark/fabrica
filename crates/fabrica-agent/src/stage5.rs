@@ -2,7 +2,7 @@ use crate::runner::{
     ATTEMPT_MARKER_FORMAT_FAILED_REASON, AgentError, CycleOutcome, IssueAgentRunner,
     LocalGateOutcome, StageAttemptOutcome,
 };
-use crate::stage6_7::{PreverifiedHumanMergeApproval, Stage6Context, Stage6Outcome};
+use crate::stage6_7::{Stage6Context, Stage6Outcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fabrica_core::agent::{
     AgentIssue, LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, StageRunRequest, clean_pr_title,
@@ -11,9 +11,7 @@ use fabrica_core::agent::{
 };
 use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
-use fabrica_core::completion::{
-    PrMergeFailureKind, evaluate_human_merge_gate, human_merge_approval_candidates,
-};
+use fabrica_core::completion::PrMergeFailureKind;
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
     AgentPullRequestDetail, CheckRunInfo, CiCheckStatus, CiChecksSummary, CiFailureClass,
@@ -24,8 +22,8 @@ use fabrica_core::convergence::{
     count_distinct_peer_approvals, effective_feedback_review_round, format_ci_fix_comment,
     format_ci_inherited_from_main_comment, format_feedback_summary_comment,
     format_feedback_thread_reply, format_sync_comment, has_main_baseline_recovered_for_checks,
-    has_non_infra_ci_failures, has_pending_main_baseline_for_failures,
-    is_ancestry_only_stage5c_sync, is_check_completed, is_post_rerun_snapshot_stale,
+    has_non_infra_ci_failures, has_pending_main_baseline_for_failures, is_check_completed,
+    is_post_rerun_snapshot_stale, is_pr_github_behind_or_conflicted, is_pr_mergeability_unknown,
     latest_check_runs_by_name, needs_stage5c_sync, select_aggregate_ci_failure_class,
     summarize_check_runs,
 };
@@ -1571,12 +1569,7 @@ impl IssueAgentRunner {
             // Re-fetch mergeability if GitHub is still computing it asynchronously.
             let mut merge_detail = live_detail;
             for _ in 0..MAX_MERGEABILITY_RETRIES {
-                let unknown_state = merge_detail.mergeable.is_none()
-                    && merge_detail
-                        .mergeable_state
-                        .as_deref()
-                        .is_none_or(|s| s.eq_ignore_ascii_case("unknown"));
-                if !unknown_state {
+                if !is_pr_mergeability_unknown(&merge_detail) {
                     break;
                 }
                 if self
@@ -1666,54 +1659,10 @@ impl IssueAgentRunner {
             let origin_main_is_ancestor =
                 self.ports.git.is_origin_main_ancestor(worktree.path())?;
             let stage6_base_sync_required = base_sync_required_heads.contains(&current_head_sha);
-            let mut preverified_human_merge_approval: Option<PreverifiedHumanMergeApproval> = None;
-
-            if is_ancestry_only_stage5c_sync(
-                &merge_detail,
-                origin_main_is_ancestor,
-                stage6_base_sync_required,
-            ) && !human_merge_approval_candidates(&pr_author, &current_head_sha, &reviews)
-                .is_empty()
-            {
-                let live_issue = self
-                    .ports
-                    .github
-                    .get_issue_uncached(&self.ctx.repo, issue.number)
-                    .await
-                    .unwrap_or_else(|_| issue.clone());
-                let diff_snapshot = self.ports.git.compute_pr_diff(
-                    worktree.path(),
-                    &merge_detail.pr.base_ref,
-                    &current_head_sha,
-                )?;
-                let gate_decision = evaluate_human_merge_gate(
-                    &diff_snapshot.changed_files,
-                    &self.config.merge.require_human_paths,
-                    &merge_detail.pr.labels,
-                    &live_issue.labels,
-                );
-                if gate_decision.requires_human_merge {
-                    preverified_human_merge_approval = self
-                        .resolve_authorized_human_merge_approver(
-                            &pr_author,
-                            &current_head_sha,
-                            &reviews,
-                        )
-                        .await?
-                        .map(|approver| PreverifiedHumanMergeApproval {
-                            head_sha: current_head_sha.clone(),
-                            approver,
-                        });
-                }
-            }
 
             if !needs_stage5c_sync(
                 &merge_detail,
                 origin_main_is_ancestor,
-                preverified_human_merge_approval
-                    .as_ref()
-                    .and_then(|verified| verified.approver_for_head(&merge_detail.pr.head_sha))
-                    .is_some(),
                 stage6_base_sync_required,
             ) {
                 let merge_race_retries = merge_race_retries_by_head
@@ -1734,7 +1683,6 @@ impl IssueAgentRunner {
                         sync_attempts: counts.sync_attempts,
                         merge_race_retries,
                         max_merge_race_retries: MAX_STAGE6_MERGE_RACE_RETRIES,
-                        preverified_human_merge_approval,
                         issue_budget,
                         prev_stage,
                     })
@@ -1840,6 +1788,14 @@ impl IssueAgentRunner {
             let credits_before = issue_budget.spent();
 
             let conflict_output = match self.ports.git.merge_origin_main(worktree.path())? {
+                MergeOriginMainResult::AlreadyUpToDate
+                    if stage6_base_sync_required
+                        && !is_pr_github_behind_or_conflicted(&merge_detail) =>
+                {
+                    // A transient merge race can leave nothing to push. Keep the per-SHA retry cap.
+                    base_sync_required_heads.remove(&current_head_sha);
+                    continue;
+                }
                 MergeOriginMainResult::AlreadyUpToDate => {
                     // Local branch already contains `origin/main` while GitHub reported dirty/behind.
                     let _ = worktree.cleanup();
