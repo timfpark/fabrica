@@ -510,7 +510,7 @@ impl IssueAgentRunner {
                     .get_pr_reviews(&self.ctx.repo, pr.number)
                     .await?;
                 let (count, met) = evaluate_post_approval_needs_review(
-                    &self.ctx.agent_login,
+                    &self.config.trusted_actor_policy(&self.ctx.agent_login),
                     &pr_author,
                     &reviewed_head_sha,
                     required_approvals,
