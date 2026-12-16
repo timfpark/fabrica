@@ -38,6 +38,8 @@ Stage-specific model, reasoning-effort, and context-tier settings follow the per
 
 Canonical `<STAGE>` suffixes are `READINESS`, `IMPLEMENTATION`, `REVIEW`, `FEEDBACK`, `CI_FIX`, `CONFLICT_RESOLUTION`, and `FOLLOWUP`.
 
+The built-in and generated configurations set `models.default` to `gpt-6.3-astra`. Only Stage 4 code review has a separate default (`models.review: gemini-4-neon`). Changing `models.default` affects every unpinned stage, including implementation. Set `models.review: null` to make review inherit it too.
+
 ## Shared override flags
 
 The `run`, `doctor`, and `render-prompt` subcommands accept the following shared flags:

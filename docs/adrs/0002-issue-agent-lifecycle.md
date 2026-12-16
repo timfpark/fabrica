@@ -68,10 +68,10 @@ backlog:
   issue: null           # Optional explicit issue number; overrides label lookup
 
 models:
-  default: gemini-4-neon
+  default: gpt-6.3-astra
   readiness: null           # Inherits default when null
   implementation: null
-  review: claude-opus-5.5    # Overrides default for code review
+  review: gemini-4-neon     # Overrides default for code review
   feedback: null
   ci_fix: null
   conflict_resolution: null
@@ -120,7 +120,7 @@ Discovery rules resolve in strict precedence order (CLI flags, then environment 
 * Central Backlog Issue: resolved from `backlog.issue` when set; otherwise discovered with `gh issue list --label <backlog.label> --state open --json number`. If zero or multiple open issues match when no explicit number is configured, the runner logs a fatal configuration error rather than guessing.
 * Human routing: clarifications and complexity bounces (Stage 2), escalations (Stage 5), reserved-path merge handoffs (Stage 6), and follow-up triage issues (Stage 7) are assigned to the issue creator (`issue.author`, or the completed parent issue's creator for Stage 7 follow-ups) rather than a static list in `.fabrica/config.yml`. If that creator is an agent or bot account (for example, a previously triaged Stage 7 follow-up), the runner inspects the issue timeline and assigns the human who removed `needs-triage`, falling back to the central Backlog Issue's creator and finally leaving the issue unassigned under its `needs-*` label if no human account is found.
 * Decoupled peer identities: Copilot CLI credentials remain separate from repository actor credentials per [ADR 0001](./0001-monorepo-structure.md). Each Issue Agent instance runs with a single per-agent `GH_TOKEN` (for example, a pool of distinct identities such as `adam`, `betty`, `charlie`, `dale`, and `edith`). No runner holds another agent's token, and no tokens are stored in `.fabrica/config.yml`.
-* Per-stage models and cross-model diversity: resolved from stage-specific environment overrides (`FABRICA_MODEL_<STAGE>`), then `FABRICA_MODEL`, then `models.<stage>`, then `models.default`. Fabrica treats cross-model family diversity between authoring (`implementation`) and reviewing (`review`) as an explicit quality principle to reduce correlated blind spots (for example pairing a Gemini family implementation model with a Claude family review model). At startup and config refresh, the runner checks the resolved model families for `implementation` and `review` and logs a warning if both resolve to the same model family.
+* Per-stage models and cross-model diversity: resolved from stage-specific environment overrides (`FABRICA_MODEL_<STAGE>`), then `FABRICA_MODEL`, then `models.<stage>`, then `models.default`. Fabrica treats cross-model family diversity between authoring (`implementation`) and reviewing (`review`) as an explicit quality principle to reduce correlated blind spots (for example pairing a GPT implementation model with a Gemini review model). At startup and config refresh, the runner checks the resolved model families for `implementation` and `review` and logs a warning if both resolve to the same model family.
 * Deterministic local verification command: `checks.local_command` links the repository's developer-runnable validation entrypoint (such as `./tools/check` in this repository) into the runner so human contributors and autonomous agents execute the exact same deterministic gate before pushing.
 * GitHub API rate-limit hygiene: all runner `gh` polling loops use conditional requests (`ETag` / `If-None-Match` so `304 Not Modified` polls do not burn primary API quota) and inspect `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` response headers, applying adaptive backoff with randomized jitter before primary or secondary rate limits are exhausted.
 

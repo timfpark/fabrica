@@ -13,9 +13,9 @@ backlog:
   issue: null            # Optional explicit issue number; overrides label lookup
 
 models:
-  default: gemini-4-neon
+  default: gpt-6.3-astra
   readiness: null           # Inherits default when null
-  implementation: gpt-6.3-astra
+  implementation: null
   review: gemini-4-neon     # Cross-model family default for independent peer code review
   feedback: null
   ci_fix: null

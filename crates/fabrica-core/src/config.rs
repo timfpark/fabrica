@@ -434,10 +434,10 @@ pub struct ModelsConfig {
 impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
-            default: "gemini-4-neon".to_string(),
+            default: "gpt-6.3-astra".to_string(),
             readiness: None,
             implementation: None,
-            review: Some("gpt-6.3-astra".to_string()),
+            review: Some("gemini-4-neon".to_string()),
             feedback: None,
             ci_fix: None,
             conflict_resolution: None,
@@ -2605,6 +2605,7 @@ version: 1
 repo: yaml-org/yaml-repo
 models:
   default: gemini-4-neon
+  implementation: gpt-6.3-astra
   review: claude-opus-5.5
   feedback: gpt-5.3-codex
 reasoning_effort:
@@ -2620,6 +2621,20 @@ copilot:
 observability:
   log_format: json
 ";
+        let cfg_yaml = FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg_yaml.resolved_model(Stage::Readiness), "gemini-4-neon");
+        assert_eq!(
+            cfg_yaml.resolved_model(Stage::Implementation),
+            "gpt-6.3-astra"
+        );
+        assert_eq!(cfg_yaml.resolved_model(Stage::Review), "claude-opus-5.5");
+        assert_eq!(cfg_yaml.resolved_model(Stage::Feedback), "gpt-5.3-codex");
+
         let env_map: HashMap<&str, &str> = HashMap::from([
             ("FABRICA_REPO", "env-org/env-repo"),
             ("FABRICA_MODEL", "gpt-5.6-sol"),
@@ -2842,7 +2857,6 @@ context_tier:
         let yaml = "
 version: 1
 models:
-  default: gemini-4-neon
   review: null
 checks:
   local_command: null
@@ -2854,13 +2868,13 @@ checks:
             &CliOverrides::default(),
         )
         .unwrap();
-        assert_eq!(cfg.resolved_model(Stage::Review), "gemini-4-neon");
+        assert_eq!(cfg.resolved_model(Stage::Review), "gpt-6.3-astra");
         assert_eq!(cfg.checks.local_command, None);
         assert!(!cfg.checks.include_commit_statuses);
         let warning = cfg
             .check_model_diversity()
             .expect("identical families must warn");
-        assert_eq!(warning.family, "gemini");
+        assert_eq!(warning.family, "openai");
     }
 
     #[test]
@@ -2918,12 +2932,38 @@ models:
     }
 
     #[test]
-    fn default_config_uses_diverse_review_model() {
-        let cfg = FabricaConfig::default();
-        assert_eq!(cfg.resolved_model(Stage::Implementation), "gemini-4-neon");
-        assert_eq!(cfg.resolved_model(Stage::Review), "gpt-6.3-astra");
-        assert_eq!(model_family(cfg.resolved_model(Stage::Review)), "openai");
-        assert!(cfg.check_model_diversity().is_none());
+    fn only_review_overrides_the_default_model_across_config_sources() {
+        let starter = crate::init::starter_config_yml(Some("example/repo"));
+        for (source, yaml) in [
+            ("built-in", None),
+            ("starter", Some(starter.as_str())),
+            (
+                "repository",
+                Some(include_str!("../../../.fabrica/config.yml")),
+            ),
+        ] {
+            let mut cfg = FabricaConfig::load_from_yaml_str(
+                yaml,
+                &EnvOverrides::default(),
+                &CliOverrides::default(),
+            )
+            .unwrap();
+            assert!(cfg.check_model_diversity().is_none(), "{source}");
+
+            let assert_models = |cfg: &FabricaConfig, default: &str| {
+                for stage in Stage::ALL {
+                    let expected = if stage == Stage::Review {
+                        "gemini-4-neon"
+                    } else {
+                        default
+                    };
+                    assert_eq!(cfg.resolved_model(stage), expected, "{source}: {stage:?}");
+                }
+            };
+            assert_models(&cfg, "gpt-6.3-astra");
+            cfg.models.default = "claude-sonnet-5.5".to_string();
+            assert_models(&cfg, "claude-sonnet-5.5");
+        }
     }
 
     #[test]
