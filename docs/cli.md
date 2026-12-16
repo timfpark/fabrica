@@ -94,7 +94,9 @@ fabrica init --repo <owner>/<repo>
 
 ### `fabrica doctor`
 
-Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, central Backlog Issue discovery, and native GitHub `blocked_by` work-graph capability probing per [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md) (exiting with code `78` when `backlog.dependency_source: native` is requested on an unsupported host, or emitting `backlog.capability_unavailable` once and falling back to `table` under `merged`).
+Runs non-mutating startup diagnostics verifying tool versions (`git`, `gh`, `copilot`), required non-interactive `copilot` CLI flags, decoupled GitHub/Copilot credentials and `$COPILOT_HOME/settings.json`, optional read-only GitHub credentials, `.fabrica/config.yml` precedence and `runner.min_version`, cross-model diversity, target repository resolution, central Backlog Issue discovery, and native GitHub `blocked_by` work-graph capability probing per [ADR 0019](./adrs/0019-native-github-work-graph-and-backlog-backends.md).
+
+If the host lacks `blocked_by`, both `fabrica doctor` and `fabrica run` exit `1` under `backlog.dependency_source: native`. Under `merged`, they emit `backlog.capability_unavailable` once and fall back to `table`.
 
 ```bash
 fabrica doctor --log-format pretty
@@ -174,7 +176,7 @@ Backlog inspection and [ADR 0019](./adrs/0019-native-github-work-graph-and-backl
 
 #### `fabrica backlog sync-dependencies`
 
-Idempotently backfills native GitHub `blocked_by` dependency links from every valid Markdown `Prerequisite` entry in the central Backlog Issue without modifying the Backlog Issue Markdown table. Defaults to dry-run; pass `--apply` to create missing links on GitHub. Exits with code `78` if the target GitHub host does not support native `blocked_by`.
+Idempotently backfills native GitHub `blocked_by` dependency links from every valid Markdown `Prerequisite` entry in the central Backlog Issue without modifying the Backlog Issue Markdown table. Defaults to dry-run; pass `--apply` to create missing links on GitHub. Exits with code `1` if the target GitHub host does not support native `blocked_by`.
 
 ```bash
 # Preview missing native blocked_by links (dry-run by default)
@@ -232,9 +234,11 @@ Prints the runner `SemVer`, Git commit SHA, target triple, and supported config/
 
 ## Exit codes
 
-| Code | Meaning                                                                                                                                                                                                                 |
-|------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `0`  | Command succeeded or `fabrica run` shut down cleanly on `SIGTERM`/`SIGINT`                                                                                                                                              |
-| `1`  | Preflight failure, invalid arguments/configuration, or unrecoverable runtime error                                                                                                                                      |
-| `75` | `--exit-on-main-update`: `origin/main` advanced ahead of the runner's baseline commit (consumed by `./tools/run-agent`)                                                                                                 |
-| `78` | Permanent configuration/host-capability error (`CONFIG_ERROR`, such as `backlog.dependency_source: native` on a host lacking `blocked_by` support) or same-host `(repo, agent)` duplicate runner instance lock conflict |
+| Code | Meaning                                                                                                                 |
+|------|-------------------------------------------------------------------------------------------------------------------------|
+| `0`  | Command succeeded or `fabrica run` shut down cleanly on `SIGTERM`/`SIGINT`                                              |
+| `1`  | Failed preflight (including capability or governance checks), invalid arguments/configuration, or fatal runtime error   |
+| `75` | `--exit-on-main-update`: `origin/main` advanced ahead of the runner's baseline commit (consumed by `./tools/run-agent`) |
+| `78` | Duplicate runner instance only: another runner holds the `(repo, agent)` singleton lock                                 |
+
+`./tools/run-agent` retries exit `1` after `--retry-delay` but stops without retrying exit `78` (see [ADR 0013](./adrs/0013-runner-process-lifecycle-singleton-locking-and-supervision.md)).

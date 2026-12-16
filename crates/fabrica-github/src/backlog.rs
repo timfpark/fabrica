@@ -1322,7 +1322,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncDependenciesOutcome {
     pub report: SyncDependenciesReport,
-    /// `true` when the target GitHub host does not support native `blocked_by` (caller exits `78`).
+    /// `true` when the target GitHub host does not support native `blocked_by`.
     pub capability_unsupported: bool,
 }
 

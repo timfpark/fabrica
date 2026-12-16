@@ -12,8 +12,7 @@ use clap::Parser;
 use cli::{Cli, Command, DoctorArgs, InitArgs, RenderPromptArgs, RunArgs, VersionArgs};
 use config_loader::load_config;
 use doctor::{
-    AgentAppEnvConfig, CONFIG_ERROR_EXIT_CODE, DoctorOptions, effective_log_format,
-    resolve_agent_app_env, run_doctor,
+    AgentAppEnvConfig, DoctorOptions, effective_log_format, resolve_agent_app_env, run_doctor,
 };
 use fabrica_agent::local_check::SystemLocalCheckRunner;
 use fabrica_agent::runner::{
@@ -790,9 +789,6 @@ fn classify_run_exit(
     once: bool,
 ) -> (RunnerStopReason, u8) {
     match run_result {
-        Err(AgentError::UnsupportedCapability(_)) => {
-            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
-        }
         Err(_) => (RunnerStopReason::FatalError, 1),
         Ok(_) if shutdown_requested => (RunnerStopReason::Signal, 0),
         Ok(CycleOutcome::UpdateAvailable { .. }) => {
@@ -862,13 +858,13 @@ mod tests {
     }
 
     #[test]
-    fn classify_run_exit_distinguishes_unsupported_capability_from_ordinary_config_errors() {
+    fn classify_run_exit_reports_capability_and_config_errors_as_failures() {
         let capability_err: Result<CycleOutcome, AgentError> = Err(
             AgentError::UnsupportedCapability("blockedBy unsupported".into()),
         );
         assert_eq!(
             classify_run_exit(&capability_err, false, false),
-            (RunnerStopReason::FatalError, CONFIG_ERROR_EXIT_CODE)
+            (RunnerStopReason::FatalError, 1)
         );
 
         let yaml_err: Result<CycleOutcome, AgentError> =
@@ -921,10 +917,7 @@ mod tests {
         let records = sink.records.lock().unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].event, events::RUNNER_STOPPED);
-        assert_eq!(
-            records[0].fields["exit_code"],
-            json!(i32::from(CONFIG_ERROR_EXIT_CODE))
-        );
+        assert_eq!(records[0].fields["exit_code"], json!(1));
         assert_eq!(records[1].event, events::RUNNER_STOPPED);
         assert_eq!(records[1].fields["exit_code"], json!(1));
     }

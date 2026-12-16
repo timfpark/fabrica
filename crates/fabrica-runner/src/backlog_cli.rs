@@ -1,8 +1,6 @@
 use crate::cli::{BacklogArgs, BacklogCommand, BacklogSyncDependenciesArgs};
 use crate::config_loader::load_config;
-use crate::doctor::{
-    AgentAppEnvConfig, CONFIG_ERROR_EXIT_CODE, parse_origin_remote_repo, resolve_agent_app_env,
-};
+use crate::doctor::{AgentAppEnvConfig, parse_origin_remote_repo, resolve_agent_app_env};
 use fabrica_core::backlog::{SyncDependenciesReport, SyncDependenciesSummary};
 use fabrica_core::config::CliOverrides;
 use fabrica_core::secret::{SecretRedactor, SecretString};
@@ -58,7 +56,6 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
                 args.repo.clone().unwrap_or_default(),
                 args.backlog_issue,
                 format!("failed to load configuration: {err}"),
-                false,
             );
         }
     };
@@ -92,7 +89,6 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
                     format!(
                         "could not resolve target GitHub repository (pass --repo <owner>/<name>): {err}"
                     ),
-                    false,
                 );
             }
         }
@@ -110,7 +106,7 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
             GhClient::with_agent_app(provider, redactor.clone())
         }
         AgentAppEnvConfig::Partial(msg) => {
-            return emit_error_report(args, &redactor, target_repo, args.backlog_issue, msg, false);
+            return emit_error_report(args, &redactor, target_repo, args.backlog_issue, msg);
         }
         AgentAppEnvConfig::Unset => bootstrap_gh,
     };
@@ -134,7 +130,6 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
                     target_repo,
                     None,
                     format!("failed to discover central Backlog Issue: {err}"),
-                    false,
                 );
             }
         }
@@ -155,8 +150,6 @@ async fn handle_sync_dependencies(args: &BacklogSyncDependenciesArgs) -> ExitCod
 
     if outcome.report.ok {
         ExitCode::SUCCESS
-    } else if outcome.capability_unsupported {
-        ExitCode::from(CONFIG_ERROR_EXIT_CODE)
     } else {
         ExitCode::FAILURE
     }
@@ -168,7 +161,6 @@ fn emit_error_report(
     repo: String,
     backlog_issue: Option<u64>,
     error: String,
-    capability_unsupported: bool,
 ) -> ExitCode {
     let report = SyncDependenciesReport {
         ok: false,
@@ -186,9 +178,5 @@ fn emit_error_report(
         report.render_pretty(redactor)
     };
     println!("{rendered}");
-    if capability_unsupported {
-        ExitCode::from(CONFIG_ERROR_EXIT_CODE)
-    } else {
-        ExitCode::FAILURE
-    }
+    ExitCode::FAILURE
 }
