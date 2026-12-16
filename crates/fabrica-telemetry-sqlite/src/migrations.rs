@@ -43,10 +43,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0006_topology_projections",
         sql: include_str!("../migrations/0006_topology_projections.sql"),
     },
+    Migration {
+        version: 7,
+        name: "0007_remove_ci_run_main_baseline",
+        sql: include_str!("../migrations/0007_remove_ci_run_main_baseline.sql"),
+    },
 ];
 
 /// Highest embedded migration version.
-pub const LATEST_SCHEMA_VERSION: u32 = 6;
+pub const LATEST_SCHEMA_VERSION: u32 = 7;
 
 /// Ensures `schema_migrations` exists and applies all pending embedded migrations in order.
 /// Returns the number of newly applied migrations.

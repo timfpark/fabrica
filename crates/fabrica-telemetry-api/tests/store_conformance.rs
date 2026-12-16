@@ -4573,24 +4573,45 @@ fn check_topology_indexes(definitions: &[String]) {
     }
 }
 
+fn init_sqlite_schema(conn: &rusqlite::Connection, version: u32) {
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    )
+    .unwrap();
+    for migration in fabrica_telemetry_sqlite::MIGRATIONS
+        .iter()
+        .filter(|m| m.version <= version)
+    {
+        conn.execute_batch(migration.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1, CURRENT_TIMESTAMP)",
+            [migration.version],
+        )
+        .unwrap();
+    }
+}
+
+async fn init_postgres_schema(pool: &PgPool, version: u32) {
+    for migration in fabrica_telemetry_postgres::MIGRATIONS
+        .iter()
+        .filter(|m| m.version <= version)
+    {
+        pool.execute(migration.sql).await.unwrap();
+        sqlx_core::query::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+            .bind(i32::try_from(migration.version).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn topology_upgrade_conformance() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)").unwrap();
-        for migration in fabrica_telemetry_sqlite::MIGRATIONS
-            .iter()
-            .filter(|m| m.version <= 5)
-        {
-            conn.execute_batch(migration.sql).unwrap();
-            conn.execute(
-                "INSERT INTO schema_migrations VALUES (?1, CURRENT_TIMESTAMP)",
-                [migration.version],
-            )
-            .unwrap();
-        }
+        init_sqlite_schema(&conn, 5);
         conn.execute_batch(LEGACY_TOPOLOGY).unwrap();
     }
     let sqlite = SqliteTelemetryStore::open(&path).unwrap();
@@ -4611,17 +4632,7 @@ async fn topology_upgrade_conformance() {
 
     if let Some(env) = IsolatedPostgresSchema::empty(1).await {
         let pool = env.store.pool();
-        for migration in fabrica_telemetry_postgres::MIGRATIONS
-            .iter()
-            .filter(|m| m.version <= 5)
-        {
-            pool.execute(migration.sql).await.unwrap();
-            sqlx_core::query::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-                .bind(i32::try_from(migration.version).unwrap())
-                .execute(pool)
-                .await
-                .unwrap();
-        }
+        init_postgres_schema(pool, 5).await;
         pool.execute(LEGACY_TOPOLOGY).await.unwrap();
         assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
         assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
@@ -4634,6 +4645,137 @@ async fn topology_upgrade_conformance() {
         .unwrap();
         check_topology_indexes(&indexes);
         check_topology_upgrade(&env.store).await;
+        env.teardown().await;
+    }
+}
+
+const CI_BASELINE_CONTEXTS: &str = "
+    INSERT INTO execution_baselines (event_id, repo, source, check_name, branch_context, duration_ms, ts)
+    VALUES ('pr', 'test/ci', 'ci_run', 'CI', 'pr', 10, '2026-12-14T12:00:00Z'),
+           ('main', 'test/ci', 'ci_run', 'CI', 'main', 20, '2026-12-14T12:00:00Z'),
+           ('legacy', 'test/ci', 'ci_run', 'CI', NULL, 30, '2026-12-14T12:00:00Z'),
+           ('poll', 'test/ci', 'ci_run', 'CI', 'main_baseline', 40, '2026-12-14T12:00:00Z'),
+           ('unknown', 'test/ci', 'ci_run', 'CI', 'unknown', 50, '2026-12-14T12:00:00Z'),
+           ('future', 'test/ci', 'ci_run', 'CI', 'future', 60, '2026-12-14T12:00:00Z'),
+           ('check', 'test/ci', 'ci_check', 'CI', 'main_baseline', 70, '2026-12-14T12:00:00Z'),
+           ('other', 'test/ci', 'ci', 'CI', 'future', 80, '2026-12-14T12:00:00Z')";
+
+async fn check_ci_baseline_contexts(store: Arc<dyn TelemetryStore>, upgraded: bool) {
+    let range = TimeRangeQuery::default();
+    let stored = store.query_execution_baselines(None, &range).await.unwrap();
+    let rows: BTreeMap<_, _> = stored
+        .iter()
+        .map(|row| {
+            (
+                row.event_id.as_str(),
+                (row.source.as_str(), row.branch_context.as_deref()),
+            )
+        })
+        .collect();
+    let mut expected = BTreeMap::from([
+        ("pr", ("ci_run", Some("pr"))),
+        ("main", ("ci_run", Some("main"))),
+        ("legacy", ("ci_run", None)),
+        ("unknown", ("ci_run", Some("unknown"))),
+        ("future", ("ci_run", Some("future"))),
+        ("check", ("ci_check", Some("main_baseline"))),
+        ("other", ("ci", Some("future"))),
+    ]);
+    if !upgraded {
+        expected.insert("poll", ("ci_run", Some("main_baseline")));
+    }
+    assert_eq!(rows, expected);
+
+    // NULL and the literal "unknown" would share a group if filtering happened too late.
+    let service = BaselineProjectorService::new(store);
+    for (source, context, expected) in [
+        (
+            "ci_run",
+            None,
+            vec![("main", 20), ("pr", 10), ("unknown", 30)],
+        ),
+        ("ci_run", Some("pr"), vec![("pr", 10)]),
+        ("ci_run", Some("main_baseline"), vec![]),
+        ("ci_run", Some("unknown"), vec![]),
+        ("ci_run", Some("future"), vec![]),
+        (
+            "ci_check",
+            Some("main_baseline"),
+            vec![("main_baseline", 70)],
+        ),
+        ("ci", Some("future"), vec![("future", 80)]),
+    ] {
+        let filter = CiBaselineFilter {
+            source: Some(source.into()),
+            branch_context: context.map(str::to_owned),
+            ..Default::default()
+        };
+        let response = service
+            .query_ci_baselines(&range, &filter, DEFAULT_MAX_RECENT_SAMPLES)
+            .await
+            .unwrap();
+        let groups: Vec<_> = response
+            .groups
+            .iter()
+            .map(|group| {
+                assert_eq!(group.distribution.count, 1, "{filter:?}");
+                (
+                    group.branch_context.as_str(),
+                    group.recent_samples[0].duration_ms,
+                )
+            })
+            .collect();
+        assert_eq!(groups, expected, "{filter:?}");
+    }
+}
+
+#[tokio::test]
+async fn ci_baseline_contexts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh.db");
+    let sqlite = SqliteTelemetryStore::open(&path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(CI_BASELINE_CONTEXTS)
+        .unwrap();
+    assert_eq!(sqlite.run_migrations().unwrap(), 0);
+    check_ci_baseline_contexts(Arc::new(sqlite), false).await;
+
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        env.store
+            .pool()
+            .execute(CI_BASELINE_CONTEXTS)
+            .await
+            .unwrap();
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        check_ci_baseline_contexts(Arc::new(env.store.clone()), false).await;
+        env.teardown().await;
+    }
+}
+
+#[tokio::test]
+async fn ci_baseline_contexts_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        init_sqlite_schema(&conn, 6);
+        conn.execute_batch(CI_BASELINE_CONTEXTS).unwrap();
+    }
+    let sqlite = SqliteTelemetryStore::open(&path).unwrap();
+    assert_eq!(sqlite.run_migrations().unwrap(), 0);
+    check_ci_baseline_contexts(Arc::new(sqlite), true).await;
+
+    if let Some(env) = IsolatedPostgresSchema::empty(1).await {
+        init_postgres_schema(env.store.pool(), 6).await;
+        env.store
+            .pool()
+            .execute(CI_BASELINE_CONTEXTS)
+            .await
+            .unwrap();
+        assert_eq!(env.store.migrate().await.unwrap(), PG_LATEST_SCHEMA_VERSION);
+        check_ci_baseline_contexts(Arc::new(env.store.clone()), true).await;
         env.teardown().await;
     }
 }

@@ -2808,6 +2808,11 @@ fn project_ci_check_completed(record: &LogRecord) -> Option<ExecutionBaselineRec
     })
 }
 
+/// Whether an explicit branch context represents a full CI run for baseline purposes.
+pub fn is_full_ci_run_context(context: &str) -> bool {
+    context == CiBranchContext::Pr.as_str() || context == CiBranchContext::Main.as_str()
+}
+
 fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecord> {
     if baseline_str_field(record, event_fields::SOURCE).as_deref()
         == Some(TIER2_REVIEW_CLAIM_SOURCE)
@@ -2821,11 +2826,10 @@ fn project_ci_run_completed(record: &LogRecord) -> Option<ExecutionBaselineRecor
     }
 
     // Only infer a missing legacy context; never reinterpret an unknown value as a PR run.
-    if let Some(value) = record.fields.get("branch_context") {
-        let context = value.as_str()?;
-        if context != CiBranchContext::Pr.as_str() && context != CiBranchContext::Main.as_str() {
-            return None;
-        }
+    if let Some(value) = record.fields.get("branch_context")
+        && !is_full_ci_run_context(value.as_str()?)
+    {
+        return None;
     }
 
     let duration_ms = record
