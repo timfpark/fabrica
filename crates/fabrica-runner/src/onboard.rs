@@ -12,15 +12,17 @@ use fabrica_core::pool::{
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
 use fabrica_github::gh::GhClient;
-use fabrica_github::init::onboard::{BODY, BRANCH, RepositorySetup, TITLE};
-use fabrica_github::init::{onboarding_target, preview_setup};
+use fabrica_github::init::onboard::{
+    BODY, BRANCH, Governance, RepositorySetup, TITLE, rules_read_error,
+};
+use fabrica_github::init::{OnboardingTarget, onboarding_target, preview_setup};
 use fabrica_github::pool::load_pool_file;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 pub async fn handle_onboard(allow_stdin: bool) -> ExitCode {
-    println!("Preview only until final confirmation. Readiness is not verified.");
+    println!("Preview only until each separate confirmation. Readiness is not verified.");
     if !allow_stdin && !io::stdin().is_terminal() {
         eprintln!(
             "onboard requires a terminal; use --stdin for explicit answers or init --dry-run for automation"
@@ -238,6 +240,61 @@ fn review(repo: &str, number: u64) {
     );
 }
 
+fn show_governance(report: &Governance, redactor: &SecretRedactor) -> Result<(), &'static str> {
+    for message in report.audit.errors.iter().chain(&report.audit.warnings) {
+        let safe = redactor.redact(message);
+        println!("  {}", safe.escape_debug());
+    }
+    if let Some(plan) = &report.plan {
+        let json = serde_json::to_string_pretty(plan).map_err(|_| "cannot render Ruleset")?;
+        if redactor.redact(&json) != json {
+            return Err("remove secrets from the required CI contexts before activation");
+        }
+        println!("No active protection. Canonical Ruleset plan:\n{json}");
+    }
+    if !report.audit.errors.is_empty() {
+        return Err(
+            "have an administrator reconcile repository and inherited policy without weakening review",
+        );
+    }
+    Ok(())
+}
+
+async fn governance(
+    gh: &GhClient,
+    root: &Path,
+    repo: &str,
+    target: &OnboardingTarget,
+    setup: &RepositorySetup,
+    redactor: &SecretRedactor,
+) -> Result<(), &'static str> {
+    let report = setup.governance(gh, repo, target).await?;
+    show_governance(&report, redactor)?;
+    if let Some(plan) = report.plan {
+        if !matches!(
+            ask("Create and activate this Ruleset as a human administrator (administration: write)? [y/N]")?
+                .to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ) {
+            return Err("activation cancelled; ask a repository administrator to activate the reviewed policy");
+        }
+        if resolve_onboarding_origin(root)? != repo {
+            return Err("origin changed since preview");
+        }
+        check_checkout(root, repo)?;
+        let verified = setup.activate(gh, repo, target, &plan).await?;
+        show_governance(&verified, redactor)?;
+        if verified.plan.is_some() {
+            return Err("Ruleset not active after creation; inspect default-branch enforcement");
+        }
+    }
+    println!(
+        "Governance verified: merged CODEOWNERS and active default-branch rules at {}. Verify identities and run `fabrica doctor` separately.",
+        setup.base
+    );
+    Ok(())
+}
+
 async fn onboard() -> Result<(), &'static str> {
     let cwd = std::env::current_dir().map_err(|_| "cannot determine current directory")?;
     let root = resolve_repo_root(&cwd).map_err(|_| "install git and run inside a Git checkout")?;
@@ -247,7 +304,7 @@ async fn onboard() -> Result<(), &'static str> {
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
     let gh = GhClient::new(None, redactor.clone());
     let target = onboarding_target(&gh, &repo).await?;
-    let (operator, branch) = &target;
+    let (operator, branch) = (&target.operator, &target.default_branch);
     let display = format!(
         "Checkout: {}\nRepository: {repo}\nDefault branch: {branch}\nOperator: @{operator}",
         root.to_string_lossy().escape_debug()
@@ -267,6 +324,11 @@ async fn onboard() -> Result<(), &'static str> {
         return Ok(());
     }
     let rules = gh.get_branch_rules(&repo, branch).await;
+    if let Err(err) = &rules
+        && repo_setup.existing.contains_key(CONFIG)
+    {
+        return Err(rules_read_error(err));
+    }
     let shared = pool_summary(&repo, false)?;
     let local = pool_summary(&repo, true)?;
     let source = repo_setup.pending.as_ref().unwrap_or(&repo_setup.existing);
@@ -293,7 +355,7 @@ async fn onboard() -> Result<(), &'static str> {
     show_files(&repo_setup.existing, &files, &redactor)?;
     println!("  CODEOWNERS structural coverage verified; confirm write access online.");
     println!(
-        "  Required CI contexts (admin review only): {}",
+        "  Required CI contexts: {}",
         redactor.redact(&serde_json::json!(choices.contexts).to_string())
     );
     println!("\nGitHub changes:");
@@ -307,19 +369,21 @@ async fn onboard() -> Result<(), &'static str> {
             "create"
         };
         println!("  {action} {BRANCH} from {branch}; open PR against {branch}: {TITLE}\n  {BODY}");
-    }
-    if let Ok(rules) = rules {
-        let audit = audit_branch_rules(&cfg, &rules);
-        if audit.errors.is_empty() {
-            println!("  preserve effective default-branch rules; review bypasses and warnings");
-        } else {
-            println!("  have a human admin review and activate compatible default-branch rules:");
-            for error in audit.errors {
-                println!("    {error}");
+        if let Ok(rules) = rules {
+            let audit = audit_branch_rules(&cfg, &rules);
+            if audit.errors.is_empty() {
+                println!("  review effective rules and required checks after merge");
+            } else {
+                println!(
+                    "  have a human admin review and activate compatible default-branch rules:"
+                );
+                for error in audit.errors {
+                    println!("    {error}");
+                }
             }
+        } else {
+            println!("  rules unknown: check repository plan and contents: read access");
         }
-    } else {
-        println!("  rules unknown: check repository plan and contents: read access");
     }
     let approvals = cfg.review.required_approvals;
     println!("\nPending operator steps:");
@@ -343,8 +407,8 @@ async fn onboard() -> Result<(), &'static str> {
             )
         })
     {
-        println!("Repository setup already configured. Nothing changed.");
-        return Ok(());
+        println!("Repository setup already configured. Checking governance.");
+        return governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await;
     }
     if !matches!(
         ask("Apply only the proposed repository setup above? [y/N]")?
@@ -363,8 +427,8 @@ async fn onboard() -> Result<(), &'static str> {
         .await?
     {
         review(&repo, number);
-    } else {
-        println!("GitHub setup applied; no repository file changes needed.");
+        return Ok(());
     }
-    Ok(())
+    println!("GitHub setup applied; no repository file changes needed.");
+    governance(&gh, &root, &repo, &target, &repo_setup, &redactor).await
 }

@@ -914,7 +914,7 @@ enum GhAuth {
 
 enum RequestPolicy<'a> {
     Standard { allowed_statuses: &'a [u16] },
-    IssueCreate,
+    AppendOnly,
     CheckRunWrite,
 }
 
@@ -1136,7 +1136,7 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<GhApiResponse, GhError> {
         let allowed_statuses = match policy {
             RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
-            RequestPolicy::CheckRunWrite | RequestPolicy::IssueCreate => &[],
+            RequestPolicy::CheckRunWrite | RequestPolicy::AppendOnly => &[],
         };
         let is_get = method.eq_ignore_ascii_case("GET");
         let cache_key = Self::etag_cache_key(method, endpoint);
@@ -1176,7 +1176,7 @@ impl<E: GhExecutor> GhClient<E> {
                 // Check Runs redact fields before budgeting and deduplication. Rewriting
                 // serialized JSON could alter the tuple persisted by GitHub or break escaping.
                 let redacted_payload = match policy {
-                    RequestPolicy::Standard { .. } | RequestPolicy::IssueCreate => {
+                    RequestPolicy::Standard { .. } | RequestPolicy::AppendOnly => {
                         self.redact(&serialized)
                     }
                     RequestPolicy::CheckRunWrite => serialized,
@@ -2181,6 +2181,33 @@ impl<E: GhExecutor> GhClient<E> {
         serde_json::from_str(&response.body).map_err(|e| GhError::Json(self.redact(&e.to_string())))
     }
 
+    fn require_ruleset_operator(&self) -> Result<(), GhError> {
+        if matches!(self.auth, GhAuth::AgentApp(_)) {
+            return Err(GhError::RulesetProvisioning(
+                "use a human administrator, not an agent App",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Onboarding authorizes only creation, never a concurrent upsert or a blind POST retry.
+    pub(crate) async fn create_repo_ruleset(
+        &self,
+        repo: &str,
+        payload: &RulesetPayload,
+    ) -> Result<(), GhError> {
+        self.require_ruleset_operator()?;
+        self.request(
+            "POST",
+            &format!("/repos/{repo}/rulesets"),
+            Some(payload.as_json()),
+            false,
+            RequestPolicy::AppendOnly,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Operator only: GitHub requires `administration: write` for POST and PUT.
     pub async fn upsert_repo_ruleset(
         &self,
@@ -2188,11 +2215,7 @@ impl<E: GhExecutor> GhClient<E> {
         payload: &RulesetPayload,
         dry_run: bool,
     ) -> Result<InitActionStatus, GhError> {
-        if matches!(self.auth, GhAuth::AgentApp(_)) {
-            return Err(GhError::RulesetProvisioning(
-                "use a human administrator, not an agent App",
-            ));
-        }
+        self.require_ruleset_operator()?;
         let mut matches = self
             .list_repo_rulesets(repo, false)
             .await?
@@ -3474,7 +3497,7 @@ mutation($threadId: ID!) {
                 allowed_statuses: &[],
             }
         } else {
-            RequestPolicy::IssueCreate
+            RequestPolicy::AppendOnly
         };
         let resp = self
             .request("POST", &endpoint, Some(&payload), false, policy)

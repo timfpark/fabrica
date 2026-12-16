@@ -197,7 +197,7 @@ pub struct RefNameCondition {
 }
 
 impl RefNameCondition {
-    fn covers_default_branch(&self, default_branch: &str) -> bool {
+    pub fn covers_default_branch(&self, default_branch: &str) -> bool {
         let head = format!("refs/heads/{default_branch}");
         let matches = |pattern: &String| {
             matches!(pattern.as_str(), DEFAULT_BRANCH | "~ALL")
@@ -219,6 +219,14 @@ pub struct RulesetAudit {
 
 /// Tier 1: evaluate all active rules together, including inherited policies.
 pub fn audit_branch_rules(config: &FabricaConfig, rules: &[RepositoryRule]) -> RulesetAudit {
+    audit_effective_rules(config, rules, None)
+}
+
+pub(crate) fn audit_effective_rules(
+    config: &FabricaConfig,
+    rules: &[RepositoryRule],
+    onboard_checks: Option<&[String]>,
+) -> RulesetAudit {
     let mut audit = RulesetAudit::default();
     if rules.is_empty() {
         audit.errors.push("No active default-branch rules. Migrate classic Branch Protection to Repository Rulesets with fabrica init --provision-ruleset or --print-ruleset.".into());
@@ -229,6 +237,7 @@ pub fn audit_branch_rules(config: &FabricaConfig, rules: &[RepositoryRule]) -> R
     let mut non_fast_forward = false;
     let mut linear = false;
     let mut reviews = Vec::new();
+    let mut missing: BTreeSet<_> = onboard_checks.into_iter().flatten().collect();
     for rule in rules {
         match rule {
             RepositoryRule::Deletion => deletion = true,
@@ -237,11 +246,17 @@ pub fn audit_branch_rules(config: &FabricaConfig, rules: &[RepositoryRule]) -> R
             RepositoryRule::PullRequest { parameters } => reviews.push(parameters),
             RepositoryRule::RequiredStatusChecks { parameters } => {
                 for check in &parameters.required_status_checks {
+                    missing.remove(&check.context);
                     if check.context.starts_with("fabrica/") && check.integration_id.is_some() {
-                        audit.warnings.push(format!(
+                        let message = format!(
                             "{} pins integration_id; use null to allow any agent App",
                             check.context
-                        ));
+                        );
+                        if onboard_checks.is_some() {
+                            audit.errors.push(message);
+                        } else {
+                            audit.warnings.push(message);
+                        }
                     }
                 }
             }
@@ -275,6 +290,11 @@ pub fn audit_branch_rules(config: &FabricaConfig, rules: &[RepositoryRule]) -> R
     }
     if !reviews.is_empty() {
         audit.check_reviews(config, &reviews);
+    }
+    for context in missing {
+        audit
+            .errors
+            .push(format!("Missing required CI context {context:?}"));
     }
     audit
 }

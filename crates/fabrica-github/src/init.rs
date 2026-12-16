@@ -1,6 +1,6 @@
 use crate::gh::{GhClient, GhError, GhExecutor};
 use fabrica_core::backlog::is_valid_github_login;
-use fabrica_core::config::{BacklogBackend, BacklogConfig};
+use fabrica_core::config::{BacklogBackend, BacklogConfig, MergeStrategy};
 use fabrica_core::init::{
     ADR_0002_LABELS, BACKLOG_ISSUE_LABEL, BACKLOG_ISSUE_TITLE, InitActionStatus, InitItemReport,
     STARTER_BACKLOG_ISSUE_BODY,
@@ -8,19 +8,41 @@ use fabrica_core::init::{
 
 pub mod onboard;
 
+#[derive(serde::Deserialize, PartialEq, Eq)]
+pub struct OnboardingTarget {
+    #[serde(skip)]
+    pub operator: String,
+    full_name: String,
+    pub default_branch: String,
+    has_issues: bool,
+    allow_merge_commit: Option<bool>,
+    allow_squash_merge: Option<bool>,
+    allow_rebase_merge: Option<bool>,
+    permissions: Option<RepositoryPermissions>,
+}
+
+#[derive(serde::Deserialize, PartialEq, Eq)]
+struct RepositoryPermissions {
+    admin: Option<bool>,
+}
+
+impl OnboardingTarget {
+    fn allows(&self, strategy: MergeStrategy) -> bool {
+        let enabled = match strategy {
+            MergeStrategy::Merge => self.allow_merge_commit,
+            MergeStrategy::Squash => self.allow_squash_merge,
+            MergeStrategy::Rebase => self.allow_rebase_merge,
+        };
+        enabled != Some(false)
+    }
+}
+
 /// Resolve the operator and authoritative branch without following a repository rename
 /// silently or falling back to a guessed default branch.
 pub async fn onboarding_target<E: GhExecutor>(
     gh: &GhClient<E>,
     repo: &str,
-) -> Result<(String, String), &'static str> {
-    #[derive(serde::Deserialize)]
-    struct Target {
-        full_name: String,
-        default_branch: String,
-        has_issues: bool,
-    }
-
+) -> Result<OnboardingTarget, &'static str> {
     let (actor, _) = gh.whoami().await.map_err(|err| match err {
         GhError::SpawnFailed(_) => "cannot start gh; install the GitHub CLI and check PATH",
         _ => "cannot identify the operator; check gh authentication for GitHub.com",
@@ -32,12 +54,12 @@ pub async fn onboarding_target<E: GhExecutor>(
         .api_request("GET", &format!("/repos/{repo}"), None, false)
         .await
         .map_err(|_| "cannot read origin on GitHub; check repository access")?;
-    let target: Target = serde_json::from_str(&response.body)
+    let mut target: OnboardingTarget = serde_json::from_str(&response.body)
         .map_err(|_| "cannot confirm repository, default branch and Issues settings on GitHub")?;
     if !target.full_name.eq_ignore_ascii_case(repo) {
         return Err("GitHub repository differs from origin; check for a rename or transfer");
     }
-    let branch = target.default_branch;
+    let branch = &target.default_branch;
     if branch.is_empty()
         || branch.contains(char::is_whitespace)
         || branch.contains(char::is_control)
@@ -47,7 +69,8 @@ pub async fn onboarding_target<E: GhExecutor>(
     if !target.has_issues {
         return Err("GitHub Issues is disabled; enable Issues in repository settings");
     }
-    Ok((actor.login, branch))
+    target.operator = actor.login;
+    Ok(target)
 }
 
 /// Idempotently provisions ADR 0002 coordination labels and the pinned central Backlog Issue

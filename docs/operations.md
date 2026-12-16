@@ -21,7 +21,7 @@ This runbook documents how to onboard a repository onto Fabrica, deploy a decoup
 
 ## 1. Repository onboarding (`fabrica init`)
 
-Start with [`fabrica onboard`](./cli.md#fabrica-onboard) in the target checkout. Check the displayed operator and default branch before confirming the preview. Review the proposed differences and GitHub actions before the separate apply prompt. Use a human account with Issues, contents and pull request write access and permission to pin issues. The GitHub setup branch excludes local edits and the local index. If interrupted, correct any permission errors and rerun to resume setup. Review and merge the linked PR separately, then rerun `fabrica onboard` and verify owner access and policy with `fabrica doctor`.
+Start with [`fabrica onboard`](./cli.md#fabrica-onboard) in the target checkout. Check the displayed operator and default branch before confirming the preview. Review the proposed differences and GitHub actions before the separate apply prompt. Use a human account with Issues, contents and pull request write access and permission to pin issues. The GitHub setup branch excludes local edits and the local index. If interrupted, correct any permission errors and rerun to resume setup. Review and merge the linked PR separately, then rerun `fabrica onboard` to verify merged owner access and active policy.
 
 Alternatively, use noninteractive `init` to provision ADR 0002 coordination labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and a starter `.fabrica/config.yml` idempotently:
 
@@ -37,7 +37,9 @@ Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files 
 
 ### Activate default-branch protection before upgrading runners
 
-**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. From the target checkout, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
+**Before starting or upgrading the pool**, commit a scoped `.github/CODEOWNERS` covering `merge.require_human_paths` and itself. Avoid a catch-all that would require human review for every PR. If protection is missing, have a human administrator review the `fabrica onboard` plan, including CI names, and confirm creation separately. For incompatible or inactive Rulesets, reconcile the reported differences manually without reducing review requirements. Rerun `fabrica onboard` until it reports `Governance verified`, then check identities and run `fabrica doctor` separately.
+
+For the noninteractive `init` path instead, have a human repository administrator review the recipe and apply it using their own GitHub credentials:
 
 ```bash
 fabrica init --print-ruleset

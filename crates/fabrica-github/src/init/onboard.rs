@@ -1,14 +1,20 @@
 //! Reviewable setup via the Git database. Never check out a branch or read the operator's index.
 
-use super::{onboarding_target, preview_setup, provision_setup};
+use super::{OnboardingTarget, onboarding_target, preview_setup, provision_setup};
 use crate::gh::{
-    CreateGitRefResult, GhClient, GhExecutor, GhPullRequest, url_encode_query_component,
+    CreateGitRefResult, GhClient, GhError, GhExecutor, GhPullRequest, RulesetForbidden,
+    url_encode_query_component,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fabrica_core::attempt::is_valid_sha40;
 use fabrica_core::config::BacklogConfig;
-use fabrica_core::governance::CODEOWNERS_SHADOWED_PATHS;
-use fabrica_core::init::onboard::{SetupFiles, setup_paths};
+use fabrica_core::governance::{
+    CODEOWNERS_CANONICAL_PATH, CODEOWNERS_SHADOWED_PATHS, DEFAULT_BRANCH_RULESET_NAME,
+    RulesetAudit, RulesetPayload,
+};
+use fabrica_core::init::onboard::{
+    CONFIG, SetupFiles, audit_onboarding_rules, merged_policy, setup_paths,
+};
 use fabrica_core::init::{InitActionStatus, InitItemReport};
 use serde::Deserialize;
 use serde_json::json;
@@ -53,6 +59,11 @@ struct Tree {
 struct Blob {
     encoding: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct OwnerErrors {
+    errors: Vec<serde::de::IgnoredAny>,
 }
 
 type Entries = BTreeMap<String, Entry>;
@@ -138,9 +149,10 @@ async fn files(
     gh: &GhClient<impl GhExecutor>,
     repo: &str,
     entries: &Entries,
+    paths: impl IntoIterator<Item = &'static str>,
 ) -> Result<SetupFiles, &'static str> {
     let mut files = SetupFiles::new();
-    for path in setup_paths() {
+    for path in paths {
         if let Some(entry) = entries.get(path) {
             if !is_valid_sha40(&entry.sha) {
                 return Err(READ);
@@ -183,7 +195,7 @@ impl RepositorySetup {
             .await?
             .ok_or("cannot resolve the default branch commit")?;
         let (commit, entries) = snapshot(gh, repo, &base).await?;
-        let existing = files(gh, repo, &entries).await?;
+        let existing = files(gh, repo, &entries, setup_paths()).await?;
         let branch_head = head(gh, repo, BRANCH).await?;
         let mut setup = Self {
             base,
@@ -236,7 +248,7 @@ impl RepositorySetup {
             // A merged PR can leave its branch behind. It never authorizes another write.
             return Ok(setup);
         }
-        setup.pending = Some(files(gh, repo, &pending).await?);
+        setup.pending = Some(files(gh, repo, &pending, paths).await?);
         Ok(setup)
     }
 
@@ -305,13 +317,13 @@ impl RepositorySetup {
         &self,
         gh: &GhClient<impl GhExecutor>,
         repo: &str,
-        target: &(String, String),
+        target: &OnboardingTarget,
         proposed: &SetupFiles,
         backlog: &BacklogConfig,
         approved: &[InitItemReport],
     ) -> Result<Option<u64>, &'static str> {
         self.validate(proposed)?;
-        let branch = &target.1;
+        let branch = &target.default_branch;
         if onboarding_target(gh, repo).await? != *target
             || head(gh, repo, branch).await?.as_ref() != Some(&self.base)
             || head(gh, repo, BRANCH).await? != self.branch_head
@@ -356,4 +368,120 @@ impl RepositorySetup {
         }
         Ok(Some(pr.number))
     }
+
+    pub async fn governance(
+        &self,
+        gh: &GhClient<impl GhExecutor>,
+        repo: &str,
+        target: &OnboardingTarget,
+    ) -> Result<Governance, &'static str> {
+        if self.pull.is_some() {
+            return Err("review and merge the setup PR before verifying policy");
+        }
+        let branch = &target.default_branch;
+        let (_, entries) = snapshot(gh, repo, &self.base).await?;
+        let merged = files(gh, repo, &entries, [CONFIG, CODEOWNERS_CANONICAL_PATH]).await?;
+        let tracked = entries.into_keys().collect::<Vec<_>>();
+        let policy = merged_policy(repo, &merged, &tracked)?;
+        let owners: OwnerErrors = read(gh, repo, &format!("codeowners/errors?ref={}", self.base))
+            .await
+            .map_err(
+                |_| "cannot validate merged CODEOWNERS on GitHub; check contents: read access",
+            )?;
+        if !owners.errors.is_empty() {
+            return Err(
+                "fix GitHub CODEOWNERS errors and verify human owner write access on the default branch",
+            );
+        }
+        let rules = gh
+            .get_branch_rules(repo, branch)
+            .await
+            .map_err(|err| rules_read_error(&err))?;
+        let (mut audit, plan) = audit_onboarding_rules(&policy, &rules)?;
+        if !target.allows(policy.config.merge.strategy) {
+            audit.errors.push(format!(
+                "Repository settings disallow merge.strategy: {}",
+                json!(policy.config.merge.strategy)
+            ));
+        }
+        if plan.is_some() {
+            for summary in gh
+                .list_repo_rulesets(repo, true)
+                .await
+                .map_err(|err| rules_read_error(&err))?
+            {
+                if summary.name != DEFAULT_BRANCH_RULESET_NAME {
+                    if summary.target != "branch" {
+                        continue;
+                    }
+                    let detail = gh
+                        .get_repo_ruleset(repo, summary.id)
+                        .await
+                        .map_err(|err| rules_read_error(&err))?;
+                    if detail
+                        .conditions
+                        .and_then(|c| c.ref_name)
+                        .is_some_and(|refs| !refs.covers_default_branch(branch))
+                    {
+                        continue;
+                    }
+                }
+                audit.errors.push(format!(
+                    "{} Ruleset {:?} ({}): enforcement={}, no active default-branch protection; review its scope and activate compatible rules manually",
+                    summary.source_type, summary.name, summary.id, summary.enforcement
+                ));
+            }
+            if target.permissions.as_ref().and_then(|p| p.admin) == Some(false) {
+                audit.errors.push(ADMIN.into());
+            }
+        }
+        if onboarding_target(gh, repo).await? != *target
+            || head(gh, repo, branch).await?.as_ref() != Some(&self.base)
+            || head(gh, repo, BRANCH).await? != self.branch_head
+        {
+            return Err(CHANGED);
+        }
+        Ok(Governance { audit, plan })
+    }
+
+    pub async fn activate(
+        &self,
+        gh: &GhClient<impl GhExecutor>,
+        repo: &str,
+        target: &OnboardingTarget,
+        approved: &RulesetPayload,
+    ) -> Result<Governance, &'static str> {
+        let current = self.governance(gh, repo, target).await?;
+        if !current.audit.errors.is_empty()
+            || current.plan.as_ref().map(RulesetPayload::as_json) != Some(approved.as_json())
+        {
+            return Err(CHANGED);
+        }
+        gh.create_repo_ruleset(repo, approved).await.map_err(|err| {
+            match err.ruleset_forbidden() {
+                Some(RulesetForbidden::PlanRestriction) => PLAN,
+                Some(RulesetForbidden::Permission) => ADMIN,
+                None => "cannot confirm Ruleset creation; inspect repository rules and plan support before retrying",
+            }
+        })?;
+        self.governance(gh, repo, target).await
+    }
+}
+
+const ADMIN: &str =
+    "use a human repository administrator with administration: write to activate the Ruleset";
+const PLAN: &str = "upgrade to GitHub Pro, Team or Enterprise for private repository Rulesets";
+
+pub fn rules_read_error(err: &GhError) -> &'static str {
+    match err.ruleset_forbidden() {
+        Some(RulesetForbidden::PlanRestriction) => PLAN,
+        _ => {
+            "cannot inspect repository and inherited Rulesets; check plan support and contents: read access"
+        }
+    }
+}
+
+pub struct Governance {
+    pub audit: RulesetAudit,
+    pub plan: Option<RulesetPayload>,
 }
