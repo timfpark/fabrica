@@ -35,7 +35,6 @@ pub(crate) struct Stage6Context {
     pub issue: AgentIssue,
     pub merge_detail: AgentPullRequestDetail,
     pub feature_worktree: Box<dyn WorktreeLease>,
-    pub reviews: Vec<PrReview>,
     pub threads: Vec<PrReviewThread>,
     pub pr_comments: Vec<PrConversationComment>,
     pub issue_comment_entries: Vec<CommentEntry>,
@@ -266,22 +265,31 @@ impl IssueAgentRunner {
         let eligibility = self.stage_phase(&merge_corr, "eligibility");
         let head_branch = s6.merge_detail.pr.head_ref.clone();
         let base_branch = s6.merge_detail.pr.base_ref.clone();
-        let pr_author = s6
-            .merge_detail
-            .pr
-            .author
-            .as_deref()
-            .map_or("", str::trim)
-            .to_string();
-
-        // Re-fetch live issue so any human-added `require-human-merge` label is honored.
+        // Stage 5 can spend a full CI watch on the previous label snapshot.
+        s6.merge_detail = self
+            .ports
+            .github
+            .get_pr_uncached(&self.ctx.repo, pr_number)
+            .await?;
+        let live_pr = &s6.merge_detail.pr;
+        if !live_pr.state.eq_ignore_ascii_case("open")
+            || !live_pr.head_sha.eq_ignore_ascii_case(&head_sha)
+            || live_pr.base_ref != base_branch
+        {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(Stage6Outcome::Completed(CycleOutcome::PrAwaitingReview {
+                issue_number: s6.issue.number,
+                pr_number,
+                head_sha: live_pr.head_sha.clone(),
+            }));
+        }
         let live_issue = self
             .ports
             .github
             .get_issue_uncached(&self.ctx.repo, s6.issue.number)
-            .await
-            .unwrap_or(s6.issue);
+            .await?;
 
+        let pr_author = live_pr.author.as_deref().map_or("", str::trim).to_string();
         if pr_author.is_empty() {
             let _ = s6.feature_worktree.cleanup();
             drop(eligibility);
@@ -301,6 +309,11 @@ impl IssueAgentRunner {
         }
 
         // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
+        let reviews = self
+            .ports
+            .github
+            .get_pr_reviews(&self.ctx.repo, pr_number)
+            .await?;
         let live_checks = self.get_ci_checks(&head_sha).await?;
         let live_ci_summary = summarize_check_runs(&live_checks);
         let approvals_met = are_required_approvals_met(
@@ -308,7 +321,7 @@ impl IssueAgentRunner {
             &head_sha,
             self.config.review.required_approvals,
             s6.merge_detail.review_decision.as_deref(),
-            &s6.reviews,
+            &reviews,
         );
         if live_ci_summary.status != CiCheckStatus::Passed || !approvals_met {
             let _ = s6.feature_worktree.cleanup();
@@ -329,7 +342,7 @@ impl IssueAgentRunner {
         let gate_decision = evaluate_human_merge_gate(
             &diff_snapshot.changed_files,
             &self.config.merge.require_human_paths,
-            &s6.merge_detail.pr.labels,
+            &live_pr.labels,
             &live_issue.labels,
         );
 
@@ -347,7 +360,7 @@ impl IssueAgentRunner {
         );
 
         let human_merge_approver = if gate_decision.requires_human_merge {
-            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &s6.reviews)
+            self.resolve_authorized_human_merge_approver(&pr_author, &head_sha, &reviews)
                 .await?
         } else {
             None
@@ -375,6 +388,17 @@ impl IssueAgentRunner {
                 .await
                 .map(Stage6Outcome::Completed);
         }
+        let author_owned = pr_author.eq_ignore_ascii_case(&self.ctx.agent_login);
+        let workflows = touches_github_workflows(&diff_snapshot.changed_files);
+        if author_owned {
+            self.publish_human_gate(
+                &merge_corr,
+                &gate_decision,
+                human_merge_approver.as_deref(),
+                workflows && human_merge_approver.is_some(),
+            )
+            .await?;
+        }
         drop(eligibility);
 
         if gate_decision.requires_human_merge {
@@ -386,7 +410,7 @@ impl IssueAgentRunner {
                         &base_sha,
                         &head_sha,
                         &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -396,7 +420,7 @@ impl IssueAgentRunner {
                     .await;
             }
 
-            if touches_github_workflows(&diff_snapshot.changed_files) {
+            if workflows {
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
@@ -404,7 +428,7 @@ impl IssueAgentRunner {
                         &base_sha,
                         &head_sha,
                         &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -437,6 +461,15 @@ impl IssueAgentRunner {
         let merge_result = match merge_result {
             Ok(res) => res,
             Err(err) if is_missing_workflows_permission_error(&err.to_string()) => {
+                if author_owned && human_merge_approver.is_some() {
+                    self.publish_human_gate(
+                        &merge_corr,
+                        &gate_decision,
+                        human_merge_approver.as_deref(),
+                        true,
+                    )
+                    .await?;
+                }
                 return self
                     .handoff_for_human_merge(
                         live_issue.number,
@@ -444,7 +477,7 @@ impl IssueAgentRunner {
                         &base_sha,
                         &head_sha,
                         &pr_author,
-                        &s6.reviews,
+                        &reviews,
                         live_ci_summary.total_checks,
                         first_claimed_at,
                         gate_decision,
@@ -665,7 +698,7 @@ impl IssueAgentRunner {
                 &diff_snapshot.diff_stat,
                 &diff_snapshot.changed_files,
                 &s6.issue_comment_entries,
-                &s6.reviews,
+                &reviews,
                 &s6.threads,
                 &s6.pr_comments,
                 &mut s6.issue_budget,

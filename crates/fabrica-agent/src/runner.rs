@@ -11,8 +11,8 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment, format_pr_body,
     format_readiness_already_resolved_comment, format_readiness_clarification_comment,
     format_readiness_too_complex_comment, has_any_label_ci, is_issue_eligible_for_tier1_resume,
-    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, resolve_pr_title,
-    select_relevant_adr_paths, verify_sole_ownership,
+    is_issue_eligible_for_tier3_claim, is_transient_local_gate_crash, refresh_pr_validation,
+    resolve_pr_title, select_relevant_adr_paths, verify_sole_ownership,
 };
 use fabrica_core::attempt::{
     AttemptMarker, CommentMarkerRejection, NeedsHumanUnlabelEvent, PrAttemptCounts,
@@ -56,6 +56,7 @@ use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -267,6 +268,7 @@ pub struct IssueAgentRunner {
     pub(crate) config: FabricaConfig,
     pub(crate) ctx: RunnerContext,
     pub(crate) ports: RunnerPorts,
+    pub(crate) checks_write: AtomicBool,
     heartbeat: Arc<dyn HeartbeatStatePort>,
     transient_retry_base_delay: Duration,
     startup_reap_done: bool,
@@ -282,6 +284,7 @@ impl IssueAgentRunner {
             config,
             ctx,
             ports,
+            checks_write: AtomicBool::new(false),
             heartbeat: Arc::new(NoopHeartbeatStatePort),
             transient_retry_base_delay: Duration::from_secs(2),
             startup_reap_done: false,
@@ -290,6 +293,12 @@ impl IssueAgentRunner {
             work_graph_capabilities: None,
             emitted_unavailable_capabilities: HashSet::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_checks_write(mut self, granted: bool) -> Self {
+        self.checks_write = AtomicBool::new(granted);
+        self
     }
 
     #[must_use]
@@ -839,6 +848,14 @@ impl IssueAgentRunner {
         // `review_claim_timeout_seconds`, heartbeat runtime config, and all Tiers (1a/1b/1c/2/3)
         // observe a consistent snapshot without redundant fetches.
         self.refresh_config_from_origin_main().await?;
+        if self.config.checks.github_check_runs.mode
+            == fabrica_core::config::GitHubCheckRunsMode::Enforce
+            && !self.check_runs_enabled()
+        {
+            return Err(AgentError::UnsupportedCapability(
+                "Check Run enforcement requires a GitHub App with checks: write".into(),
+            ));
+        }
 
         let is_bot = self.is_bot_actor();
 
@@ -2745,7 +2762,7 @@ impl IssueAgentRunner {
         push.corr.head_sha = Some(head_sha.clone());
         let trace_id = compute_issue_trace_id(&self.ctx.repo, issue.number);
         let pr_title = self.redact(&resolve_pr_title(&impl_output, issue.number, &issue.title));
-        let pr_body = match format_pr_body(
+        let mut pr_body = match format_pr_body(
             issue.number,
             &trace_id,
             claimed_at,
@@ -2810,6 +2827,18 @@ impl IssueAgentRunner {
                 .await;
         }
 
+        let validation = self
+            .publish_push_checks(
+                &push.corr,
+                feature_wt.path(),
+                &issue,
+                None,
+                last_gate_result.as_ref(),
+            )
+            .await?;
+        if let Some(line) = validation {
+            pr_body = refresh_pr_validation(&pr_body, &line);
+        }
         drop(push);
         let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
         pr_open.corr.head_sha = Some(head_sha);
@@ -4199,6 +4228,10 @@ mod tests {
 
     #[derive(Default)]
     struct FakeGitHubState {
+        published: Vec<serde_json::Value>,
+        publish_error: Option<u16>,
+        labels_during_ci: Option<(u64, Vec<String>)>,
+        gate_at_merge: Option<serde_json::Value>,
         issues: HashMap<u64, AgentIssue>,
         comments: HashMap<u64, Vec<AgentIssueComment>>,
         timelines: HashMap<u64, Vec<IssueAssignmentEvent>>,
@@ -4704,7 +4737,7 @@ mod tests {
                 let outcome = guard
                     .review_submit_outcomes
                     .pop_front()
-                    .unwrap_or(ReviewSubmissionOutcome::Submitted);
+                    .unwrap_or(ReviewSubmissionOutcome::Submitted { review_id: 1 });
                 Ok(outcome)
             })
         }
@@ -4814,6 +4847,36 @@ mod tests {
             })
         }
 
+        fn upsert_check_run<'a>(
+            &'a self,
+            repo: &'a str,
+            request: &'a fabrica_core::check_run::CheckRunRequest<'a>,
+        ) -> BoxFuture<
+            'a,
+            Result<fabrica_core::check_run::CheckRunResult, fabrica_core::check_run::CheckRunError>,
+        > {
+            Box::pin(async move {
+                use fabrica_core::check_run::{CheckRunError, CheckRunResult};
+                let plan = request
+                    .prepare(repo, &SecretRedactor::new())
+                    .unwrap()
+                    .plan(None);
+                let mut state = self.0.lock().unwrap();
+                state.published.extend(plan.payloads);
+                if let Some(status) = state.publish_error {
+                    return Err(CheckRunError {
+                        http_status: Some(status),
+                        details: "publication denied".into(),
+                    });
+                }
+                Ok(CheckRunResult {
+                    check_run_id: 123,
+                    updated: state.published.len() > 1,
+                    annotations_count: plan.annotations_count,
+                })
+            })
+        }
+
         fn get_check_runs<'a>(
             &'a self,
             _repo: &'a str,
@@ -4823,6 +4886,20 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.check_runs_calls.push(git_ref.to_string());
+                if guard.check_runs_calls.len() == 2
+                    && let Some((number, labels)) = guard.labels_during_ci.take()
+                {
+                    if let Some(issue) = guard.issues.get_mut(&number) {
+                        issue.labels = labels;
+                    } else {
+                        guard
+                            .open_prs
+                            .iter_mut()
+                            .find(|p| p.number == number)
+                            .unwrap()
+                            .labels = labels;
+                    }
+                }
                 if let Some(seq) = guard.check_runs_results.get_mut(git_ref)
                     && let Some(next) = seq.pop_front()
                 {
@@ -4913,6 +4990,7 @@ mod tests {
                         .iter()
                         .any(|pr| pr.number == pr_number && pr.is_draft)
                 );
+                guard.gate_at_merge = guard.published.last().cloned();
                 if let Some(Some(err_msg)) = guard.merge_pr_errors.pop_front() {
                     return Err(AgentPortError::GitHub(err_msg));
                 }
@@ -5599,6 +5677,132 @@ mod tests {
         };
         IssueAgentRunner::new(config, ctx, ports)
             .with_transient_retry_base_delay(Duration::from_millis(1))
+    }
+
+    #[tokio::test]
+    async fn check_run_enforcement_rejects_failed_writes_and_never_publishes_self_reviews() {
+        use fabrica_core::check_run::CheckConclusion;
+        use fabrica_core::config::GitHubCheckRunsMode;
+        let github = FakeGitHub::new(FakeGitHubState {
+            publish_error: Some(403),
+            ..Default::default()
+        });
+        let telemetry = RecordingTelemetry::new();
+        let mut runner = make_runner(
+            FabricaConfig::default(),
+            github.clone(),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            FakeRuntime::new(),
+            telemetry.clone(),
+        )
+        .with_checks_write(true);
+        let mut corr = runner.pr_corr(Some(11), 12, Some(Stage::Review));
+        corr.head_sha = Some("b".repeat(40));
+        let own = make_pr(12, 11, "AGENT-ALPHA", &"b".repeat(40), &[], &[]);
+        let peer = make_pr(12, 11, "agent-beta", &"b".repeat(40), &[], &[]);
+        runner.config.checks.github_check_runs.mode = GitHubCheckRunsMode::Off;
+        runner
+            .publish_peer_review(&corr, &peer, None, "Starting")
+            .await
+            .unwrap();
+        runner.config.checks.github_check_runs.mode = GitHubCheckRunsMode::Enforce;
+        runner
+            .publish_peer_review(&corr, &own, Some(CheckConclusion::Success), "Approved")
+            .await
+            .unwrap();
+        assert_eq!(github.0.lock().unwrap().published.len(), 0);
+        assert!(
+            runner
+                .publish_peer_review(&corr, &peer, None, "Starting")
+                .await
+                .is_err()
+        );
+        assert!(
+            telemetry
+                .events()
+                .iter()
+                .any(|e| e.event == "check_run.publish_failed"
+                    && e.fields["mode"] == "enforce"
+                    && e.fields["degraded_to_fallback"] == false)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_check_runs_link_validation_and_latch_permission_failures() {
+        for error in [None, Some(403), Some(404), Some(501), Some(503)] {
+            let github = FakeGitHub::new(FakeGitHubState {
+                issues: HashMap::from([(
+                    11,
+                    base_issue(11, &["agent-alpha"], &["require-human-merge"]),
+                )]),
+                publish_error: error,
+                ..Default::default()
+            });
+            let telemetry = RecordingTelemetry::new();
+            let mut runner = make_runner(
+                FabricaConfig::default(),
+                github.clone(),
+                FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+                FakeGitWorkspace::new(),
+                ready_and_impl_stage_runner(),
+                FakeLocalChecks::new(vec![gate_result(
+                    true,
+                    0,
+                    "::warning file=src/lib.rs,line=3::check this",
+                )]),
+                FakeRuntime::new(),
+                telemetry.clone(),
+            )
+            .with_checks_write(true);
+            assert!(matches!(
+                runner.run_once().await.unwrap(),
+                CycleOutcome::PrOpened { .. }
+            ));
+            let state = github.0.lock().unwrap();
+            let body = &state.created_prs[0].1;
+            assert!(body.contains("<!-- fabrica:trace"));
+            assert!(body.contains("Closes #11"));
+            assert_eq!(body.contains("/runs/123"), error.is_none());
+            assert_eq!(
+                state.published.len(),
+                if matches!(error, Some(403 | 404 | 501)) {
+                    1
+                } else {
+                    2
+                }
+            );
+            let local = &state.published[0];
+            assert_eq!(local["name"], "fabrica/local-check");
+            assert_eq!(local["conclusion"], "success");
+            assert_eq!(local["head_sha"], "b".repeat(40));
+            assert_eq!(local["output"]["annotations"][0]["message"], "check this");
+            assert!(
+                local["external_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("fabrica:v1:local-check:11:")
+            );
+            assert!(state.published.iter().all(|p| p.get("actions").is_none()));
+            if let Some(status) = error {
+                assert!(
+                    telemetry
+                        .events()
+                        .iter()
+                        .any(|e| e.event == "check_run.publish_failed"
+                            && e.fields["http_status"] == status
+                            && e.fields["degraded_to_fallback"] == true)
+                );
+            } else {
+                assert_eq!(state.published[1]["name"], "fabrica/human-merge-gate");
+                assert_eq!(state.published[1]["conclusion"], "action_required");
+                assert!(telemetry.events().iter().any(
+                    |e| e.event == "check_run.published" && e.fields["annotations_count"] == 1
+                ));
+            }
+        }
     }
 
     #[tokio::test]
@@ -8172,7 +8376,7 @@ mod tests {
             ReviewSubmissionOutcome::UnprocessableEntity {
                 message: "Line not in diff".to_string(),
             },
-            ReviewSubmissionOutcome::Submitted,
+            ReviewSubmissionOutcome::Submitted { review_id: 1 },
         ]);
 
         let github = FakeGitHub::new(gh_state);
@@ -11113,6 +11317,7 @@ mod tests {
             RecordingTelemetry::new(),
         );
         carlos.ctx.agent_login = "agent-carlos[bot]".to_string();
+        carlos = carlos.with_checks_write(true);
 
         // Even under required_approvals == 1, Carlos approving must preserve needs-review while
         // Alejandro[bot] still holds an active CHANGES_REQUESTED review.
@@ -11126,6 +11331,7 @@ mod tests {
             }
         );
         let guard = github.0.lock().unwrap();
+        assert_eq!(guard.published[1]["conclusion"], "success");
         let pr86 = guard.open_prs.iter().find(|p| p.number == 86).unwrap();
         assert!(
             pr86.labels
@@ -11247,7 +11453,7 @@ mod tests {
             ReviewSubmissionOutcome::UnprocessableEntity {
                 message: "Line not in diff".to_string(),
             },
-            ReviewSubmissionOutcome::Submitted,
+            ReviewSubmissionOutcome::Submitted { review_id: 2 },
         ]);
 
         let github = FakeGitHub::new(gh_state);
@@ -11307,7 +11513,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -11337,6 +11544,20 @@ mod tests {
         assert_eq!(guard.submitted_reviews[0].1.comments.len(), 1);
         assert_eq!(guard.submitted_reviews[1].1.comments.len(), 0);
         assert!(guard.submitted_reviews[1].1.body.contains("## Findings"));
+        assert_eq!(guard.published.len(), 2);
+        assert_eq!(guard.published[0]["status"], "in_progress");
+        assert_eq!(guard.published[1]["conclusion"], "failure");
+        assert!(
+            guard.published[1]["output"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("#pullrequestreview-2")
+        );
+        for run in &guard.published {
+            assert_eq!(run["name"], "fabrica/peer-review");
+            assert_eq!(run["head_sha"], sha_green);
+            assert!(run["output"].get("annotations").is_none());
+        }
     }
 
     #[tokio::test]
@@ -11384,13 +11605,15 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
-        );
+        )
+        .with_checks_write(true);
         assert!(matches!(
             runner.run_once().await.unwrap(),
             CycleOutcome::PeerReviewDiscardedStale { .. }
         ));
         let state = github.0.lock().unwrap();
         assert_eq!(state.submitted_reviews.len(), 0);
+        assert_eq!(state.published[1]["conclusion"], "cancelled");
         assert_eq!(state.open_prs[0].assignees.len(), 0);
         assert!(
             state.open_prs[0]
@@ -11696,7 +11919,8 @@ mod tests {
             local_checks,
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
         runner.config.review.wait_for_ci = false;
         let outcome = runner.run_once().await.unwrap();
@@ -11739,6 +11963,9 @@ mod tests {
                     && e.fields["reason"] == "stage5_push_no_ci_wait"
                     && e.head_sha.as_ref() == Some(&sha_after))
         );
+        assert!(pr70.body.contains("/runs/123"));
+        assert_eq!(guard.published[0]["head_sha"], sha_after);
+        assert_eq!(guard.published[1]["conclusion"], "skipped");
         assert!(pr70.labels.iter().any(|l| l == LABEL_NEEDS_REVIEW));
         assert!(
             guard
@@ -17907,12 +18134,20 @@ mod tests {
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
             merge_clock: Some(runtime.clone()),
+            labels_during_ci: Some((101, vec![])),
             ..Default::default()
         };
         gh_state
             .issues
             .insert(13, base_issue(13, &["agent-alpha"], &[]));
-        gh_state.open_prs = vec![make_pr(101, 13, "agent-alpha", &sha_1, &[], &[])];
+        gh_state.open_prs = vec![make_pr(
+            101,
+            13,
+            "agent-alpha",
+            &sha_1,
+            &[LABEL_REQUIRE_HUMAN_MERGE],
+            &[],
+        )];
         gh_state.pr_mergeable.insert(
             101,
             (
@@ -17999,7 +18234,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             runtime,
             telemetry.clone(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(
@@ -18016,6 +18252,7 @@ mod tests {
 
         let g = github.0.lock().unwrap();
         assert_eq!(g.merged_prs.len(), 1);
+        assert_eq!(g.gate_at_merge.as_ref().unwrap()["conclusion"], "skipped");
         assert_eq!(g.merged_prs[0].0, 101);
         assert_eq!(g.merged_prs[0].1, MergeStrategy::Squash);
         assert!(g.merged_prs[0].4);
@@ -18856,10 +19093,11 @@ mod tests {
         );
         // 1st get_pr_uncached (Tier 1c): sha_1
         // 2nd get_pr_uncached (Stage 5 iter 0): sha_1
-        // 3rd get_pr_uncached (Stage 5 iter 1 after 409): sha_2
+        // 3rd get_pr_uncached (Stage 6 label refresh): sha_1
+        // 4th get_pr_uncached (Stage 5 iter 1 after 409): sha_2
         gh_state.pr_head_sha_on_get.insert(
             75,
-            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_2.clone()]),
+            VecDeque::from([sha_1.clone(), sha_1.clone(), sha_1, sha_2.clone()]),
         );
         gh_state.merge_pr_errors = VecDeque::from([
             Some(
@@ -19115,16 +19353,16 @@ mod tests {
             assert!(handoff.ts - phases.last().unwrap().ts >= chrono::Duration::seconds(10));
         }
 
-        // Case B: Non-reserved files, but linked issue carries `require-human-merge` label
-        {
+        // Case B: A human adds the label to the PR or linked issue during Stage 5 CI.
+        for number in [13, 103] {
             let mut gh_state = FakeGitHubState {
                 human_owner: Some("maintainer-alice".to_string()),
+                labels_during_ci: Some((number, vec![LABEL_REQUIRE_HUMAN_MERGE.to_string()])),
                 ..Default::default()
             };
-            gh_state.issues.insert(
-                13,
-                base_issue(13, &["agent-alpha"], &[LABEL_REQUIRE_HUMAN_MERGE]),
-            );
+            gh_state
+                .issues
+                .insert(13, base_issue(13, &["agent-alpha"], &[]));
             gh_state.open_prs = vec![make_pr(103, 13, "agent-alpha", &sha_1, &[], &[])];
             gh_state.pr_mergeable.insert(
                 103,
@@ -19147,7 +19385,7 @@ mod tests {
                 }],
             );
             gh_state.check_runs.insert(
-                sha_1,
+                sha_1.clone(),
                 vec![make_check(1, "CI", "completed", Some("success"), Some(1))],
             );
 
@@ -19172,7 +19410,8 @@ mod tests {
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
-            );
+            )
+            .with_checks_write(true);
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -19186,6 +19425,9 @@ mod tests {
                 }
             );
             assert_eq!(github.0.lock().unwrap().merged_prs.len(), 0);
+            let state = github.0.lock().unwrap();
+            assert_eq!(state.published[0]["name"], "fabrica/human-merge-gate");
+            assert_eq!(state.published[0]["conclusion"], "action_required");
             assert_eq!(git.live_worktree_count(), 0);
         }
     }
@@ -19976,6 +20218,7 @@ mod tests {
                 submitted_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 10, 5, 0).unwrap()),
             },
         ];
+        gh_state.pr_reviews.insert(pr.number, reviews);
 
         let github = FakeGitHub::new(gh_state);
         let git = FakeGitWorkspace::new();
@@ -19995,7 +20238,8 @@ mod tests {
             FakeLocalChecks::new(vec![]),
             FakeRuntime::new(),
             RecordingTelemetry::new(),
-        );
+        )
+        .with_checks_write(true);
 
         let outcome = runner
             .execute_stage6_and_stage7(Stage6Context {
@@ -20008,7 +20252,6 @@ mod tests {
                     created_at: Some(Utc.with_ymd_and_hms(2026, 12, 12, 8, 0, 0).unwrap()),
                 },
                 feature_worktree: worktree,
-                reviews,
                 threads: vec![],
                 pr_comments: vec![],
                 issue_comment_entries: vec![],
@@ -20036,6 +20279,7 @@ mod tests {
         );
         let g = github.0.lock().unwrap();
         assert_eq!(g.merge_pr_attempts, 0, "unapproved head must NOT be merged");
+        assert_eq!(g.published[0]["conclusion"], "action_required");
         assert!(
             g.merged_prs.is_empty(),
             "unapproved head must NOT be merged"
@@ -20552,7 +20796,8 @@ mod tests {
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
-            );
+            )
+            .with_checks_write(true);
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -20567,6 +20812,9 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.published[0]["conclusion"], "success");
+            let summary = g.published[0]["output"]["summary"].as_str().unwrap();
+            assert!(summary.contains("maintainer-alice") && summary.contains("manual merge"));
             assert!(g.posted_comments.iter().any(|(n, body)| {
                 *n == 109
                     && body.contains("**manual merge is required**")
@@ -20642,7 +20890,8 @@ mod tests {
                 FakeLocalChecks::new(vec![]),
                 FakeRuntime::new(),
                 RecordingTelemetry::new(),
-            );
+            )
+            .with_checks_write(true);
 
             let outcome = runner.run_once().await.unwrap();
             assert_eq!(
@@ -20657,6 +20906,14 @@ mod tests {
             );
             let g = github.0.lock().unwrap();
             assert_eq!(g.merged_prs.len(), 0);
+            assert_eq!(g.gate_at_merge.as_ref().unwrap()["conclusion"], "success");
+            assert_eq!(g.published[1]["conclusion"], "success");
+            assert!(
+                g.published[1]["output"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("manual merge")
+            );
             assert!(g.posted_comments.iter().any(|(n, body)| {
                 *n == 110
                     && body.contains("**manual merge is required**")

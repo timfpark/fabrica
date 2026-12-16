@@ -162,7 +162,7 @@ pub struct ReviewSubmissionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewSubmissionOutcome {
-    Submitted,
+    Submitted { review_id: u64 },
     UnprocessableEntity { message: String },
 }
 

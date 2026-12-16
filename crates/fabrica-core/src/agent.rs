@@ -1054,6 +1054,51 @@ pub fn format_pr_body(
     Ok(out)
 }
 
+/// Replace only Fabrica's local gate entry, retaining other validation evidence and markers.
+pub fn refresh_pr_validation(body: &str, validation: &str) -> String {
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let entry = format!("- **Runner local gate (`runner_gate`):** {validation}");
+    let mut fence: Option<MarkdownFence> = None;
+    let mut offset = 0;
+    for raw in body.split_inclusive('\n') {
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if let Some(active) = fence {
+            if active.is_closed_by(line) {
+                fence = None;
+            }
+        } else if let Some(open) = detect_opening_fence(line) {
+            fence = Some(open);
+        } else if line.trim().eq_ignore_ascii_case("## Validation") {
+            let rest = body[offset..].trim_start_matches(['\r', '\n']);
+            let mut suffix = rest;
+            if rest.starts_with("- **Runner local gate (`runner_gate`):**") {
+                suffix = rest.split_once('\n').map_or("", |(_, tail)| tail);
+                let observed = suffix.trim_start_matches(['\r', '\n']);
+                if observed.starts_with("### Observed Stage Commands (`command.completed`)")
+                    && let Some((_, commands)) = observed.split_once('\n')
+                {
+                    suffix = commands.trim_start_matches(['\r', '\n']);
+                    while suffix.starts_with("- `")
+                        && suffix
+                            .lines()
+                            .next()
+                            .is_some_and(|s| s.contains(" (exit `"))
+                    {
+                        suffix = suffix.split_once('\n').map_or("", |(_, tail)| tail);
+                    }
+                }
+            }
+            let prefix = body[..offset].trim_end_matches(['\r', '\n']);
+            return format!(
+                "{prefix}{nl}{nl}{entry}{nl}{nl}{}",
+                suffix.trim_start_matches(['\r', '\n'])
+            );
+        }
+    }
+    format!("{body}{nl}{nl}## Validation{nl}{nl}{entry}{nl}")
+}
+
 fn normalize_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for segment in raw.split(['\r', '\n']) {
@@ -2021,6 +2066,21 @@ mod tests {
             verify_sole_ownership("agent-gamma", &assignees, &timeline),
             OwnershipVerification::NotAssigned
         );
+    }
+
+    #[test]
+    fn refresh_validation_preserves_fences_other_evidence_and_footers() {
+        let before = "```\r\n## Validation\r\n```\r\n## Validation\r\n\r\n";
+        let after = "<!-- fabrica:test-validity v=1 -->\r\nCloses #12\r\n<!-- fabrica:trace -->";
+        let body = format!(
+            "{before}- **Runner local gate (`runner_gate`):** old\r\n\r\n### Observed Stage Commands (`command.completed`)\r\n\r\n- `build` [build]: passed (exit `0`, 1ms)\r\n\r\n{after}"
+        );
+        let updated = refresh_pr_validation(&body, "new");
+        assert_eq!(
+            updated,
+            format!("{before}- **Runner local gate (`runner_gate`):** new\r\n\r\n{after}")
+        );
+        assert_eq!(refresh_pr_validation(&updated, "new"), updated);
     }
 
     #[test]
