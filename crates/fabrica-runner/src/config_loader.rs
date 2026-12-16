@@ -4,7 +4,7 @@ use fabrica_core::config::{
 };
 use fabrica_git::worktree::{
     GitTokenProvider, read_file_from_origin_branch, refresh_origin_branch_with_token,
-    resolve_local_default_branch,
+    resolve_local_default_branch, resolve_origin_repo, resolve_repo_root,
 };
 use std::path::{Path, PathBuf};
 
@@ -41,6 +41,22 @@ pub struct LoadedConfig {
     pub config: FabricaConfig,
     pub source: ConfigSource,
     pub diversity_warning: Option<ModelDiversityWarning>,
+}
+
+/// Only use implicit checkout configuration for a target that matches its origin.
+pub fn resolve_matching_repo_root(
+    cwd: &Path,
+    explicit_config: Option<&Path>,
+    target_repo: &str,
+) -> Option<PathBuf> {
+    if explicit_config.is_some() {
+        return None;
+    }
+    let origin_repo = resolve_origin_repo(cwd).ok()?;
+    if !origin_repo.eq_ignore_ascii_case(target_repo) {
+        return None;
+    }
+    resolve_repo_root(cwd).ok()
 }
 
 /// Loads `.fabrica/config.yml` from `--config`, `origin/<default_branch>` (when `prefer_origin_main` is true),
