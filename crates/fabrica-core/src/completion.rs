@@ -1,6 +1,7 @@
 use crate::agent::{
     AssignmentEventType, IssueAssignmentEvent, LABEL_NEEDS_HUMAN, LABEL_NEEDS_TRIAGE,
-    LABEL_REQUIRE_HUMAN_MERGE, has_any_label_ci,
+    LABEL_REQUIRE_HUMAN_MERGE, has_any_label_ci, normalize_issue_subsystems,
+    parse_issue_subsystems,
 };
 use crate::attempt::parse_trace_anchor;
 use crate::convergence::{PrReview, is_decisive_review_state};
@@ -373,21 +374,30 @@ pub fn format_followup_issue_body(
         FollowupCategory::Conventions => "conventions",
     };
 
+    let body = proposal.body_markdown.trim();
+    let (embedded_tags, fields) = parse_issue_subsystems(body);
     let mut out = String::new();
-    let _ = writeln!(out, "{}\n", proposal.body_markdown.trim());
-
+    let mut start = 0;
+    for field in fields {
+        out.push_str(&body[start..field.start]);
+        start = field.end;
+    }
+    out.push_str(&body[start..]);
+    out.truncate(out.trim_end().len());
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let mut tags = normalize_issue_subsystems(proposal.subsystems.iter().map(String::as_str));
+    if tags.is_empty() {
+        tags = embedded_tags;
+    }
+    if !tags.is_empty() {
+        let _ = writeln!(out, "## Subsystems\n\n`{}`\n", tags.join("`, `"));
+    }
     let _ = writeln!(out, "## Follow-up Metadata\n");
     let _ = writeln!(out, "- **Category:** `{category_label}`");
     if !proposal.rationale.trim().is_empty() {
         let _ = writeln!(out, "- **Rationale:** {}", proposal.rationale.trim());
-    }
-    if !proposal.subsystems.is_empty() {
-        let tags: Vec<String> = proposal
-            .subsystems
-            .iter()
-            .map(|s| format!("`{}`", s.trim().trim_matches('`')))
-            .collect();
-        let _ = writeln!(out, "- **Subsystems:** {}", tags.join(", "));
     }
     let _ = writeln!(
         out,
@@ -614,6 +624,58 @@ mod tests {
         assert_eq!(d.end_to_end_ms, Some(35 * 60 * 1000));
         assert_eq!(d.claim_to_pr_ms, Some(15 * 60 * 1000));
         assert_eq!(d.pr_open_to_merge_ms, Some(15 * 60 * 1000));
+    }
+
+    #[test]
+    fn followup_subsystems_round_trip_to_matching_adrs() {
+        use crate::agent::{extract_subsystems_from_issue_body, select_relevant_adrs};
+
+        let index = "\
+| [0001](./0001-repo.md) | Repo | `repo` | Layout | Accepted |
+| [0002](./0002-tools.md) | Tools | `tools`, `agent` | Helpers | Accepted |
+| [0003](./0003-ui.md) | UI | `webapp` | Views | Accepted |
+";
+        for (subsystems, expected, expected_selection) in [
+            (
+                vec!["tools"],
+                vec!["tools"],
+                vec![
+                    ("docs/adrs/0001-repo.md".to_string(), false),
+                    ("docs/adrs/0002-tools.md".to_string(), true),
+                    ("docs/adrs/0003-ui.md".to_string(), false),
+                ],
+            ),
+            (
+                vec![" `Tools` ", "tools", "", "webapp", "New Platform"],
+                vec!["Tools", "webapp", "New Platform"],
+                vec![
+                    ("docs/adrs/0001-repo.md".to_string(), false),
+                    ("docs/adrs/0002-tools.md".to_string(), true),
+                    ("docs/adrs/0003-ui.md".to_string(), true),
+                ],
+            ),
+        ] {
+            let proposal = FollowupProposal {
+                category: FollowupCategory::Bug,
+                title: "Repair the helper".into(),
+                rationale: "Found during review.".into(),
+                subsystems: subsystems.into_iter().map(String::from).collect(),
+                body_markdown: "## Context\n\nSee ADR 0001.\n\n### Subsystems\n\nrepo\n\n\
+                                ## Scope\n\nKeep this scope.\n\n> ## Subsystems\n> example"
+                    .into(),
+                source_refs: vec!["PR #42".into()],
+            };
+            let body = format_followup_issue_body(&proposal, 13, 42, "abcdef1234");
+            let tags = extract_subsystems_from_issue_body(&body);
+            assert_eq!(tags, expected);
+            let selection = select_relevant_adrs(index, &tags, &[]);
+            assert_eq!(selection.unmatched_subsystem_count, 0);
+            assert_eq!(selection.paths, expected_selection);
+            assert!(body.contains(&format!("## Subsystems\n\n`{}`\n", expected.join("`, `"))));
+            assert!(!body.contains("### Subsystems"));
+            assert!(body.contains("## Scope\n\nKeep this scope.\n\n> ## Subsystems\n> example"));
+            assert!(!body.contains("**Subsystems:**"));
+        }
     }
 
     #[test]
