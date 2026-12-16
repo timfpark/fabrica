@@ -220,7 +220,7 @@ fi
 
 #[cfg(unix)]
 #[test]
-fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_merged() {
+fn doctor_and_run_exit_1_on_unsupported_native_and_warn_on_merged() {
     let dir = tempdir().unwrap();
     let bin_dir = dir.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -237,7 +237,7 @@ fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_mer
     )
     .unwrap();
 
-    // 1. `fabrica doctor` fails fast with exit code 78 on unsupported `native`.
+    // 1. `fabrica doctor` fails fast on unsupported `native`.
     let doctor_native = fabrica_bin()
         .args([
             "doctor",
@@ -260,8 +260,8 @@ fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_mer
 
     assert_eq!(
         doctor_native.status.code(),
-        Some(78),
-        "expected CONFIG_ERROR exit 78, stdout={}, stderr={}",
+        Some(1),
+        "expected doctor failure, stdout={}, stderr={}",
         String::from_utf8_lossy(&doctor_native.stdout),
         String::from_utf8_lossy(&doctor_native.stderr)
     );
@@ -275,7 +275,7 @@ fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_mer
                 .is_some_and(|d| d.contains("native") && d.contains("blockedBy"))
     }));
 
-    // 2. `fabrica run --once` startup preflight fails fast with exit code 78 on unsupported `native`.
+    // 2. `fabrica run --once` fails the same startup check before acquiring the instance lock.
     let run_native = fabrica_bin()
         .args([
             "run",
@@ -297,8 +297,8 @@ fn doctor_and_run_probe_blocked_by_exit_78_on_unsupported_native_and_warn_on_mer
         .expect("run fabrica run");
     assert_eq!(
         run_native.status.code(),
-        Some(78),
-        "expected startup preflight CONFIG_ERROR exit 78, stderr={}",
+        Some(1),
+        "expected startup preflight failure, stderr={}",
         String::from_utf8_lossy(&run_native.stderr)
     );
     let run_stderr = String::from_utf8_lossy(&run_native.stderr);
@@ -442,7 +442,7 @@ fn backlog_sync_dependencies_defaults_to_dry_run_and_applies_without_mutating_ba
     assert!(apply_log.contains("90010"));
     assert!(!apply_log.contains("PATCH"));
 
-    // 3. Unsupported host exits with CONFIG_ERROR (78).
+    // 3. Unsupported hosts report a capability failure, not a duplicate instance.
     let unsupported_bin = dir.path().join("bin-unsupported");
     std::fs::create_dir_all(&unsupported_bin).unwrap();
     install_fake_cli_tools(&unsupported_bin, false, &log_path);
@@ -462,7 +462,14 @@ fn backlog_sync_dependencies_defaults_to_dry_run_and_applies_without_mutating_ba
         .env_remove("FABRICA_AGENT_APP_KEY_FILE")
         .output()
         .expect("run fabrica backlog sync-dependencies on unsupported host");
-    assert_eq!(unsupported_out.status.code(), Some(78));
+    assert_eq!(unsupported_out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&unsupported_out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("blocked_by is unavailable"))
+    );
 }
 
 #[test]

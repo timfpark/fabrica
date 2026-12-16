@@ -25,10 +25,6 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
 
-/// Dedicated non-zero exit code for permanent configuration / unsupported-host-capability errors
-/// (`EX_CONFIG` = 78 per ADR 0013 & ADR 0019 Section 6).
-pub const CONFIG_ERROR_EXIT_CODE: u8 = 78;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAppEnvConfig {
     Unset,
@@ -155,7 +151,6 @@ pub struct DoctorOutcome {
     pub report: DoctorReport,
     pub config: Option<FabricaConfig>,
     pub work_graph_capabilities: Option<WorkGraphCapabilities>,
-    pub config_error_exit: bool,
     pub redactor: SecretRedactor,
 }
 
@@ -163,8 +158,6 @@ impl DoctorOutcome {
     pub fn exit_code(&self) -> ExitCode {
         if self.report.ok {
             ExitCode::SUCCESS
-        } else if self.config_error_exit {
-            ExitCode::from(CONFIG_ERROR_EXIT_CODE)
         } else {
             ExitCode::FAILURE
         }
@@ -525,7 +518,6 @@ where
     // 7. Central Backlog target discovery and ADR 0019 work-graph capability preflight
     let mut backlog_issue: Option<u64> = None;
     let mut work_graph_capabilities: Option<WorkGraphCapabilities> = None;
-    let mut config_error_exit = false;
     if let Some(cfg) = loaded_config.as_ref() {
         if cfg.backlog.backend == BacklogBackend::ProjectV2 {
             checks.push(CheckResult {
@@ -585,7 +577,6 @@ where
                             Ok(caps) => {
                                 let reason = redactor.redact(caps.blocked_by_reason_or_default());
                                 if cfg.backlog.dependency_source == DependencySource::Native {
-                                    config_error_exit = true;
                                     checks.push(CheckResult {
                                         name: "backlog_dependency_source".to_string(),
                                         status: CheckStatus::Fail,
@@ -681,7 +672,6 @@ where
         report,
         config: loaded_config,
         work_graph_capabilities,
-        config_error_exit,
         redactor: final_redactor,
     }
 }
@@ -1561,7 +1551,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Native mode on unsupported host fails fast with CONFIG_ERROR (exit 78).
+        // 1. Native mode on an unsupported host fails preflight.
         let native_unsupported = run_doctor_with(
             &DoctorOptions {
                 repo_dir: tmp.path().to_path_buf(),
@@ -1582,11 +1572,7 @@ mod tests {
         .await;
 
         assert!(!native_unsupported.report.ok);
-        assert!(native_unsupported.config_error_exit);
-        assert_eq!(
-            native_unsupported.exit_code(),
-            ExitCode::from(CONFIG_ERROR_EXIT_CODE)
-        );
+        assert_eq!(native_unsupported.exit_code(), ExitCode::FAILURE);
         let dep_check = native_unsupported
             .report
             .checks
@@ -1617,7 +1603,6 @@ mod tests {
             },
         )
         .await;
-        assert!(!native_supported.config_error_exit);
         assert!(
             native_supported
                 .report
@@ -1659,7 +1644,6 @@ mod tests {
             },
         )
         .await;
-        assert!(!merged_unsupported.config_error_exit);
         let merged_check = merged_unsupported
             .report
             .checks
@@ -1736,6 +1720,7 @@ mod tests {
         )
         .await;
         assert!(!project_outcome.report.ok);
+        assert_eq!(project_outcome.exit_code(), ExitCode::FAILURE);
         assert!(project_outcome.report.checks.iter().any(|c| {
             c.name == "backlog_issue"
                 && c.status == CheckStatus::Fail
