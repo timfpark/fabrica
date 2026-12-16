@@ -1,18 +1,18 @@
 use crate::config_loader::DEFAULT_CONFIG_REL_PATH;
-use crate::init::scaffold_files;
 use crate::pool::resolve_pool_dir;
-use fabrica_core::config::{CliOverrides, ConfigTrustSource, EnvOverrides, FabricaConfig};
-use fabrica_core::governance::{
-    CODEOWNERS_CANONICAL_PATH, CodeownersFile, audit_branch_rules, validate_codeowners_owner,
-    verify_codeowners_parity,
+use fabrica_core::config::{MergeConfig, MergeStrategy};
+use fabrica_core::governance::{audit_branch_rules, validate_codeowners_owner};
+use fabrica_core::init::onboard::{
+    CONFIG, SetupDecisions, SetupFiles, managed_owners, parse_config, prepare_owners,
 };
-use fabrica_core::init::{InitActionStatus, InitItemReport, starter_config_yml};
+use fabrica_core::init::{InitActionStatus, InitItemReport, STARTER_BACKLOG_ISSUE_BODY};
 use fabrica_core::pool::{
     DEFAULT_POOL_ROSTER_COUNT, POOL_FILE_VERSION, pool_json_path, pool_trusted_agent_logins,
 };
 use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree::{resolve_onboarding_origin, resolve_repo_root};
 use fabrica_github::gh::GhClient;
+use fabrica_github::init::onboard::{BODY, BRANCH, RepositorySetup, TITLE};
 use fabrica_github::init::{onboarding_target, preview_setup};
 use fabrica_github::pool::load_pool_file;
 use std::io::{self, IsTerminal, Write};
@@ -20,17 +20,19 @@ use std::path::Path;
 use std::process::ExitCode;
 
 pub async fn handle_onboard(allow_stdin: bool) -> ExitCode {
-    println!("Preview only: no changes will be made. Readiness is not verified.");
+    println!("Preview only until final confirmation. Readiness is not verified.");
     if !allow_stdin && !io::stdin().is_terminal() {
         eprintln!(
             "onboard requires a terminal; use --stdin for explicit answers or init --dry-run for automation"
         );
         return ExitCode::FAILURE;
     }
-    match preview().await {
+    match onboard().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("onboard: {message}. No changes made.");
+            eprintln!(
+                "onboard: {message}. Correct any outstanding steps and rerun `fabrica onboard`."
+            );
             ExitCode::FAILURE
         }
     }
@@ -51,13 +53,16 @@ fn ask(prompt: &str) -> Result<String, &'static str> {
         println!();
     }
     let answer = answer.trim();
+    if answer.contains(char::is_control) {
+        return Err("control characters are not allowed in setup answers");
+    }
     if answer.eq_ignore_ascii_case("cancel") {
         return Err("preview cancelled");
     }
     Ok(answer.to_owned())
 }
 
-fn checkout_config(root: &Path, repo: &str) -> Result<FabricaConfig, &'static str> {
+fn check_checkout(root: &Path, repo: &str) -> Result<(), &'static str> {
     for key in ["FABRICA_REPO", "GH_REPO", "GH_HOST"] {
         let expected = if key == "GH_HOST" { "github.com" } else { repo };
         if let Some(value) = std::env::var_os(key)
@@ -67,31 +72,14 @@ fn checkout_config(root: &Path, repo: &str) -> Result<FabricaConfig, &'static st
             return Err("ambiguous target: check FABRICA_REPO, GH_REPO and GH_HOST against origin");
         }
     }
-    let yaml = match std::fs::read_to_string(root.join(DEFAULT_CONFIG_REL_PATH)) {
-        Ok(yaml) => yaml,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => starter_config_yml(Some(repo)),
+    match std::fs::read_to_string(root.join(DEFAULT_CONFIG_REL_PATH)) {
+        Ok(yaml) => {
+            parse_config(&yaml, repo)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err("cannot read .fabrica/config.yml"),
-    };
-    let config = FabricaConfig::load_from_yaml_str_with_trust_source(
-        Some(&yaml),
-        ConfigTrustSource::UntrustedLocalFallback,
-        &EnvOverrides::default(),
-        &CliOverrides::default(),
-    )
-    .map_err(|_| "invalid .fabrica/config.yml; check the version and settings")?;
-    if config
-        .repo
-        .as_ref()
-        .is_some_and(|name| !name.eq_ignore_ascii_case(repo))
-    {
-        return Err("ambiguous target: .fabrica/config.yml repo differs from origin");
     }
-    config
-        .check_runner_min_version(
-            &semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("package version"),
-        )
-        .map_err(|_| "upgrade fabrica to satisfy runner.min_version")?;
-    Ok(config)
+    Ok(())
 }
 
 fn pool_summary(repo: &str, per_repo: bool) -> Result<String, &'static str> {
@@ -119,37 +107,105 @@ fn pool_summary(repo: &str, per_repo: bool) -> Result<String, &'static str> {
     ))
 }
 
-fn owner_plan(root: &Path, cfg: &FabricaConfig) -> Result<String, &'static str> {
-    match std::fs::read_to_string(root.join(CODEOWNERS_CANONICAL_PATH)) {
-        Ok(text) => {
-            let parity = verify_codeowners_parity(
-                &CodeownersFile::parse(&text),
-                &cfg.merge.require_human_paths,
-                None,
-                &[],
-            );
-            Ok(if parity.has_errors() {
-                "review .github/CODEOWNERS: local structural coverage incomplete".into()
-            } else {
-                "preserve .github/CODEOWNERS: local structural coverage found; verify owners online"
-                    .into()
-            })
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let owner = ask("Human owner for reserved paths (@user or @org/team) [defer]:")?;
-            if owner.is_empty() {
-                return Ok(
-                    "missing .github/CODEOWNERS: choose a human owner for reserved paths".into(),
-                );
-            }
-            let owner = validate_codeowners_owner(&owner)
-                .map_err(|_| "expected a human @user or @org/team for CODEOWNERS")?;
-            Ok(format!(
-                "create scoped .github/CODEOWNERS for {owner} and verify write access"
-            ))
-        }
-        Err(_) => Err("cannot read .github/CODEOWNERS"),
+fn collect(choices: &mut SetupDecisions) -> Result<(), &'static str> {
+    let list = |answer: &str| {
+        answer
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .collect::<Vec<_>>()
+    };
+    if choices.check.is_none() {
+        choices.check = Some(ask("Local check command (no secrets; not executed):")?);
     }
+    if choices.contexts.is_none() {
+        let answer = ask("Required CI contexts (comma-separated; Enter for none):")?;
+        choices.contexts = Some(if answer.is_empty() {
+            Vec::new()
+        } else {
+            list(&answer)
+        });
+    }
+    if choices.approvals.is_none() {
+        choices.approvals = Some(match ask("Required approvals (1 or 2) [1]:")?.as_str() {
+            "" | "1" => 1,
+            "2" => 2,
+            _ => return Err("choose one or two approvals"),
+        });
+    }
+    if choices.strategy.is_none() {
+        choices.strategy = Some(
+            match ask("Merge method (squash, merge, rebase) [squash]:")?.as_str() {
+                "" | "squash" => MergeStrategy::Squash,
+                "merge" => MergeStrategy::Merge,
+                "rebase" => MergeStrategy::Rebase,
+                _ => return Err("expected squash, merge or rebase"),
+            },
+        );
+    }
+    if choices.paths.is_none() {
+        let defaults = MergeConfig::default().require_human_paths;
+        let answer = ask(&format!(
+            "Reserved paths (comma-separated) [{}]:",
+            defaults.join(", ")
+        ))?;
+        choices.paths = Some(if answer.is_empty() {
+            defaults
+        } else {
+            list(&answer)
+        });
+    }
+    Ok(())
+}
+
+fn show_files(
+    existing: &SetupFiles,
+    proposed: &SetupFiles,
+    redactor: &SecretRedactor,
+) -> Result<(), &'static str> {
+    println!("\nRepository files (default branch, not your local edits):");
+    for (path, text) in proposed {
+        let before = existing.get(path);
+        if before == Some(text) {
+            println!("  preserve {path}");
+            continue;
+        }
+        let serialized = serde_json::json!(text).to_string();
+        if redactor.redact(text) != *text || redactor.redact(&serialized) != serialized {
+            return Err("remove secrets from the proposed files before setup");
+        }
+        let action = if before.is_some() { "update" } else { "create" };
+        println!("  {action} {path}");
+        let old = before.map_or("", String::as_str);
+        let prefix = old
+            .split_inclusive('\n')
+            .zip(text.split_inclusive('\n'))
+            .take_while(|(a, b)| a == b)
+            .map(|(line, _)| line.len())
+            .sum::<usize>();
+        let suffix = old[prefix..]
+            .split_inclusive('\n')
+            .rev()
+            .zip(text[prefix..].split_inclusive('\n').rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(line, _)| line.len())
+            .sum::<usize>();
+        println!("  @@ line {} @@", old[..prefix].lines().count() + 1);
+        for (sign, source) in [('-', old), ('+', text)] {
+            for line in source[prefix..source.len() - suffix].split_inclusive('\n') {
+                let content = line.strip_suffix('\n').unwrap_or(line);
+                let redacted = redactor.redact(content);
+                if redacted.contains(char::is_control) {
+                    println!("{sign}{}", redacted.escape_debug());
+                } else {
+                    println!("{sign}{redacted}");
+                }
+                if !line.ends_with('\n') {
+                    println!("\\ No newline at end of file");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn show_item(item: &InitItemReport) {
@@ -162,29 +218,41 @@ fn show_item(item: &InitItemReport) {
         _ => unreachable!("only successful dry-run reports are displayed"),
     };
     match item.category.as_str() {
-        "file" => println!("  {action} {}", item.target),
         "backlog_issue" if item.status == InitActionStatus::WouldCreate => {
-            println!("  {action} the central Backlog Issue");
+            println!(
+                "  {action} the central Backlog Issue: {}\n{STARTER_BACKLOG_ISSUE_BODY}",
+                item.message
+            );
+        }
+        "label" if item.status == InitActionStatus::WouldCreate => {
+            println!("  create label: {} ({})", item.target, item.message);
         }
         "backlog_issue" | "backlog_pin" => println!("  {action} Backlog Issue {}", item.target),
         _ => println!("  {action} {}: {}", item.category, item.target),
     }
 }
 
-async fn preview() -> Result<(), &'static str> {
+fn review(repo: &str, number: u64) {
+    println!(
+        "Review https://github.com/{repo}/pull/{number} and rerun `fabrica onboard` after merge."
+    );
+}
+
+async fn onboard() -> Result<(), &'static str> {
     let cwd = std::env::current_dir().map_err(|_| "cannot determine current directory")?;
     let root = resolve_repo_root(&cwd).map_err(|_| "install git and run inside a Git checkout")?;
     let repo = resolve_onboarding_origin(&root)?;
-    let cfg = checkout_config(&root, &repo)?;
+    check_checkout(&root, &repo)?;
     let mut redactor = SecretRedactor::new();
     redactor.register_from_env(&[], |key| std::env::var(key).ok());
     let gh = GhClient::new(None, redactor.clone());
-    let (operator, branch) = onboarding_target(&gh, &repo).await?;
-    let target = format!(
+    let target = onboarding_target(&gh, &repo).await?;
+    let (operator, branch) = &target;
+    let display = format!(
         "Checkout: {}\nRepository: {repo}\nDefault branch: {branch}\nOperator: @{operator}",
         root.to_string_lossy().escape_debug()
     );
-    println!("{}", redactor.redact(&target));
+    println!("{}", redactor.redact(&display));
     match ask("Preview this target? [y/N]")?
         .to_ascii_lowercase()
         .as_str()
@@ -193,30 +261,52 @@ async fn preview() -> Result<(), &'static str> {
         _ => return Err("preview cancelled"),
     }
 
-    let files = scaffold_files(&root, Some(&repo), true);
-    let setup = preview_setup(&gh, &repo, &cfg.backlog).await?;
-    let rules = gh.get_branch_rules(&repo, &branch).await;
+    let repo_setup = RepositorySetup::inspect(&gh, &repo, branch).await?;
+    if let Some(number) = repo_setup.pull {
+        review(&repo, number);
+        return Ok(());
+    }
+    let rules = gh.get_branch_rules(&repo, branch).await;
     let shared = pool_summary(&repo, false)?;
     let local = pool_summary(&repo, true)?;
-    println!("Press Enter to defer a missing decision, or type cancel to stop.");
-    let check = if cfg.checks.local_command.is_some() {
-        "preserve checks.local_command; verify it locally"
-    } else if ask("Local check command (disabled by default; no secrets; not executed) [defer]:")?
-        .is_empty()
-    {
-        "choose a deterministic checks.local_command (starter default: disabled)"
-    } else {
-        "set checks.local_command to the supplied command (not saved or executed)"
-    };
-    let owners = owner_plan(&root, &cfg)?;
-    println!("\nLocal files:");
-    for file in &files {
-        show_item(file);
+    let source = repo_setup.pending.as_ref().unwrap_or(&repo_setup.existing);
+    let mut choices = SetupDecisions::discover(
+        &repo,
+        source.get(CONFIG).map(String::as_str),
+        rules.as_deref().unwrap_or_default(),
+    )?;
+    println!(
+        "Default branch commit: {}. Type cancel to stop.",
+        repo_setup.base
+    );
+    collect(&mut choices)?;
+    let (mut files, cfg) = choices.prepare(&repo, &repo_setup.existing)?;
+    let paths = &cfg.merge.require_human_paths;
+    if !prepare_owners(&mut files, paths, &managed_owners(source)?)? {
+        let owner = ask("Human owner for reserved paths (@user or @org/team):")?;
+        let owner = validate_codeowners_owner(&owner)
+            .map_err(|_| "expected a human @user or @org/team for CODEOWNERS")?;
+        prepare_owners(&mut files, paths, &[owner])?;
     }
-    println!("  {check}\n  {}", redactor.redact(&owners));
+    repo_setup.validate(&files)?;
+    let setup = preview_setup(&gh, &repo, &cfg.backlog).await?;
+    show_files(&repo_setup.existing, &files, &redactor)?;
+    println!("  CODEOWNERS structural coverage verified; confirm write access online.");
+    println!(
+        "  Required CI contexts (admin review only): {}",
+        redactor.redact(&serde_json::json!(choices.contexts).to_string())
+    );
     println!("\nGitHub changes:");
     for item in &setup {
         show_item(item);
+    }
+    if files != repo_setup.existing {
+        let action = if repo_setup.pending.is_some() {
+            "reuse"
+        } else {
+            "create"
+        };
+        println!("  {action} {BRANCH} from {branch}; open PR against {branch}: {TITLE}\n  {BODY}");
     }
     if let Ok(rules) = rules {
         let audit = audit_branch_rules(&cfg, &rules);
@@ -234,7 +324,7 @@ async fn preview() -> Result<(), &'static str> {
     let approvals = cfg.review.required_approvals;
     println!("\nPending operator steps:");
     println!(
-        "  Review and merge setup into the default branch; verify CODEOWNERS and policy (required approvals: {approvals}, merge: {:?}).",
+        "  Verify CODEOWNERS and policy on the default branch (required approvals: {approvals}, merge: {:?}).",
         cfg.merge.strategy
     );
     println!("  {shared}\n  {local}");
@@ -245,6 +335,36 @@ async fn preview() -> Result<(), &'static str> {
     println!(
         "  Check installations with fabrica pool status. Configure isolated Copilot authentication and run fabrica doctor before launch."
     );
-    println!("\nPreview only. Nothing saved, provisioned, launched or queued.");
+    if files == repo_setup.existing
+        && setup.iter().all(|item| {
+            matches!(
+                item.status,
+                InitActionStatus::AlreadyExists | InitActionStatus::Skipped
+            )
+        })
+    {
+        println!("Repository setup already configured. Nothing changed.");
+        return Ok(());
+    }
+    if !matches!(
+        ask("Apply only the proposed repository setup above? [y/N]")?
+            .to_ascii_lowercase()
+            .as_str(),
+        "y" | "yes"
+    ) {
+        return Err("setup cancelled; no changes made");
+    }
+    if resolve_onboarding_origin(&root)? != repo {
+        return Err("origin changed since preview");
+    }
+    check_checkout(&root, &repo)?;
+    if let Some(number) = repo_setup
+        .apply(&gh, &repo, &target, &files, &cfg.backlog, &setup)
+        .await?
+    {
+        review(&repo, number);
+    } else {
+        println!("GitHub setup applied; no repository file changes needed.");
+    }
     Ok(())
 }

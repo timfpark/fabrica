@@ -165,6 +165,7 @@ for arg in "$@"; do
   PREV="$arg"
 done
 echo "$* || $BODY_DATA" >> "{log_file}"
+HOME="{fixture_dir}"
 ARGS="$*"
 hdr() {{
   printf 'HTTP/2.0 %s\r\nDate: Tue, 15 Dec 2026 11:00:00 GMT\r\n\r\n' "$1"
@@ -178,7 +179,9 @@ JSON
 elif [[ "$ARGS" == *"/graphql"* ]]; then
   hdr "200 OK"
   if [[ "$BODY_DATA" == *"isPinned"* ]]; then
-    printf '{{"data":{{"repository":{{"issue":{{"isPinned":true}}}}}}}}'
+    pinned=true
+    if [[ -f "$HOME/backlog" && ! -f "$HOME/pinned" ]]; then pinned=false; fi
+    printf '{{"data":{{"repository":{{"issue":{{"isPinned":%s}}}}}}}}' "$pinned"
   elif [[ "$BODY_DATA" == *"issueOrPullRequest"* ]]; then
     cat <<'JSON'
 {batch_states_resp}
@@ -191,6 +194,51 @@ JSON
 elif [[ "$ARGS" == *"/dependencies/blocked_by"* ]]; then
   hdr "201 Created"
   printf '{{}}'
+elif [[ "$ARGS" == *"/git/ref/heads/trunk"* ]]; then
+  if [[ -n "${{MOVE_HEAD:-}}" && -f "$HOME/seen" ]]; then
+    hdr "200 OK"; echo '{{"object":{{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}}}'; exit 0
+  fi
+  if [[ -n "${{MOVE_HEAD:-}}" ]]; then touch "$HOME/seen"; fi
+  hdr "200 OK"; echo '{{"object":{{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}'
+elif [[ "$ARGS" == *"/git/ref/heads/fabrica/onboard"* ]]; then
+  if [[ ! -f "$HOME/branch" ]]; then hdr "404 Not Found"; echo '{{}}'; exit 1; fi
+  hdr "200 OK"; echo '{{"object":{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/commits/"* ]]; then
+  hdr "200 OK"
+  if [[ "$ARGS" == *"/bbbbbbbb"* ]]; then
+    cat "$HOME/commit"
+  else
+    echo '{{"tree":{{"sha":"cccccccccccccccccccccccccccccccccccccccc"}}}}'
+  fi
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/trees/"* ]]; then
+  hdr "200 OK"
+  if [[ "$ARGS" == *"/dddddddd"* ]]; then cat "$HOME/pending"
+  elif [[ -f "$HOME/tree" ]]; then cat "$HOME/tree"
+  else echo '{{"tree":[],"truncated":false}}'; fi
+elif [[ "$ARGS" == *"GET /repos/acme/demo/git/blobs/"* ]]; then
+  hdr "200 OK"; cat "$HOME/${{5##*/}}"
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/trees"* ]]; then
+  echo "$BODY_DATA" > "$HOME/changes"
+  hdr "201 Created"; echo '{{"sha":"dddddddddddddddddddddddddddddddddddddddd"}}'
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/commits"* ]]; then
+  echo "$BODY_DATA" > "$HOME/new-commit"
+  hdr "201 Created"; echo '{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}'
+elif [[ "$ARGS" == *"POST /repos/acme/demo/git/refs"* ]]; then
+  touch "$HOME/branch"; hdr "201 Created"; echo '{{}}'
+elif [[ "$ARGS" == *"GET /repos/acme/demo/pulls?"* ]]; then
+  hdr "200 OK"
+  if [[ -f "$HOME/pr" ]]; then cat "$HOME/pr"; else echo '[]'; fi
+elif [[ "$ARGS" == *"POST /repos/acme/demo/pulls"* ]]; then
+  if [[ -n "${{DENY_PR:-}}" ]]; then hdr "403 Forbidden"; echo '{{}}'; exit 1; fi
+  hdr "201 Created"
+  pr='{{"number":24,"title":"chore: set up Fabrica","state":"open","head":{{"repo":{{"full_name":"acme/demo"}},"ref":"fabrica/onboard","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"base":{{"ref":"trunk","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}'
+  echo "[$pr]" > "$HOME/pr"; echo "$pr"
+elif [[ "$ARGS" == *"POST /repos/acme/demo/issues "* ]]; then
+  touch "$HOME/backlog"
+  if [[ -n "${{LOST_ISSUE_RESPONSE:-}}" ]]; then hdr "502 Bad Gateway"; echo '{{}}'; exit 1; fi
+  hdr "201 Created"; echo '{{"number":7,"html_url":"https://github.com/acme/demo/issues/7"}}'
+elif [[ "$ARGS" == "issue pin 7 --repo acme/demo" ]]; then
+  touch "$HOME/pinned"
 elif [[ "$ARGS" == *"/repos/acme/demo/issues/10"* ]]; then
   hdr "200 OK"
   cat <<'JSON'
@@ -208,7 +256,7 @@ elif [[ "$ARGS" == *"/repos/acme/demo/issues/8"* ]]; then
 JSON
 elif [[ "$ARGS" == *"/repos/acme/demo/issues"* ]]; then
   hdr "200 OK"
-  if [[ -n "${{TEST_FRESH:-}}" ]]; then echo '[]'; exit 0; fi
+  if [[ -n "${{TEST_FRESH:-}}" && ! -f "$HOME/backlog" ]]; then echo '[]'; exit 0; fi
   cat <<'JSON'
 [{{"number":7,"title":"Backlog","state":"open","labels":[],"assignees":[]}}]
 JSON
@@ -246,8 +294,11 @@ elif [[ "$ARGS" == *"/rulesets?includes_parents=false"* ]]; then
 elif [[ "$ARGS" == *"/rulesets"* ]]; then
   hdr "${{TEST_WRITE_STATUS:-200}} response"; echo '{{}}'
   if [[ -n "${{TEST_WRITE_STATUS:-}}" ]]; then exit 1; fi
+elif [[ "$ARGS" == *"POST /repos/acme/demo/labels"* ]]; then
+  echo "$BODY_DATA" >> "$HOME/labels"; hdr "201 Created"; echo '{{}}'
 elif [[ "$ARGS" == *"/labels"* ]]; then
-  hdr "200 OK"; echo '[]'
+  hdr "200 OK"
+  if [[ -f "$HOME/labels" ]]; then printf '[%s]' "$(paste -sd, "$HOME/labels")"; else echo '[]'; fi
 elif [[ "$ARGS" == *"/repos/acme/demo"* ]]; then
   hdr "200 OK"
   if [[ -n "${{TEST_RENAMED:-}}" ]]; then
@@ -262,6 +313,7 @@ else
 fi
 "#,
         log_file = log_path.display(),
+        fixture_dir = bin_dir.display(),
         batch_states_resp = batch_states_resp,
         graphql_probe_resp = graphql_probe_resp,
         backlog_body = backlog_body,
@@ -275,6 +327,8 @@ fi
 #[cfg(unix)]
 mod onboard {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
     use std::fs;
     use std::io::Write;
     use std::path::Path;
@@ -341,6 +395,168 @@ mod onboard {
         text
     }
 
+    fn snapshot(dir: &Path, name: &str, files: &[Value]) {
+        let mut tree = vec![];
+        for (i, file) in files.iter().enumerate() {
+            let sha = format!("{:040x}", i + 1);
+            let blob = json!({"encoding":"base64","content":STANDARD.encode(file["content"].as_str().unwrap())});
+            fs::write(dir.join(&sha), blob.to_string()).unwrap();
+            tree.push(json!({"path":file["path"],"mode":"100644","type":"blob","sha":sha}));
+        }
+        fs::write(
+            dir.join(name),
+            json!({"tree":tree,"truncated":false}).to_string(),
+        )
+        .unwrap();
+    }
+
+    const CHOICES: &str =
+        "yes\ncargo test\nbuild, unit tests\n2\nrebase\n.fabrica/**,tools/check\n@acme/team\n";
+
+    #[test]
+    fn eof_secrets_and_a_changed_default_head_never_authorize_writes() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin")
+            .env("TEST_FRESH", "1")
+            .env("TEST_RULES", "empty");
+        assert!(run(&mut cmd, CHOICES, false).contains("input ended"));
+        let answers = format!("{CHOICES}yes\n");
+        assert!(
+            run(
+                &mut cmd,
+                &answers.replace("cargo test", "synthetic-operator-secret"),
+                false
+            )
+            .contains("remove secrets")
+        );
+        cmd.env("MOVE_HEAD", "1");
+        assert!(run(&mut cmd, &answers, false).contains("changed since preview"));
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .all(|line| line.starts_with("api --include --method GET "))
+        );
+    }
+
+    #[test]
+    fn lost_issue_response_is_reconciled_before_pinning_without_another_create() {
+        let dir = tempdir().unwrap();
+        let mut cmd = checkout(dir.path());
+        cmd.arg("--stdin")
+            .env("TEST_FRESH", "1")
+            .env("TEST_RULES", "empty")
+            .env("LOST_ISSUE_RESPONSE", "1");
+        let answers = format!("{CHOICES}yes\n");
+        let text = run(&mut cmd, &answers, false);
+        assert!(text.contains("Issues write access") && !dir.path().join("branch").exists());
+        cmd.env_remove("LOST_ISSUE_RESPONSE");
+        let text = run(&mut cmd, &answers, true);
+        assert!(text.contains("pin Backlog Issue #7") && text.contains("/pull/24"));
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("POST /repos/acme/demo/issues ").count(), 1);
+        assert_eq!(calls.matches("issue pin 7 ").count(), 1);
+    }
+
+    #[test]
+    fn confirmed_setup_reuses_a_partial_branch_then_pr_and_stops_after_merge() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let root = dir.join("repo");
+        let mut cmd = checkout(dir);
+        cmd.arg("--stdin")
+            .env("TEST_FRESH", "1")
+            .env("TEST_RULES", "empty")
+            .env("DENY_PR", "1");
+        let before = git(&root, &["status", "--porcelain"]);
+        let text = run(&mut cmd, &format!("{CHOICES}yes\n"), false);
+        assert!(
+            text.contains("fabrica/onboard") && text.contains("rerun `fabrica onboard`"),
+            "{text}"
+        );
+        assert!(dir.join("pinned").exists());
+        let changes: Value =
+            serde_json::from_slice(&fs::read(dir.join("changes")).unwrap()).unwrap();
+        assert_eq!(changes["base_tree"], "c".repeat(40));
+        let files = changes["tree"].as_array().unwrap();
+        assert_eq!(files.len(), 7);
+        let content = |path: &str| {
+            files.iter().find(|f| f["path"] == path).unwrap()["content"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(content("AGENTS.md").contains("Fabrica"));
+        assert!(content(".github/CODEOWNERS").contains("/tools/check @acme/team"));
+        let yaml = content(".fabrica/config.yml");
+        assert!(yaml.contains("unit tests"));
+        let cfg = fabrica_core::config::FabricaConfig::load_from_yaml_str(
+            Some(yaml),
+            &fabrica_core::config::EnvOverrides::default(),
+            &fabrica_core::config::CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.checks.local_command.as_deref(), Some("cargo test"));
+        assert_eq!(cfg.review.required_approvals, 2);
+        assert_eq!(
+            cfg.merge.strategy,
+            fabrica_core::config::MergeStrategy::Rebase
+        );
+        assert!(
+            cfg.merge
+                .require_human_paths
+                .contains(&".github/CODEOWNERS".to_owned())
+        );
+        let commit: Value =
+            serde_json::from_slice(&fs::read(dir.join("new-commit")).unwrap()).unwrap();
+        assert_eq!(commit["parents"], json!(["a".repeat(40)]));
+        fs::write(dir.join("commit"), json!({"message":commit["message"], "parents":[{"sha":"a".repeat(40)}],"tree":{"sha":commit["tree"]}}).to_string()).unwrap();
+        snapshot(dir, "pending", files);
+        cmd.env_remove("DENY_PR");
+        for answers in ["yes\nyes\n", "yes\n"] {
+            let text = run(&mut cmd, answers, true);
+            assert!(
+                text.contains("/pull/24") && text.contains("rerun `fabrica onboard`"),
+                "{text}"
+            );
+            assert!(!text.contains("Local check command"));
+        }
+        fs::copy(dir.join("pending"), dir.join("tree")).unwrap();
+        fs::remove_file(dir.join("pr")).unwrap();
+        let text = run(&mut cmd, "yes\n", true);
+        assert!(text.contains("already configured"), "{text}");
+        assert_eq!(before, git(&root, &["status", "--porcelain"]));
+        assert_eq!(git(&root, &["show", ":notes"]), b"staged");
+        assert_eq!(
+            fs::read_to_string(root.join("notes")).unwrap(),
+            "unrelated edit"
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        for (route, count) in [
+            ("issues", 1),
+            ("git/trees", 1),
+            ("git/commits", 1),
+            ("git/refs", 1),
+            ("pulls", 2),
+            ("labels", 7),
+        ] {
+            assert_eq!(
+                calls
+                    .matches(&format!("POST /repos/acme/demo/{route} "))
+                    .count(),
+                count,
+                "{route}"
+            );
+        }
+        assert!(
+            calls.contains("\"base\":\"trunk\"")
+                && calls.contains("\"ref\":\"refs/heads/fabrica/onboard\"")
+        );
+        assert!(
+            !calls.contains("/merge ") && !calls.contains("/rulesets") && !calls.contains("notes")
+        );
+    }
+
     #[test]
     fn fresh_preview_is_repeatable_and_does_not_touch_checkout_or_github() {
         let dir = tempdir().unwrap();
@@ -350,15 +566,15 @@ mod onboard {
             .env("TEST_RULES", "empty");
         let root = dir.path().join("repo");
         let before = git(&root, &["status", "--porcelain"]);
-        let answers = "yes\ncargo test\n@acme/team\n";
-        let text = run(&mut cmd, answers, true);
-        assert_eq!(text, run(&mut cmd, answers, true));
+        let answers = format!("{CHOICES}no\n");
+        let text = run(&mut cmd, &answers, false);
+        assert_eq!(text, run(&mut cmd, &answers, false));
         for expected in [
             "Preview only",
             "acme/demo",
             "trunk",
             "@agent-alpha",
-            "Local files",
+            "Repository files",
             "create .fabrica/config.yml",
             "create .github/ISSUE_TEMPLATE/work-item.yml",
             "GitHub changes",
@@ -367,7 +583,11 @@ mod onboard {
             "Pending operator steps",
             "@acme/team",
             "activate",
-            "at least 2",
+            "at least 3",
+            "cargo test",
+            "unit tests",
+            "/tools/check @acme/team",
+            "cancelled",
             "not verified",
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
@@ -396,7 +616,7 @@ mod onboard {
         let root = dir.path().join("repo");
         fs::create_dir(root.join(".fabrica")).unwrap();
         fs::create_dir(root.join(".github")).unwrap();
-        let config = "version: 1\nrepo: acme/demo\nbacklog:\n  issue: 8\nchecks:\n  local_command: 'never-run-me'\nmerge:\n  require_human_paths: [.github/CODEOWNERS]\nreview:\n  required_approvals: 2\n";
+        let config = "version: 1\nrepo: acme/demo\nbacklog:\n  issue: 8\nchecks:\n  local_command: 'never-run-me'\nmerge:\n  strategy: squash\n  require_human_paths: [.github/CODEOWNERS]\nreview:\n  required_approvals: 2\n# Fabrica required CI contexts: []\n";
         fs::write(root.join(".fabrica/config.yml"), config).unwrap();
         fs::write(
             root.join(".github/CODEOWNERS"),
@@ -406,7 +626,15 @@ mod onboard {
         let pool = dir.path().join("fabrica/pools/shared");
         fs::create_dir_all(&pool).unwrap();
         fs::write(pool.join("pool.json"), r#"{"agents":{"a":{"display_name":"A","slug_key":"a","app_id":"1","app_slug":"a","app_name":"a","bot_login":"a[bot]","key_file":"private-path","html_url":"","created_at":"2026-12-01T00:00:00Z"}}}"#).unwrap();
-        let text = run(&mut cmd, "y\n", true);
+        snapshot(
+            dir.path(),
+            "tree",
+            &[
+                json!({"path":".fabrica/config.yml","content":config}),
+                json!({"path":".github/CODEOWNERS","content":"/.github/CODEOWNERS @acme/team\n"}),
+            ],
+        );
+        let text = run(&mut cmd, "y\nno\n", false);
         for expected in [
             "preserve .fabrica/config.yml",
             "preserve Backlog Issue #8",

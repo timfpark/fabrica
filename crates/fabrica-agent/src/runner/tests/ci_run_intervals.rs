@@ -1,5 +1,6 @@
 use super::*;
 use fabrica_core::telemetry::METRIC_CI_WAIT_MS;
+use fabrica_core::telemetry_api::project_execution_baselines;
 
 fn status(id: u64, name: &str, completed_at: DateTime<Utc>) -> CheckRunInfo {
     CheckRunInfo {
@@ -26,21 +27,22 @@ fn mixed_checks() -> Vec<CheckRunInfo> {
     ]
 }
 
-async fn watch_ci(checks: Vec<CheckRunInfo>) -> Arc<RecordingTelemetry> {
+async fn watch_ci(
+    pending: Option<CheckRunInfo>,
+    checks: Vec<CheckRunInfo>,
+) -> Arc<RecordingTelemetry> {
     let sha = "c".repeat(40);
     let mut state = FakeGitHubState::default();
     state
         .issues
         .insert(12, base_issue(12, &["agent-alpha"], &[]));
     state.open_prs = vec![make_pr(95, 12, "agent-alpha", &sha, &[], &[])];
-    let pending = CheckRunInfo {
-        kind: CiCheckKind::CommitStatus,
-        ..make_check(4, "Deploy", "in_progress", None, None)
-    };
-    // Tier 1 selects the PR, then Stage 5b observes a pending status before completion.
-    state
-        .check_runs_sequence
-        .insert(sha.clone(), VecDeque::from([vec![], vec![pending]]));
+    if let Some(pending) = pending {
+        // Tier 1 selects the PR, then Stage 5b observes a pending status before completion.
+        state
+            .check_runs_sequence
+            .insert(sha.clone(), VecDeque::from([vec![], vec![pending]]));
+    }
     state.check_runs.insert(sha, checks);
     let telemetry = RecordingTelemetry::new();
     let mut config = FabricaConfig::default();
@@ -63,9 +65,57 @@ async fn watch_ci(checks: Vec<CheckRunInfo>) -> Arc<RecordingTelemetry> {
 }
 
 #[tokio::test]
+async fn stage5b_already_terminal_status_only_keeps_checks_without_ci_wait() {
+    let watch_start = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap();
+    for end in [watch_start - chrono::Duration::seconds(30), watch_start] {
+        let telemetry = watch_ci(None, vec![status(5, "Deploy", end)]).await;
+        let events = telemetry.events();
+        assert!(events.iter().any(|e| e.event == events::CI_CHECK_COMPLETED));
+        assert!(!events.iter().any(|e| e.event == events::CI_RUN_COMPLETED));
+        assert!(
+            !project_execution_baselines(&events)
+                .iter()
+                .any(|row| row.source == "ci_run")
+        );
+        assert!(
+            !telemetry
+                .metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == METRIC_CI_WAIT_MS)
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage5b_keeps_genuine_zero_duration_check_run() {
+    let mut check = make_check(2, "Build", "completed", Some("success"), Some(101));
+    check.started_at = check.completed_at;
+    let telemetry = watch_ci(None, vec![check]).await;
+    assert!(
+        project_execution_baselines(&telemetry.events())
+            .iter()
+            .any(|row| row.source == "ci_run" && row.duration_ms == 0)
+    );
+    assert!(
+        telemetry
+            .metrics
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == METRIC_CI_WAIT_MS && m.value == 0.0)
+    );
+}
+
+#[tokio::test]
 async fn stage5b_status_only_wait_starts_at_watch_and_ends_at_completion() {
+    let pending = CheckRunInfo {
+        kind: CiCheckKind::CommitStatus,
+        ..make_check(4, "Deploy", "in_progress", None, None)
+    };
     let end = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 7).unwrap();
-    let telemetry = watch_ci(vec![status(5, "Deploy", end)]).await;
+    let telemetry = watch_ci(Some(pending), vec![status(5, "Deploy", end)]).await;
     let run = telemetry
         .events()
         .into_iter()
@@ -103,8 +153,20 @@ fn assert_mixed_interval(telemetry: &RecordingTelemetry) {
 
 #[tokio::test]
 async fn stage5b_status_can_extend_but_not_start_a_mixed_run() {
-    let telemetry = watch_ci(mixed_checks()).await;
+    let telemetry = watch_ci(None, mixed_checks()).await;
     assert_mixed_interval(&telemetry);
+}
+
+#[tokio::test]
+async fn stage5b_mixed_run_without_check_start_still_emits_interval() {
+    let mut checks = mixed_checks();
+    checks[1].started_at = None;
+    let telemetry = watch_ci(None, checks).await;
+    assert!(
+        telemetry.events().iter().any(|e| {
+            e.event == events::CI_RUN_COMPLETED && e.fields[event_fields::WAIT_MS] == 0
+        })
+    );
 }
 
 async fn claim_review(checks: Vec<CheckRunInfo>) -> Arc<RecordingTelemetry> {
@@ -162,4 +224,36 @@ async fn tier2_status_only_claim_keeps_queue_wait_without_ci_interval() {
 async fn tier2_status_can_extend_but_not_start_a_mixed_run() {
     let telemetry = claim_review(mixed_checks()).await;
     assert_mixed_interval(&telemetry);
+}
+
+#[tokio::test]
+async fn tier2_same_sha_rerun_uses_latest_external_check_per_kind_and_name() {
+    let first = CheckRunInfo {
+        started_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap()),
+        completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 35, 0).unwrap()),
+        ..make_check(1, "Build", "completed", Some("failure"), Some(101))
+    };
+    let rerun = CheckRunInfo {
+        run_attempt: 2,
+        ..make_check(2, "Build", "completed", Some("success"), Some(101))
+    };
+    let build_status = status(
+        3,
+        "Build",
+        Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 30).unwrap(),
+    );
+    let internal = CheckRunInfo {
+        completed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 14, 59, 45).unwrap()),
+        ..make_check(4, "fabrica/local-check", "completed", Some("success"), None)
+    };
+
+    let telemetry = claim_review(vec![rerun, first, build_status, internal]).await;
+    assert_mixed_interval(&telemetry);
+    let metrics = telemetry.metrics.lock().unwrap();
+    let queue_wait = metrics
+        .iter()
+        .find(|m| m.name == METRIC_REVIEW_QUEUE_WAIT_MS)
+        .unwrap();
+    assert_eq!(queue_wait.value, 30_010.0);
+    assert!(!metrics.iter().any(|m| m.name == METRIC_CI_WAIT_MS));
 }

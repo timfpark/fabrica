@@ -210,11 +210,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
                     .filter(|key| {
                         lifecycles.get(*key).is_some_and(|lc| {
                             lc.status == IssueLifecycleStatus::Merged
-                                && timestamp_in_range(
-                                    lc.merged_at,
-                                    effective_query.from,
-                                    effective_query.to,
-                                )
+                                && timestamp_in_range(lc.effective_recency_at(), &effective_query)
                         })
                     })
                     .cloned()
@@ -425,7 +421,7 @@ impl<S: TelemetryStore + ?Sized> AgentAnalyticsService<S> {
             if is_author
                 && let Some(lc) = lifecycle.as_ref()
                 && lc.status == IssueLifecycleStatus::Merged
-                && timestamp_in_range(lc.merged_at, effective_query.from, effective_query.to)
+                && timestamp_in_range(lc.effective_recency_at(), &effective_query)
             {
                 repo_map
                     .entry(issue_repo.clone())
@@ -561,18 +557,8 @@ fn merged_pr_key(
     }
 }
 
-fn timestamp_in_range(
-    ts: Option<DateTime<Utc>>,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
-) -> bool {
-    if from.is_none() && to.is_none() {
-        return true;
-    }
-    let Some(t) = ts else {
-        return true;
-    };
-    from.is_none_or(|f| t >= f) && to.is_none_or(|end| t <= end)
+fn timestamp_in_range(ts: DateTime<Utc>, query: &TimeRangeQuery) -> bool {
+    query.from.is_none_or(|from| ts >= from) && query.to.is_none_or(|to| ts <= to)
 }
 
 #[cfg(test)]
@@ -589,7 +575,8 @@ mod tests {
         CorrelationContext, LogRecord, RunnerState, compute_issue_trace_id,
     };
     use fabrica_core::telemetry_api::{
-        BoxFuture, IngestEventsRequest, IssueLifecycleKey, IssueLifecycleMap, IssueLifecycleSummary,
+        BoxFuture, IngestEventsRequest, IssueLifecycleKey, IssueLifecycleMap,
+        IssueLifecycleSummary, IssueParticipantRecord,
     };
     use serde_json::{Map, json};
     use std::sync::Mutex;
@@ -1448,6 +1435,63 @@ mod tests {
             .expect("issue #2 present");
         assert_eq!(issue_2.status, IssueLifecycleStatus::InProgress);
         assert_eq!(issue_2.pr_number, Some(102));
+    }
+
+    #[tokio::test]
+    async fn roster_and_activity_filter_reconciled_merges_by_effective_recency() {
+        let store = Arc::new(InMemoryTelemetryStore::new());
+        let service = AgentAnalyticsService::new(store.clone());
+        let repo = "octo/demo";
+        let agent = "agent[bot]";
+        let merged = dt("2026-12-12T10:00:00Z");
+        let closed = dt("2026-12-12T11:00:00Z");
+        let updated = dt("2026-12-12T12:00:00Z");
+        store
+            .upsert_issue_participants(&[IssueParticipantRecord {
+                repo: repo.to_string(),
+                issue_number: 1,
+                issue_trace_id: compute_issue_trace_id(repo, 1),
+                agent: agent.to_string(),
+                role: AgentIssueRole::Author,
+                first_seen_at: merged,
+                last_seen_at: updated,
+            }])
+            .await
+            .unwrap();
+
+        for (merged_at, closed_at, from, to, expected) in [
+            (Some(merged), Some(closed), None, Some(merged), 1),
+            (Some(merged), Some(closed), Some(closed), None, 0),
+            (None, Some(closed), Some(merged), Some(closed), 1),
+            (None, Some(closed), Some(updated), None, 0),
+            (None, None, Some(updated), None, 1),
+            (None, None, None, Some(closed), 0),
+        ] {
+            let mut lifecycle = sample_lifecycle(
+                repo,
+                1,
+                IssueLifecycleStatus::Merged,
+                Some(agent),
+                Some(101),
+                merged_at,
+                updated,
+            );
+            lifecycle.closed_at = closed_at;
+            store.upsert_issue_lifecycle(&lifecycle).await.unwrap();
+            let query = TimeRangeQuery {
+                from,
+                to,
+                ..Default::default()
+            };
+            let roster = service.list_agents(&query, updated).await.unwrap();
+            let activity = service
+                .get_agent_activity(agent, &query, &PaginationQuery::default(), updated)
+                .await
+                .unwrap();
+            assert_eq!(roster.agents[0].merged_prs, expected, "roster: {query:?}");
+            assert_eq!(activity.repos[0].merged_prs, expected, "repo: {query:?}");
+            assert_eq!(activity.totals.merged_prs, expected, "totals: {query:?}");
+        }
     }
 
     #[tokio::test]
