@@ -170,6 +170,66 @@ describe("computePhaseWaitBarLayout", () => {
     );
   });
 
+  it.each([
+    {
+      name: "default minimum",
+      options: {},
+      smallMs: 7_000,
+      humanMs: 8_200,
+      gapMs: 596_800,
+      widthByMean: new Map([
+        [7_000, 8],
+        [8_200, (8_200 / 605_000) * 600],
+        [596_800, (596_800 / 605_000) * 600],
+      ]),
+    },
+    {
+      name: "80-unit minimum",
+      options: { viewBoxWidth: 640, minSegmentWidth: 80 },
+      smallMs: 79,
+      humanMs: 166,
+      gapMs: 79,
+      widthByMean: new Map([
+        [79, 80],
+        [166, 160],
+      ]),
+    },
+  ])(
+    "preserves proportional widths regardless of bucket order with the $name",
+    ({ options, smallMs, humanMs, gapMs, widthByMean }) => {
+      const breakdown: PhaseBreakdownSummary = {
+        pre_claim_triage_wait_ms: dist(smallMs),
+        pre_claim_backlog_wait_ms: dist(smallMs),
+        active_agent_execution_ms: dist(smallMs),
+        remote_ci_wait_ms: dist(smallMs),
+        peer_review_queue_wait_ms: dist(smallMs),
+        rework_ms: dist(null),
+        human_wait_ms: dist(humanMs),
+        unattributed_gap_ms: dist(gapMs),
+      };
+      const swapped = {
+        ...breakdown,
+        pre_claim_triage_wait_ms: breakdown.human_wait_ms,
+        human_wait_ms: breakdown.pre_claim_triage_wait_ms,
+      };
+
+      for (const input of [breakdown, swapped]) {
+        const { segments } = computePhaseWaitBarLayout(input, options);
+        expect(segments).toHaveLength(7);
+        let expectedX = 0;
+        for (const segment of segments) {
+          expect(segment.x).toBe(expectedX);
+          expect(segment.width).toBeCloseTo(
+            widthByMean.get(segment.meanMs)!,
+            6,
+          );
+          expectedX += segment.width;
+        }
+        expect(expectedX).toBe(640);
+      }
+    },
+  );
+
   it("marks historical unresolved rework attribution and missing first-pass fields as incomplete instead of double-counting", () => {
     // Historical pre-migration rows: 2 merged issues with 12,600,000ms combined Lead Time
     // and 300,000ms unresolved rework (zero rework_*_ms subtotals, un-subtracted first-pass fields).

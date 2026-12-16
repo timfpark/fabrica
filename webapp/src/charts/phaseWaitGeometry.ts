@@ -532,27 +532,29 @@ export function computePhaseWaitBarLayout(
       (sum, entry) => sum + entry.meanMs,
       0,
     );
-    let lockedAny = false;
+    const passWidth = remainingWidth;
+    let newlyLockedCount = 0;
     const nextUnlocked: PhaseWaitBucketEntry[] = [];
 
     for (const entry of unlocked) {
       const proportionalWidth =
-        unlockedMeanSum > 0
-          ? (entry.meanMs / unlockedMeanSum) * remainingWidth
-          : 0;
+        unlockedMeanSum > 0 ? (entry.meanMs / unlockedMeanSum) * passWidth : 0;
       if (proportionalWidth < effectiveMinWidth) {
         lockedWidths.set(entry.bucket, effectiveMinWidth);
-        remainingWidth = Math.max(0, remainingWidth - effectiveMinWidth);
-        lockedAny = true;
+        newlyLockedCount += 1;
       } else {
         nextUnlocked.push(entry);
       }
     }
 
     unlocked = nextUnlocked;
-    if (!lockedAny) {
+    if (newlyLockedCount === 0) {
       break;
     }
+    remainingWidth = Math.max(
+      0,
+      remainingWidth - newlyLockedCount * effectiveMinWidth,
+    );
   }
 
   const unlockedMeanSum = unlocked.reduce(
