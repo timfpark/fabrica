@@ -157,6 +157,21 @@ async fn handle_provision(args: &PoolProvisionArgs) -> ExitCode {
     }
 }
 
+fn resolve_status_config_root(
+    cwd: &Path,
+    explicit_config: Option<&Path>,
+    repo: &str,
+) -> Option<PathBuf> {
+    if explicit_config.is_some() {
+        return None;
+    }
+    let origin_repo = worktree::resolve_origin_repo(cwd).ok()?;
+    if !origin_repo.eq_ignore_ascii_case(repo) {
+        return None;
+    }
+    worktree::resolve_repo_root(cwd).ok()
+}
+
 async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
     let mut redactor = build_redactor();
     let repo = match resolve_target_repo(args.repo.as_deref()) {
@@ -190,7 +205,8 @@ async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let root = worktree::resolve_repo_root(Path::new(".")).ok();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = resolve_status_config_root(&cwd, args.config.as_deref(), &repo);
     let mode = match crate::config_loader::load_config(
         root.as_deref(),
         args.config.as_deref(),
