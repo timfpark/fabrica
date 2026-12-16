@@ -64,7 +64,7 @@ impl IssueAgentRunner {
         initial_pr_detail: AgentPullRequestDetail,
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
-        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+        let base_corr = self.pr_corr(Some(issue.number), pr_number, None);
         let mut init_corr = base_corr.clone();
         init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
         let active = self.stage_phase(&init_corr, "setup");
@@ -196,7 +196,9 @@ impl IssueAgentRunner {
                 .get_pr_uncached(&self.ctx.repo, pr_number)
                 .await?;
             let current_head_sha = live_detail.pr.head_sha.clone();
-            active.corr.head_sha = Some(self.redact(&current_head_sha));
+            let mut neutral_corr = base_corr.clone();
+            neutral_corr.head_sha = Some(self.redact(&current_head_sha));
+            active.corr.head_sha.clone_from(&neutral_corr.head_sha);
             let pr_author = live_detail
                 .pr
                 .author
@@ -263,6 +265,7 @@ impl IssueAgentRunner {
 
             // ---------- Sub-phase 5a: Assess & Address Review Feedback ----------
             if !has_needs_review && (!unresolved_threads.is_empty() || changes_requested) {
+                active.corr.stage = Some(Stage::Feedback.into());
                 // Before spending a Stage 5a Copilot session (or counting against
                 // `limits.max_review_rounds`), escalate immediately when every active
                 // `CHANGES_REQUESTED` review was already addressed by an author-posted
@@ -827,8 +830,7 @@ impl IssueAgentRunner {
                     });
                 }
             } else {
-                // Only the live reviews tell us whether this was feedback setup or CI pre-watch.
-                active.corr.stage = Some(Stage::CiFix.into());
+                // Keep pre-watch neutral so clean or non-rework Stage 5 runs do not open a `ci_fix` visit.
                 active.phase = "pre_watch";
             }
 
@@ -851,7 +853,7 @@ impl IssueAgentRunner {
                     &post_rerun_baselines,
                 )
                 .await;
-            active = self.stage_phase(&ci_corr, "post_watch");
+            active = self.stage_phase(&neutral_corr, "post_watch");
             let ci_summary = match watch {
                 CiWatchOutcome::Completed(summary) => summary,
                 CiWatchOutcome::Cancelled => {
@@ -918,7 +920,7 @@ impl IssueAgentRunner {
                         &ci_corr,
                     )
                     .await;
-                active = self.stage_phase(&ci_corr, "setup");
+                active = self.stage_phase(&neutral_corr, "setup");
                 let (main_checks, main_baseline_error) = match baseline {
                     MainBaselineWatchOutcome::Ready {
                         checks,
@@ -957,6 +959,7 @@ impl IssueAgentRunner {
                 let aggregate_class = select_aggregate_ci_failure_class(&classifications);
                 match aggregate_class {
                     CiFailureClass::PrRegression => {
+                        active.corr.stage = Some(Stage::CiFix.into());
                         let max_ci_fixes = self.config.limits.max_ci_fix_attempts;
                         let exceeded = counts.ci_fix_attempts >= max_ci_fixes;
                         self.emit_retry_checked(
@@ -1458,7 +1461,7 @@ impl IssueAgentRunner {
                             );
                         }
 
-                        active = self.stage_phase(&ci_corr, "recovery");
+                        active = self.stage_phase(&neutral_corr, "recovery");
                         if main_recovered {
                             let unique_runs: BTreeSet<u64> = ci_summary
                                 .failed_checks
@@ -1554,7 +1557,7 @@ impl IssueAgentRunner {
                     }
                     CiFailureClass::InfraFlake => {
                         drop(active);
-                        active = self.stage_phase(&ci_corr, "rerun");
+                        active = self.stage_phase(&neutral_corr, "rerun");
                         match self
                             .attempt_ci_flake_rerun(
                                 pr_number,
@@ -1632,7 +1635,7 @@ impl IssueAgentRunner {
                 Some(Stage::ConflictResolution),
             );
             sync_corr.head_sha = Some(current_head_sha.clone());
-            active = self.stage_phase(&sync_corr, "sync");
+            active = self.stage_phase(&neutral_corr, "mergeability");
             // Ensure required approvals are satisfied before advancing to Stage 6.
             let approvals_met = are_required_approvals_met(
                 &pr_author,
@@ -1782,7 +1785,7 @@ impl IssueAgentRunner {
                 {
                     Stage6Outcome::Completed(outcome) => return Ok(outcome),
                     Stage6Outcome::RetryConvergence(retry) => {
-                        active = self.stage_phase(&sync_corr, "merge_retry");
+                        active = self.stage_phase(&neutral_corr, "merge_retry");
                         merge_race_retries_by_head.insert(
                             current_head_sha.clone(),
                             merge_race_retries.saturating_add(1),
@@ -1838,6 +1841,9 @@ impl IssueAgentRunner {
                     }
                 }
             }
+
+            drop(active);
+            active = self.stage_phase(&sync_corr, "sync");
 
             let max_syncs = self.config.limits.max_sync_attempts;
             let exceeded = counts.sync_attempts >= max_syncs;
@@ -2181,12 +2187,7 @@ impl IssueAgentRunner {
             // Otherwise loop back to Stage 5b to verify CI passes on the newly synced head!
         }
 
-        let corr = self.pr_corr(
-            Some(issue.number),
-            pr_number,
-            Some(Stage::ConflictResolution),
-        );
-        let active = self.stage_phase(&corr, "convergence_limit");
+        let active = self.stage_phase(&base_corr, "convergence_limit");
         let _ = worktree.cleanup();
         self.escalate_pr_to_human(
             issue.number,
@@ -2752,8 +2753,9 @@ impl IssueAgentRunner {
     ) -> Result<CycleOutcome, AgentError> {
         let corr = self.pr_corr(Some(issue_number), pr_number, Some(stage));
         let escalation = active_phase.map(|active| {
+            let phase_corr = active.corr.clone();
             drop(active);
-            self.stage_phase(&corr, "escalation")
+            self.stage_phase(&phase_corr, "escalation")
         });
         let comment = self.redact(&format_escalation_comment(
             reason_code,

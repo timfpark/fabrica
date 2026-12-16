@@ -29,4 +29,4 @@ estimated_reading_time: 1
 
 For Stages 2 and 3, `runner` emits `stage.completed` intervals for setup and post-run work (including local `ci_fix`), push, PR creation, backlog update, and cleanup. These intervals exclude Copilot execution, retry backoff, and local check commands.
 
-Stage 5 emits the same intervals for feedback, CI repair, and branch sync (`conflict_resolution`), including pre-watch setup, push, publication, and escalation. Remote CI watches, mergeability and approval sleeps, Copilot sessions, and local check commands are excluded from runner time.
+Stage 5 emits `stage.completed` intervals with neutral (`stage: None`) correlation for pre-dispatch and non-rework orchestration (`setup`, `pre_watch`, `post_watch`, baseline attribution, `InheritedFromMain` recovery, infra-flake reruns, `mergeability`, `merge_retry`) and tags `feedback`, `ci_fix`, or `conflict_resolution` only after entering an actual rework sub-stage (including its push, publication, and escalation work). Remote CI watches, mergeability and approval sleeps, Copilot sessions, and local check commands are excluded from runner time.

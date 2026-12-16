@@ -13541,9 +13541,15 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(phases.iter().any(|e| e.stage == Some(Stage::CiFix.into())
-            && e.fields["phase"] == "pre_watch"
-            && e.ts <= first_poll));
+        assert!(
+            phases.iter().all(|e| e.stage.is_none()),
+            "InheritedFromMain escalation without ci_fix repair must keep stage.completed neutral: {phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|e| e.fields["phase"] == "pre_watch" && e.ts <= first_poll)
+        );
         assert!(
             phases
                 .iter()
@@ -13580,6 +13586,22 @@ mod tests {
             runner_events: records,
             github_events: vec![],
         });
+        assert!(
+            !timeline.stage_executions.iter().any(|s| matches!(
+                s.node_id.as_str(),
+                "feedback" | "ci_fix" | "conflict_resolution"
+            )),
+            "non-rework Stage 5b path must not fabricate rework visits: {:?}",
+            timeline.stage_executions
+        );
+        assert!(
+            !timeline
+                .transitions
+                .iter()
+                .any(|t| t.edge_kind == fabrica_core::topology::TopologyEdgeKind::BackwardLoop),
+            "non-rework Stage 5b path must not fabricate BackwardLoop transitions: {:?}",
+            timeline.transitions
+        );
         assert_eq!(timeline.remote_ci_wait_ms, remote);
         assert_eq!(timeline.active_agent_execution_ms, active);
         assert_eq!(timeline.copilot_llm_ms, 0);
@@ -13589,6 +13611,361 @@ mod tests {
             timeline.lead_time_ms,
             Some(active + remote + timeline.unattributed_gap_ms)
         );
+    }
+
+    #[tokio::test]
+    async fn stage5_clean_path_emits_neutral_intervals_without_rework_topology_or_dropped_ci() {
+        use fabrica_core::telemetry_api::{TimelineDecompositionInput, decompose_issue_timeline};
+        use fabrica_core::topology::TopologyEdgeKind;
+
+        let sha = "d".repeat(40);
+        let pr = make_pr(92, 12, "agent-alpha", &sha, &[], &[]);
+        let mut cfg = FabricaConfig::default();
+        cfg.polling.ci_timeout_seconds = 60;
+        cfg.polling.ci_poll_interval_seconds = 15;
+
+        // Case A: Clean CI watch returning `PrAwaitingReview` where GitHub CI started before
+        // Stage 5 resumed (`ci_started < stage5_resume`). Neutral `pre_watch` must keep
+        // `ci.run.completed` from being dropped by `topology.rs` (`win.start_ms < cur.started_ms`).
+        let awaiting_runtime = FakeRuntime::ticking();
+        let start = awaiting_runtime.now_utc();
+        let impl_done = start + chrono::Duration::seconds(5);
+        let ci_started = start + chrono::Duration::seconds(6);
+        let stage5_resume = start + chrono::Duration::seconds(15);
+        let ci_completed = start + chrono::Duration::seconds(25);
+        *awaiting_runtime.now.lock().unwrap() = stage5_resume;
+
+        let pending = make_check(1, "CI", "in_progress", None, Some(940));
+        let mut passed = make_check(1, "CI", "completed", Some("success"), Some(940));
+        passed.started_at = Some(ci_started);
+        passed.completed_at = Some(ci_completed);
+
+        let mut awaiting_state = FakeGitHubState::default();
+        awaiting_state.open_prs.push(pr.clone());
+        awaiting_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        awaiting_state.check_runs_sequence.insert(
+            sha.clone(),
+            VecDeque::from([vec![pending], vec![passed.clone()]]),
+        );
+        awaiting_state
+            .check_runs
+            .insert(sha.clone(), vec![passed.clone()]);
+
+        let awaiting_telemetry = RecordingTelemetry::new();
+        let awaiting_runner = make_runner(
+            cfg.clone(),
+            FakeGitHub::new(awaiting_state),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            FakeStageRunner::new(vec![]),
+            FakeLocalChecks::new(vec![]),
+            awaiting_runtime.clone(),
+            awaiting_telemetry.clone(),
+        );
+        let awaiting_outcome = Box::pin(awaiting_runner.execute_stage5_convergence(
+            base_issue(12, &["agent-alpha"], &[]),
+            AgentPullRequestDetail {
+                pr: pr.clone(),
+                mergeable: Some(true),
+                mergeable_state: Some("clean".to_string()),
+                review_decision: None,
+                created_at: None,
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            awaiting_outcome,
+            CycleOutcome::PrAwaitingReview {
+                issue_number: 12,
+                pr_number: 92,
+                head_sha: sha.clone(),
+            }
+        );
+
+        let awaiting_stage5 = awaiting_telemetry.events();
+        let awaiting_phases = stage5_intervals(&awaiting_stage5);
+        assert!(
+            awaiting_phases.iter().all(|e| e.stage.is_none()),
+            "PrAwaitingReview Stage 5 path must emit only neutral stage.completed intervals: {awaiting_phases:?}"
+        );
+        for expected in ["setup", "pre_watch", "post_watch", "mergeability"] {
+            assert!(
+                awaiting_phases
+                    .iter()
+                    .any(|e| e.fields["phase"] == expected),
+                "expected neutral Stage 5 phase `{expected}` in {awaiting_phases:?}"
+            );
+        }
+        let awaiting_active_ms: u64 = awaiting_phases
+            .iter()
+            .map(|e| e.fields["duration_ms"].as_u64().unwrap())
+            .sum();
+        assert!(awaiting_active_ms > 0);
+        let ci_overlap_ms: u64 = awaiting_phases
+            .iter()
+            .filter_map(|e| {
+                let s: DateTime<Utc> = e.fields["started_at"].as_str()?.parse().ok()?;
+                let lo = s.max(ci_started);
+                let hi = e.ts.min(ci_completed);
+                (hi > lo).then(|| (hi - lo).num_milliseconds().cast_unsigned())
+            })
+            .sum();
+
+        let impl_corr = awaiting_runner.pr_corr(Some(12), 92, Some(Stage::Implementation));
+        let mut awaiting_events = vec![
+            LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &awaiting_runner.issue_corr(12, None),
+                start,
+                Map::new(),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::COPILOT_COMPLETED,
+                &impl_corr,
+                impl_done,
+                Map::from_iter([
+                    ("duration_ms".to_string(), json!(4_000)),
+                    ("ai_credits".to_string(), json!(1.0)),
+                ]),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::PR_OPENED,
+                &impl_corr,
+                impl_done,
+                Map::new(),
+            ),
+        ];
+        awaiting_events.extend(awaiting_stage5);
+        let awaiting_timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: start,
+            triage_completed_at: None,
+            merged_at: None,
+            closed_at: None,
+            as_of: Some(awaiting_runtime.now_utc()),
+            runner_events: awaiting_events,
+            github_events: vec![],
+        });
+        assert!(
+            !awaiting_timeline.stage_executions.iter().any(|s| matches!(
+                s.node_id.as_str(),
+                "feedback" | "ci_fix" | "conflict_resolution"
+            )),
+            "PrAwaitingReview Stage 5 path must not fabricate rework visits: {:?}",
+            awaiting_timeline.stage_executions
+        );
+        assert!(
+            !awaiting_timeline
+                .transitions
+                .iter()
+                .any(|t| t.edge_kind == TopologyEdgeKind::BackwardLoop),
+            "PrAwaitingReview Stage 5 path must not fabricate BackwardLoop transitions: {:?}",
+            awaiting_timeline.transitions
+        );
+        assert!(
+            awaiting_timeline
+                .transitions
+                .iter()
+                .any(|t| t.from_node == "implementation" && t.to_node == "remote_ci"),
+            "ci.run.completed starting before Stage 5 resumed must not be dropped: {:?}",
+            awaiting_timeline.transitions
+        );
+        assert_eq!(awaiting_timeline.remote_ci_wait_ms, 19_000 - ci_overlap_ms);
+        assert_eq!(
+            awaiting_timeline.active_agent_execution_ms,
+            4_000 + awaiting_active_ms
+        );
+        assert_eq!(awaiting_timeline.rework_ms, 0);
+
+        // Case B: Clean first-pass PR already approved after green CI proceeds directly through
+        // Stage 5 into Stage 6 merge + Stage 7 followup with zero rework visits or BackwardLoops.
+        let merge_runtime = FakeRuntime::ticking();
+        let merge_base = Utc.with_ymd_and_hms(2026, 12, 10, 15, 29, 0).unwrap();
+        let merge_impl_done = merge_base + chrono::Duration::seconds(5);
+        let merge_ci_started = merge_base + chrono::Duration::seconds(6);
+        let merge_ci_completed = merge_base + chrono::Duration::seconds(25);
+        let merge_review_at = merge_base + chrono::Duration::seconds(35);
+        let merge_stage5_resume = merge_base + chrono::Duration::seconds(40);
+        *merge_runtime.now.lock().unwrap() = merge_stage5_resume;
+
+        let mut merge_passed = passed;
+        merge_passed.started_at = Some(merge_ci_started);
+        merge_passed.completed_at = Some(merge_ci_completed);
+
+        let mut merge_state = FakeGitHubState::default();
+        merge_state.open_prs.push(pr.clone());
+        merge_state
+            .issues
+            .insert(12, base_issue(12, &["agent-alpha"], &[]));
+        merge_state.pr_mergeable.insert(
+            92,
+            (
+                Some(true),
+                Some("clean".to_string()),
+                Some("APPROVED".to_string()),
+            ),
+        );
+        merge_state.pr_reviews.insert(
+            92,
+            vec![PrReview {
+                id: 1,
+                author: "agent-beta".to_string(),
+                author_association: AuthorAssociation::Member,
+                state: "APPROVED".to_string(),
+                commit_id: Some(sha.clone()),
+                body: "LGTM".to_string(),
+                submitted_at: Some(merge_review_at),
+            }],
+        );
+        merge_state
+            .check_runs
+            .insert(sha.clone(), vec![merge_passed]);
+
+        let merge_telemetry = RecordingTelemetry::new();
+        let stages = FakeStageRunner::new(vec![Box::new(|_, req, _| {
+            assert_eq!(req.stage, Stage::Followup);
+            Ok(ok_stage_result(
+                StageOutput::Followup(FollowupOutput {
+                    schema_version: 1,
+                    stage: Stage::Followup,
+                    summary: "No follow-ups needed.".to_string(),
+                    proposals: vec![],
+                }),
+                0.1,
+            ))
+        })]);
+        let merge_runner = make_runner(
+            cfg,
+            FakeGitHub::new(merge_state),
+            FakeBacklog::new(BacklogScanSnapshot::default(), vec![]),
+            FakeGitWorkspace::new(),
+            stages,
+            FakeLocalChecks::new(vec![]),
+            merge_runtime.clone(),
+            merge_telemetry.clone(),
+        );
+        let merge_outcome = Box::pin(merge_runner.execute_stage5_convergence(
+            base_issue(12, &["agent-alpha"], &[]),
+            AgentPullRequestDetail {
+                pr,
+                mergeable: Some(true),
+                mergeable_state: Some("clean".to_string()),
+                review_decision: Some("APPROVED".to_string()),
+                created_at: None,
+            },
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            merge_outcome,
+            CycleOutcome::PrMergedAndCompleted { .. }
+        ));
+
+        let merge_records = merge_telemetry.events();
+        let merged_at = merge_records
+            .iter()
+            .find(|e| e.event == events::PR_MERGED)
+            .expect("clean path must emit pr.merged")
+            .ts;
+        let merge_phases = stage5_intervals(&merge_records);
+        assert!(
+            merge_phases.iter().all(|e| e.stage.is_none()),
+            "clean Stage 5 -> Stage 6 path must emit only neutral stage.completed intervals: {merge_phases:?}"
+        );
+        for expected in ["setup", "pre_watch", "post_watch", "mergeability"] {
+            assert!(
+                merge_phases.iter().any(|e| e.fields["phase"] == expected),
+                "expected neutral Stage 5 phase `{expected}` in {merge_phases:?}"
+            );
+        }
+        let merge_stage5_active_ms: u64 = merge_phases
+            .iter()
+            .map(|e| e.fields["duration_ms"].as_u64().unwrap())
+            .sum();
+        assert!(merge_stage5_active_ms > 0);
+
+        let merge_impl_corr = merge_runner.pr_corr(Some(12), 92, Some(Stage::Implementation));
+        let mut merge_review_corr = merge_runner.pr_corr(Some(12), 92, Some(Stage::Review));
+        merge_review_corr.agent = "agent-beta".to_string();
+        let mut full_events = vec![
+            LogRecord::new(
+                LogLevel::Info,
+                events::WORK_CLAIMED,
+                &merge_runner.issue_corr(12, None),
+                merge_base,
+                Map::new(),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::COPILOT_COMPLETED,
+                &merge_impl_corr,
+                merge_impl_done,
+                Map::from_iter([
+                    ("duration_ms".to_string(), json!(4_000)),
+                    ("ai_credits".to_string(), json!(1.0)),
+                ]),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::PR_OPENED,
+                &merge_impl_corr,
+                merge_impl_done,
+                Map::new(),
+            ),
+            LogRecord::new(
+                LogLevel::Info,
+                events::REVIEW_SUBMITTED,
+                &merge_review_corr,
+                merge_review_at,
+                Map::from_iter([("verdict".to_string(), json!("APPROVE"))]),
+            ),
+        ];
+        full_events.extend(merge_records);
+
+        let merge_timeline = decompose_issue_timeline(&TimelineDecompositionInput {
+            issue_created_at: merge_base,
+            triage_completed_at: None,
+            merged_at: Some(merged_at),
+            closed_at: Some(merged_at),
+            as_of: None,
+            runner_events: full_events,
+            github_events: vec![],
+        });
+        assert!(
+            !merge_timeline.stage_executions.iter().any(|s| matches!(
+                s.node_id.as_str(),
+                "feedback" | "ci_fix" | "conflict_resolution"
+            )),
+            "clean Stage 5 -> Stage 6 path must not fabricate rework visits: {:?}",
+            merge_timeline.stage_executions
+        );
+        assert!(
+            !merge_timeline
+                .transitions
+                .iter()
+                .any(|t| t.edge_kind == TopologyEdgeKind::BackwardLoop),
+            "clean Stage 5 -> Stage 6 path must not fabricate BackwardLoop transitions: {:?}",
+            merge_timeline.transitions
+        );
+        assert!(
+            merge_timeline
+                .transitions
+                .iter()
+                .any(|t| t.from_node == "review" && t.to_node == "merge"),
+            "clean Stage 5 -> Stage 6 path must transition directly review -> merge: {:?}",
+            merge_timeline.transitions
+        );
+        assert_eq!(merge_timeline.remote_ci_wait_ms, 19_000);
+        assert_eq!(
+            merge_timeline.active_agent_execution_ms,
+            4_000 + merge_stage5_active_ms
+        );
+        assert_eq!(merge_timeline.rework_ms, 0);
     }
 
     #[tokio::test]
@@ -16429,22 +16806,33 @@ mod tests {
             assert_eq!(g.pr_reviews_calls, 2 + u32::from(recheck));
             assert_eq!(runtime.sleeps.lock().unwrap().len(), usize::from(recheck));
             if recheck {
-                assert_split_sync_polls(&telemetry.events(), &runtime);
+                assert_split_sync_polls(
+                    &telemetry.events(),
+                    &runtime,
+                    Some(Stage::ConflictResolution),
+                    "publish",
+                );
             }
         }
     }
 
-    fn assert_split_sync_polls(events: &[LogRecord], runtime: &FakeRuntime) {
+    fn assert_split_sync_polls(
+        events: &[LogRecord],
+        runtime: &FakeRuntime,
+        expected_stage: Option<Stage>,
+        expected_phase: &str,
+    ) {
         let phases = stage5_intervals(events);
         let sleeps = runtime.sleep_windows.lock().unwrap();
+        let expected_stage_id = expected_stage.map(Into::into);
         assert!(!sleeps.is_empty());
         for &(start, end) in sleeps.iter() {
             let (before, after) = phases.split_at(phases.partition_point(|e| e.ts <= start));
-            assert_eq!(
-                before.last().unwrap().stage,
-                Some(Stage::ConflictResolution.into())
-            );
-            assert_eq!(after[0].stage, Some(Stage::ConflictResolution.into()));
+            let prev = before.last().unwrap();
+            assert_eq!(prev.stage, expected_stage_id);
+            assert_eq!(prev.fields["phase"], expected_phase);
+            assert_eq!(after[0].stage, expected_stage_id);
+            assert_eq!(after[0].fields["phase"], expected_phase);
             assert!(
                 after[0].fields["started_at"]
                     .as_str()
@@ -18418,12 +18806,17 @@ mod tests {
         let outcome = runner.run_once().await.unwrap();
         assert_eq!(runtime.sleeps.lock().unwrap().len(), 2);
         let records = telemetry.events();
-        assert_split_sync_polls(&records, &runtime);
+        assert_split_sync_polls(&records, &runtime, None, "mergeability");
+        let phases = stage5_intervals(&records);
+        assert!(
+            phases.iter().all(|e| e.stage.is_none()),
+            "mergeability polling without branch sync must emit only neutral intervals: {phases:?}"
+        );
         let handoff = records
             .iter()
             .find(|e| e.event == events::PR_HANDOFF_HUMAN_MERGE)
             .unwrap();
-        assert!(stage5_intervals(&records).last().unwrap().ts <= handoff.ts);
+        assert!(phases.last().unwrap().ts <= handoff.ts);
         assert_eq!(
             outcome,
             CycleOutcome::HandedOffForHumanMerge {
