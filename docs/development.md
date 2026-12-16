@@ -137,7 +137,7 @@ Changes to `**/AGENTS.md`, `.github/instructions/**`, `.fabrica/**` or built-in 
 
 ## Validating and submitting changes
 
-Always implement changes on a dedicated feature branch, run `./tools/check` to validate your branch, Conventional Commits, Markdown frontmatter/linting, and locked Rust workspace checks (`cargo fmt`, `cargo build`, `cargo clippy`, and `cargo test`), and then create a Conventional Commit and pull request (or use `./tools/pr` to automate those steps):
+For interactive contributions, work on a dedicated feature branch and run `./tools/check` before committing. It validates the branch, Conventional Commits, Markdown, ADRs, webapp and locked Rust workspace. Then create a Conventional Commit and pull request, or use `./tools/pr` to automate those steps. [Managed stages](../AGENTS.md#execution-mode) leave publishing to the runner.
 
 ```bash
 git checkout -b feat/short-description
@@ -145,6 +145,6 @@ git checkout -b feat/short-description
 ./tools/pr --all -m "feat: describe your change"
 ```
 
-Pull requests targeting `main` and pushes to `main` automatically run `./tools/check --skip-rust` alongside parallel cached Rust formatting, Clippy, build, and test jobs in GitHub Actions via [.github/workflows/ci.yml](../.github/workflows/ci.yml).
+On pull requests targeting `main` and pushes to `main`, [CI](../.github/workflows/ci.yml) splits validation: `check` runs `./tools/check --skip-rust --skip-webapp` in parallel with `webapp`, `rust-fmt`, `rust-clippy`, and `rust-test`. Clippy and workspace build/tests run without default features. `rust-embed-ui` and `webapp-e2e` consume the `webapp-dist` artifact to verify embedded serving and run [browser tests](../webapp/README.md#browser-e2e-tests-playwright), respectively. Run the full `./tools/check` locally.
 
-For the authoritative four-kind Rust crate architecture (Kit, Contract, Implementation, and Binary dependency boundaries, 11-crate workspace map, and composition-root testing), see [ADR 0012](./adrs/0012-rust-workspace-crate-architecture-and-testing.md) and [.github/instructions/rust.instructions.md](../.github/instructions/rust.instructions.md). For backlog locking and script usage, see [tools/AGENTS.md](../tools/AGENTS.md).
+For the authoritative four-kind Rust crate architecture (Kit, Contract, Implementation, and Binary dependency boundaries, 11-crate workspace map, and composition-root testing), see [ADR 0012](./adrs/0012-rust-workspace-crate-architecture-and-testing.md) and [.github/instructions/rust.instructions.md](../.github/instructions/rust.instructions.md). For backlog locking and script usage, see [tools/README.md](../tools/README.md).
