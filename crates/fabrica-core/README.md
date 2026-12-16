@@ -19,6 +19,7 @@ estimated_reading_time: 1
 `fabrica-core` owns Fabrica's pure, synchronous, I/O-free domain types and calculations shared across runner adapters and telemetry services:
 
 * `config`: `.fabrica/config.yml` (`version: 1`) schema (including ADR 0016 `agents.trusted_logins` pool allowlist, per-stage `models`, `reasoning_effort`, `context_tier`, and ADR 0019 `backlog` backend/dependency-source/`project_v2`/`issue_types` settings), strict precedence merging (`CLI > env > YAML > defaults`), validation, `runner.min_version` checking, and cross-model diversity checks.
+* `check_run`: ADR 0020 Check Run requests, trace-linked IDs, redacted output budgets, workflow command and diff-scoped diagnostic parsing, and prioritized append-only annotation batches. `checks.github_check_runs` defaults to `mode: auto`, `annotations: true`, and `max_annotations: 50` (range `1..=100`).
 * `stage`: Exhaustive seven-stage lifecycle enum (`readiness` through `followup`), open-ended validated `StageId` (including `StageId::merge()`), and workspace mode metadata.
 * `prompt`: Embedded seven-stage Markdown templates, single-pass `{{variable_name}}` interpolation, `<untrusted_*>` XML framing, deterministic UTF-8 byte budgets, `origin/main` override assembly, Stage 4 `scoped_guides`, and repair-pass prompt generation.
 * `output`: Sentinel and narrow trailing fenced-JSON extraction plus versioned (`schema_version: 1`) per-stage schema and semantic invariant validation, including optional `pr_title` and `pr_summary_bullets` for `feedback` and `conflict_resolution`.

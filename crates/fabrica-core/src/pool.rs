@@ -819,6 +819,7 @@ pub fn build_agent_app_manifest(
     default_permissions.insert("issues".to_string(), "write".to_string());
     default_permissions.insert("pull_requests".to_string(), "write".to_string());
     default_permissions.insert("actions".to_string(), "write".to_string());
+    default_permissions.insert("checks".to_string(), "write".to_string());
     default_permissions.insert("statuses".to_string(), "read".to_string());
 
     GitHubAppManifest {
@@ -1724,6 +1725,7 @@ mod tests {
             Some("write")
         );
         assert_eq!(write.default_permissions["statuses"], "read");
+        assert_eq!(write.default_permissions["checks"], "write");
         assert_eq!(
             write
                 .default_permissions
