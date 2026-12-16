@@ -85,8 +85,9 @@ locks:
 merge:
   strategy: squash # squash | merge | rebase
   delete_branch: true
-  require_human_paths: # Reserved paths that stop before auto-merge and require human sign-off
+  require_human_paths: # Reserved paths requiring human sign-off (mirrored in .github/CODEOWNERS)
     - .fabrica/**
+    - .github/CODEOWNERS
     - .github/workflows/**
 
 copilot:

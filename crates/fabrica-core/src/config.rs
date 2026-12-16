@@ -705,6 +705,7 @@ impl Default for MergeConfig {
             delete_branch: true,
             require_human_paths: vec![
                 ".fabrica/**".to_string(),
+                ".github/CODEOWNERS".to_string(),
                 ".github/workflows/**".to_string(),
             ],
         }
@@ -3279,5 +3280,43 @@ agents:
         let legacy_json = r#"{"interval_seconds":60,"ci_poll_interval_seconds":30,"ci_timeout_seconds":1800,"review_claim_timeout_seconds":900}"#;
         let decoded: PollingConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(decoded.blocking_reviewer_timeout_seconds, 3600);
+    }
+
+    #[test]
+    fn merge_require_human_paths_defaults_include_codeowners_and_legacy_yaml_parses() {
+        assert_eq!(
+            MergeConfig::default().require_human_paths,
+            vec![".fabrica/**", ".github/CODEOWNERS", ".github/workflows/**"]
+        );
+
+        let template_cfg = FabricaConfig::load_from_yaml_str(
+            Some(include_str!("../templates/config.yml")),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            template_cfg.merge.require_human_paths,
+            vec![".fabrica/**", ".github/CODEOWNERS", ".github/workflows/**"]
+        );
+
+        // Existing .fabrica/config.yml files that omit .github/CODEOWNERS remain syntactically valid.
+        let legacy_yaml = "
+version: 1
+merge:
+  require_human_paths:
+    - .fabrica/**
+    - .github/workflows/**
+";
+        let legacy_cfg = FabricaConfig::load_from_yaml_str(
+            Some(legacy_yaml),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_cfg.merge.require_human_paths,
+            vec![".fabrica/**", ".github/workflows/**"]
+        );
     }
 }
