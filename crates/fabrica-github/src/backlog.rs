@@ -3,7 +3,10 @@ use crate::backlog_lock::{
 };
 use crate::gh::{GhClient, GhError, GhExecutor, NativeBlockedBySnapshot};
 use crate::prerequisites::{PrerequisiteResolver, RowEligibilityStatus};
-use fabrica_core::agent::{check_issue_eligible_for_in_lock_claim, find_open_linked_pr};
+use fabrica_core::agent::{
+    AgentPullRequest, check_issue_eligible_for_in_lock_claim,
+    extract_pr_linked_issues_without_trace, pr_links_issue,
+};
 use fabrica_core::backlog::{
     BacklogMutation, BacklogPatchError, BacklogSchemaError, ClaimConwipLimit, CompletePatchOptions,
     ConflictPrecondition, DependencySource, LiveIssueState, PrerequisiteStateEvaluation,
@@ -14,6 +17,7 @@ use fabrica_core::backlog::{
     verify_complete_mutation_with_source,
 };
 use fabrica_core::config::{LocksConfig, LogLevel};
+use fabrica_core::marker::TrustedActorPolicy;
 use fabrica_core::telemetry::{
     CorrelationContext, LogRecord, MetricsSinkPort, TelemetrySink, events,
 };
@@ -116,6 +120,7 @@ pub struct BacklogCoordinator<'a, E: GhExecutor, R: LockRuntime = SystemLockRunt
     corr: CorrelationContext,
     claim_conwip_limit: Option<ClaimConwipLimit>,
     dependency_source: DependencySource,
+    trusted_actor_policy: TrustedActorPolicy,
 }
 
 impl<'a, E: GhExecutor> BacklogCoordinator<'a, E, SystemLockRuntime> {
@@ -164,12 +169,14 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         runtime: R,
     ) -> Self {
         let repo_str = repo.into();
+        let holder_str = holder.into();
+        let trusted_actor_policy = TrustedActorPolicy::new(&holder_str, Vec::<String>::new());
         let lock_client = BacklogLockClient::with_runtime(
             gh,
             repo_str.clone(),
             default_branch,
             locks,
-            holder,
+            holder_str,
             run_id,
             telemetry,
             metrics,
@@ -185,6 +192,7 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             corr,
             claim_conwip_limit: None,
             dependency_source: DependencySource::Table,
+            trusted_actor_policy,
         }
     }
 
@@ -201,6 +209,14 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
     #[must_use]
     pub const fn with_dependency_source(mut self, dependency_source: DependencySource) -> Self {
         self.dependency_source = dependency_source;
+        self
+    }
+
+    /// Configures the ADR 0016 [`TrustedActorPolicy`] used for in-lock verified `fabrica:trace`
+    /// PR linkage checks.
+    #[must_use]
+    pub fn with_trusted_actor_policy(mut self, policy: TrustedActorPolicy) -> Self {
+        self.trusted_actor_policy = policy;
         self
     }
 
@@ -920,7 +936,10 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
             .into_iter()
             .map(crate::agent_adapter::map_pr)
             .collect();
-        if let Some(existing_pr) = find_open_linked_pr(&agent_prs, issue_number) {
+        if let Some(existing_pr) = self
+            .find_open_linked_pr_verified(&agent_prs, issue_number)
+            .await
+        {
             return Ok(Err(format!(
                 "open pull request #{} already links to issue #{issue_number}",
                 existing_pr.number
@@ -928,6 +947,66 @@ impl<'a, E: GhExecutor, R: LockRuntime> BacklogCoordinator<'a, E, R> {
         }
 
         Ok(Ok(()))
+    }
+
+    async fn find_open_linked_pr_verified<'b>(
+        &self,
+        open_prs: &'b [AgentPullRequest],
+        issue_number: u64,
+    ) -> Option<&'b AgentPullRequest> {
+        let mut write_perm_cache: HashMap<String, bool> = HashMap::new();
+        let backlog_issue = (self.backlog_issue_number > 0).then_some(self.backlog_issue_number);
+
+        for pr in open_prs {
+            if !pr.state.eq_ignore_ascii_case("open") {
+                continue;
+            }
+            if extract_pr_linked_issues_without_trace(pr).contains(&issue_number) {
+                return Some(pr);
+            }
+            if !pr.body.contains("fabrica:") {
+                continue;
+            }
+
+            let pr_author = pr.author_marker_actor();
+            let policy = if pr.is_fork
+                && !self
+                    .trusted_actor_policy
+                    .is_in_trusted_pool(&pr_author.login)
+                && pr_author.is_explicit_non_bot_user()
+            {
+                let normalized = pr_author
+                    .login
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_ascii_lowercase();
+                let has_write = if let Some(&cached) = write_perm_cache.get(&normalized) {
+                    cached
+                } else {
+                    let live = self
+                        .gh
+                        .user_has_write_permission(&self.repo, &normalized)
+                        .await
+                        .unwrap_or(false);
+                    write_perm_cache.insert(normalized.clone(), live);
+                    live
+                };
+                if has_write {
+                    self.trusted_actor_policy
+                        .clone()
+                        .with_write_authorized_logins([normalized])
+                } else {
+                    self.trusted_actor_policy.clone()
+                }
+            } else {
+                self.trusted_actor_policy.clone()
+            };
+
+            if pr_links_issue(pr, issue_number, &self.repo, backlog_issue, &policy) {
+                return Some(pr);
+            }
+        }
+        None
     }
 
     async fn rollback_claim_assignee_on_error(
@@ -3815,12 +3894,16 @@ mod tests {
         // Verification GET #1 sees overwritten unclaimed row
         responses.push(issue_resp(1, initial_body));
         // Live re-check before retry fencing discovers a newly opened linked PR #50!
+        let valid_trace_9 =
+            fabrica_core::telemetry::compute_issue_trace_id("example-org/example-repo", 9);
         responses.push(live_issue_resp(9, &[], &["agent-alpha"]));
         responses.push(open_prs_resp(&[pr_json(
             50,
             "open",
             "feat/pr-for-9",
-            "<!-- fabrica:trace v=1 issue=9 trace_id=0123456789abcdef0123456789abcdef claimed_at=2026-12-10T18:30:00Z -->",
+            &format!(
+                "<!-- fabrica:trace v=1 issue=9 trace_id={valid_trace_9} claimed_at=2026-12-10T18:30:00Z -->"
+            ),
             "agent-beatriz[bot]",
             &[],
         )]));
@@ -4911,6 +4994,110 @@ mod tests {
         assert!(patch.body.as_deref().unwrap().contains(
             "| 22 | #22 Dependent story | `backlog` | | Blocked on prerequisites | #19 |"
         ));
+    }
+
+    #[tokio::test]
+    async fn in_lock_claim_ignores_trace_only_pr_with_forged_hash_and_untrusted_fork() {
+        let initial_body = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | | | None |
+";
+        let expected_after = "\
+| # | Work item | Subsystems | Owner | Outcome | Prerequisite |
+|---|-----------|------------|-------|---------|--------------|
+| 9 | #9 Parser | `backlog` | `@agent-alpha[bot]` | In progress | None |
+";
+        let valid_trace_9 =
+            fabrica_core::telemetry::compute_issue_trace_id("example-org/example-repo", 9);
+
+        let forged_hash_pr = pr_json(
+            51,
+            "open",
+            "feat/forged-trace",
+            "<!-- fabrica:trace v=1 issue=9 trace_id=0123456789abcdef0123456789abcdef claimed_at=2026-12-10T18:30:00Z -->",
+            "agent-beatriz[bot]",
+            &[],
+        );
+        let untrusted_fork_pr = json!({
+            "number": 52,
+            "title": "PR #52",
+            "body": format!(
+                "<!-- fabrica:trace v=1 issue=9 trace_id={valid_trace_9} claimed_at=2026-12-10T18:30:00Z -->"
+            ),
+            "state": "open",
+            "user": { "login": "external-forker", "type": "User" },
+            "head": {
+                "ref": "feat/fork-trace",
+                "sha": "a".repeat(40),
+                "repo": { "full_name": "external-forker/example-repo" }
+            },
+            "base": {
+                "ref": "main",
+                "sha": "b".repeat(40),
+                "repo": { "full_name": "example-org/example-repo" }
+            },
+            "labels": [],
+            "assignees": []
+        });
+
+        let mut responses = acquire_sequence("lock-sha-1");
+        responses.push(issue_resp(1, initial_body));
+        responses.push(live_issue_resp(9, &[], &[]));
+        responses.push(open_prs_resp(&[forged_hash_pr, untrusted_fork_pr]));
+        // Collaborator permission check for explicit non-bot fork author returns read-only.
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:08 GMT",
+            r#"{"permission":"read"}"#,
+        ));
+        // Lock fence + PATCH + post-write verify + release.
+        responses.push(http_resp(
+            200,
+            "OK",
+            "Thu, 10 Dec 2026 18:30:10 GMT",
+            r#"{"object":{"sha":"lock-sha-1"}}"#,
+        ));
+        responses.push(http_resp(200, "OK", "Thu, 10 Dec 2026 18:30:10 GMT", "{}"));
+        responses.push(issue_resp(1, expected_after));
+        responses.extend(release_sequence("lock-sha-1"));
+
+        let exec = QueueExecutor::new(responses);
+        let gh = GhClient::with_executor(exec, None, SecretRedactor::new()).without_sleep();
+        let sink = RecordingSink::new();
+        let metrics = NoopMetricsSinkPort;
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 18, 30, 0).unwrap();
+
+        let coord = BacklogCoordinator::with_runtime(
+            &gh,
+            "example-org/example-repo",
+            1,
+            Some("main".to_string()),
+            LocksConfig::default(),
+            "agent-alpha[bot]",
+            "run-1",
+            &sink,
+            &metrics,
+            corr(),
+            TestRuntime::new(now),
+        )
+        .with_trusted_actor_policy(TrustedActorPolicy::new(
+            "agent-alpha[bot]",
+            ["agent-beatriz[bot]"],
+        ));
+
+        let outcome = coord
+            .apply_mutation(&BacklogMutation::claim(9, "agent-alpha[bot]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BacklogMutationOutcome::Updated {
+                verify_retries: 0,
+                no_op: false,
+            }
+        );
     }
 
     #[tokio::test]

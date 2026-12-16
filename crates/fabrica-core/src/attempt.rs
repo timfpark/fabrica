@@ -1,28 +1,19 @@
+use crate::diagnostics::is_bot_login;
 use crate::markdown::{MarkdownFence, detect_opening_fence};
+use crate::marker::{
+    ActorUserType, KnownMarkerKind, MarkerActor, MarkerFormatError, MarkerRejection,
+    MarkerRejectionReason, MarkerSurface, MarkerVerificationContext, ParsedMarker,
+    TrustedActorPolicy, VerifiedTraceAnchor, extract_markers, format_kv_marker, parse_positive_u32,
+    verify_attempt_marker,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::LazyLock;
 
 pub const ATTEMPT_MARKER_VERSION: u32 = 1;
 pub const TRACE_ANCHOR_VERSION: u32 = 1;
 pub const NEEDS_HUMAN_LABEL: &str = "needs-human";
-
-static ATTEMPT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^[ \t]*<!-- fabrica:attempt ([a-z][a-z0-9_]*=[A-Za-z0-9._:@/#\[\]-]+(?: [a-z][a-z0-9_]*=[A-Za-z0-9._:@/#\[\]-]+)*) -->[ \t]*$",
-    )
-    .expect("valid regex")
-});
-
-static TRACE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^[ \t]*<!-- fabrica:trace ([a-z][a-z0-9_]*=[A-Za-z0-9._:@/-]+(?: [a-z][a-z0-9_]*=[A-Za-z0-9._:@/-]+)*) -->[ \t]*$",
-    )
-    .expect("valid regex")
-});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,10 +82,13 @@ pub enum MarkerError {
 
     #[error("invalid token value for '{field}': '{value}'")]
     InvalidFieldValue { field: &'static str, value: String },
+
+    #[error("formatted marker line length {len} exceeds {max}-byte ceiling")]
+    LineTooLong { len: usize, max: usize },
 }
 
 impl AttemptMarker {
-    /// Formats the canonical single-line HTML comment in ADR 0003 key order:
+    /// Formats the canonical single-line HTML comment in ADR 0003 / ADR 0016 key order:
     /// `v`, `type`, `count`, `head`, `from`, `agent`, `at`, `credits`.
     pub fn format_comment_line(&self) -> Result<String, MarkerError> {
         if self.v != ATTEMPT_MARKER_VERSION {
@@ -125,39 +119,65 @@ impl AttemptMarker {
             return Err(MarkerError::InvalidCredits);
         }
 
-        let mut parts = vec![
-            format!("v={}", self.v),
-            format!("type={}", self.attempt_type.as_str()),
-            format!("count={}", self.count),
-            format!("head={}", self.head),
+        let count_str = self.count.to_string();
+        let at_str = self
+            .at
+            .as_ref()
+            .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true));
+        let credits_str = self.credits.map(format_credits);
+
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("type", self.attempt_type.as_str()),
+            ("count", &count_str),
+            ("head", &self.head),
         ];
         if let Some(from) = &self.from {
-            parts.push(format!("from={from}"));
+            fields.push(("from", from));
         }
         if let Some(agent) = &self.agent {
-            parts.push(format!("agent={agent}"));
+            fields.push(("agent", agent));
         }
-        if let Some(at) = &self.at {
-            parts.push(format!(
-                "at={}",
-                at.to_rfc3339_opts(SecondsFormat::Secs, true)
-            ));
+        if let Some(at) = &at_str {
+            fields.push(("at", at));
         }
-        if let Some(credits) = self.credits {
-            parts.push(format!("credits={}", format_credits(credits)));
+        if let Some(credits) = &credits_str {
+            fields.push(("credits", credits));
         }
 
-        Ok(format!("<!-- fabrica:attempt {} -->", parts.join(" ")))
+        format_kv_marker("attempt", self.v, &fields).map_err(|err| match err {
+            MarkerFormatError::LineTooLong { len, max } => MarkerError::LineTooLong { len, max },
+            MarkerFormatError::InvalidVersion(v) => MarkerError::InvalidVersion(v),
+            MarkerFormatError::InvalidValue { value, .. } => MarkerError::InvalidFieldValue {
+                field: "agent",
+                value,
+            },
+            other => MarkerError::InvalidFieldValue {
+                field: "marker",
+                value: other.to_string(),
+            },
+        })
     }
 }
 
-/// Lightweight PR body trace anchor defined in ADR 0003 Section 5.
+/// Lightweight PR body trace anchor defined in ADR 0003 Section 5 and canonically specified in
+/// ADR 0016 Section 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceAnchor {
     pub v: u32,
     pub issue: u64,
     pub trace_id: String,
     pub claimed_at: DateTime<Utc>,
+}
+
+impl From<VerifiedTraceAnchor> for TraceAnchor {
+    fn from(verified: VerifiedTraceAnchor) -> Self {
+        Self {
+            v: verified.version,
+            issue: verified.issue,
+            trace_id: verified.trace_id,
+            claimed_at: verified.claimed_at,
+        }
+    }
 }
 
 impl TraceAnchor {
@@ -174,13 +194,25 @@ impl TraceAnchor {
                 value: self.trace_id.clone(),
             });
         }
-        Ok(format!(
-            "<!-- fabrica:trace v={} issue={} trace_id={} claimed_at={} -->",
+        let issue_str = self.issue.to_string();
+        let claimed_at_str = self.claimed_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        format_kv_marker(
+            "trace",
             self.v,
-            self.issue,
-            self.trace_id,
-            self.claimed_at.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ))
+            &[
+                ("issue", &issue_str),
+                ("trace_id", &self.trace_id),
+                ("claimed_at", &claimed_at_str),
+            ],
+        )
+        .map_err(|err| match err {
+            MarkerFormatError::LineTooLong { len, max } => MarkerError::LineTooLong { len, max },
+            MarkerFormatError::InvalidVersion(v) => MarkerError::InvalidVersion(v),
+            other => MarkerError::InvalidFieldValue {
+                field: "trace",
+                value: other.to_string(),
+            },
+        })
     }
 }
 
@@ -210,18 +242,18 @@ pub fn strip_fenced_code_blocks(markdown: &str) -> String {
     out
 }
 
-/// Parses all valid `fabrica:attempt` markers from a comment body after stripping code fences.
-/// Unknown marker `type` values and unknown keys are ignored for forward compatibility.
+/// Parses all valid `fabrica:attempt` markers from a PR conversation comment body via the
+/// shared ADR 0016 `fabrica-core::marker` pipeline.
+/// Unknown valid `snake_case` `type` values and unknown keys are ignored for forward compatibility.
 pub fn parse_attempt_markers(body: &str) -> Vec<AttemptMarker> {
-    let cleaned = strip_fenced_code_blocks(body);
+    let extracted = extract_markers(body, MarkerSurface::PrComment);
     let mut markers = Vec::new();
 
-    for line in cleaned.lines() {
-        let Some(caps) = ATTEMPT_LINE_RE.captures(line) else {
+    for parsed in &extracted.markers {
+        if parsed.known_kind != KnownMarkerKind::Attempt {
             continue;
-        };
-        let kv_str = caps.get(1).expect("group 1").as_str();
-        if let Some(marker) = parse_attempt_kv(kv_str) {
+        }
+        if let Ok(Some(marker)) = attempt_marker_from_parsed(parsed) {
             markers.push(marker);
         }
     }
@@ -229,111 +261,199 @@ pub fn parse_attempt_markers(body: &str) -> Vec<AttemptMarker> {
     markers
 }
 
-/// Parses the first valid `fabrica:trace` anchor from a PR body after stripping code fences.
+/// Parses the canonical `fabrica:trace` anchor from a PR body via the shared ADR 0016
+/// `fabrica-core::marker` pipeline with `--`/alphabet validation and single-cardinality
+/// enforcement (returning `None` when two or more conflicting `fabrica:trace` markers appear).
+///
+/// Callers with repository and trust-policy context should prefer
+/// [`crate::marker::verify_trace_anchor`] to additionally enforce deterministic `trace_id`
+/// cryptographic cross-checking, fork/trust verification, backlog-issue exclusion, and
+/// closing-reference cross-checking.
 pub fn parse_trace_anchor(body: &str) -> Option<TraceAnchor> {
-    let cleaned = strip_fenced_code_blocks(body);
+    let extracted = extract_markers(body, MarkerSurface::PrBody);
+    let mut candidates = Vec::new();
 
-    for line in cleaned.lines() {
-        let Some(caps) = TRACE_LINE_RE.captures(line) else {
-            continue;
-        };
-        let kv_str = caps.get(1).expect("group 1").as_str();
-        let pairs = parse_kv_pairs(kv_str);
-
-        let v = match pairs.get("v") {
-            Some(raw) => raw.parse::<u32>().ok()?,
-            None => TRACE_ANCHOR_VERSION,
-        };
-        if v != TRACE_ANCHOR_VERSION {
+    for parsed in &extracted.markers {
+        if parsed.known_kind != KnownMarkerKind::Trace {
             continue;
         }
-        let issue = pairs.get("issue")?.parse::<u64>().ok()?;
-        if issue == 0 {
-            continue;
-        }
-        let trace_id = pairs.get("trace_id")?;
-        if !is_valid_trace_id(trace_id) {
-            continue;
-        }
-        let claimed_at = DateTime::parse_from_rfc3339(pairs.get("claimed_at")?)
-            .ok()?
-            .with_timezone(&Utc);
-        return Some(TraceAnchor {
-            v,
-            issue,
-            trace_id: (*trace_id).to_string(),
-            claimed_at,
-        });
-    }
-    None
-}
-
-fn parse_kv_pairs(kv_str: &str) -> BTreeMap<&str, &str> {
-    let mut map = BTreeMap::new();
-    for token in kv_str.split(' ') {
-        if let Some((k, v)) = token.split_once('=') {
-            map.insert(k, v);
+        if let Some(anchor) = trace_anchor_from_parsed(parsed) {
+            candidates.push(anchor);
         }
     }
-    map
-}
 
-fn parse_attempt_kv(kv_str: &str) -> Option<AttemptMarker> {
-    let pairs = parse_kv_pairs(kv_str);
-    if pairs.values().any(|v| v.contains("--")) {
+    let first = candidates.first()?.clone();
+    let has_conflict = candidates.iter().skip(1).any(|other| {
+        other.issue != first.issue
+            || other.trace_id != first.trace_id
+            || other.claimed_at != first.claimed_at
+    });
+    if has_conflict {
         return None;
     }
 
-    let v = match pairs.get("v") {
-        Some(raw) => raw.parse::<u32>().ok()?,
-        None => ATTEMPT_MARKER_VERSION,
-    };
+    Some(first)
+}
+
+fn trace_anchor_from_parsed(parsed: &ParsedMarker) -> Option<TraceAnchor> {
+    let v = parsed.version().unwrap_or(TRACE_ANCHOR_VERSION);
+    if v != TRACE_ANCHOR_VERSION {
+        return None;
+    }
+    let issue = parsed.field("issue")?.parse::<u64>().ok()?;
+    if issue == 0 {
+        return None;
+    }
+    let trace_id = parsed.field("trace_id")?;
+    if !is_valid_trace_id(trace_id) {
+        return None;
+    }
+    let claimed_at = parse_utc_rfc3339(parsed.field("claimed_at")?)?;
+    Some(TraceAnchor {
+        v,
+        issue,
+        trace_id: trace_id.to_string(),
+        claimed_at,
+    })
+}
+
+fn parse_utc_rfc3339(raw: &str) -> Option<DateTime<Utc>> {
+    let parsed = DateTime::parse_from_rfc3339(raw).ok()?;
+    (parsed.offset().local_minus_utc() == 0).then(|| parsed.with_timezone(&Utc))
+}
+
+fn is_valid_snake_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn make_attempt_rejection(
+    parsed: &ParsedMarker,
+    reason_code: MarkerRejectionReason,
+    details: impl Into<String>,
+) -> MarkerRejection {
+    MarkerRejection {
+        marker_kind: parsed.kind.clone(),
+        trust_tier: parsed.trust_tier,
+        surface: parsed.surface,
+        reason_code,
+        details: details.into(),
+        span: parsed.span,
+    }
+}
+
+fn attempt_marker_from_parsed(
+    parsed: &ParsedMarker,
+) -> Result<Option<AttemptMarker>, MarkerRejection> {
+    let v = parsed.version().unwrap_or(ATTEMPT_MARKER_VERSION);
     if v != ATTEMPT_MARKER_VERSION {
-        return None;
+        return Err(make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::UnsupportedVersion,
+            format!("unsupported fabrica:attempt version {v}"),
+        ));
     }
 
-    // Forward-compatibility: ignore unrecognized type values.
-    let attempt_type = AttemptType::parse(pairs.get("type")?)?;
-
-    let count = pairs.get("count")?.parse::<u32>().ok()?;
-    if count == 0 {
-        return None;
+    let raw_type = parsed.field("type").ok_or_else(|| {
+        make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'type' field",
+        )
+    })?;
+    if !is_valid_snake_slug(raw_type) {
+        return Err(make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'type' must be a valid snake_case identifier",
+        ));
     }
 
-    let head = *pairs.get("head")?;
+    let raw_count = parsed.field("count").ok_or_else(|| {
+        make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'count' field",
+        )
+    })?;
+    let count = parse_positive_u32(raw_count).ok_or_else(|| {
+        make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'count' must be a positive 32-bit integer >= 1",
+        )
+    })?;
+
+    let head = parsed.field("head").ok_or_else(|| {
+        make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt missing required 'head' field",
+        )
+    })?;
     if !is_valid_sha40(head) {
-        return None;
+        return Err(make_attempt_rejection(
+            parsed,
+            MarkerRejectionReason::MissingRequiredField,
+            "fabrica:attempt 'head' must be 40 lowercase hex characters",
+        ));
     }
 
-    let from = match pairs.get("from") {
+    let from = match parsed.field("from") {
         Some(raw) => {
             if !is_valid_sha40(raw) {
-                return None;
+                return Err(make_attempt_rejection(
+                    parsed,
+                    MarkerRejectionReason::MissingRequiredField,
+                    "fabrica:attempt 'from' must be 40 lowercase hex characters",
+                ));
             }
-            Some((*raw).to_string())
+            Some(raw.to_string())
         }
         None => None,
     };
 
-    let agent = pairs.get("agent").map(|s| (*s).to_string());
+    let agent = parsed.field("agent").map(str::to_string);
 
-    let at = match pairs.get("at") {
-        Some(raw) => Some(DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc)),
+    let at = match parsed.field("at") {
+        Some(raw) => Some(parse_utc_rfc3339(raw).ok_or_else(|| {
+            make_attempt_rejection(
+                parsed,
+                MarkerRejectionReason::MissingRequiredField,
+                "fabrica:attempt 'at' must be a valid UTC RFC 3339 timestamp",
+            )
+        })?),
         None => None,
     };
 
-    let credits = match pairs.get("credits") {
+    let credits = match parsed.field("credits") {
         Some(raw) => {
-            let val = raw.parse::<f64>().ok()?;
-            if !val.is_finite() || val < 0.0 {
-                return None;
-            }
+            let val = raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| {
+                    make_attempt_rejection(
+                        parsed,
+                        MarkerRejectionReason::MissingRequiredField,
+                        "fabrica:attempt 'credits' must be a finite non-negative number",
+                    )
+                })?;
             Some(val)
         }
         None => None,
     };
 
-    Some(AttemptMarker {
+    // ADR 0016 Section 1 forward compatibility: ignore unrecognized extensible `type=` slugs.
+    let Some(attempt_type) = AttemptType::parse(raw_type) else {
+        return Ok(None);
+    };
+
+    Ok(Some(AttemptMarker {
         v,
         attempt_type,
         count,
@@ -342,7 +462,7 @@ fn parse_attempt_kv(kv_str: &str) -> Option<AttemptMarker> {
         agent,
         at,
         credits,
-    })
+    }))
 }
 
 /// Author association on a PR conversation comment.
@@ -359,20 +479,49 @@ pub enum AuthorAssociation {
     None,
 }
 
-impl AuthorAssociation {
-    pub const fn is_trusted_reviewer(self) -> bool {
-        matches!(self, Self::Owner | Self::Member | Self::Collaborator)
-    }
-}
-
-/// Top-level PR conversation comment input for ADR 0003 attempt counting.
+/// Top-level PR conversation comment input for ADR 0003 / ADR 0016 marker evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrConversationComment {
     pub id: String,
     pub author_login: String,
+    pub author_user_type: Option<ActorUserType>,
     pub author_association: AuthorAssociation,
     pub created_at: DateTime<Utc>,
     pub body: String,
+}
+
+impl PrConversationComment {
+    /// Converts this comment's author metadata into an ADR 0016 [`MarkerActor`].
+    #[must_use]
+    pub fn to_marker_actor(&self) -> MarkerActor {
+        let mut actor =
+            MarkerActor::new(&self.author_login).with_author_association(self.author_association);
+        if let Some(user_type) = self.author_user_type {
+            actor = actor.with_user_type(user_type);
+        }
+        actor
+    }
+}
+
+/// Structured ADR 0016 marker rejection associated with a PR conversation comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentMarkerRejection {
+    pub comment_id: String,
+    pub actor_login: String,
+    pub rejection: MarkerRejection,
+}
+
+/// Result of computing PR attempt counts alongside fail-closed ADR 0016 marker rejections.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrAttemptCountsEvaluation {
+    pub counts: PrAttemptCounts,
+    pub rejections: Vec<CommentMarkerRejection>,
+    /// Comment IDs containing an ADR 0016 verified PR-author `type=feedback` marker
+    /// within the active `needs-human` reset window.
+    pub verified_feedback_comment_ids: BTreeSet<String>,
+    /// Comment IDs containing an ADR 0016 verified PR-author `type=feedback` marker
+    /// across the full PR lifetime (independent of `needs-human` resets).
+    pub lifetime_verified_feedback_comment_ids: BTreeSet<String>,
 }
 
 /// Timeline `unlabeled` event for `needs-human` retry-window reset detection.
@@ -384,8 +533,8 @@ pub struct NeedsHumanUnlabelEvent {
     pub created_at: DateTime<Utc>,
 }
 
-/// Effective deduplicated attempt counts for a PR after applying author filtering,
-/// `needs-human` reset windowing, and SHA/comment deduplication (ADR 0003 Section 4).
+/// Effective deduplicated attempt counts for a PR after applying ADR 0016 trust verification,
+/// author/peer role filtering, `needs-human` reset windowing, and SHA/comment deduplication.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrAttemptCounts {
     pub ci_fix_attempts: u32,
@@ -397,19 +546,23 @@ pub struct PrAttemptCounts {
 }
 
 /// Computes `ci_fix_attempts`, `sync_attempts`, `review_failures`, `feedback_attempts`, and
-/// cumulative `credits` across top-level PR comments according to ADR 0003 Section 4.
-pub fn compute_pr_attempt_counts(
+/// cumulative `credits` across top-level PR comments according to ADR 0003 Section 4 and
+/// ADR 0016 Section 3, returning both the effective counts and any fail-closed marker rejections.
+pub fn evaluate_pr_attempt_counts(
     pr_author: &str,
     current_head_sha: &str,
     comments: &[PrConversationComment],
     timeline_events: &[NeedsHumanUnlabelEvent],
     bot_exclusions: &[String],
-) -> PrAttemptCounts {
+    policy: &TrustedActorPolicy,
+) -> PrAttemptCountsEvaluation {
     let reset_at = timeline_events
         .iter()
         .filter(|ev| ev.label == NEEDS_HUMAN_LABEL)
         .filter(|ev| !ev.actor_login.eq_ignore_ascii_case(pr_author))
         .filter(|ev| ev.actor_has_write_permission)
+        .filter(|ev| !is_bot_login(&ev.actor_login))
+        .filter(|ev| !policy.is_in_trusted_pool(&ev.actor_login))
         .filter(|ev| {
             !bot_exclusions
                 .iter()
@@ -419,94 +572,205 @@ pub fn compute_pr_attempt_counts(
         .max();
 
     let mut ordered: Vec<&PrConversationComment> = comments.iter().collect();
-    ordered.sort_by_key(|c| c.created_at);
+    ordered.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut ci_fix_heads: BTreeSet<String> = BTreeSet::new();
     let mut sync_heads: BTreeSet<String> = BTreeSet::new();
     let mut review_failure_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
+    let mut lifetime_verified_feedback_comment_ids: BTreeSet<String> = BTreeSet::new();
     let mut cumulative_credits = 0.0_f64;
+    let mut rejections = Vec::new();
 
     for comment in ordered {
-        let in_active_window = reset_at.is_none_or(|reset| comment.created_at > reset);
-        let markers = parse_attempt_markers(&comment.body);
+        let actor = comment.to_marker_actor();
+        let extracted = extract_markers(&comment.body, MarkerSurface::PrComment);
 
-        for marker in markers {
-            let is_author = comment.author_login.eq_ignore_ascii_case(pr_author);
-            let authorized = match marker.attempt_type {
-                AttemptType::CiFix | AttemptType::Sync | AttemptType::Feedback => is_author,
-                AttemptType::ReviewFailure => {
-                    !is_author && comment.author_association.is_trusted_reviewer()
-                }
-            };
-            if !authorized {
+        for rejection in extracted.rejections {
+            rejections.push(CommentMarkerRejection {
+                comment_id: comment.id.clone(),
+                actor_login: comment.author_login.clone(),
+                rejection,
+            });
+        }
+
+        let mut active_ctx =
+            MarkerVerificationContext::for_pr_comment(&actor, pr_author, current_head_sha)
+                .with_comment_created_at(comment.created_at);
+        if let Some(reset) = reset_at {
+            active_ctx = active_ctx.with_needs_human_reset_at(reset);
+        }
+
+        for parsed in &extracted.markers {
+            if parsed.known_kind != KnownMarkerKind::Attempt {
                 continue;
             }
 
-            // Cumulative per-issue credits span the entire PR lifetime (even across human resets).
-            if let Some(c) = marker.credits {
-                cumulative_credits += c;
-            }
-
-            if !in_active_window {
-                continue;
-            }
-
-            match marker.attempt_type {
-                AttemptType::CiFix => {
-                    ci_fix_heads.insert(marker.head);
-                }
-                AttemptType::Sync => {
-                    sync_heads.insert(marker.head);
-                }
-                AttemptType::ReviewFailure => {
-                    if marker.head == current_head_sha {
-                        review_failure_comment_ids.insert(comment.id.clone());
+            match verify_attempt_marker(parsed, &active_ctx, policy) {
+                Ok(true) => match attempt_marker_from_parsed(parsed) {
+                    Ok(Some(marker)) => {
+                        if let Some(c) = marker.credits {
+                            cumulative_credits += c;
+                        }
+                        match marker.attempt_type {
+                            AttemptType::CiFix => {
+                                ci_fix_heads.insert(marker.head);
+                            }
+                            AttemptType::Sync => {
+                                sync_heads.insert(marker.head);
+                            }
+                            AttemptType::ReviewFailure => {
+                                review_failure_comment_ids.insert(comment.id.clone());
+                            }
+                            AttemptType::Feedback => {
+                                feedback_comment_ids.insert(comment.id.clone());
+                                lifetime_verified_feedback_comment_ids.insert(comment.id.clone());
+                            }
+                        }
                     }
+                    Ok(None) => {
+                        // Forward-compatible unrecognized snake_case `type` slug.
+                    }
+                    Err(conv_rejection) => {
+                        rejections.push(CommentMarkerRejection {
+                            comment_id: comment.id.clone(),
+                            actor_login: comment.author_login.clone(),
+                            rejection: conv_rejection,
+                        });
+                    }
+                },
+                Ok(false) => {
+                    // Forward-compatible unrecognized snake_case `type` slug.
                 }
-                AttemptType::Feedback => {
-                    feedback_comment_ids.insert(comment.id.clone());
+                Err(rejection) => {
+                    // Cumulative per-issue credits (and Stage 4 feedback summaries) span the full
+                    // PR lifetime across `needs-human` resets and prior-head `review_failure`
+                    // comments, provided trust, syntax, and role/author checks still succeed.
+                    if rejection.reason_code == MarkerRejectionReason::ScopeMismatch
+                        && let Some(marker_head) = parsed.field("head")
+                    {
+                        let lifetime_ctx = MarkerVerificationContext::for_pr_comment(
+                            &actor,
+                            pr_author,
+                            marker_head,
+                        )
+                        .with_comment_created_at(comment.created_at);
+                        if matches!(
+                            verify_attempt_marker(parsed, &lifetime_ctx, policy),
+                            Ok(true)
+                        ) {
+                            match attempt_marker_from_parsed(parsed) {
+                                Ok(Some(marker)) => {
+                                    if let Some(c) = marker.credits {
+                                        cumulative_credits += c;
+                                    }
+                                    if marker.attempt_type == AttemptType::Feedback {
+                                        lifetime_verified_feedback_comment_ids
+                                            .insert(comment.id.clone());
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(conv_rejection) => {
+                                    rejections.push(CommentMarkerRejection {
+                                        comment_id: comment.id.clone(),
+                                        actor_login: comment.author_login.clone(),
+                                        rejection: conv_rejection,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    rejections.push(CommentMarkerRejection {
+                        comment_id: comment.id.clone(),
+                        actor_login: comment.author_login.clone(),
+                        rejection,
+                    });
                 }
             }
         }
     }
 
-    PrAttemptCounts {
-        ci_fix_attempts: u32::try_from(ci_fix_heads.len()).unwrap_or(u32::MAX),
-        sync_attempts: u32::try_from(sync_heads.len()).unwrap_or(u32::MAX),
-        review_failures: u32::try_from(review_failure_comment_ids.len()).unwrap_or(u32::MAX),
-        feedback_attempts: u32::try_from(feedback_comment_ids.len()).unwrap_or(u32::MAX),
-        reset_at,
-        cumulative_credits,
+    PrAttemptCountsEvaluation {
+        counts: PrAttemptCounts {
+            ci_fix_attempts: u32::try_from(ci_fix_heads.len()).unwrap_or(u32::MAX),
+            sync_attempts: u32::try_from(sync_heads.len()).unwrap_or(u32::MAX),
+            review_failures: u32::try_from(review_failure_comment_ids.len()).unwrap_or(u32::MAX),
+            feedback_attempts: u32::try_from(feedback_comment_ids.len()).unwrap_or(u32::MAX),
+            reset_at,
+            cumulative_credits,
+        },
+        rejections,
+        verified_feedback_comment_ids: feedback_comment_ids,
+        lifetime_verified_feedback_comment_ids,
     }
 }
 
+/// Convenience wrapper around [`evaluate_pr_attempt_counts`] returning only the effective counts.
+pub fn compute_pr_attempt_counts(
+    pr_author: &str,
+    current_head_sha: &str,
+    comments: &[PrConversationComment],
+    timeline_events: &[NeedsHumanUnlabelEvent],
+    bot_exclusions: &[String],
+    policy: &TrustedActorPolicy,
+) -> PrAttemptCounts {
+    evaluate_pr_attempt_counts(
+        pr_author,
+        current_head_sha,
+        comments,
+        timeline_events,
+        bot_exclusions,
+        policy,
+    )
+    .counts
+}
+
+/// Returns `true` when `comment` contains at least one ADR 0016 verified PR-author
+/// `type=feedback` `AttemptMarker` under `policy` (and strictly after `reset_at` when provided).
+pub fn comment_has_verified_author_feedback_marker(
+    pr_author: &str,
+    comment: &PrConversationComment,
+    reset_at: Option<DateTime<Utc>>,
+    policy: &TrustedActorPolicy,
+) -> bool {
+    let actor = comment.to_marker_actor();
+    let mut ctx = MarkerVerificationContext::new(&actor)
+        .with_pr_author(pr_author)
+        .with_comment_created_at(comment.created_at);
+    if let Some(reset) = reset_at {
+        ctx = ctx.with_needs_human_reset_at(reset);
+    }
+
+    let extracted = extract_markers(&comment.body, MarkerSurface::PrComment);
+    extracted.markers.iter().any(|parsed| {
+        parsed.known_kind == KnownMarkerKind::Attempt
+            && parsed.field("type") == Some(AttemptType::Feedback.as_str())
+            && matches!(verify_attempt_marker(parsed, &ctx, policy), Ok(true))
+            && matches!(
+                attempt_marker_from_parsed(parsed),
+                Ok(Some(marker)) if marker.attempt_type == AttemptType::Feedback
+            )
+    })
+}
+
 /// Returns the latest server-authored GitHub comment `created_at` timestamp among comments
-/// posted by `pr_author` containing a valid `type=feedback` `AttemptMarker` within the active
-/// `needs-human` reset window (`reset_at.is_none_or(|reset| comment.created_at > reset)`).
+/// posted by a trusted `pr_author` containing an ADR 0016 verified `type=feedback`
+/// `AttemptMarker` within the active `needs-human` reset window
+/// (`reset_at.is_none_or(|reset| comment.created_at > reset)`).
 pub fn latest_author_feedback_marker_at(
     pr_author: &str,
     comments: &[PrConversationComment],
     reset_at: Option<DateTime<Utc>>,
+    policy: &TrustedActorPolicy,
 ) -> Option<DateTime<Utc>> {
-    let pr_author_trimmed = pr_author.trim();
-    if pr_author_trimmed.is_empty() {
-        return None;
-    }
-
     comments
         .iter()
         .filter(|comment| {
-            comment
-                .author_login
-                .trim()
-                .eq_ignore_ascii_case(pr_author_trimmed)
-        })
-        .filter(|comment| reset_at.is_none_or(|reset| comment.created_at > reset))
-        .filter(|comment| {
-            parse_attempt_markers(&comment.body)
-                .into_iter()
-                .any(|marker| marker.attempt_type == AttemptType::Feedback)
+            comment_has_verified_author_feedback_marker(pr_author, comment, reset_at, policy)
         })
         .map(|comment| comment.created_at)
         .max()
@@ -526,15 +790,7 @@ fn is_valid_trace_id(s: &str) -> bool {
 }
 
 pub fn is_valid_marker_value(s: &str) -> bool {
-    !s.is_empty()
-        && !s.contains("--")
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'.' | b'_' | b':' | b'@' | b'/' | b'#' | b'[' | b']' | b'-'
-                )
-        })
+    crate::marker::is_valid_marker_value(s)
 }
 
 fn format_credits(credits: f64) -> String {
@@ -613,116 +869,141 @@ mod tests {
         assert_eq!(parsed[0].head, SHA_C);
     }
 
+    fn make_comment(
+        id: &str,
+        author_login: &str,
+        author_user_type: Option<ActorUserType>,
+        author_association: AuthorAssociation,
+        created_at: &str,
+        body: String,
+    ) -> PrConversationComment {
+        PrConversationComment {
+            id: id.to_string(),
+            author_login: author_login.to_string(),
+            author_user_type,
+            author_association,
+            created_at: ts(created_at),
+            body,
+        }
+    }
+
     #[test]
     fn author_filter_sha_dedup_and_needs_human_reset_work_per_adr_0003() {
         let comments = vec![
             // Before reset: should be excluded from retry counts after human removes needs-human,
             // but credits still accumulate across the issue lifetime.
-            PrConversationComment {
-                id: "c1".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T10:00:00Z"),
-                body: format!(
+            make_comment(
+                "c1",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T10:00:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_A} credits=2.5 -->"
                 ),
-            },
+            ),
             // Spoofed ci_fix by non-author: ignored completely
-            PrConversationComment {
-                id: "c2".to_string(),
-                author_login: "random-user".to_string(),
-                author_association: AuthorAssociation::None,
-                created_at: ts("2026-12-10T12:00:00Z"),
-                body: format!(
+            make_comment(
+                "c2",
+                "random-user",
+                Some(ActorUserType::User),
+                AuthorAssociation::None,
+                "2026-12-10T12:00:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_B} credits=99.0 -->"
                 ),
-            },
+            ),
             // Duplicate ci_fix for same SHA_B after reset: counted once
-            PrConversationComment {
-                id: "c3".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T12:05:00Z"),
-                body: format!(
+            make_comment(
+                "c3",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:05:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_B} credits=1.0 -->"
                 ),
-            },
-            PrConversationComment {
-                id: "c4".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T12:06:00Z"),
-                body: format!("<!-- fabrica:attempt v=1 type=ci_fix count=2 head={SHA_B} -->"),
-            },
+            ),
+            make_comment(
+                "c4",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:06:00Z",
+                format!("<!-- fabrica:attempt v=1 type=ci_fix count=2 head={SHA_B} -->"),
+            ),
             // Sync attempt after reset
-            PrConversationComment {
-                id: "c5".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T12:10:00Z"),
-                body: format!("<!-- fabrica:attempt v=1 type=sync count=1 head={SHA_C} -->"),
-            },
+            make_comment(
+                "c5",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:10:00Z",
+                format!("<!-- fabrica:attempt v=1 type=sync count=1 head={SHA_C} -->"),
+            ),
             // Review failure by peer on old head SHA_A -> ignored for current head SHA_C
-            PrConversationComment {
-                id: "c6".to_string(),
-                author_login: "agent-peer".to_string(),
-                author_association: AuthorAssociation::Collaborator,
-                created_at: ts("2026-12-10T12:11:00Z"),
-                body: format!(
-                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} -->"
-                ),
-            },
+            make_comment(
+                "c6",
+                "agent-peer",
+                Some(ActorUserType::User),
+                AuthorAssociation::Collaborator,
+                "2026-12-10T12:11:00Z",
+                format!("<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} -->"),
+            ),
             // Review failure by trusted peer on current head SHA_C -> counted
-            PrConversationComment {
-                id: "c7".to_string(),
-                author_login: "agent-peer".to_string(),
-                author_association: AuthorAssociation::Collaborator,
-                created_at: ts("2026-12-10T12:12:00Z"),
-                body: format!(
+            make_comment(
+                "c7",
+                "agent-peer",
+                Some(ActorUserType::User),
+                AuthorAssociation::Collaborator,
+                "2026-12-10T12:12:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_C} credits=0.5 -->"
                 ),
-            },
+            ),
             // Review failure by untrusted user -> ignored
-            PrConversationComment {
-                id: "c8".to_string(),
-                author_login: "outsider".to_string(),
-                author_association: AuthorAssociation::None,
-                created_at: ts("2026-12-10T12:13:00Z"),
-                body: format!(
-                    "<!-- fabrica:attempt v=1 type=review_failure count=2 head={SHA_C} -->"
-                ),
-            },
+            make_comment(
+                "c8",
+                "outsider",
+                Some(ActorUserType::User),
+                AuthorAssociation::None,
+                "2026-12-10T12:13:00Z",
+                format!("<!-- fabrica:attempt v=1 type=review_failure count=2 head={SHA_C} -->"),
+            ),
             // Feedback attempt before reset -> excluded from active count, credits still counted
-            PrConversationComment {
-                id: "c9".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T10:30:00Z"),
-                body: format!(
+            make_comment(
+                "c9",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T10:30:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_A} credits=0.25 -->"
                 ),
-            },
+            ),
             // Spoofed feedback marker by non-author -> ignored completely
-            PrConversationComment {
-                id: "c10".to_string(),
-                author_login: "agent-peer".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T12:14:00Z"),
-                body: format!(
+            make_comment(
+                "c10",
+                "agent-peer",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:14:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} credits=99.0 -->"
                 ),
-            },
+            ),
             // Feedback attempt after reset (duplicate markers in same comment counted once)
-            PrConversationComment {
-                id: "c11".to_string(),
-                author_login: "agent-author".to_string(),
-                author_association: AuthorAssociation::Member,
-                created_at: ts("2026-12-10T12:15:00Z"),
-                body: format!(
+            make_comment(
+                "c11",
+                "agent-author",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:15:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} credits=0.75 -->\n\
                      <!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_C} -->"
                 ),
-            },
+            ),
         ];
 
         let timeline = vec![
@@ -742,13 +1023,33 @@ mod tests {
             },
         ];
 
-        let counts = compute_pr_attempt_counts("agent-author", SHA_C, &comments, &timeline, &[]);
+        let policy = TrustedActorPolicy::new("agent-author", ["agent-peer"]);
+        let eval =
+            evaluate_pr_attempt_counts("agent-author", SHA_C, &comments, &timeline, &[], &policy);
+        let counts = eval.counts;
         assert_eq!(counts.reset_at, Some(ts("2026-12-10T11:00:00Z")));
         assert_eq!(counts.ci_fix_attempts, 1);
         assert_eq!(counts.sync_attempts, 1);
         assert_eq!(counts.review_failures, 1);
         assert_eq!(counts.feedback_attempts, 1);
         assert!((counts.cumulative_credits - 5.0).abs() < 1e-6);
+
+        let rejected: Vec<(&str, MarkerRejectionReason)> = eval
+            .rejections
+            .iter()
+            .map(|r| (r.comment_id.as_str(), r.rejection.reason_code))
+            .collect();
+        assert_eq!(
+            rejected,
+            vec![
+                ("c1", MarkerRejectionReason::ScopeMismatch),
+                ("c9", MarkerRejectionReason::ScopeMismatch),
+                ("c2", MarkerRejectionReason::UntrustedAuthor),
+                ("c6", MarkerRejectionReason::ScopeMismatch),
+                ("c8", MarkerRejectionReason::UntrustedAuthor),
+                ("c10", MarkerRejectionReason::UntrustedAuthor),
+            ]
+        );
     }
 
     #[test]
@@ -867,63 +1168,83 @@ mod tests {
     fn latest_author_feedback_marker_at_filters_by_author_type_fences_and_reset_window() {
         let comments = vec![
             // Author feedback before reset -> excluded when reset_at is 11:00
-            PrConversationComment {
-                id: "c1".to_string(),
-                author_login: "fabrica-alejandro[bot]".to_string(),
-                author_association: AuthorAssociation::Contributor,
-                created_at: ts("2026-12-10T10:30:00Z"),
-                body: format!(
+            make_comment(
+                "c1",
+                "fabrica-alejandro[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T10:30:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_A} agent=fabrica-alejandro[bot] -->"
                 ),
-            },
+            ),
             // Spoofed feedback by non-author after reset -> ignored
-            PrConversationComment {
-                id: "c2".to_string(),
-                author_login: "human-reviewer".to_string(),
-                author_association: AuthorAssociation::Owner,
-                created_at: ts("2026-12-10T11:20:00Z"),
-                body: format!("<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_B} -->"),
-            },
+            make_comment(
+                "c2",
+                "human-reviewer",
+                Some(ActorUserType::User),
+                AuthorAssociation::Owner,
+                "2026-12-10T11:20:00Z",
+                format!("<!-- fabrica:attempt v=1 type=feedback count=1 head={SHA_B} -->"),
+            ),
             // Quoted feedback marker inside code fence by author -> ignored
-            PrConversationComment {
-                id: "c3".to_string(),
-                author_login: "fabrica-alejandro[bot]".to_string(),
-                author_association: AuthorAssociation::Contributor,
-                created_at: ts("2026-12-10T11:25:00Z"),
-                body: format!(
+            make_comment(
+                "c3",
+                "fabrica-alejandro[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T11:25:00Z",
+                format!(
                     "```html\n<!-- fabrica:attempt v=1 type=feedback count=2 head={SHA_B} -->\n```"
                 ),
-            },
+            ),
             // Author ci_fix and sync markers after reset -> ignored (not type=feedback)
-            PrConversationComment {
-                id: "c4".to_string(),
-                author_login: "fabrica-alejandro[bot]".to_string(),
-                author_association: AuthorAssociation::Contributor,
-                created_at: ts("2026-12-10T11:30:00Z"),
-                body: format!(
+            make_comment(
+                "c4",
+                "fabrica-alejandro[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T11:30:00Z",
+                format!(
                     "<!-- fabrica:attempt v=1 type=ci_fix count=1 head={SHA_B} -->\n\
                      <!-- fabrica:attempt v=1 type=sync count=1 head={SHA_C} -->"
                 ),
-            },
+            ),
             // Valid author feedback marker after reset (case-insensitive login match)
-            PrConversationComment {
-                id: "c5".to_string(),
-                author_login: "Fabrica-Alejandro[bot]".to_string(),
-                author_association: AuthorAssociation::Contributor,
-                created_at: ts("2026-12-10T11:10:00Z"),
-                body: format!(
+            make_comment(
+                "c5",
+                "Fabrica-Alejandro[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T11:10:00Z",
+                format!(
                     "Addressed feedback.\n<!-- fabrica:attempt v=1 type=feedback count=2 head={SHA_B} agent=fabrica-alejandro[bot] -->"
                 ),
-            },
+            ),
         ];
+
+        let policy = TrustedActorPolicy::new("fabrica-alejandro[bot]", Vec::<String>::new());
+        let untrusted_policy =
+            TrustedActorPolicy::new("fabrica-beatriz[bot]", Vec::<String>::new());
 
         assert_eq!(
             latest_author_feedback_marker_at(
                 "fabrica-alejandro[bot]",
                 &comments,
                 Some(ts("2026-12-10T11:00:00Z")),
+                &policy,
             ),
             Some(ts("2026-12-10T11:10:00Z"))
+        );
+        // Untrusted PR author (not in policy) fails closed even when comment.author == pr.author.
+        assert_eq!(
+            latest_author_feedback_marker_at(
+                "fabrica-alejandro[bot]",
+                &comments,
+                Some(ts("2026-12-10T11:00:00Z")),
+                &untrusted_policy,
+            ),
+            None
         );
         // Reset at exact timestamp of c5 excludes c5 (strict `>`).
         assert_eq!(
@@ -931,13 +1252,362 @@ mod tests {
                 "fabrica-alejandro[bot]",
                 &comments,
                 Some(ts("2026-12-10T11:10:00Z")),
+                &policy,
             ),
             None
         );
         // Empty PR author fails closed.
         assert_eq!(
-            latest_author_feedback_marker_at("  ", &comments, None),
+            latest_author_feedback_marker_at("  ", &comments, None, &policy),
             None
+        );
+    }
+
+    #[test]
+    fn evaluate_pr_attempt_counts_honors_trusted_bot_peer_review_failure_and_rejects_untrusted() {
+        let comments = vec![
+            // Trusted `[bot]` pool peer with `author_association: CONTRIBUTOR` (GitHub App reality)
+            make_comment(
+                "c-bot-trusted",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:00:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} agent=octo-agent-beatriz[bot] credits=0.4 -->"
+                ),
+            ),
+            // Unlisted `[bot]` even with Collaborator association -> rejected fail-closed
+            make_comment(
+                "c-bot-untrusted",
+                "rogue-bot[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Collaborator,
+                "2026-12-10T12:01:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=2 head={SHA_A} agent=rogue-bot[bot] credits=50.0 -->"
+                ),
+            ),
+            // Explicit non-bot `User` with live collaborator write permission -> counted
+            make_comment(
+                "c-user-write",
+                "gh-token-peer",
+                Some(ActorUserType::User),
+                AuthorAssociation::Member,
+                "2026-12-10T12:02:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=3 head={SHA_A} credits=0.6 -->"
+                ),
+            ),
+            // PR author posting `review_failure` -> rejected fail-closed
+            make_comment(
+                "c-self-rf",
+                "octo-agent-alejandro[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:03:00Z",
+                format!("<!-- fabrica:attempt v=1 type=review_failure count=4 head={SHA_A} -->"),
+            ),
+            // Blockquote, indented code, and multi-line HTML comment -> ignored cleanly
+            make_comment(
+                "c-non-exec",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:04:00Z",
+                format!(
+                    "> <!-- fabrica:attempt v=1 type=review_failure count=5 head={SHA_A} -->\n\
+                     {indent}<!-- fabrica:attempt v=1 type=review_failure count=6 head={SHA_A} -->\n\
+                     <!-- multiline\n\
+                     <!-- fabrica:attempt v=1 type=review_failure count=7 head={SHA_A} -->\n\
+                     -->",
+                    indent = "    "
+                ),
+            ),
+            // Duplicate key + wrong surface -> both emit structured rejections
+            make_comment(
+                "c-bad-syntax",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:05:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure type=ci_fix count=1 head={SHA_A} -->\n\
+                     <!-- fabrica:trace v=1 issue=42 trace_id=4d8f2a1c9b7e3051a6c4e2d8f0193b7a claimed_at=2026-12-10T18:05:12Z -->"
+                ),
+            ),
+        ];
+
+        let policy =
+            TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"])
+                .with_write_authorized_logins(["gh-token-peer"]);
+
+        let eval = evaluate_pr_attempt_counts(
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+            &comments,
+            &[],
+            &[],
+            &policy,
+        );
+
+        assert_eq!(eval.counts.review_failures, 2);
+        assert!((eval.counts.cumulative_credits - 1.0).abs() < 1e-6);
+
+        let reasons: Vec<(&str, &str, MarkerRejectionReason)> = eval
+            .rejections
+            .iter()
+            .map(|r| {
+                (
+                    r.comment_id.as_str(),
+                    r.rejection.marker_kind.as_str(),
+                    r.rejection.reason_code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "c-bot-untrusted",
+                    "attempt",
+                    MarkerRejectionReason::UntrustedAuthor
+                ),
+                (
+                    "c-self-rf",
+                    "attempt",
+                    MarkerRejectionReason::UntrustedAuthor
+                ),
+                (
+                    "c-bad-syntax",
+                    "attempt",
+                    MarkerRejectionReason::DuplicateKey
+                ),
+                (
+                    "c-bad-syntax",
+                    "trace",
+                    MarkerRejectionReason::InvalidSurface
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_trace_anchor_enforces_adr0016_stripping_alphabet_and_single_cardinality() {
+        let valid_trace_1 = "4d8f2a1c9b7e3051a6c4e2d8f0193b7a";
+        let valid_trace_2 = "11111111111111111111111111111111";
+
+        // Blockquotes, indented code, and multi-line HTML comments are stripped.
+        let quoted_only = format!(
+            "> <!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->\n\
+             {indent}<!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->\n\
+             <!-- open\n\
+             <!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->\n\
+             -->",
+            indent = "    "
+        );
+        assert_eq!(parse_trace_anchor(&quoted_only), None);
+
+        // Duplicate keys and `--` in values are rejected fail-closed.
+        assert_eq!(
+            parse_trace_anchor(&format!(
+                "<!-- fabrica:trace v=1 issue=42 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->"
+            )),
+            None
+        );
+        assert_eq!(
+            parse_trace_anchor(&format!(
+                "<!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z extra=bad--val -->"
+            )),
+            None
+        );
+
+        // Conflicting duplicate `fabrica:trace` markers fail closed (single cardinality).
+        let conflicting = format!(
+            "<!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->\n\
+             <!-- fabrica:trace v=1 issue=43 trace_id={valid_trace_2} claimed_at=2026-12-10T18:05:12Z -->"
+        );
+        assert_eq!(parse_trace_anchor(&conflicting), None);
+
+        // Identical duplicate `fabrica:trace` markers remain unambiguous.
+        let identical = format!(
+            "<!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->\n\
+             <!-- fabrica:trace v=1 issue=42 trace_id={valid_trace_1} claimed_at=2026-12-10T18:05:12Z -->"
+        );
+        assert_eq!(parse_trace_anchor(&identical).map(|a| a.issue), Some(42));
+    }
+
+    #[test]
+    fn evaluate_pr_attempt_counts_emits_scope_mismatch_for_stale_head_and_missing_pr_author_preserving_credits()
+     {
+        let comments = vec![
+            make_comment(
+                "c-stale-rf",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:00:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_A} agent=octo-agent-beatriz[bot] credits=0.75 -->"
+                ),
+            ),
+            make_comment(
+                "c-current-rf",
+                "octo-agent-beatriz[bot]",
+                Some(ActorUserType::Bot),
+                AuthorAssociation::Contributor,
+                "2026-12-10T12:05:00Z",
+                format!(
+                    "<!-- fabrica:attempt v=1 type=review_failure count=1 head={SHA_B} agent=octo-agent-beatriz[bot] credits=0.25 -->"
+                ),
+            ),
+        ];
+
+        let policy =
+            TrustedActorPolicy::new("octo-agent-alejandro[bot]", ["octo-agent-beatriz[bot]"]);
+
+        // Stale-head `review_failure` produces `ScopeMismatch`, does not increment active
+        // `review_failures`, and preserves lifetime `credits` (0.75 + 0.25 = 1.0).
+        let eval = evaluate_pr_attempt_counts(
+            "octo-agent-alejandro[bot]",
+            SHA_B,
+            &comments,
+            &[],
+            &[],
+            &policy,
+        );
+        assert_eq!(eval.counts.review_failures, 1);
+        assert!((eval.counts.cumulative_credits - 1.0).abs() < 1e-6);
+        assert_eq!(eval.rejections.len(), 1);
+        assert_eq!(eval.rejections[0].comment_id, "c-stale-rf");
+        assert_eq!(
+            eval.rejections[0].rejection.reason_code,
+            MarkerRejectionReason::ScopeMismatch
+        );
+
+        // Missing/empty PR author fails closed with `ScopeMismatch` and accumulates zero
+        // counts and zero credits even for trusted peer `review_failure` comments.
+        let missing_author_eval =
+            evaluate_pr_attempt_counts("   ", SHA_B, &comments, &[], &[], &policy);
+        assert_eq!(missing_author_eval.counts.review_failures, 0);
+        assert!((missing_author_eval.counts.cumulative_credits - 0.0).abs() < 1e-6);
+        assert_eq!(missing_author_eval.rejections.len(), 2);
+        assert!(
+            missing_author_eval
+                .rejections
+                .iter()
+                .all(|r| r.rejection.reason_code == MarkerRejectionReason::ScopeMismatch)
+        );
+    }
+
+    #[test]
+    fn attempt_marker_count_u32_boundary_is_consistent_across_counting_and_feedback_eligibility() {
+        let policy = TrustedActorPolicy::new("octo-agent-alejandro[bot]", Vec::<String>::new());
+        let max_u32 = u32::MAX;
+        let overflow_u32 = u64::from(u32::MAX) + 1;
+
+        let comment_valid_max = make_comment(
+            "c-count-max",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:00:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count={max_u32} head={SHA_A} credits=0.5 -->"
+            ),
+        );
+        let comment_overflow = make_comment(
+            "c-count-overflow",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:05:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count={overflow_u32} head={SHA_A} credits=1.25 -->"
+            ),
+        );
+        let comment_leading_zero = make_comment(
+            "c-count-leading-zero",
+            "octo-agent-alejandro[bot]",
+            Some(ActorUserType::Bot),
+            AuthorAssociation::Contributor,
+            "2026-12-10T12:06:00Z",
+            format!(
+                "<!-- fabrica:attempt v=1 type=feedback count=01 head={SHA_A} credits=0.25 -->"
+            ),
+        );
+
+        let eval = evaluate_pr_attempt_counts(
+            "octo-agent-alejandro[bot]",
+            SHA_A,
+            &[
+                comment_valid_max.clone(),
+                comment_overflow.clone(),
+                comment_leading_zero.clone(),
+            ],
+            &[],
+            &[],
+            &policy,
+        );
+
+        // Only `count=u32::MAX` is accepted; overflow and leading-zero counts are rejected
+        // with `MissingRequiredField` telemetry and contribute zero attempts and zero credits.
+        assert_eq!(eval.counts.feedback_attempts, 1);
+        assert!((eval.counts.cumulative_credits - 0.5).abs() < 1e-6);
+        assert!(eval.verified_feedback_comment_ids.contains("c-count-max"));
+        assert!(
+            !eval
+                .verified_feedback_comment_ids
+                .contains("c-count-overflow")
+        );
+        assert!(
+            !eval
+                .lifetime_verified_feedback_comment_ids
+                .contains("c-count-overflow")
+        );
+        assert_eq!(eval.rejections.len(), 2);
+        assert_eq!(eval.rejections[0].comment_id, "c-count-overflow");
+        assert_eq!(
+            eval.rejections[0].rejection.reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+        assert_eq!(eval.rejections[1].comment_id, "c-count-leading-zero");
+        assert_eq!(
+            eval.rejections[1].rejection.reason_code,
+            MarkerRejectionReason::MissingRequiredField
+        );
+
+        // Feedback eligibility and standalone typed parsing agree on all three boundary inputs.
+        assert!(comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_valid_max,
+            None,
+            &policy,
+        ));
+        assert!(!comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_overflow,
+            None,
+            &policy,
+        ));
+        assert!(!comment_has_verified_author_feedback_marker(
+            "octo-agent-alejandro[bot]",
+            &comment_leading_zero,
+            None,
+            &policy,
+        ));
+        assert_eq!(parse_attempt_markers(&comment_valid_max.body).len(), 1);
+        assert_eq!(
+            parse_attempt_markers(&comment_valid_max.body)[0].count,
+            max_u32
+        );
+        assert_eq!(
+            parse_attempt_markers(&comment_overflow.body),
+            Vec::<AttemptMarker>::new()
+        );
+        assert_eq!(
+            parse_attempt_markers(&comment_leading_zero.body),
+            Vec::<AttemptMarker>::new()
         );
     }
 }

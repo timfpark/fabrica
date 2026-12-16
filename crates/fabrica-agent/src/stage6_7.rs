@@ -12,7 +12,7 @@ use fabrica_core::completion::{
     format_followup_issue_body, format_human_merge_handoff_comment,
     format_stage6_backlog_fallback_note, format_stage7_validation_failure_note,
     human_merge_approval_candidates, is_missing_workflows_permission_error,
-    non_negative_duration_ms, resolve_first_claimed_at, touches_github_workflows,
+    non_negative_duration_ms, resolve_first_claimed_at_with_trace, touches_github_workflows,
 };
 use fabrica_core::config::LogLevel;
 use fabrica_core::convergence::{
@@ -278,8 +278,9 @@ impl IssueAgentRunner {
             .merge_detail
             .pr
             .author
-            .clone()
-            .unwrap_or_else(|| self.ctx.agent_login.clone());
+            .as_deref()
+            .map_or("", str::trim)
+            .to_string();
 
         // Re-fetch live issue so any human-added `require-human-merge` label is honored.
         let live_issue = self
@@ -288,6 +289,23 @@ impl IssueAgentRunner {
             .get_issue_uncached(&self.ctx.repo, s6.issue.number)
             .await
             .unwrap_or(s6.issue);
+
+        if pr_author.is_empty() {
+            let _ = s6.feature_worktree.cleanup();
+            return Ok(Stage6Outcome::Completed(
+                self.escalate_pr_to_human(
+                    live_issue.number,
+                    pr_number,
+                    Stage::Feedback,
+                    "missing_pr_author",
+                    &format!(
+                        "PR #{pr_number} has no GitHub author login; refusing to merge without verified PR authorship."
+                    ),
+                    &s6.issue_budget,
+                )
+                .await?,
+            ));
+        }
 
         // Final Stage 6 pre-merge verification: required approvals + green CI on latest head SHA.
         let live_checks = self
@@ -332,9 +350,10 @@ impl IssueAgentRunner {
             .get_issue_assignment_timeline(&self.ctx.repo, live_issue.number)
             .await
             .unwrap_or_default();
-        let first_claimed_at = resolve_first_claimed_at(
+        let verified_trace = self.verify_pr_trace_anchor(&s6.merge_detail.pr, None).await;
+        let first_claimed_at = resolve_first_claimed_at_with_trace(
             &issue_timeline,
-            &s6.merge_detail.pr.body,
+            verified_trace.as_ref(),
             s6.merge_detail.created_at,
         );
 

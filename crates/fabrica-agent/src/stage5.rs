@@ -9,7 +9,7 @@ use fabrica_core::agent::{
     extract_subsystems_from_issue_body, format_escalation_comment, has_any_label_ci,
     refresh_pr_body_summary,
 };
-use fabrica_core::attempt::{AttemptMarker, AttemptType, compute_pr_attempt_counts};
+use fabrica_core::attempt::{AttemptMarker, AttemptType};
 use fabrica_core::backlog::BacklogMutation;
 use fabrica_core::completion::{
     PrMergeFailureKind, evaluate_human_merge_gate, human_merge_approval_candidates,
@@ -67,11 +67,7 @@ impl IssueAgentRunner {
     ) -> Result<CycleOutcome, AgentError> {
         let pr_number = initial_pr_detail.pr.number;
         let pr_branch = initial_pr_detail.pr.head_ref.clone();
-        let pr_author = initial_pr_detail
-            .pr
-            .author
-            .clone()
-            .unwrap_or_else(|| self.ctx.agent_login.clone());
+        let initial_pr_author = initial_pr_detail.pr.author.as_deref().map_or("", str::trim);
         let subsystems = extract_subsystems_from_issue_body(&issue.body);
 
         // Load initial GitHub-backed counters & cumulative issue credits.
@@ -85,19 +81,39 @@ impl IssueAgentRunner {
             .github
             .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
             .await?;
-        let init_counts = compute_pr_attempt_counts(
-            &pr_author,
-            &initial_pr_detail.pr.head_sha,
-            &init_comments,
-            &init_unlabels,
-            &[],
-        );
+        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+        let mut init_corr = base_corr.clone();
+        init_corr.head_sha = Some(self.redact(&initial_pr_detail.pr.head_sha));
+        let init_counts = self
+            .evaluate_pr_attempt_counts_verified(
+                pr_number,
+                initial_pr_author,
+                &initial_pr_detail.pr.head_sha,
+                &init_comments,
+                &init_unlabels,
+                &init_corr,
+            )
+            .await;
         let mut issue_budget = IssueCreditBudget::new(
             self.config.limits.max_credits_per_issue,
             init_counts.cumulative_credits,
         );
 
-        let base_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+        if initial_pr_author.is_empty() {
+            return self
+                .escalate_pr_to_human(
+                    issue.number,
+                    pr_number,
+                    Stage::Feedback,
+                    "missing_pr_author",
+                    &format!(
+                        "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
+                    ),
+                    &issue_budget,
+                )
+                .await;
+        }
+
         if let Some(limit) = issue_budget.limit()
             && issue_budget.spent() >= limit
         {
@@ -176,6 +192,12 @@ impl IssueAgentRunner {
                 .get_pr_uncached(&self.ctx.repo, pr_number)
                 .await?;
             let current_head_sha = live_detail.pr.head_sha.clone();
+            let pr_author = live_detail
+                .pr
+                .author
+                .as_deref()
+                .map_or("", str::trim)
+                .to_string();
             let reviews = self
                 .ports
                 .github
@@ -196,13 +218,33 @@ impl IssueAgentRunner {
                 .github
                 .get_needs_human_unlabel_events(&self.ctx.repo, pr_number)
                 .await?;
-            let counts = compute_pr_attempt_counts(
-                &pr_author,
-                &current_head_sha,
-                &pr_comments,
-                &unlabel_events,
-                &[],
-            );
+            let mut iter_corr = self.pr_corr(Some(issue.number), pr_number, Some(Stage::Feedback));
+            iter_corr.head_sha = Some(self.redact(&current_head_sha));
+            let (counts, comment_policy) = self
+                .evaluate_pr_attempt_counts_with_policy(
+                    pr_number,
+                    &pr_author,
+                    &current_head_sha,
+                    &pr_comments,
+                    &unlabel_events,
+                    &iter_corr,
+                )
+                .await;
+            if pr_author.is_empty() {
+                let _ = worktree.cleanup();
+                return self
+                    .escalate_pr_to_human(
+                        issue.number,
+                        pr_number,
+                        Stage::Feedback,
+                        "missing_pr_author",
+                        &format!(
+                            "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
+                        ),
+                        &issue_budget,
+                    )
+                    .await;
+            }
             let review_rounds = effective_feedback_review_round(
                 &pr_author,
                 &reviews,
@@ -234,6 +276,7 @@ impl IssueAgentRunner {
                         &active_changes_requested,
                         &pr_comments,
                         counts.reset_at,
+                        &comment_policy,
                     )
                 {
                     let reviewers = active_changes_requested
@@ -1596,6 +1639,28 @@ impl IssueAgentRunner {
                     }
                 };
                 continue;
+            }
+
+            let pr_author = merge_detail
+                .pr
+                .author
+                .as_deref()
+                .map_or("", str::trim)
+                .to_string();
+            if pr_author.is_empty() {
+                let _ = worktree.cleanup();
+                return self
+                    .escalate_pr_to_human(
+                        issue.number,
+                        pr_number,
+                        Stage::Feedback,
+                        "missing_pr_author",
+                        &format!(
+                            "PR #{pr_number} has no GitHub author login; refusing to advance Stage 5 convergence without verified PR authorship."
+                        ),
+                        &issue_budget,
+                    )
+                    .await;
             }
 
             let origin_main_is_ancestor =
