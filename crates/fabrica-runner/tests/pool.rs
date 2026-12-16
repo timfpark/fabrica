@@ -489,7 +489,10 @@ fn pool_status_and_mint_verify_permissions_and_exit_nonzero_on_violations() {
     assert_eq!(status_json["ok"], true);
     assert_eq!(status_json["agents"][0]["installation_id"], 901);
     assert_eq!(status_json["agents"][0]["statuses_read"], false);
+    assert_eq!(status_json["agents"][0]["checks_write"], false);
+    assert!(status_json["read_only_app"].get("checks_write").is_none());
     let detail = status_json["agents"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("checks: write missing"));
     assert!(detail.contains("statuses: read"));
     assert!(detail.contains("https://github.com/settings/apps/acme-agent-alejandro/permissions"));
     assert!(detail.contains("accept"));
@@ -1317,11 +1320,34 @@ fn pool_status_and_env_errors_never_leak_telemetry_ingest_token() {
     let text_stderr = String::from_utf8_lossy(&status_text_out.stderr);
     assert!(text_stdout.contains("[WARN]"));
     assert!(text_stdout.contains("statuses: read missing"));
+    assert!(text_stdout.contains("checks: write missing"));
     assert!(!text_stdout.contains(secret_token));
     assert!(!text_stderr.contains(secret_token));
     assert!(
         text_stdout.contains("Telemetry API: http://127.0.0.1:8080 (ingest token: configured)")
     );
+
+    let config = dir.path().join("checks.yml");
+    std::fs::write(
+        &config,
+        "version: 1\nchecks:\n  github_check_runs: {mode: enforce}\n",
+    )
+    .unwrap();
+    let (base_url, server) = spawn_mock_github(mock_responses());
+    let enforced = fabrica_bin()
+        .args(["pool", "status", "--repo", "acme/demo", "--pool-dir"])
+        .arg(dir.path())
+        .arg("--config")
+        .arg(config)
+        .arg("--json")
+        .env("FABRICA_GITHUB_API_BASE_URL", &base_url)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(enforced.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&enforced.stdout).unwrap();
+    assert_eq!(report["agents"][0]["ok"], false);
+    assert_eq!(report["read_only_app"]["ok"], true);
 
     // 2. `pool env` redacts the ingest token if an error message would otherwise echo it.
     let bad_env = fabrica_bin()

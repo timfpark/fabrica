@@ -2,6 +2,7 @@ use crate::cli::{
     PoolArgs, PoolCommand, PoolEnvArgs, PoolMintArgs, PoolProvisionArgs, PoolRosterArgs,
     PoolStatusArgs,
 };
+use fabrica_core::config::CliOverrides;
 use fabrica_core::pool::{
     build_roster_output, default_pool_dir, format_pool_env, format_pool_status_text,
     format_roster_table, resolve_pool_telemetry_env, validate_github_api_base_url,
@@ -11,8 +12,8 @@ use fabrica_core::secret::SecretRedactor;
 use fabrica_git::worktree;
 use fabrica_github::app::DEFAULT_GITHUB_API_BASE_URL;
 use fabrica_github::pool::{
-    ProvisionOptions, check_pool_status_with_base_url, load_pool_file,
-    mint_pool_token_with_base_url, provision_pool,
+    ProvisionOptions, check_pool_status_with_mode, load_pool_file, mint_pool_token_with_base_url,
+    provision_pool,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -189,8 +190,24 @@ async fn handle_status(args: &PoolStatusArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let root = worktree::resolve_repo_root(Path::new(".")).ok();
+    let mode = match crate::config_loader::load_config(
+        root.as_deref(),
+        args.config.as_deref(),
+        None,
+        true,
+        false,
+        &CliOverrides::default(),
+        None,
+    ) {
+        Ok(loaded) => loaded.config.checks.github_check_runs.mode,
+        Err(err) => {
+            eprintln!("error: {}", redactor.redact(&err.to_string()));
+            return ExitCode::FAILURE;
+        }
+    };
     let report =
-        match check_pool_status_with_base_url(&api_base_url, &pool_dir, &repo, &redactor).await {
+        match check_pool_status_with_mode(&api_base_url, &pool_dir, &repo, mode, &redactor).await {
             Ok(report) => report,
             Err(err) => {
                 eprintln!("error: {}", redactor.redact(&err.to_string()));

@@ -2657,7 +2657,11 @@ impl<E: GhExecutor> GhClient<E> {
                 message: self.redact(resp.body.trim()),
             });
         }
-        Ok(ReviewSubmissionOutcome::Submitted)
+        let review: GitHubId = serde_json::from_str(&resp.body)
+            .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
+        Ok(ReviewSubmissionOutcome::Submitted {
+            review_id: review.id,
+        })
     }
 
     /// Lists all pull request review threads (with resolution state and comments) via GraphQL
@@ -3744,7 +3748,7 @@ X-RateLimit-Remaining: 4990\r\n\
             .submit_pr_review("example-org/example-repo", 42, &req)
             .await
             .unwrap();
-        assert_eq!(res1, ReviewSubmissionOutcome::Submitted);
+        assert_eq!(res1, ReviewSubmissionOutcome::Submitted { review_id: 1 });
 
         let res2 = client
             .submit_pr_review("example-org/example-repo", 42, &req)
