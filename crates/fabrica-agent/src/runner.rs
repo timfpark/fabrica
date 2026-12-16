@@ -1995,7 +1995,9 @@ impl IssueAgentRunner {
         ci_summary: &CiChecksSummary,
         claim_timeout: Duration,
     ) -> Result<Option<CycleOutcome>, AgentError> {
-        if self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed {
+        if has_any_label_ci(&linked_pr.labels, &[LABEL_NEEDS_HUMAN])
+            || (self.config.review.wait_for_ci && ci_summary.status != CiCheckStatus::Passed)
+        {
             return Ok(None);
         }
 
@@ -4145,6 +4147,7 @@ mod tests {
     mod backlog_reconciliation;
     mod ci_run_intervals;
     mod human_owner;
+    mod stage4_check_runs;
     mod stage5_check_runs;
 
     // ---------- Contract test doubles ----------
@@ -4336,6 +4339,7 @@ mod tests {
         posted_comments: Vec<(u64, String)>,
         comment_author: Option<String>,
         added_labels: Vec<(u64, Vec<String>)>,
+        add_label_error: HashMap<u64, String>,
         human_owner: Option<String>,
         owner_unlabel_events: Option<Vec<TimelineUnlabelEvent>>,
         owner_agent_logins: Vec<String>,
@@ -4356,6 +4360,8 @@ mod tests {
         pr_mergeable_on_get: HashMap<u64, VecDeque<PrMergeableMeta>>,
         pr_reviews_on_get: HashMap<u64, VecDeque<Vec<PrReview>>>,
         pr_reviews_calls: u32,
+        pr_conversation_calls: u32,
+        needs_human_unlabel_calls: u32,
     }
 
     struct FakeGitHub(Mutex<FakeGitHubState>);
@@ -4544,6 +4550,9 @@ mod tests {
             Box::pin(async move {
                 let mut guard = self.0.lock().unwrap();
                 guard.added_labels.push((issue_number, labels.to_vec()));
+                if let Some(err) = guard.add_label_error.get(&issue_number) {
+                    return Err(AgentPortError::GitHub(err.clone()));
+                }
                 if let Some(issue) = guard.issues.get_mut(&issue_number) {
                     for l in labels {
                         if !issue.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
@@ -4911,10 +4920,9 @@ mod tests {
             pr_number: u64,
         ) -> BoxFuture<'a, Result<Vec<PrConversationComment>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut guard = self.0.lock().unwrap();
+                guard.pr_conversation_calls += 1;
+                Ok(guard
                     .pr_conversation_comments
                     .get(&pr_number)
                     .cloned()
@@ -4928,10 +4936,9 @@ mod tests {
             pr_number: u64,
         ) -> BoxFuture<'a, Result<Vec<NeedsHumanUnlabelEvent>, AgentPortError>> {
             Box::pin(async move {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
+                let mut guard = self.0.lock().unwrap();
+                guard.needs_human_unlabel_calls += 1;
+                Ok(guard
                     .needs_human_unlabels
                     .get(&pr_number)
                     .cloned()
@@ -12101,6 +12108,23 @@ mod tests {
         runner
     }
 
+    fn stage4_final_check_state() -> FakeGitHubState {
+        FakeGitHubState {
+            issues: HashMap::from([(12, base_issue(12, &["agent-beta"], &[]))]),
+            open_prs: vec![make_pr(
+                60,
+                12,
+                "agent-beta",
+                &"a".repeat(40),
+                &[LABEL_NEEDS_REVIEW],
+                &[],
+            )],
+            final_publish_error: Some(503),
+            human_owner: Some("maintainer-alice".into()),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn stage4_final_check_failure_preserves_review_bookkeeping_and_resumes_polling() {
         use fabrica_core::telemetry::METRIC_REVIEW_FINDINGS_COUNT;
@@ -12111,19 +12135,7 @@ mod tests {
             (ReviewVerdict::Approve, 1, 1, false, "non_blocking"),
             (ReviewVerdict::RequestChanges, 2, 0, false, "blocking"),
         ] {
-            let mut state = FakeGitHubState {
-                open_prs: vec![make_pr(
-                    60,
-                    12,
-                    "agent-beta",
-                    &sha,
-                    &[LABEL_NEEDS_REVIEW],
-                    &[],
-                )],
-                final_publish_error: Some(503),
-                human_owner: Some("maintainer-alice".into()),
-                ..Default::default()
-            };
+            let mut state = stage4_final_check_state();
             let folded = verdict == ReviewVerdict::RequestChanges;
             if folded {
                 state.review_submit_outcomes.push_back(
@@ -12165,6 +12177,7 @@ mod tests {
             );
             let labels = &state.open_prs[0].labels;
             assert!(labels.iter().any(|l| l == LABEL_NEEDS_HUMAN));
+            assert_eq!(state.issues[&12].labels, [LABEL_NEEDS_HUMAN]);
             assert_eq!(labels.iter().any(|l| l == LABEL_NEEDS_REVIEW), keep_label);
             assert_eq!(state.removed_labels.len(), usize::from(!keep_label));
             assert_eq!(state.review_requests, [(60, "maintainer-alice".into())]);
@@ -20307,6 +20320,8 @@ mod tests {
             (All, None, Some("no_human_resolved"), None),
             (All, Some("Author"), Some("pr_author"), None),
             (All, Some("peer[BOT]"), Some("bot_actor"), None),
+            (All, Some("Agent-Beta"), Some("bot_actor"), None),
+            (All, Some("Agent-Alpha"), Some("bot_actor"), None),
             (All, Some("owner"), None, Some(403)),
             (All, Some("owner"), None, Some(404)),
             (All, Some("owner"), None, Some(422)),
@@ -20334,6 +20349,7 @@ mod tests {
             let telemetry = RecordingTelemetry::new();
             let mut config = FabricaConfig::default();
             config.review.request_human_reviewers = mode;
+            config.agents.trusted_logins.push("agent-beta".into());
             let runner = make_runner(
                 config,
                 github.clone(),
@@ -21771,7 +21787,7 @@ mod tests {
         let sha_1 = "d".repeat(40);
         let mut gh_state = FakeGitHubState {
             human_owner: Some("maintainer-alice".to_string()),
-            write_permission_users: HashSet::from(["maintainer-alice".to_string()]),
+            write_permission_users: HashSet::from(["agent-beta".into(), "maintainer-alice".into()]),
             ..Default::default()
         };
         gh_state
@@ -21790,7 +21806,7 @@ mod tests {
             109,
             vec![PrReview {
                 id: 1,
-                author: "agent-beta[bot]".to_string(),
+                author: "Agent-Beta".to_string(),
                 author_association: AuthorAssociation::Member,
                 state: "APPROVED".to_string(),
                 commit_id: Some(sha_1.clone()),
@@ -21836,8 +21852,10 @@ mod tests {
         })]);
 
         let telemetry = RecordingTelemetry::new();
+        let mut config = FabricaConfig::default();
+        config.agents.trusted_logins.push("agent-beta".into());
         let mut runner = make_runner(
-            FabricaConfig::default(),
+            config,
             github.clone(),
             backlog.clone(),
             git.clone(),
@@ -21847,7 +21865,7 @@ mod tests {
             telemetry.clone(),
         );
 
-        // Cycle 1: user-actor `agent-alpha` hits Stage 6a human merge gate and hands off.
+        // The write-authorized pool peer satisfies the peer quorum, not the human gate.
         let handoff_outcome = runner.run_once().await.unwrap();
         assert_eq!(
             handoff_outcome,
@@ -21858,6 +21876,10 @@ mod tests {
                 has_label: false,
                 assigned_to: Some("maintainer-alice".to_string()),
             }
+        );
+        assert_eq!(
+            github.0.lock().unwrap().permission_checks,
+            Vec::<String>::new()
         );
 
         // While `needs-human` remains on PR #109, user-actor `agent-alpha` must NOT resume it.
@@ -21904,6 +21926,7 @@ mod tests {
         let g = github.0.lock().unwrap();
         assert_eq!(g.merged_prs.len(), 1);
         assert_eq!(g.merged_prs[0].0, 109);
+        assert_eq!(g.permission_checks, ["maintainer-alice"]);
         assert!(
             !g.issues[&13].labels.iter().any(|l| l == LABEL_NEEDS_HUMAN),
             "stale needs-human label should be removed from merged issue #13"

@@ -63,7 +63,7 @@ pub(crate) enum Stage6Outcome {
 }
 
 impl IssueAgentRunner {
-    /// Resolves the first non-author, non-bot reviewer with repository write permission whose
+    /// Resolves the first non-author human outside the agent pool with write permission whose
     /// latest decisive PR review is `APPROVED` pinned to `head_sha`.
     async fn resolve_authorized_human_merge_approver(
         &self,
@@ -71,7 +71,8 @@ impl IssueAgentRunner {
         head_sha: &str,
         reviews: &[PrReview],
     ) -> Result<Option<String>, AgentError> {
-        let candidates = human_merge_approval_candidates(pr_author, head_sha, reviews);
+        let policy = self.config.trusted_actor_policy(&self.ctx.agent_login);
+        let candidates = human_merge_approval_candidates(pr_author, head_sha, reviews, &policy);
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -102,6 +103,7 @@ impl IssueAgentRunner {
             head_sha,
             reviews,
             &write_authorized,
+            &policy,
         ))
     }
 

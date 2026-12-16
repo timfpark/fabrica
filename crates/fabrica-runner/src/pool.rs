@@ -41,7 +41,7 @@ fn resolve_target_repo(explicit_repo: Option<&str>) -> Result<String, String> {
     })
 }
 
-fn resolve_pool_dir(
+pub(crate) fn resolve_pool_dir(
     repo: &str,
     per_repo: bool,
     explicit_pool_dir: Option<&Path>,

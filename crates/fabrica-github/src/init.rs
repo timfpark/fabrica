@@ -1,8 +1,52 @@
-use crate::gh::{GhClient, GhExecutor};
+use crate::gh::{GhClient, GhError, GhExecutor};
+use fabrica_core::backlog::is_valid_github_login;
+use fabrica_core::config::{BacklogBackend, BacklogConfig};
 use fabrica_core::init::{
     ADR_0002_LABELS, BACKLOG_ISSUE_LABEL, BACKLOG_ISSUE_TITLE, InitActionStatus, InitItemReport,
     STARTER_BACKLOG_ISSUE_BODY,
 };
+
+/// Resolve the operator and authoritative branch without following a repository rename
+/// silently or falling back to a guessed default branch.
+pub async fn onboarding_target<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+) -> Result<(String, String), &'static str> {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        full_name: String,
+        default_branch: String,
+        has_issues: bool,
+    }
+
+    let (actor, _) = gh.whoami().await.map_err(|err| match err {
+        GhError::SpawnFailed(_) => "cannot start gh; install the GitHub CLI and check PATH",
+        _ => "cannot identify the operator; check gh authentication for GitHub.com",
+    })?;
+    if actor.is_bot || !is_valid_github_login(&actor.login) {
+        return Err("use a human operator account authenticated with gh");
+    }
+    let response = gh
+        .api_request("GET", &format!("/repos/{repo}"), None, false)
+        .await
+        .map_err(|_| "cannot read origin on GitHub; check repository access")?;
+    let target: Target = serde_json::from_str(&response.body)
+        .map_err(|_| "cannot confirm repository, default branch and Issues settings on GitHub")?;
+    if !target.full_name.eq_ignore_ascii_case(repo) {
+        return Err("GitHub repository differs from origin; check for a rename or transfer");
+    }
+    let branch = target.default_branch;
+    if branch.is_empty()
+        || branch.contains(char::is_whitespace)
+        || branch.contains(char::is_control)
+    {
+        return Err("cannot determine the default branch on GitHub");
+    }
+    if !target.has_issues {
+        return Err("GitHub Issues is disabled; enable Issues in repository settings");
+    }
+    Ok((actor.login, branch))
+}
 
 /// Idempotently provisions ADR 0002 coordination labels and the pinned central Backlog Issue
 /// on `repo` via [`GhClient`] (ADR 0005 `fabrica init`).
@@ -38,6 +82,39 @@ pub async fn provision_github_repository<E: GhExecutor>(
         }
     }
 
+    provision_setup(gh, repo, dry_run, &BacklogConfig::default()).await
+}
+
+/// Preview setup after `onboarding_target` has checked Issues. Never propose a second
+/// central Backlog Issue for a checkout using a custom backlog.
+pub async fn preview_setup<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    backlog: &BacklogConfig,
+) -> Result<Vec<InitItemReport>, &'static str> {
+    let (ok, items) = provision_setup(gh, repo, true, backlog).await;
+    if !ok {
+        let failed = items
+            .iter()
+            .find(|item| item.status == InitActionStatus::Failed);
+        return Err(match failed.map(|item| item.category.as_str()) {
+            Some("label") => "cannot list repository labels; check gh permissions",
+            Some("backlog_pin") => "cannot inspect the Backlog Issue pin; check gh permissions",
+            _ => {
+                "cannot identify a unique open Backlog Issue; check access, labels and backlog configuration"
+            }
+        });
+    }
+    Ok(items)
+}
+
+async fn provision_setup<E: GhExecutor>(
+    gh: &GhClient<E>,
+    repo: &str,
+    dry_run: bool,
+    backlog: &BacklogConfig,
+) -> (bool, Vec<InitItemReport>) {
+    let mut items = Vec::new();
     let existing_labels = match gh.list_labels(repo).await {
         Ok(labels) => labels,
         Err(err) => {
@@ -94,11 +171,33 @@ pub async fn provision_github_repository<E: GhExecutor>(
         }
     }
 
-    match gh
-        .list_open_issues_by_label(repo, BACKLOG_ISSUE_LABEL)
-        .await
-    {
-        Ok((issues, _)) if issues.len() > 1 => {
+    if backlog.backend == BacklogBackend::ProjectV2 {
+        items.push(InitItemReport {
+            category: "backlog".into(),
+            target: "Projects v2 (verify separately)".into(),
+            status: InitActionStatus::Skipped,
+            message: String::new(),
+        });
+        return (ok, items);
+    }
+    let issues = if let Some(number) = backlog.issue {
+        gh.get_issue(repo, number).await.map(|issue| {
+            if issue.number == number
+                && issue.pull_request.is_none()
+                && issue.state.eq_ignore_ascii_case("open")
+            {
+                vec![issue]
+            } else {
+                Vec::new()
+            }
+        })
+    } else {
+        gh.list_open_issues_by_label(repo, &backlog.label)
+            .await
+            .map(|(issues, _)| issues)
+    };
+    match issues {
+        Ok(issues) if issues.len() > 1 => {
             ok = false;
             let nums: Vec<String> = issues.iter().map(|i| format!("#{}", i.number)).collect();
             items.push(InitItemReport {
@@ -112,7 +211,7 @@ pub async fn provision_github_repository<E: GhExecutor>(
                 ),
             });
         }
-        Ok((issues, _)) if issues.len() == 1 => {
+        Ok(issues) if issues.len() == 1 => {
             let existing = &issues[0];
             items.push(InitItemReport {
                 category: "backlog_issue".to_string(),
@@ -157,6 +256,15 @@ pub async fn provision_github_repository<E: GhExecutor>(
                     });
                 }
             }
+        }
+        Ok(_) if backlog.issue.is_some() || backlog.label != BACKLOG_ISSUE_LABEL => {
+            ok = false;
+            items.push(InitItemReport {
+                category: "backlog_issue".into(),
+                target: "configured backlog".into(),
+                status: InitActionStatus::Failed,
+                message: "no open issue matches the configured backlog".into(),
+            });
         }
         Ok(_) => {
             if dry_run {

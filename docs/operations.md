@@ -21,6 +21,8 @@ This runbook documents how to onboard a repository onto Fabrica, deploy a decoup
 
 ## 1. Repository onboarding (`fabrica init`)
 
+Start with [`fabrica onboard`](./cli.md#fabrica-onboard) in the target checkout. Check the displayed operator and default branch before confirming. The read-only preview distinguishes missing setup from existing files, policy and identity records. It leaves unrelated edits untouched and does not save your answers. Review each pending step separately; the preview is not a substitute for `fabrica doctor`.
+
 Provision ADR 0002 coordination labels, the pinned central Backlog Issue, `.github/ISSUE_TEMPLATE/`, and a starter `.fabrica/config.yml` idempotently:
 
 ```bash
@@ -31,7 +33,7 @@ fabrica init --repo <owner>/<repo> --dry-run
 fabrica init --repo <owner>/<repo>
 ```
 
-Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on `main` alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
+Commit the scaffolded `.fabrica/config.yml` and `.github/ISSUE_TEMPLATE/` files on the default branch alongside your repository's `AGENTS.md` and deterministic local check command (`checks.local_command`).
 
 ### Activate default-branch protection before upgrading runners
 

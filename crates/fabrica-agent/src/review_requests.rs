@@ -73,7 +73,12 @@ impl IssueAgentRunner {
                 reviewer
             };
         let target = if enabled {
-            human_review_request_target(reviewer, pr.author.as_deref().unwrap_or(""), manual_merge)
+            human_review_request_target(
+                reviewer,
+                pr.author.as_deref().unwrap_or(""),
+                manual_merge,
+                &self.config.trusted_actor_policy(&self.ctx.agent_login),
+            )
         } else {
             Err("disabled_by_config")
         };
