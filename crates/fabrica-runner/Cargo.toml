@@ -31,4 +31,5 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", 
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true

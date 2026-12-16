@@ -20,7 +20,7 @@ pub enum Command {
     /// Start the deterministic seven-stage Issue Agent loop against the resolved target repository.
     Run(RunArgs),
 
-    /// Preview repository onboarding from this checkout without making changes.
+    /// Preview repository onboarding and optionally prepare a reviewed setup PR.
     Onboard {
         /// Read explicit answers from redirected stdin instead of requiring a terminal.
         #[arg(long)]

@@ -914,6 +914,7 @@ enum GhAuth {
 
 enum RequestPolicy<'a> {
     Standard { allowed_statuses: &'a [u16] },
+    IssueCreate,
     CheckRunWrite,
 }
 
@@ -1135,7 +1136,7 @@ impl<E: GhExecutor> GhClient<E> {
     ) -> Result<GhApiResponse, GhError> {
         let allowed_statuses = match policy {
             RequestPolicy::Standard { allowed_statuses } => allowed_statuses,
-            RequestPolicy::CheckRunWrite => &[],
+            RequestPolicy::CheckRunWrite | RequestPolicy::IssueCreate => &[],
         };
         let is_get = method.eq_ignore_ascii_case("GET");
         let cache_key = Self::etag_cache_key(method, endpoint);
@@ -1175,7 +1176,9 @@ impl<E: GhExecutor> GhClient<E> {
                 // Check Runs redact fields before budgeting and deduplication. Rewriting
                 // serialized JSON could alter the tuple persisted by GitHub or break escaping.
                 let redacted_payload = match policy {
-                    RequestPolicy::Standard { .. } => self.redact(&serialized),
+                    RequestPolicy::Standard { .. } | RequestPolicy::IssueCreate => {
+                        self.redact(&serialized)
+                    }
                     RequestPolicy::CheckRunWrite => serialized,
                 };
                 std::io::Write::write_all(&mut tmp, redacted_payload.as_bytes())
@@ -3437,6 +3440,19 @@ mutation($threadId: ID!) {
         labels: &[String],
         assignees: &[String],
     ) -> Result<CreatedIssue, GhError> {
+        self.create_issue_with_retry(repo, title, body_markdown, labels, assignees, true)
+            .await
+    }
+
+    pub(crate) async fn create_issue_with_retry(
+        &self,
+        repo: &str,
+        title: &str,
+        body_markdown: &str,
+        labels: &[String],
+        assignees: &[String],
+        retry_server_errors: bool,
+    ) -> Result<CreatedIssue, GhError> {
         let endpoint = format!("/repos/{repo}/issues");
         let mut obj = serde_json::Map::new();
         obj.insert("title".to_string(), serde_json::json!(self.redact(title)));
@@ -3451,8 +3467,17 @@ mutation($threadId: ID!) {
             obj.insert("assignees".to_string(), serde_json::json!(assignees));
         }
         let payload = serde_json::Value::Object(obj);
+        // A lost response may already have created the issue. Reconcile by
+        // discovery on the next run rather than blindly replaying a POST.
+        let policy = if retry_server_errors {
+            RequestPolicy::Standard {
+                allowed_statuses: &[],
+            }
+        } else {
+            RequestPolicy::IssueCreate
+        };
         let resp = self
-            .api_request("POST", &endpoint, Some(&payload), false)
+            .request("POST", &endpoint, Some(&payload), false, policy)
             .await?;
         let parsed: CreatedIssueResponse = serde_json::from_str(&resp.body)
             .map_err(|e| GhError::Json(self.redact(&e.to_string())))?;
@@ -3578,7 +3603,7 @@ fn extract_actions_run_id(details_url: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
-fn url_encode_query_component(raw: &str) -> String {
+pub(crate) fn url_encode_query_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

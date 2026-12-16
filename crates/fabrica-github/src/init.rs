@@ -6,6 +6,8 @@ use fabrica_core::init::{
     STARTER_BACKLOG_ISSUE_BODY,
 };
 
+pub mod onboard;
+
 /// Resolve the operator and authoritative branch without following a repository rename
 /// silently or falling back to a guessed default branch.
 pub async fn onboarding_target<E: GhExecutor>(
@@ -82,7 +84,7 @@ pub async fn provision_github_repository<E: GhExecutor>(
         }
     }
 
-    provision_setup(gh, repo, dry_run, &BacklogConfig::default()).await
+    provision_setup(gh, repo, dry_run, &BacklogConfig::default(), None).await
 }
 
 /// Preview setup after `onboarding_target` has checked Issues. Never propose a second
@@ -92,7 +94,7 @@ pub async fn preview_setup<E: GhExecutor>(
     repo: &str,
     backlog: &BacklogConfig,
 ) -> Result<Vec<InitItemReport>, &'static str> {
-    let (ok, items) = provision_setup(gh, repo, true, backlog).await;
+    let (ok, items) = provision_setup(gh, repo, true, backlog, None).await;
     if !ok {
         let failed = items
             .iter()
@@ -113,7 +115,21 @@ async fn provision_setup<E: GhExecutor>(
     repo: &str,
     dry_run: bool,
     backlog: &BacklogConfig,
+    approved: Option<&[InitItemReport]>,
 ) -> (bool, Vec<InitItemReport>) {
+    // A live lookup can change even after the final preview recheck.
+    let allowed = |category: &str, target: &str| {
+        approved.is_none_or(|plan| {
+            plan.iter().any(|item| {
+                item.category == category
+                    && item.target == target
+                    && matches!(
+                        item.status,
+                        InitActionStatus::WouldCreate | InitActionStatus::WouldUpdate
+                    )
+            })
+        })
+    };
     let mut items = Vec::new();
     let existing_labels = match gh.list_labels(repo).await {
         Ok(labels) => labels,
@@ -147,6 +163,8 @@ async fn provision_setup<E: GhExecutor>(
                 status: InitActionStatus::WouldCreate,
                 message: format!("would create (#{}, {})", spec.color, spec.description),
             });
+        } else if !allowed("label", spec.name) {
+            return (false, items);
         } else {
             match gh
                 .create_label(repo, spec.name, spec.color, spec.description)
@@ -166,6 +184,9 @@ async fn provision_setup<E: GhExecutor>(
                         status: InitActionStatus::Failed,
                         message: format!("failed to create label: {err}"),
                     });
+                    if approved.is_some() {
+                        return (false, items);
+                    }
                 }
             }
         }
@@ -229,6 +250,9 @@ async fn provision_setup<E: GhExecutor>(
                         message: format!("would pin Backlog Issue #{}", existing.number),
                     });
                 }
+                Ok(false) if !allowed("backlog_pin", &format!("#{}", existing.number)) => {
+                    return (false, items);
+                }
                 Ok(false) => match gh.pin_issue(repo, existing.number).await {
                     Ok(()) => items.push(InitItemReport {
                         category: "backlog_pin".to_string(),
@@ -276,14 +300,17 @@ async fn provision_setup<E: GhExecutor>(
                         "would create and pin '{BACKLOG_ISSUE_TITLE}' with label '{BACKLOG_ISSUE_LABEL}'"
                     ),
                 });
+            } else if !allowed("backlog_issue", BACKLOG_ISSUE_TITLE) {
+                return (false, items);
             } else {
                 match gh
-                    .create_issue(
+                    .create_issue_with_retry(
                         repo,
                         BACKLOG_ISSUE_TITLE,
                         STARTER_BACKLOG_ISSUE_BODY,
                         &[BACKLOG_ISSUE_LABEL.to_string()],
                         &[],
+                        approved.is_none(),
                     )
                     .await
                 {
