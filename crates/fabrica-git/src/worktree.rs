@@ -564,6 +564,39 @@ pub(crate) fn is_working_tree_clean(workdir: &Path) -> Result<bool, WorktreeErro
     .is_empty())
 }
 
+pub(crate) fn remote_branch_sha_with_token(
+    repo_root: &Path,
+    branch: &str,
+    gh_token: Option<&SecretString>,
+) -> Result<Option<String>, WorktreeError> {
+    let target = format!("refs/heads/{branch}");
+    // Without --exit-code a successful empty listing means no match; Git failures stay errors.
+    let listing = run_git_with_token_raw(
+        repo_root,
+        &["ls-remote", "--heads", "--refs", "origin", &target],
+        gh_token,
+    )?;
+    let invalid =
+        || WorktreeError::InvariantViolation(format!("invalid ls-remote result for {target}"));
+    let mut head = None;
+    for line in listing.lines() {
+        let (sha, name) = line.split_once('\t').ok_or_else(invalid)?;
+        if !fabrica_core::attempt::is_valid_sha40(sha) {
+            return Err(invalid());
+        }
+        // Git also matches patterns at slash boundaries inside longer ref names.
+        if name == target {
+            if head.is_some() {
+                return Err(invalid());
+            }
+            head = Some(sha.to_string());
+        } else if !name.starts_with("refs/heads/") || !name.ends_with(&format!("/{target}")) {
+            return Err(invalid());
+        }
+    }
+    Ok(head)
+}
+
 /// Pushes `HEAD` to `origin/<branch>` using the agent's `GH_TOKEN` via an ephemeral
 /// `GIT_ASKPASS` script (never embedding credentials in CLI arguments or remote URLs per ADR 0003).
 pub fn push_branch_with_token(

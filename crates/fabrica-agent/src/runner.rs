@@ -55,6 +55,7 @@ use fabrica_core::telemetry::{
     build_marker_rejected_record, compute_issue_trace_id, event_fields, events,
 };
 use fabrica_core::telemetry_api::TIER2_REVIEW_CLAIM_SOURCE;
+use fabrica_core::worktree::issue_branch_name;
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -2562,6 +2563,34 @@ impl IssueAgentRunner {
         let setup = self.stage_phase(&stage3_corr, "setup");
         self.emit_stage_transition(&stage3_corr, Some(Stage::Readiness), Stage::Implementation);
 
+        let branch = issue_branch_name(issue.number, &issue.title);
+        let branch_error = match self.ports.git.remote_branch_sha(&branch) {
+            Ok(None) => None,
+            Ok(Some(sha)) => Some((
+                "remote_branch_exists",
+                format!(
+                    "Branch `{branch}` already exists on origin at `{sha}`. No changes were pushed."
+                ),
+            )),
+            Err(err) => Some((
+                "remote_branch_lookup_failed",
+                format!("Could not check branch `{branch}` on origin: {err}"),
+            )),
+        };
+        if let Some((reason, detail)) = branch_error {
+            return self
+                .escalate_to_human(
+                    issue.number,
+                    Stage::Implementation,
+                    reason,
+                    &detail,
+                    0,
+                    &issue_budget,
+                    Some(setup),
+                )
+                .await;
+        }
+
         let feature_wt = match self
             .ports
             .git
@@ -2591,7 +2620,6 @@ impl IssueAgentRunner {
         };
 
         let base_sha = feature_wt.base_sha().to_string();
-        let branch = feature_wt.branch().unwrap_or("issue/work").to_string();
 
         let impl_prompt_ctx = PromptContext {
             repo: self.ctx.repo.clone(),
@@ -2858,7 +2886,7 @@ impl IssueAgentRunner {
                         Stage::Implementation,
                         "check_run_publish_failed",
                         &format!(
-                            "Pushed branch `{branch}` at `{head_sha}`. No PR was opened.\n\n{detail}"
+                            "Pushed branch `{branch}` at `{head_sha}`. PR creation was not attempted.\n\n{detail}"
                         ),
                         local_fix_attempts,
                         &issue_budget,
@@ -2870,7 +2898,7 @@ impl IssueAgentRunner {
         }
         drop(push);
         let mut pr_open = self.stage_phase(&impl_req.correlation, "pr_open");
-        pr_open.corr.head_sha = Some(head_sha);
+        pr_open.corr.head_sha = Some(head_sha.clone());
         let draft = self.config.review.wait_for_ci && self.draft_lifecycle_enabled();
         let pr = match self
             .ports
@@ -2893,7 +2921,9 @@ impl IssueAgentRunner {
                         issue.number,
                         Stage::Implementation,
                         "pr_create_failed",
-                        &err.to_string(),
+                        &format!(
+                            "Pushed branch `{branch}` at `{head_sha}`. A PR may have been created despite the error.\n\n{err}"
+                        ),
                         local_fix_attempts,
                         &issue_budget,
                         Some(pr_open),
@@ -4144,6 +4174,7 @@ mod tests {
     mod backlog_reconciliation;
     mod ci_run_intervals;
     mod human_owner;
+    mod stage3_remote_branch;
     mod stage4_check_runs;
     mod stage5_check_runs;
 
@@ -4329,6 +4360,7 @@ mod tests {
         removed_labels: Vec<(u64, String)>,
         remove_label_error: HashMap<u64, String>,
         created_prs: Vec<(String, String, String, String, u64)>,
+        create_pr_error: Option<String>,
         create_draft_requests: Vec<bool>,
         draft_unsupported: bool,
         draft_transitions: Vec<(u64, bool)>,
@@ -4643,6 +4675,9 @@ mod tests {
                 let mut guard = self.0.lock().unwrap();
                 let pr_number = 100 + u64::try_from(guard.created_prs.len()).unwrap_or(0);
                 guard.create_draft_requests.push(draft);
+                if let Some(error) = guard.create_pr_error.take() {
+                    return Err(AgentPortError::GitHub(error));
+                }
                 guard.created_prs.push((
                     title.to_string(),
                     body.to_string(),
@@ -5378,6 +5413,8 @@ mod tests {
         refresh_config_calls: AtomicUsize,
         prompt_overrides: Mutex<PromptOverrides>,
         live_worktrees: Arc<AtomicUsize>,
+        branch_probes: Mutex<Vec<String>>,
+        remote_branch: Mutex<Result<Option<String>, String>>,
         pushed_branches: Mutex<Vec<String>>,
         head_shas: Mutex<VecDeque<String>>,
         pr_diff: Mutex<PrDiffSnapshot>,
@@ -5402,6 +5439,8 @@ mod tests {
                 refresh_config_calls: AtomicUsize::new(0),
                 prompt_overrides: Mutex::new(PromptOverrides::default()),
                 live_worktrees: Arc::new(AtomicUsize::new(0)),
+                branch_probes: Mutex::new(Vec::new()),
+                remote_branch: Mutex::new(Ok(None)),
                 pushed_branches: Mutex::new(Vec::new()),
                 head_shas: Mutex::new(VecDeque::new()),
                 pr_diff: Mutex::new(PrDiffSnapshot {
@@ -5515,12 +5554,21 @@ mod tests {
             Ok(Box::new(lease))
         }
 
+        fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError> {
+            self.branch_probes.lock().unwrap().push(branch.to_string());
+            self.remote_branch
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(AgentPortError::Git)
+        }
+
         fn create_feature_worktree(
             &self,
             issue_number: u64,
             title_or_slug: &str,
         ) -> Result<Box<dyn WorktreeLease>, AgentPortError> {
-            let branch = fabrica_core::worktree::issue_branch_name(issue_number, title_or_slug);
+            let branch = issue_branch_name(issue_number, title_or_slug);
             let reaped = std::mem::take(&mut *self.feature_reaped.lock().unwrap());
             Ok(Box::new(
                 FakeWorktreeLease::new(
@@ -5989,6 +6037,7 @@ mod tests {
             .1;
         assert!(comment.contains(&pushed[0]));
         assert!(comment.contains(&"b".repeat(40)));
+        stage3_remote_branch::assert_recovery(comment);
         assert!(comment.contains("2.00 / 5.00"));
         assert!(comment.contains("publication denied: [REDACTED]"));
         assert!(!comment.contains("synthetic-private-value"));
@@ -6658,7 +6707,7 @@ mod tests {
             cfg,
             github,
             backlog,
-            git,
+            git.clone(),
             stages,
             checks,
             FakeRuntime::new(),
@@ -6672,6 +6721,10 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            *git.branch_probes.lock().unwrap(),
+            ["issue/11-implement-feature-11"]
+        );
         assert!(
             telemetry
                 .events()

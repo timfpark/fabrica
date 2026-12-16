@@ -1039,9 +1039,19 @@ pub fn format_escalation_comment(
     if !detail.trim().is_empty() {
         let _ = writeln!(out, "\n### Diagnostics\n\n{}", detail.trim());
     }
-    if matches!(
+    if stage == Stage::Implementation
+        && matches!(
+            reason_code,
+            "remote_branch_exists" | "check_run_publish_failed" | "pr_create_failed"
+        )
+    {
+        let _ = writeln!(
+            out,
+            "\nInspect the branch and check for an existing PR. If none exists, open one if appropriate, or remove the branch only after confirming it is disposable. Resolve this before clearing `{LABEL_NEEDS_HUMAN}` and unassigning yourself."
+        );
+    } else if matches!(
         reason_code,
-        "worktree_setup_failed" | "worktree_reconstruct_failed"
+        "worktree_setup_failed" | "worktree_reconstruct_failed" | "remote_branch_lookup_failed"
     ) {
         let _ = writeln!(
             out,
@@ -1716,6 +1726,9 @@ pub trait GitWorkspacePort: Send + Sync {
         head_sha: &str,
         head_ref: &str,
     ) -> Result<Box<dyn WorktreeLease>, AgentPortError>;
+
+    /// Reads the exact `refs/heads/<branch>` on origin. Only confirmed absence returns `Ok(None)`.
+    fn remote_branch_sha(&self, branch: &str) -> Result<Option<String>, AgentPortError>;
 
     fn create_feature_worktree(
         &self,
