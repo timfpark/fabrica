@@ -18,7 +18,7 @@ use crate::copilot::{
 use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::marker::{
     ActorUserType, MarkerActor, TraceVerificationContext, TrustedActorPolicy, VerifiedTraceAnchor,
-    strip_non_executable_markdown, verify_trace_anchor,
+    extract_local_closing_issues, verify_trace_anchor,
 };
 use crate::output::{
     ImplementationOutput, OutputValidationContext, ParsedStageOutput, ReadinessOutput,
@@ -58,18 +58,6 @@ pub const TIER3_BLOCKING_LABELS: &[&str] = &[
 
 /// Labels that exclude an assigned issue from Stage 1 Tier 1 resumption per ADR 0002 Section 4.
 pub const TIER1_EXCLUDED_LABELS: &[&str] = &[LABEL_NEEDS_CLARIFICATION, LABEL_NEEDS_HUMAN];
-
-static ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9][0-9]*)\b")
-        .expect("valid issue-link regex")
-});
-
-static CLOSING_ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)\b",
-    )
-    .expect("valid closing issue-link regex")
-});
 
 static CLOSING_FOOTER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -455,20 +443,12 @@ pub fn check_issue_eligible_for_in_lock_claim(
 /// `Closes/Fixes/Resolves #<n>` keywords (excluding `fabrica:trace`, which callers with repo and
 /// trust context verify via [`crate::marker::verify_trace_anchor`]).
 pub fn extract_pr_linked_issues_without_trace(pr: &AgentPullRequest) -> BTreeSet<u64> {
-    let mut linked = BTreeSet::new();
+    let mut linked = extract_local_closing_issues(&pr.body, "");
 
     if let Some(caps) = ISSUE_BRANCH_PREFIX_RE.captures(pr.head_ref.trim())
         && let Ok(num) = caps[1].parse::<u64>()
     {
         linked.insert(num);
-    }
-
-    for line in strip_non_executable_markdown(&pr.body) {
-        for caps in ISSUE_LINK_RE.captures_iter(line.text) {
-            if let Ok(num) = caps[1].parse::<u64>() {
-                linked.insert(num);
-            }
-        }
     }
 
     linked
@@ -499,6 +479,7 @@ pub fn extract_pr_linked_issues(
     let trace_ctx = TraceVerificationContext {
         repo,
         backlog_issue,
+        closing_issues: None,
         is_fork: pr.is_fork,
         pr_author: &pr_author,
     };
@@ -536,8 +517,8 @@ pub fn find_open_linked_pr<'a>(
 /// Returns `true` when `body` contains an authoritative closing-issue linkage for
 /// `(repo, issue_number)`: either an ADR 0016 verified `<!-- fabrica:trace ... issue=<n> ... -->`
 /// anchor (only when caller supplies PR fork/author provenance and trust policy via
-/// `trace_verification`) or a GitHub closing keyword (`Closes`/`Fixes`/`Resolves` followed by
-/// `#<n>` or `<repo>#<n>`).
+/// `trace_verification`) or a GitHub closing issue. Supplied repository-local closing issues
+/// replace keyword extraction, even when the list is empty.
 ///
 /// When `trace_verification` is `None` (PR provenance cannot be established), `fabrica:trace` is
 /// not trusted and linkage falls back strictly to authoritative closing keywords.
@@ -548,28 +529,21 @@ pub fn pr_body_links_issue_authoritatively(
     issue_number: u64,
     trace_verification: Option<(&TraceVerificationContext<'_>, &TrustedActorPolicy)>,
 ) -> bool {
-    if let Some((trace_ctx, policy)) = trace_verification {
+    if let Some((trace_ctx, policy)) =
+        trace_verification.filter(|(ctx, _)| ctx.repo.trim().eq_ignore_ascii_case(repo.trim()))
+    {
         let trace_res = verify_trace_anchor(body, trace_ctx, policy);
         if let Some(anchor) = trace_res.anchor
             && anchor.issue == issue_number
         {
             return true;
         }
-    }
-
-    let target_repo = repo.trim();
-    for line in strip_non_executable_markdown(body) {
-        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(line.text) {
-            let repo_matches = caps
-                .get(1)
-                .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
-            if repo_matches && caps[2].parse::<u64>().ok() == Some(issue_number) {
-                return true;
-            }
+        if let Some(issues) = trace_ctx.closing_issues {
+            return issues.contains(&issue_number);
         }
     }
 
-    false
+    extract_local_closing_issues(body, repo).contains(&issue_number)
 }
 
 /// Checks whether an open issue owned by `agent_login` satisfies Stage 1 Tier 1b issue-level
@@ -1786,6 +1760,52 @@ mod tests {
     }
 
     #[test]
+    fn closing_linkage_ignores_markdown_examples() {
+        let body = "Example: `Fixes #42`\n\n> Closes #42\n\n    Resolves #42\n\n\
+                    <!--\nFixes #42\n-->\n\n<pre>\nCloses #42\n</pre>\n\n\
+                    | A |\n| --- |\n| live | Closes #42 |\n\nCloses #99";
+        assert_eq!(
+            extract_pr_linked_issues_without_trace(&make_pr(1, "feat/example", body)),
+            BTreeSet::from([99])
+        );
+        assert!(!pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            42,
+            None
+        ));
+        assert!(pr_body_links_issue_authoritatively(
+            body,
+            "octo/demo",
+            99,
+            None
+        ));
+    }
+
+    #[test]
+    fn closing_linkage_uses_authoritative_issues_instead_of_body_keywords() {
+        let author = MarkerActor::new("octo-agent[bot]");
+        let policy = TrustedActorPolicy::new("octo-agent[bot]", Vec::<&str>::new());
+        let ctx = TraceVerificationContext {
+            repo: "octo/demo",
+            backlog_issue: None,
+            is_fork: false,
+            pr_author: &author,
+            closing_issues: Some(&[99]),
+        };
+        let linked = |issue| {
+            pr_body_links_issue_authoritatively(
+                "Closes #42",
+                ctx.repo,
+                issue,
+                Some((&ctx, &policy)),
+            )
+        };
+        assert!(linked(99));
+        assert!(!linked(42));
+    }
+
+    #[test]
     fn pr_body_links_issue_authoritatively_distinguishes_closing_keywords_from_mentions() {
         let body = "Implements #21. Related to #157, #158, and #196.\n\nCloses #21\nFixes: octo/demo#22\nResolves other/repo#23\n```\nCloses #157\n```";
 
@@ -1834,6 +1854,7 @@ mod tests {
         let non_fork_ctx = TraceVerificationContext {
             repo: "octo/demo",
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: false,
             pr_author: &non_fork_author,
         };
@@ -1865,6 +1886,7 @@ mod tests {
         let untrusted_fork_ctx = TraceVerificationContext {
             repo: "octo/demo",
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: true,
             pr_author: &untrusted_fork_author,
         };
@@ -1880,6 +1902,7 @@ mod tests {
         let trusted_fork_ctx = TraceVerificationContext {
             repo: "octo/demo",
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: true,
             pr_author: &trusted_fork_author,
         };

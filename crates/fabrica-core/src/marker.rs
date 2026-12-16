@@ -18,6 +18,7 @@ use crate::markdown::{MarkdownFence, detect_opening_fence};
 use crate::secret::SecretRedactor;
 use crate::telemetry::compute_issue_trace_id;
 use chrono::{DateTime, Utc};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1032,6 +1033,8 @@ pub struct MarkerVerificationContext<'a> {
     /// Authoritative central Backlog Issue number (for `fabrica:trace` exclusion and
     /// `fabrica:backlog` authority binding).
     pub backlog_issue: Option<u64>,
+    /// GitHub closing issue numbers filtered to `repo`. Only `None` falls back to Markdown.
+    pub closing_issues: Option<&'a [u64]>,
     /// Pull request author login (required for `fabrica:attempt` and `fabrica:review-claim`).
     pub pr_author: Option<&'a str>,
     /// Pull request head 40-hex commit SHA (required for `fabrica:review-claim`,
@@ -1082,6 +1085,7 @@ impl<'a> MarkerVerificationContext<'a> {
             repo: None,
             entity_number: None,
             backlog_issue: None,
+            closing_issues: None,
             pr_author: None,
             pr_head_sha: None,
             effective_base_sha: None,
@@ -1167,6 +1171,12 @@ impl<'a> MarkerVerificationContext<'a> {
     #[must_use]
     pub const fn with_backlog_issue(mut self, backlog_issue: u64) -> Self {
         self.backlog_issue = Some(backlog_issue);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_closing_issues(mut self, closing_issues: &'a [u64]) -> Self {
+        self.closing_issues = Some(closing_issues);
         self
     }
 
@@ -1393,10 +1403,20 @@ pub struct TraceVerificationContext<'a> {
     pub repo: &'a str,
     /// Optional authoritative central Backlog Issue number (rejected if `issue == backlog_issue`).
     pub backlog_issue: Option<u64>,
+    /// GitHub closing issue numbers filtered to `repo`. Only `None` falls back to Markdown.
+    pub closing_issues: Option<&'a [u64]>,
     /// Whether the pull request originates from a fork (`head_repo != target_repo`).
     pub is_fork: bool,
     /// Author of the pull request.
     pub pr_author: &'a MarkerActor,
+}
+
+impl<'a> TraceVerificationContext<'a> {
+    #[must_use]
+    pub const fn with_closing_issues(mut self, closing_issues: &'a [u64]) -> Self {
+        self.closing_issues = Some(closing_issues);
+        self
+    }
 }
 
 /// Result of ADR 0016 `fabrica:trace` verification on a pull request body.
@@ -2610,6 +2630,7 @@ fn verify_trace_markers_step5(
     let trace_ctx = TraceVerificationContext {
         repo,
         backlog_issue: ctx.backlog_issue,
+        closing_issues: ctx.closing_issues,
         is_fork,
         pr_author: ctx.actor,
     };
@@ -2673,7 +2694,10 @@ fn verify_trace_marker_list(
         return (None, rejections);
     }
 
-    let closing_issues = extract_local_closing_issues(body, ctx.repo);
+    let closing_issues = ctx.closing_issues.map_or_else(
+        || extract_local_closing_issues(body, ctx.repo),
+        |issues| issues.iter().copied().collect(),
+    );
     if closing_issues.len() == 1
         && let Some(&closing_issue) = closing_issues.first()
         && closing_issue != first_anchor.issue
@@ -2808,518 +2832,45 @@ fn parse_and_verify_trace_fields(
     })
 }
 
-fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
+/// Offline fallback for GitHub closing links. An empty repo matches only unqualified references.
+pub(crate) fn extract_local_closing_issues(body: &str, repo: &str) -> BTreeSet<u64> {
+    // A standalone HTML rule is a separator in PR bodies. Otherwise CommonMark treats
+    // everything through the next blank line (including closing keywords) as raw HTML.
+    static HTML_RULE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^ {0,3}<hr[ \t]*/?>[ \t]*\r?$").expect("valid HTML rule")
+    });
+    let body = HTML_RULE.replace_all(body, "***");
     let target_repo = repo.trim();
     let mut issues = BTreeSet::new();
-
-    let executable = strip_non_executable_markdown(body);
-    let mut paragraph: Vec<ExecutableLine<'_>> = Vec::new();
-    let mut prev_line_number: Option<usize> = None;
-    let mut gfm_table_cols: Option<usize> = None;
-
-    for line in executable {
-        let is_blank = line.text.trim().is_empty();
-        let has_line_gap = prev_line_number.is_some_and(|prev| line.span.line_number != prev + 1);
-        let after_indent = strip_up_to_three_spaces(line.text);
-
-        if is_blank {
-            collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-            paragraph.clear();
-            gfm_table_cols = None;
-            prev_line_number = Some(line.span.line_number);
+    let mut skip_until = 0;
+    for (event, range) in Parser::new_ext(&body, Options::ENABLE_TABLES).into_offset_iter() {
+        if range.start < skip_until {
             continue;
         }
-
-        if has_line_gap {
-            collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-            paragraph.clear();
-            gfm_table_cols = None;
-        }
-
-        // Exclude CommonMark indented code blocks (4+ leading spaces or leading tab) at the start
-        // of a block so their backticks never pair with a subsequent paragraph.
-        if paragraph.is_empty() && after_indent.is_none() {
-            gfm_table_cols = None;
-            prev_line_number = Some(line.span.line_number);
+        if matches!(event, Event::Start(Tag::BlockQuote(_) | Tag::CodeBlock(_))) {
+            skip_until = range.end;
             continue;
         }
-
-        if let Some(trimmed) = after_indent {
-            // CommonMark §4.1 thematic breaks and §4.3 Setext heading underlines terminate any
-            // preceding paragraph and form a block boundary that inline code spans cannot cross.
-            if is_thematic_break_line(trimmed)
-                || (!paragraph.is_empty() && is_setext_heading_underline(trimmed))
+        let Event::Text(text) = event else { continue };
+        if !text.contains('#') {
+            continue;
+        }
+        // Reject indented example lines even when they continue a paragraph.
+        let line_start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        if strip_up_to_three_spaces(&body[line_start..]).is_none() {
+            continue;
+        }
+        for caps in CLOSING_ISSUE_LINK_RE.captures_iter(&text) {
+            if caps
+                .get(1)
+                .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo))
+                && let Ok(num) = caps[2].parse::<u64>()
             {
-                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-                paragraph.clear();
-                gfm_table_cols = None;
-                prev_line_number = Some(line.span.line_number);
-                continue;
-            }
-
-            // CommonMark §4.2 ATX headings and §4.6 HTML block starts interrupt paragraphs and
-            // cannot pair inline code spans with adjacent paragraphs.
-            if is_atx_heading_line(trimmed) || is_html_block_interrupt_line(trimmed) {
-                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-                paragraph.clear();
-                gfm_table_cols = None;
-                collect_closing_issues_from_paragraph(&[line], target_repo, &mut issues);
-                prev_line_number = Some(line.span.line_number);
-                continue;
-            }
-
-            // GFM §4.10 pipe-table delimiter rows start a table and isolate subsequent rows when
-            // preceded by a pipe-table header line with a matching column count. Matching GitHub's
-            // `cmark-gfm` (`try_opening_table_header` / `row_from_string`), a valid table may
-            // immediately follow prose without a blank line: inspect the final accumulated line as
-            // the candidate header and process preceding prose separately from the header row.
-            if let Some(delimiter_cols) = gfm_table_delimiter_column_count(trimmed)
-                && let Some((header_line, preceding_lines)) = paragraph.split_last()
-                && gfm_table_header_column_count(header_line.text) == Some(delimiter_cols)
-            {
-                let header_trimmed = header_line.text.trim_start_matches([' ', '\t']);
-                collect_closing_issues_from_paragraph(preceding_lines, target_repo, &mut issues);
-                collect_closing_issues_from_table_row(
-                    header_trimmed,
-                    delimiter_cols,
-                    target_repo,
-                    &mut issues,
-                );
-                paragraph.clear();
-                gfm_table_cols = Some(delimiter_cols);
-                prev_line_number = Some(line.span.line_number);
-                continue;
-            }
-
-            if let Some(table_cols) = gfm_table_cols {
-                if !is_list_item_start(trimmed) {
-                    collect_closing_issues_from_table_row(
-                        trimmed,
-                        table_cols,
-                        target_repo,
-                        &mut issues,
-                    );
-                    prev_line_number = Some(line.span.line_number);
-                    continue;
-                }
-                gfm_table_cols = None;
-            }
-
-            // CommonMark §5.2 list-item starts interrupt paragraphs and isolate sibling items.
-            if !paragraph.is_empty() && is_list_item_start(trimmed) {
-                collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-                paragraph.clear();
+                issues.insert(num);
             }
         }
-
-        paragraph.push(line);
-        prev_line_number = Some(line.span.line_number);
     }
-
-    collect_closing_issues_from_paragraph(&paragraph, target_repo, &mut issues);
-
     issues
-}
-
-fn collect_closing_issues_from_paragraph(
-    lines: &[ExecutableLine<'_>],
-    target_repo: &str,
-    issues: &mut BTreeSet<u64>,
-) {
-    if lines.is_empty() {
-        return;
-    }
-
-    let mut joined = String::new();
-    let mut is_indented = Vec::with_capacity(lines.len());
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            joined.push('\n');
-        }
-        is_indented.push(strip_up_to_three_spaces(line.text).is_none());
-        joined.push_str(line.text);
-    }
-
-    let sanitized = strip_inline_code_and_html_comments(&joined);
-    for (sanitized_line, indented) in sanitized.split('\n').zip(is_indented) {
-        if indented {
-            continue;
-        }
-        collect_closing_issues_from_sanitized_text(sanitized_line, target_repo, issues);
-    }
-}
-
-/// Parses a single GFM §4.10 table row cell-by-cell (splitting on unescaped `|`) up to the
-/// table's declared `max_cols`, discarding excess body cells per GFM §4.10 while isolating
-/// unmatched backticks inside each cell.
-fn collect_closing_issues_from_table_row(
-    after_indent: &str,
-    max_cols: usize,
-    target_repo: &str,
-    issues: &mut BTreeSet<u64>,
-) {
-    if max_cols == 0 {
-        return;
-    }
-    let trimmed = after_indent.trim_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return;
-    }
-    let rest = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    if rest.is_empty() {
-        return;
-    }
-
-    let bytes = rest.as_bytes();
-    let mut cell_start = 0usize;
-    let mut scanned_cols = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'|' && !is_escaped_pipe(bytes, idx) {
-            let cell = &rest[cell_start..idx];
-            if !cell.trim().is_empty() {
-                let sanitized = strip_inline_code_and_html_comments(cell);
-                collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
-            }
-            scanned_cols += 1;
-            if scanned_cols == max_cols {
-                return;
-            }
-            cell_start = idx + 1;
-        }
-    }
-    if cell_start < rest.len() {
-        let tail = &rest[cell_start..];
-        if !tail.trim().is_empty() {
-            let sanitized = strip_inline_code_and_html_comments(tail);
-            collect_closing_issues_from_sanitized_text(&sanitized, target_repo, issues);
-        }
-    }
-}
-
-fn collect_closing_issues_from_sanitized_text(
-    sanitized: &str,
-    target_repo: &str,
-    issues: &mut BTreeSet<u64>,
-) {
-    for caps in CLOSING_ISSUE_LINK_RE.captures_iter(sanitized) {
-        let repo_matches = caps
-            .get(1)
-            .is_none_or(|m| m.as_str().eq_ignore_ascii_case(target_repo));
-        if repo_matches && let Ok(num) = caps[2].parse::<u64>() {
-            issues.insert(num);
-        }
-    }
-}
-
-fn is_thematic_break_line(after_indent: &str) -> bool {
-    let mut marker: Option<u8> = None;
-    let mut count = 0usize;
-    for b in after_indent.bytes() {
-        match b {
-            b'-' | b'_' | b'*' => {
-                if let Some(m) = marker {
-                    if b != m {
-                        return false;
-                    }
-                } else {
-                    marker = Some(b);
-                }
-                count += 1;
-            }
-            b' ' | b'\t' => {}
-            _ => return false,
-        }
-    }
-    count >= 3
-}
-
-fn is_setext_heading_underline(after_indent: &str) -> bool {
-    let trimmed = after_indent.trim_end_matches([' ', '\t']);
-    let bytes = trimmed.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    matches!(first, b'=' | b'-') && bytes.iter().all(|&b| b == first)
-}
-
-fn is_html_block_interrupt_line(after_indent: &str) -> bool {
-    const TYPE6_TAGS: &[&str] = &[
-        "address",
-        "article",
-        "aside",
-        "base",
-        "basefont",
-        "blockquote",
-        "body",
-        "caption",
-        "center",
-        "col",
-        "colgroup",
-        "dd",
-        "details",
-        "dialog",
-        "dir",
-        "div",
-        "dl",
-        "dt",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "frame",
-        "frameset",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "head",
-        "header",
-        "hr",
-        "html",
-        "iframe",
-        "legend",
-        "li",
-        "link",
-        "main",
-        "menu",
-        "menuitem",
-        "nav",
-        "noframes",
-        "ol",
-        "optgroup",
-        "option",
-        "p",
-        "param",
-        "search",
-        "section",
-        "summary",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "title",
-        "tr",
-        "track",
-        "ul",
-    ];
-
-    let Some(rest) = after_indent.strip_prefix('<') else {
-        return false;
-    };
-
-    if rest.starts_with("!--") || rest.starts_with('?') {
-        return true;
-    }
-    if let Some(after_bang) = rest.strip_prefix('!')
-        && (after_bang.starts_with("[CDATA[")
-            || after_bang
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic))
-    {
-        return true;
-    }
-
-    let (is_closing, tag_rest) = match rest.strip_prefix('/') {
-        Some(after_slash) => (true, after_slash),
-        None => (false, rest),
-    };
-    let tag_len = tag_rest
-        .bytes()
-        .take_while(u8::is_ascii_alphanumeric)
-        .count();
-    if tag_len == 0 {
-        return false;
-    }
-    let tag = &tag_rest[..tag_len];
-    let after_tag = &tag_rest[tag_len..];
-
-    let is_type1 = !is_closing
-        && (tag.eq_ignore_ascii_case("pre")
-            || tag.eq_ignore_ascii_case("script")
-            || tag.eq_ignore_ascii_case("style")
-            || tag.eq_ignore_ascii_case("textarea"));
-    if is_type1 {
-        return after_tag.is_empty() || after_tag.starts_with([' ', '\t', '>']);
-    }
-
-    let is_type6_boundary = after_tag.is_empty()
-        || after_tag.starts_with([' ', '\t', '>'])
-        || after_tag.starts_with("/>");
-    is_type6_boundary && TYPE6_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
-}
-
-fn gfm_table_delimiter_column_count(after_indent: &str) -> Option<usize> {
-    let trimmed = after_indent.trim_matches([' ', '\t']);
-    if !trimmed.contains('|') || !trimmed.contains('-') {
-        return None;
-    }
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    if inner.is_empty() {
-        return None;
-    }
-    let mut columns = 0usize;
-    for cell in inner.split('|') {
-        let cell = cell.trim_matches([' ', '\t']);
-        let cell = cell.strip_prefix(':').unwrap_or(cell);
-        let cell = cell.strip_suffix(':').unwrap_or(cell);
-        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
-            return None;
-        }
-        columns += 1;
-    }
-    Some(columns)
-}
-
-fn gfm_table_header_column_count(after_indent: &str) -> Option<usize> {
-    let trimmed = after_indent.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed == "|" {
-        return None;
-    }
-
-    let bytes = trimmed.as_bytes();
-    let mut pipe_count = 0usize;
-    let mut first_pipe = None;
-    let mut last_pipe = None;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'|' && !is_escaped_pipe(bytes, idx) {
-            pipe_count += 1;
-            if first_pipe.is_none() {
-                first_pipe = Some(idx);
-            }
-            last_pipe = Some(idx);
-        }
-    }
-
-    if pipe_count == 0 {
-        return None;
-    }
-
-    let has_leading_pipe = first_pipe == Some(0);
-    let has_trailing_pipe =
-        pipe_count > usize::from(has_leading_pipe) && last_pipe == Some(bytes.len() - 1);
-    let internal_pipes =
-        pipe_count - usize::from(has_leading_pipe) - usize::from(has_trailing_pipe);
-    Some(internal_pipes + 1)
-}
-
-fn is_escaped_pipe(bytes: &[u8], pipe_idx: usize) -> bool {
-    let mut backslashes = 0usize;
-    let mut idx = pipe_idx;
-    while idx > 0 && bytes[idx - 1] == b'\\' {
-        backslashes += 1;
-        idx -= 1;
-    }
-    backslashes % 2 == 1
-}
-
-fn is_atx_heading_line(after_indent: &str) -> bool {
-    let hashes = after_indent.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return false;
-    }
-    matches!(
-        after_indent.as_bytes().get(hashes),
-        None | Some(b' ' | b'\t')
-    )
-}
-
-fn is_list_item_start(after_indent: &str) -> bool {
-    let bytes = after_indent.as_bytes();
-    if let Some(&first) = bytes.first()
-        && matches!(first, b'-' | b'+' | b'*')
-        && matches!(bytes.get(1), None | Some(b' ' | b'\t'))
-    {
-        return true;
-    }
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
-        && matches!(bytes.get(digits), Some(b'.' | b')'))
-        && matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t'))
-}
-
-/// Strips `CommonMark` §6.1 backtick inline code spans (including multiline spans across
-/// paragraph lines) and inline HTML comments (`<!-- ... -->`) while preserving `\n` line counts
-/// so documentation examples never pollute closing-issue linkage extraction.
-fn strip_inline_code_and_html_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'`' | b'<') {
-            out.push(bytes[i] as char);
-            out.push(bytes[i + 1] as char);
-            i += 2;
-        } else if bytes[i] == b'`' {
-            let mut run_len = 1;
-            while i + run_len < bytes.len() && bytes[i + run_len] == b'`' {
-                run_len += 1;
-            }
-            if let Some(close_end) = find_closing_backtick_run(bytes, i + run_len, run_len) {
-                push_redacted_span(&mut out, &text[i..close_end]);
-                i = close_end;
-            } else {
-                out.push_str(&text[i..i + run_len]);
-                i += run_len;
-            }
-        } else if text[i..].starts_with("<!--") {
-            if let Some(rel_close) = text[i + 4..].find("-->") {
-                let close_end = i + 4 + rel_close + 3;
-                push_redacted_span(&mut out, &text[i..close_end]);
-                i = close_end;
-            } else {
-                let line_end = text[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
-                i = line_end;
-            }
-        } else if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    out
-}
-
-/// Emits non-word separators around a stripped span while preserving `\n` count so line indices
-/// stay aligned with `is_indented`.
-fn push_redacted_span(out: &mut String, span: &str) {
-    out.push_str(" | ");
-    let mut saw_newline = false;
-    for _ in span.matches('\n') {
-        out.push('\n');
-        saw_newline = true;
-    }
-    if saw_newline {
-        out.push_str(" | ");
-    }
-}
-
-fn find_closing_backtick_run(bytes: &[u8], start: usize, target_len: usize) -> Option<usize> {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let mut run_len = 1;
-            while i + run_len < bytes.len() && bytes[i + run_len] == b'`' {
-                run_len += 1;
-            }
-            if run_len == target_len {
-                return Some(i + run_len);
-            }
-            i += run_len;
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 fn is_in_validation_section(body: &str, target: ByteSpan) -> bool {
@@ -5268,6 +4819,7 @@ mod tests {
         let ctx = TraceVerificationContext {
             repo,
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: false,
             pr_author: &trusted_author,
         };
@@ -5325,6 +4877,7 @@ mod tests {
         let fork_ctx = TraceVerificationContext {
             repo,
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: true,
             pr_author: &fork_author,
         };
@@ -5333,6 +4886,59 @@ mod tests {
         assert_eq!(
             fork_err.rejections[0].reason_code,
             MarkerRejectionReason::UntrustedAuthor
+        );
+    }
+
+    #[test]
+    fn authoritative_closing_issues_override_body_for_both_trace_verifiers() {
+        let repo = "octo/demo";
+        let author = MarkerActor::new("octo-agent[bot]");
+        let policy = TrustedActorPolicy::new("octo-agent[bot]", Vec::<&str>::new());
+        let trace_id = compute_issue_trace_id(repo, 42);
+        let body = format!(
+            "Closes #99\n<!-- fabrica:trace v=1 issue=42 trace_id={trace_id} claimed_at=2026-12-13T10:00:00Z -->"
+        );
+        for (issues, accepted) in [
+            (&[][..], true),
+            (&[42], true),
+            (&[98, 99], true),
+            (&[98], false),
+            (&[98, 98], false),
+        ] {
+            let ctx = TraceVerificationContext {
+                repo,
+                backlog_issue: None,
+                is_fork: false,
+                pr_author: &author,
+                closing_issues: None,
+            }
+            .with_closing_issues(issues);
+            let trace = verify_trace_anchor(&body, &ctx, &policy);
+            let marker_ctx = MarkerVerificationContext::for_pr_body(&author, repo, false)
+                .with_closing_issues(issues);
+            let markers =
+                extract_verified_markers(&body, MarkerSurface::PrBody, &marker_ctx, &policy);
+            assert_eq!(trace.anchor.is_some(), accepted, "{issues:?}");
+            assert_eq!(markers.markers.len(), usize::from(accepted), "{issues:?}");
+            assert_eq!(trace.rejections, markers.rejections);
+            if !accepted {
+                assert_eq!(
+                    trace.rejections[0].reason_code,
+                    MarkerRejectionReason::ScopeMismatch
+                );
+                assert!(trace.rejections[0].details.contains("#98"));
+            }
+        }
+    }
+
+    #[test]
+    fn closing_references_require_literal_keywords_and_local_issue_numbers() {
+        let body = "Fixes: OCTO/my_repo#42, resolves other/my_repo#43\n\
+                    Closes \\#44 and closes &#35;45\n\
+                    <hr />\n`Closes #46`\nFixes #47";
+        assert_eq!(
+            extract_local_closing_issues(body, "octo/my_repo"),
+            BTreeSet::from([42, 47])
         );
     }
 
@@ -5346,6 +4952,7 @@ mod tests {
         let ctx = TraceVerificationContext {
             repo,
             backlog_issue: Some(1),
+            closing_issues: None,
             is_fork: false,
             pr_author: &trusted_author,
         };
